@@ -3,9 +3,12 @@ package com.limelight;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import javax.net.ssl.SSLHandshakeException;
 
 final class FlashLinkAudioControl {
+    enum Reply { OK, NO, AUDIO_ROUTE_IN_USE }
+
     /** State of one lease. Its owner serializes lifecycle events and report snapshots. */
     static final class Session {
         final long id;
@@ -22,8 +25,8 @@ final class FlashLinkAudioControl {
         boolean terminal() { return !preparing() && !phase.equals("live"); }
         String phase() { return phase; }
 
-        void confirmed(boolean muted, long now) {
-            if (preparing()) muteConfirmedAt = muted ? now : -1;
+        void confirmed(Reply reply, long now) {
+            if (preparing()) muteConfirmedAt = reply == Reply.OK ? now : -1;
         }
 
         boolean canStart(long now) {
@@ -48,19 +51,28 @@ final class FlashLinkAudioControl {
     }
 
     interface Request {
-        boolean send(String message) throws IOException;
+        Reply send(String message) throws IOException;
     }
 
-    static boolean readReply(InputStream input) throws IOException {
-        int first = input.read(), second = input.read(), newline = input.read();
-        if (newline == '\n') {
-            if (first == 'O' && second == 'K') return true;
-            if (first == 'N' && second == 'O') return false;
+    static Reply readReply(InputStream input) throws IOException {
+        byte[] line = new byte[32];
+        for (int length = 0; length < line.length; length++) {
+            int next = input.read();
+            if (next == -1) break;
+            if (next == '\n') {
+                switch (new String(line, 0, length, StandardCharsets.US_ASCII)) {
+                    case "OK": return Reply.OK;
+                    case "NO": return Reply.NO;
+                    case "AUDIO_ROUTE_IN_USE": return Reply.AUDIO_ROUTE_IN_USE;
+                    default: throw new IOException("Unknown audio control reply");
+                }
+            }
+            line[length] = (byte) next;
         }
         throw new IOException("Incomplete or invalid audio control reply");
     }
 
-    static boolean exchange(Request request, String message, int attempts) throws IOException {
+    static Reply exchange(Request request, String message, int attempts) throws IOException {
         for (int i = 1; ; i++) {
             try {
                 return request.send(message);
@@ -73,7 +85,7 @@ final class FlashLinkAudioControl {
     }
 
     static int capability(Request request) throws IOException {
-        if (exchange(request, "FLASHLINK_AUDIO_CAPS/2", 2)) return 2;
-        return exchange(request, "FLASHLINK_AUDIO_CAPS/1", 2) ? 1 : 0;
+        if (exchange(request, "FLASHLINK_AUDIO_CAPS/2", 2) == Reply.OK) return 2;
+        return exchange(request, "FLASHLINK_AUDIO_CAPS/1", 2) == Reply.OK ? 1 : 0;
     }
 }

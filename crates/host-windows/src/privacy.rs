@@ -257,9 +257,52 @@ fn report(s: &str) {
     let _ = out.flush();
 }
 
+// LockWorkStation queues the lock asynchronously. Removing the VDD can light up the
+// physical display immediately, so wait for WTS confirmation while still holding its lease.
+fn lock_before_restore(dir: &Path, journal: &Journal) {
+    let mut retry = Instant::now();
+    record(dir, "guard_waiting_for_lock");
+    loop {
+        let state = locked();
+        if state == Some(true) {
+            record(dir, "guard_lock_confirmed");
+            return;
+        }
+        if state == Some(false)
+            && fs::read_to_string(dir.join(MANUAL)).is_ok_and(|id| id == journal.transaction)
+        {
+            record(dir, "guard_local_restore_confirmed");
+            return;
+        }
+        if Instant::now() >= retry {
+            unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() };
+            retry = Instant::now() + Duration::from_secs(2);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
 enum Control {
     Beat(Instant),
     End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardIntent {
+    Continue,
+    Restore,
+    Lock,
+}
+
+fn pending_controls(rx: &mpsc::Receiver<Control>, latest: &mut Instant) -> GuardIntent {
+    loop {
+        match rx.try_recv() {
+            Ok(Control::Beat(t)) => *latest = t,
+            Ok(Control::End) => return GuardIntent::Restore,
+            Err(mpsc::TryRecvError::Empty) => return GuardIntent::Continue,
+            Err(mpsc::TryRecvError::Disconnected) => return GuardIntent::Lock,
+        }
+    }
 }
 
 fn release_vdd_lease(dir: &Path, lease: &mut Option<privacy_vdd_service::VddLease>) {
@@ -288,9 +331,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         .map_err(|_| "隐私恢复进程已在运行".to_string())?;
     let marker = dir.join(MARKER);
     if marker.try_exists().map_err(|e| e.to_string())? {
+        let journal = Journal::read(dir)?;
+        // A lost guard also loses its VDD handle. Windows may have already recalled
+        // the physical layout, but the uncommitted transaction still requires a lock.
+        lock_before_restore(dir, &journal);
         privacy_vdd_service::ensure_disabled_if_managed();
         let _ = privacy_display::wait_for_mttvdd_state(dir, false, Duration::from_secs(2));
-        let journal = Journal::read(dir)?;
         if journal.restored() {
             return journal.clear(dir);
         }
@@ -340,13 +386,10 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     else {
         return Err("已取消切换".into());
     };
-    loop {
-        match rx.try_recv() {
-            Ok(Control::Beat(t)) => latest = t,
-            Ok(Control::End) => return Err("已取消切换".into()),
-            Err(mpsc::TryRecvError::Empty) => break,
-            Err(mpsc::TryRecvError::Disconnected) => return Err("主机已退出".into()),
-        }
+    match pending_controls(&rx, &mut latest) {
+        GuardIntent::Continue => (),
+        GuardIntent::Restore => return Err("已取消切换".into()),
+        GuardIntent::Lock => return Err("主机已退出".into()),
     }
     if latest.elapsed() >= super::privacy_time::STALE {
         return Err("连接中断，请重新连接后开启隐私。".into());
@@ -368,49 +411,76 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         }
         Err(e) => {
             privacy_display::log_vdd_lease(dir, "acquire", "dynamic", "err");
-            let _ = fs::remove_file(dir.join(MARKER));
+            // A lost helper reply can follow a successful device-enable. Keep the
+            // journal for recovery unless Windows confirms the original targets.
+            if journal.restored() {
+                journal.clear(dir)?;
+            }
             return Err(e);
         }
     };
     let dynamic_vdd = vdd_lease.is_some();
-    let rollback =
-        |vdd_lease: &mut Option<privacy_vdd_service::VddLease>, e: String| -> Result<(), String> {
-            release_vdd_lease(dir, vdd_lease);
-            if journal.restored() {
-                journal.clear(dir)?;
-                return Err(e);
-            }
-            if !restore_while_connected(dir, &journal, &original, &icons)? {
-                stop_engine(&engine);
-                restore(dir, &journal, Some(&original))?;
-            }
-            Err(e)
-        };
-    if dynamic_vdd {
-        if let Err(e) = privacy_display::wait_for_mttvdd_state(dir, true, Duration::from_secs(8)) {
-            return rollback(&mut vdd_lease, e);
-        }
-        loop {
-            match rx.try_recv() {
-                Ok(Control::Beat(t)) => latest = t,
-                Ok(Control::End) => return rollback(&mut vdd_lease, "已取消切换".into()),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return rollback(&mut vdd_lease, "主机已退出".into());
-                }
-            }
-        }
-    }
-    let mut plan = match Topology::virtual_only_plan(dir, &original) {
-        Ok(plan) => plan,
-        Err(e) => return rollback(&mut vdd_lease, e),
+    let recover_locked = |lease: &mut Option<privacy_vdd_service::VddLease>| -> Result<(), String> {
+        stop_engine(&engine);
+        report("RECOVERING");
+        lock_before_restore(dir, &journal);
+        release_vdd_lease(dir, lease);
+        restore(dir, &journal, Some(&original))?;
+        report("RESTORED");
+        Ok(())
     };
-    if let Err(e) = plan.activate(dir) {
-        // A failed mode set may already have changed the active paths.
-        return rollback(&mut vdd_lease, e);
+    let rollback = |vdd_lease: &mut Option<privacy_vdd_service::VddLease>,
+                    intent: GuardIntent,
+                    e: String|
+     -> Result<(), String> {
+        // Enabling the VDD can immediately recall a saved private topology, even
+        // when preparing or validating the new plan itself fails.
+        if intent == GuardIntent::Lock {
+            recover_locked(vdd_lease)?;
+            return Err(e);
+        }
+        release_vdd_lease(dir, vdd_lease);
+        if journal.restored() {
+            journal.clear(dir)?;
+            return Err(e);
+        }
+        if !restore_while_connected(dir, &journal, &original, &icons)? {
+            stop_engine(&engine);
+            restore(dir, &journal, Some(&original))?;
+        }
+        Err(e)
+    };
+    let current_intent = |latest: &mut Instant| match pending_controls(&rx, latest) {
+        GuardIntent::Continue
+            if latest.elapsed() >= super::privacy_time::STALE || locked() != Some(false) =>
+        {
+            GuardIntent::Lock
+        }
+        intent => intent,
+    };
+    let ready = if dynamic_vdd {
+        privacy_display::wait_for_mttvdd_state(dir, true, Duration::from_secs(8))
+    } else {
+        Ok(())
+    };
+    let intent = current_intent(&mut latest);
+    if let Err(e) = ready {
+        return rollback(&mut vdd_lease, intent, e);
     }
+    if intent != GuardIntent::Continue {
+        return rollback(&mut vdd_lease, intent, "防窥切换已中止。".into());
+    }
+    let mut plan = match Topology::virtual_only_plan(dir, &original).and_then(|mut plan| {
+        plan.activate(dir)?;
+        Ok(plan)
+    }) {
+        Ok(plan) => plan,
+        Err(e) => return rollback(&mut vdd_lease, current_intent(&mut latest), e),
+    };
     let started = Instant::now();
-    let mut timer = Timer::new(started);
+    // Display setup can take several seconds. The last controller heartbeat, not a
+    // completed Windows mode set, starts the reconnect deadline.
+    let mut timer = Timer::new(latest);
     let mut last = State::Playing;
     let mut repair = super::privacy_time::DisplayRepair::default();
     let mut align_passes = [
@@ -419,6 +489,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     ];
     let mut display_failed = true;
     if plan.still_private(dir) {
+        let mut confirming_display = false;
         display_failed = false;
         icons.align();
         record(dir, "private");
@@ -444,12 +515,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 break;
             }
             if matches!(received, Ok(Control::End)) {
-                if latest.elapsed() < super::privacy_time::STALE {
-                    release_vdd_lease(dir, &mut vdd_lease);
-                    if restore_while_connected(dir, &journal, &original, &icons)? {
-                        report("VISIBLE");
-                        return Ok(());
-                    }
+                // END is issued only by the local user or a verified running viewer.
+                // The final heartbeat can already be old when its TLS request arrives.
+                release_vdd_lease(dir, &mut vdd_lease);
+                if restore_while_connected(dir, &journal, &original, &icons)? {
+                    report("VISIBLE");
+                    return Ok(());
                 }
                 break;
             }
@@ -461,6 +532,10 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 matches!(received, Ok(Control::Beat(ts)) if now.duration_since(ts) < Duration::from_secs(1)),
             );
             if !plan.still_private(dir) {
+                if !confirming_display {
+                    report("CONFIRMING");
+                    confirming_display = true;
+                }
                 if state != State::Playing {
                     record(dir, "guard_display_without_lease");
                     break;
@@ -494,6 +569,14 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                     Some(t + Duration::from_millis(2200)),
                 ];
             } else {
+                if confirming_display {
+                    report(if state == State::Playing {
+                        "PRIVATE"
+                    } else {
+                        "GRACE"
+                    });
+                    confirming_display = false;
+                }
                 repair.verified();
                 for slot in &mut align_passes {
                     if slot.is_some_and(|after| now >= after) {
@@ -515,7 +598,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                         "lost"
                     },
                 );
-                report(if state == State::Playing {
+                report(if confirming_display {
+                    "CONFIRMING"
+                } else if state == State::Playing {
                     "PRIVATE"
                 } else {
                     "GRACE"
@@ -526,23 +611,18 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     } else {
         record(dir, "guard_display_changed");
     }
-    release_vdd_lease(dir, &mut vdd_lease);
-    if display_failed && latest.elapsed() < super::privacy_time::STALE {
+    if display_failed && current_intent(&mut latest) != GuardIntent::Lock {
         report("DISPLAY_UNSTABLE");
+        release_vdd_lease(dir, &mut vdd_lease);
         if restore_while_connected(dir, &journal, &original, &icons)? {
             report("VISIBLE_FALLBACK");
             return Ok(());
         }
     }
-    stop_engine(&engine);
-    report("RECOVERING");
-    restore(dir, &journal, Some(&original))?;
-    report("RESTORED");
-    Ok(())
+    recover_locked(&mut vdd_lease)
 }
 
 pub struct Guard {
-    pub owner: [u8; 32],
     pub last: Instant,
     pub messages: mpsc::Receiver<String>,
     child: Child,
@@ -550,7 +630,7 @@ pub struct Guard {
     pipe: Option<ChildStdin>,
 }
 impl Guard {
-    pub fn start(dir: &Path, pid: u32, owner: [u8; 32], beat: Instant) -> Result<Self, String> {
+    pub fn start(dir: &Path, pid: u32, beat: Instant) -> Result<Self, String> {
         let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--privacy-guard")
             .arg(dir)
@@ -573,7 +653,6 @@ impl Guard {
             }
         });
         Ok(Self {
-            owner,
             last: beat,
             messages,
             reader: Some(reader),
@@ -588,6 +667,9 @@ impl Guard {
             }
             self.last = ts;
         }
+    }
+    pub fn ending(&self) -> bool {
+        self.pipe.is_none()
     }
     pub fn finish(&mut self, dir: &Path, reason: &str) {
         if self.pipe.is_some() {
@@ -633,13 +715,7 @@ pub fn recover_if_abandoned(dir: &Path) -> Result<Option<Child>, String> {
     if !dir.join(MARKER).try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    privacy_vdd_service::ensure_disabled_if_managed();
-    let _ = privacy_display::wait_for_mttvdd_state(dir, false, Duration::from_secs(2));
-    let journal = Journal::read(dir).map_err(|e| format!("无法读取隐私恢复记录：{e}"))?;
-    if journal.restored() {
-        journal.clear(dir)?;
-        return Ok(None);
-    }
+    Journal::read(dir).map_err(|e| format!("无法读取隐私恢复记录：{e}"))?;
     drop(lock);
     Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
         .arg("--privacy-recover")
@@ -700,6 +776,23 @@ pub fn request_local_restore(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_visible_exit_overrides_a_closed_guard_pipe() {
+        let mut latest = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let beat = latest + Duration::from_millis(1);
+        tx.send(Control::Beat(beat)).unwrap();
+        assert_eq!(pending_controls(&rx, &mut latest), GuardIntent::Continue);
+        assert_eq!(latest, beat);
+        drop(tx);
+        assert_eq!(pending_controls(&rx, &mut latest), GuardIntent::Lock);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Control::End).unwrap();
+        drop(tx);
+        assert_eq!(pending_controls(&rx, &mut latest), GuardIntent::Restore);
+    }
 
     #[test]
     fn manual_restore_defers_original_set_until_reconnected_and_clears_active_marker() {

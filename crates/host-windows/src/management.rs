@@ -55,6 +55,15 @@ pub struct PairedDevice {
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaSession {
+    pub owner: [u8; 32],
+    pub id: u32,
+    // Upper bound on the start instant: includes the loopback response time and millisecond rounding.
+    pub started_by: std::time::Instant,
+}
+
+#[cfg(windows)]
 pub struct Api {
     port: u16,
     authorization: String,
@@ -178,6 +187,41 @@ impl Api {
             serde_json::from_value(self.request("GET", "/api/clients/list", Value::Null)?)
                 .map_err(|e| e.to_string())?;
         Ok(list.named_certs)
+    }
+
+    pub fn media_sessions(&self) -> Result<Vec<MediaSession>, String> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        use std::time::{Duration, Instant};
+        #[derive(serde::Deserialize)]
+        struct Active {
+            cert: String,
+            id: u32,
+            age_ms: u64,
+        }
+        let response = self.request("GET", "/api/clients/list", Value::Null)?;
+        let sessions: Vec<Active> = serde_json::from_value(
+            response
+                .get("active_sessions")
+                .ok_or("请更新 Windows 串流引擎以支持多设备防窥。")?
+                .clone(),
+        )
+        .map_err(|_| "主机返回的串流会话无效。")?;
+        let now = Instant::now();
+        sessions
+            .into_iter()
+            .map(|s| {
+                let cert =
+                    CertificateDer::from_pem_slice(s.cert.as_bytes()).map_err(|e| e.to_string())?;
+                let started_by = now
+                    .checked_sub(Duration::from_millis(s.age_ms))
+                    .ok_or("主机返回的串流时长无效。")?;
+                Ok(MediaSession {
+                    owner: Sha256::digest(cert.as_ref()).into(),
+                    id: s.id,
+                    started_by,
+                })
+            })
+            .collect()
     }
 
     pub fn revoke(&self, uuid: &str) -> Result<(), String> {

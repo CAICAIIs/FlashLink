@@ -16,6 +16,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
+import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -37,6 +38,9 @@ final class FlashLinkStreamTools {
     private TextView resetButton, dragButton;
     private Page page;
     private Switch cursorSwitch;
+    private Switch privacySwitch;
+    private TextView privacyReason;
+    private CheckBox lockOnExit;
     private boolean zoomed, drag;
     private float lastX, lastY;
     private int trackingPointer = -1;
@@ -76,6 +80,7 @@ final class FlashLinkStreamTools {
         panel.removeAllViews();
         resetButton = null;
         cursorSwitch = null;
+        privacySwitch = null;
         LinearLayout header = row();
         if (page != Page.HOME) {
             TextView back = button("‹", () -> open(Page.HOME));
@@ -93,10 +98,12 @@ final class FlashLinkStreamTools {
         layer.setPanelOpen(true);
         game.refreshCursor();
         if (cursorSwitch != null) game.cursor().inspect();
+        game.privacyMenuChanged();
         sheet.scrollTo(0, 0);
     }
 
     boolean mousePanelOpen() { return page == Page.MOUSE; }
+    boolean homeOpen() { return page == Page.HOME; }
 
     boolean collapse() {
         if (sheet.getVisibility() != View.VISIBLE) return false;
@@ -104,7 +111,9 @@ final class FlashLinkStreamTools {
         boolean wasMouse = mousePanelOpen();
         page = null;
         cursorSwitch = null;
+        privacySwitch = null;
         layer.setPanelOpen(false);
+        game.privacyMenuChanged();
         if (wasMouse) game.refreshCursor();
         return true;
     }
@@ -150,6 +159,21 @@ final class FlashLinkStreamTools {
         LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(MATCH, dp(1));
         rule.setMargins(dp(3), dp(7), dp(3), 0);
         panel.addView(divider, rule);
+        privacySwitch = new Switch(game);
+        styleSwitch(privacySwitch);
+        panel.addView(privacySwitch, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        privacyReason = label("", 13, MUTED);
+        privacyReason.setPadding(dp(4), 0, dp(4), dp(5));
+        panel.addView(privacyReason);
+        lockOnExit = new CheckBox(game);
+        lockOnExit.setText("防窥中主动断开时先锁定电脑");
+        lockOnExit.setTextSize(13);
+        lockOnExit.setTextColor(MUTED);
+        lockOnExit.setMinHeight(dp(48));
+        lockOnExit.setChecked(game.lockOnPrivacyExit());
+        lockOnExit.setOnCheckedChangeListener((v, lock) -> game.lockOnPrivacyExit(lock));
+        panel.addView(lockOnExit);
+        refreshPrivacy();
         if (!game.isTouchscreenTrackpad()) {
             cursorSwitch = new Switch(game);
             styleSwitch(cursorSwitch);
@@ -172,6 +196,20 @@ final class FlashLinkStreamTools {
         toggle.setTextColor(INK);
         toggle.setTextSize(14);
         toggle.setPadding(dp(4), 0, dp(8), 0);
+    }
+
+    void refreshPrivacy() {
+        if (privacySwitch == null) return;
+        FlashLinkPrivacyControl control = game.privacy();
+        boolean on = control.state() == FlashLinkPrivacyControl.State.ON;
+        privacySwitch.setOnCheckedChangeListener(null);
+        privacySwitch.setChecked(on);
+        privacySwitch.setText("防窥模式 · " + control.state().label);
+        privacySwitch.setEnabled(control.canToggle());
+        privacySwitch.setOnCheckedChangeListener((v, checked) -> control.set(checked));
+        privacyReason.setText(control.reason());
+        privacyReason.setVisibility(control.reason().isEmpty() ? View.GONE : View.VISIBLE);
+        lockOnExit.setVisibility(on ? View.VISIBLE : View.GONE);
     }
 
     void refreshCursorSwitch() {

@@ -36,6 +36,8 @@ OBSERVATIONS = {
     "audio_disconnect_mute": "选择「保持电脑静音」并持续断网，经过重连期限后 Windows 是否静音且音量刻度保留？",
     "privacy_setup": "首次运行或升级后，Windows 主机能否离线准备防窥功能，并保持实体屏显示桌面直到你点「开启防窥模式」？",
     "privacy": "开启隐私后，每块物理屏都看不到桌面，而平板仍能正常翻页吗？",
+    "privacy_devices": "手机和平板同时串流，一台断开后防窥仍开启，再由另一台从控制中心关闭时，实体屏能正确恢复吗？",
+    "privacy_lock": "唯一在线设备在防窥时断网且重连超时后，实体屏恢复时是否显示 Windows 锁屏？",
     "reconnect": "短时断开 Wi-Fi 再恢复，能自动回到同一会话吗？",
     "desktop_after_restore": "持续断网直到超时，串流是否结束且实体屏恢复当前桌面？",
 }
@@ -142,6 +144,7 @@ def development():
         for check_name, name in (("android_recovery", "FlashLinkReconnect"),
                                  ("android_touch", "FlashLinkTouchGesture"),
                                  ("android_cursor", "FlashLinkCursor"),
+                                 ("android_privacy", "FlashLinkPrivacyControl"),
                                  ("android_audio", "FlashLinkAudioControl"),
                                  ("android_live_setting", "FlashLinkLiveSetting"),
                                  ("android_frame_rate", "FlashLinkFrameRate"),
@@ -281,7 +284,7 @@ def privacy_events(log):
         lines = file.read().decode("ascii", errors="replace").splitlines()[-256:]
     events = []
     for line in lines:
-        match = re.fullmatch(r"(\d{1,12})\s+(private|lost|resumed|locking|locked|restored|restore_pending|display_reapplied|guard_(?:pipe_closed|display_changed|display_timeout|display_without_lease|desktop_unavailable|engine_exited|lease_expired|user_end|owner_unavailable|management_unavailable))", line)
+        match = re.fullmatch(r"(\d{1,12})\s+(private|lost|resumed|locking|locked|restored|restore_pending|display_reapplied|guard_(?:pipe_closed|display_changed|display_timeout|display_without_lease|desktop_unavailable|engine_exited|lease_expired|user_end|lock_on_exit|waiting_for_lock|lock_confirmed|local_restore_confirmed|owner_unavailable|management_unavailable))", line)
         if match:
             events.append({"unix_seconds": int(match[1]), "event": match[2]})
     return events

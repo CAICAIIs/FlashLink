@@ -4,11 +4,8 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{pem::PemObject, CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
-use sha2::{Digest, Sha256};
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+
+use std::{fs, io, path::PathBuf};
 
 #[derive(Debug)]
 pub struct PairedClients(pub PathBuf);
@@ -35,17 +32,6 @@ impl PairedClients {
             }
         }
         Ok(certs)
-    }
-}
-pub fn sole_owner(dir: &Path) -> Result<[u8; 32], String> {
-    let certs = match PairedClients(dir.join("flashlink-state.json")).enabled() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-        result => result.map_err(|e| e.to_string())?,
-    };
-    match certs.as_slice() {
-        [cert] => Ok(Sha256::digest(cert.as_ref()).into()),
-        [] => Err("请先在安卓设备上连接这台电脑并完成配对，再开启防窥模式。".into()),
-        _ => Err("开启防窥模式需要恰好一台已授权设备。请在设备管理中移除其余设备。".into()),
     }
 }
 impl ClientCertVerifier for PairedClients {
@@ -108,7 +94,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn privacy_requires_exactly_one_enabled_pin_and_honors_revocation() {
+    fn accepts_multiple_enabled_certificates_and_honors_revocation() {
         let dir =
             std::env::temp_dir().join(format!("flashlink-client-pins-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -120,19 +106,21 @@ mod tests {
         };
         let leaf = CertificateDer::from_pem_slice(a.as_bytes()).unwrap();
         let verifier = PairedClients(file.clone());
-        assert!(sole_owner(&dir).unwrap_err().contains("完成配对"));
-        write(json!([]));
-        assert!(sole_owner(&dir).unwrap_err().contains("完成配对"));
+        let other = CertificateDer::from_pem_slice(b.as_bytes()).unwrap();
         write(json!([{"cert":a,"enabled":"true"},{"cert":b,"enabled":"false"}]));
-        assert_eq!(
-            sole_owner(&dir).unwrap(),
-            <[u8; 32]>::from(Sha256::digest(leaf.as_ref()))
-        );
+        assert!(verifier
+            .verify_client_cert(&other, &[], UnixTime::now())
+            .is_err());
         assert!(verifier
             .verify_client_cert(&leaf, &[], UnixTime::now())
             .is_ok());
         write(json!([{"cert":a},{"cert":b,"enabled":true}]));
-        assert!(sole_owner(&dir).unwrap_err().contains("其余设备"));
+        assert!(verifier
+            .verify_client_cert(&other, &[], UnixTime::now())
+            .is_ok());
+        assert!(verifier
+            .verify_client_cert(&leaf, &[], UnixTime::now())
+            .is_ok());
         write(json!([{"cert":a,"enabled":false},{"cert":b,"enabled":true}]));
         assert!(verifier
             .verify_client_cert(&leaf, &[], UnixTime::now())

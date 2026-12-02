@@ -30,6 +30,7 @@ public final class FlashLinkGame extends Game {
     static final String LOG = "FlashLinkSession";
     private static final String SHOW_STATUS = "flashlink_stream_status";
     private static final String DIRECT_CURSOR = "flashlink_direct_cursor";
+    private static final String LOCK_ON_PRIVACY_EXIT = "flashlink_lock_on_privacy_exit";
     private final Handler timer = new Handler();
     private final Runnable expire = () -> endWith(EXPIRED, 0);
     private long recoveryDeadline;
@@ -40,6 +41,27 @@ public final class FlashLinkGame extends Game {
     private boolean poorConnection;
     private FlashLinkStreamTouch streamTouch;
     private FlashLinkPrivacyLease privacyLease;
+    // A delayed privacy reply must not stall the periodic audio/stream heartbeat.
+    private final ExecutorService privacySender = Executors.newSingleThreadExecutor();
+    private final Runnable privacyPoll = () -> privacy().poll();
+    private final FlashLinkPrivacyControl privacy = new FlashLinkPrivacyControl(new FlashLinkPrivacyControl.Listener() {
+        @Override public void send(FlashLinkPrivacyControl.Action action) { sendPrivacy(action); }
+        @Override public void changed() {
+            if (tools != null) tools.refreshPrivacy();
+            timer.removeCallbacks(privacyPoll);
+            if (foreground && tools != null && tools.homeOpen() && privacy().state() != FlashLinkPrivacyControl.State.LEGACY)
+                timer.postDelayed(privacyPoll, privacy().state() == FlashLinkPrivacyControl.State.PREPARING ? 700 : 2000);
+        }
+        @Override public void disconnected(FlashLinkPrivacyControl.Reply reply) {
+            privacySender.shutdownNow();
+            if (reply == null) notifySetting("已断开，电脑未确认本次退出设置。");
+            else if (reply.state == FlashLinkPrivacyControl.State.UNAVAILABLE) notifySetting(reply.reason);
+            // Only the explicit privacy leave command authorizes an immediate unlocked restore.
+            // The ordinary final lease report still closes the audio session on older hosts.
+            closeLease(true);
+            finish();
+        }
+    });
     private AndroidAudioRenderer audioRenderer;
     private boolean mediaRequested;
     private SurfaceHolder pendingSurface;
@@ -203,6 +225,9 @@ public final class FlashLinkGame extends Game {
     }
 
     private void closeLiveSettings() {
+        privacy.close();
+        privacySender.shutdownNow();
+        timer.removeCallbacks(privacyPoll);
         openQualityWhenReady = false;
         cursor.close();
         liveBitrate.close();
@@ -278,6 +303,34 @@ public final class FlashLinkGame extends Game {
     }
 
     FlashLinkQuality currentQuality() { return activeQuality; }
+
+    FlashLinkPrivacyControl privacy() { return privacy; }
+
+    void privacyMenuChanged() { privacy.menu(foreground && tools != null && tools.homeOpen()); }
+
+    boolean lockOnPrivacyExit() {
+        return PreferenceManager.getDefaultSharedPreferences(this).getBoolean(LOCK_ON_PRIVACY_EXIT, true);
+    }
+
+    void lockOnPrivacyExit(boolean lock) {
+        PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean(LOCK_ON_PRIVACY_EXIT, lock).apply();
+    }
+
+    private void sendPrivacy(FlashLinkPrivacyControl.Action action) {
+        FlashLinkPrivacyLease lease = privacyLease;
+        // Keep media and heartbeats alive until Windows accepts the voluntary exit or the deadline expires.
+        if (action.leaving()) timer.postDelayed(() -> privacy.complete(action, null), 3000);
+        privacySender.execute(() -> {
+            FlashLinkPrivacyControl.Reply result = null;
+            try {
+                if (lease != null) result = lease.privacy(action);
+            } catch (Exception error) {
+                Log.d(LOG, "Privacy request unavailable: " + error.getClass().getSimpleName());
+            }
+            FlashLinkPrivacyControl.Reply reply = result;
+            timer.post(() -> privacy.complete(action, reply));
+        });
+    }
 
     @Override public void cursorResult(int id, int status, int value) {
         timer.post(() -> cursor.response(id, status, value));
@@ -389,6 +442,12 @@ public final class FlashLinkGame extends Game {
     @Override public void connectionTerminated(int code) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
+            if (privacy.leaving()) {
+                closeLiveSettings();
+                closeLease(true);
+                finish();
+                return;
+            }
             if (streamStatus != null) {
                 streamStatus.setShown(false);
                 streamStatus = null;
@@ -485,11 +544,13 @@ public final class FlashLinkGame extends Game {
 
     private void prepareSurface() {
         if (!foreground || pendingSurface == null || privacyLease != null) return;
-        privacyLease = startLease((lease, muted) -> runOnUiThread(() -> {
+        privacyLease = startLease((lease, reply) -> runOnUiThread(() -> {
             if (privacyLease != lease || isFinishing() || isDestroyed()) return;
-            if (!muted) {
+            if (reply != FlashLinkAudioControl.Reply.OK) {
                 closeLease(false);
-                String reason = "电脑未确认扬声器已静音。请检查电脑的播放设备和局域网后重新连接。";
+                String reason = reply == FlashLinkAudioControl.Reply.AUDIO_ROUTE_IN_USE
+                        ? "其他设备正在串流，电脑无法保证静音。如接受电脑外放，可选择「两端同时播放」后重连。"
+                        : "电脑未确认扬声器已静音。请检查电脑的播放设备和局域网后重新连接。";
                 Toast.makeText(this, reason, Toast.LENGTH_LONG).show();
                 finish();
                 return;
@@ -536,9 +597,14 @@ public final class FlashLinkGame extends Game {
     }
 
     void leaveStream() {
+        if (privacy.leaving()) return;
         Log.i(LOG, "MANUAL_EXIT");
-        closeLease(true);
-        finish();
+        if (startedAt != 0 && privacyLease != null && !privacySender.isShutdown()) {
+            privacy.leave(lockOnPrivacyExit());
+        } else {
+            closeLease(true);
+            finish();
+        }
     }
 
     @Override public void onBackPressed() {
@@ -548,6 +614,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        privacyMenuChanged();
         refreshStatusOverlay();
         prepareSurface();
     }
@@ -557,6 +624,7 @@ public final class FlashLinkGame extends Game {
     }
     @Override protected void onPause() {
         foreground = false;
+        privacyMenuChanged();
         refreshStatusOverlay();
         if (pendingSurface != null) closeLease(false);
         releaseControls();

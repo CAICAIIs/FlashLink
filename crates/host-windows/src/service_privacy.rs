@@ -1,0 +1,357 @@
+//! Both the Windows button and remote controls use one machine-wide display transaction.
+use super::{Event, PrivacyControl, PrivacySetup, SetupAction};
+use crate::{
+    lan::{Nearby, PrivacyOp},
+    lease::PairedClients,
+    management::{Api, MediaSession},
+    privacy::{self, Guard},
+    privacy_driver::Readiness,
+    privacy_time::STALE,
+};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, path::Path, sync::mpsc::Sender, time::Instant};
+
+type Owner = [u8; 32];
+type SessionKey = (Owner, u32);
+
+fn key(session: &MediaSession) -> SessionKey {
+    (session.owner, session.id)
+}
+
+fn caller(
+    online: &[MediaSession],
+    owner: Owner,
+    received_at: Instant,
+) -> Result<MediaSession, String> {
+    let mut sessions = online.iter().filter(|s| s.owner == owner);
+    let session = sessions
+        .next()
+        .ok_or("仅当前正在串流的已授权设备可以操作防窥模式。")?;
+    if sessions.next().is_some() {
+        return Err("同一设备身份正在多个会话中使用，请断开重复的会话后重试。".into());
+    }
+    if received_at < session.started_by {
+        return Err("串流会话已变更，请重试。".into());
+    }
+    Ok(*session)
+}
+
+fn heartbeat(nearby: &Nearby, session: &MediaSession) -> Option<Instant> {
+    nearby
+        .heartbeat(&session.owner)
+        .filter(|t| *t >= session.started_by && t.elapsed() < STALE)
+}
+
+// A controller sends LEAVE before shutting down its media transport. Two near-simultaneous
+// exits must not each see the other controller's still-open transport and skip the last exit.
+#[derive(Default)]
+struct Viewers {
+    leaving: HashSet<SessionKey>,
+}
+
+impl Viewers {
+    fn active(&mut self, mut running: Vec<MediaSession>, enabled: &[Owner]) -> Vec<MediaSession> {
+        running.retain(|s| enabled.contains(&s.owner));
+        self.leaving
+            .retain(|id| running.iter().any(|s| key(s) == *id));
+        running.retain(|s| !self.leaving.contains(&key(s)));
+        running
+    }
+
+    fn leave(&mut self, session: SessionKey, online: &[MediaSession]) -> bool {
+        self.leaving.insert(session);
+        online.iter().all(|s| key(s) == session)
+    }
+}
+
+pub(super) struct PrivacySession<'a> {
+    dir: &'a Path,
+    nearby: &'a Nearby,
+    api: &'a Api,
+    ui: &'a Sender<Event>,
+    pid: u32,
+    viewers: Viewers,
+    pub(super) guard: Option<Guard>,
+    pub(super) requested_owner: Option<SessionKey>,
+    pub(super) confirmed: bool,
+    pub(super) last_error: Option<(String, Instant)>,
+}
+
+impl<'a> PrivacySession<'a> {
+    pub(super) fn new(
+        dir: &'a Path,
+        nearby: &'a Nearby,
+        api: &'a Api,
+        ui: &'a Sender<Event>,
+        pid: u32,
+    ) -> Self {
+        Self {
+            dir,
+            nearby,
+            api,
+            ui,
+            pid,
+            viewers: Viewers::default(),
+            guard: None,
+            requested_owner: None,
+            confirmed: false,
+            last_error: None,
+        }
+    }
+
+    fn running(&mut self) -> Result<Vec<MediaSession>, String> {
+        let running = self.api.media_sessions()?;
+        let enabled = PairedClients(self.dir.join("flashlink-state.json"))
+            .enabled()
+            .map_err(|_| "无法读取已授权设备列表。".to_owned())?
+            .into_iter()
+            .map(|cert| Sha256::digest(cert.as_ref()).into())
+            .collect::<Vec<_>>();
+        Ok(self.viewers.active(running, &enabled))
+    }
+
+    fn start(&mut self, beat: Instant, pairing: bool) -> Result<(), String> {
+        if privacy::locked() != Some(false) {
+            return Err("请先在本机解锁 Windows。".into());
+        }
+        if pairing {
+            return Err("请先在电脑上处理待授权请求。".into());
+        }
+        if privacy::reconcile_deferred_restore(self.dir) {
+            return Err("正在恢复原显示器布局，请稍后再开启防窥。".into());
+        }
+        self.guard = Some(Guard::start(self.dir, self.pid, beat)?);
+        self.confirmed = false;
+        self.last_error = None;
+        self.show(PrivacyControl::Busy, "正在切换到防窥模式…");
+        Ok(())
+    }
+
+    fn start_for(&mut self, session: &MediaSession, pairing: bool) -> Result<(), String> {
+        let beat = heartbeat(self.nearby, session)
+            .ok_or("请先用已配对的安卓 FlashLink 打开桌面，再开启防窥模式。")?;
+        self.start(beat, pairing)
+    }
+
+    pub(super) fn setup_finished(&mut self, owner: SessionKey, pairing: bool) {
+        let result = self.running().and_then(|online| {
+            let session = online
+                .iter()
+                .find(|s| key(s) == owner)
+                .ok_or("原设备已断开，请重新开启防窥模式。")?;
+            self.start_for(session, pairing)
+        });
+        if let Err(e) = result {
+            self.show(PrivacyControl::Enable, &e);
+        }
+    }
+
+    fn show(&self, control: PrivacyControl, message: &str) {
+        let _ = self.ui.send(Event::Privacy(control, message.to_owned()));
+    }
+
+    fn end(&mut self, lock: bool) {
+        self.requested_owner = None;
+        if let Some(g) = self.guard.as_mut().filter(|g| !g.ending()) {
+            if lock {
+                g.finish(self.dir, "guard_lock_on_exit");
+            } else {
+                g.end_by_user(self.dir);
+            }
+            self.confirmed = false;
+            self.show(
+                PrivacyControl::Busy,
+                if lock {
+                    "正在锁定 Windows 并恢复实体屏…"
+                } else {
+                    "正在恢复实体屏…"
+                },
+            );
+        }
+    }
+
+    pub(super) fn local(&mut self, enable: bool, setup: &mut PrivacySetup, pairing: bool) {
+        if !enable {
+            self.end(false);
+            return;
+        }
+        if self.guard.is_some() || self.requested_owner.is_some() {
+            return;
+        }
+        if matches!(
+            setup,
+            PrivacySetup::Checked(Ok(Readiness::RestartRequired)) | PrivacySetup::Checking(..)
+        ) {
+            setup.show(self.ui);
+            return;
+        }
+        // Only the local Windows UI can initiate or retry elevated driver provisioning.
+        let owner = self.running().and_then(|online| {
+            online
+                .into_iter()
+                .find(|s| heartbeat(self.nearby, s).is_some())
+                .ok_or_else(|| "请先用已配对的安卓 FlashLink 打开桌面，再开启防窥模式。".into())
+        });
+        if matches!(setup, PrivacySetup::Checked(Ok(Readiness::Ready))) {
+            if let Err(e) = owner.and_then(|s| self.start_for(&s, pairing)) {
+                self.show(PrivacyControl::Enable, &e);
+            }
+        } else {
+            self.requested_owner = owner.ok().as_ref().map(key);
+            setup.start(SetupAction::Enable);
+            setup.show(self.ui);
+        }
+    }
+
+    fn readiness(setup: &PrivacySetup) -> Result<(), String> {
+        match setup {
+            PrivacySetup::Checked(Ok(Readiness::Ready)) => Ok(()),
+            PrivacySetup::Checked(Ok(Readiness::RestartRequired)) => {
+                Err("驱动已安装，请先重启电脑。".into())
+            }
+            PrivacySetup::Checked(Err(e)) => Err(format!("请在电脑上检查防窥组件并重试。{e}")),
+            _ => Err("电脑正在准备防窥组件，请在本机确认 Windows 管理员授权。".into()),
+        }
+    }
+
+    fn status(&self, setup: &PrivacySetup) -> Result<&'static str, String> {
+        if let Some(g) = &self.guard {
+            return Ok(if self.confirmed && !g.ending() {
+                "ON"
+            } else {
+                "PREPARING"
+            });
+        }
+        if self.requested_owner.is_some() {
+            return Ok("PREPARING");
+        }
+        Self::readiness(setup)?;
+        // The phone and tablet poll independently. Give both a chance to see why
+        // an asynchronous topology change failed before inviting either to retry.
+        if let Some((e, at)) = &self.last_error {
+            if at.elapsed() < STALE {
+                return Err(e.clone());
+            }
+        }
+        Ok("OFF")
+    }
+
+    pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool) {
+        // Use one authenticated engine snapshot for this batch of simultaneous viewers.
+        // Reflect a LEAVE immediately in the rest of the batch, before RTSP teardown.
+        let requests: Vec<_> = self.nearby.privacy_requests().take(8).collect();
+        if requests.is_empty() {
+            return;
+        }
+        let mut online = self.running();
+        for request in requests {
+            let reply = (|| {
+                if Instant::now() >= request.deadline {
+                    return Err("请求已超时，请重试。".into());
+                }
+                let online = online.as_mut().map_err(|e| e.clone())?;
+                if privacy::locked() != Some(false) {
+                    return Err("请先在本机解锁 Windows。".into());
+                }
+                let session = caller(online, request.owner, request.received_at)?;
+                if !matches!(request.op, PrivacyOp::LeaveVisible | PrivacyOp::LeaveLocked) {
+                    self.nearby.privacy_beat(session.owner, request.received_at);
+                }
+                match request.op {
+                    PrivacyOp::Status => (),
+                    PrivacyOp::Enable if self.guard.is_none() && self.requested_owner.is_none() => {
+                        Self::readiness(setup)?;
+                        self.start_for(&session, pairing)?;
+                    }
+                    PrivacyOp::Enable => (),
+                    PrivacyOp::Disable => self.end(false),
+                    PrivacyOp::LeaveVisible | PrivacyOp::LeaveLocked => {
+                        if self.requested_owner == Some(key(&session)) {
+                            self.requested_owner = None;
+                        }
+                        if self.viewers.leave(key(&session), online) {
+                            self.end(matches!(request.op, PrivacyOp::LeaveLocked));
+                        }
+                        online.retain(|s| key(s) != key(&session));
+                        return Ok("LEAVING");
+                    }
+                }
+                self.status(setup)
+            })();
+            let _ = request.reply.send(
+                reply
+                    .map(str::to_owned)
+                    .unwrap_or_else(|e| format!("UNAVAILABLE {e}")),
+            );
+        }
+    }
+
+    pub(super) fn heartbeat(&mut self) {
+        if self.guard.is_none() && self.requested_owner.is_none() {
+            return;
+        }
+        let online = self.running().unwrap_or_default();
+        if self
+            .requested_owner
+            .is_some_and(|owner| !online.iter().any(|s| key(s) == owner))
+        {
+            self.requested_owner = None;
+            self.show(PrivacyControl::Busy, "串流已中断，已取消本次开启。");
+        }
+        if let Some(g) = self.guard.as_mut() {
+            if let Some(beat) = online
+                .iter()
+                .filter_map(|s| heartbeat(self.nearby, s))
+                .max()
+            {
+                g.beat(beat);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(owner: u8, id: u32, started_by: Instant) -> MediaSession {
+        MediaSession {
+            owner: [owner; 32],
+            id,
+            started_by,
+        }
+    }
+
+    #[test]
+    fn only_running_paired_viewers_participate_and_last_leave_is_unambiguous() {
+        let now = Instant::now();
+        let (phone, tablet, revoked) = (stream(1, 1, now), stream(2, 2, now), stream(4, 3, now));
+        let idle = [3; 32];
+        let paired = [phone.owner, tablet.owner, idle];
+        let mut viewers = Viewers::default();
+        let live = vec![phone, tablet, revoked];
+        let first = viewers.active(live.clone(), &paired);
+        assert_eq!(first, vec![phone, tablet]);
+        assert!(caller(&first, idle, now).is_err());
+        assert!(caller(&first, revoked.owner, now).is_err());
+        assert!(!viewers.leave(key(&phone), &first));
+        let remaining = viewers.active(live.clone(), &paired);
+        assert_eq!(remaining, vec![tablet]);
+        assert!(viewers.leave(key(&tablet), &remaining));
+        assert!(viewers.active(live, &paired).is_empty());
+        // Reconnect between polls: only the new RTSP launch can act.
+        let reconnect = stream(1, 4, now + STALE);
+        let active = viewers.active(vec![reconnect, tablet], &paired);
+        assert_eq!(active, vec![reconnect]);
+        assert!(caller(&active, phone.owner, now).is_err());
+        assert_eq!(caller(&active, phone.owner, now + STALE), Ok(reconnect));
+    }
+
+    #[test]
+    fn ambiguous_duplicate_certificate_cannot_end_another_launch() {
+        let now = Instant::now();
+        let (one, two) = (stream(1, 1, now), stream(1, 2, now));
+        assert!(caller(&[one, two], one.owner, now).is_err());
+        assert_eq!(caller(&[two], two.owner, now), Ok(two));
+    }
+}

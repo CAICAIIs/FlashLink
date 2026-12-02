@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 const OWNER_GRACE: Duration = Duration::from_secs(5);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(18);
+pub(crate) type OnlineAudio = Vec<([u8; 32], Instant)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioOutput {
@@ -130,6 +131,20 @@ struct Preparation {
     reply: Option<Sender<bool>>,
 }
 
+// Additional viewers share the physical speaker route; only the current policy
+// owner writes volume or decides the final speaker state.
+struct Viewer {
+    session: AudioSession,
+    seq: u64,
+    first: Instant,
+    live: bool,
+    reply: Option<Sender<bool>>,
+}
+
+fn same_route(a: AudioOutput, b: AudioOutput) -> bool {
+    (a == AudioOutput::Controller) == (b == AudioOutput::Controller)
+}
+
 pub(crate) enum PlaybackTarget {
     Prepare,
     Session(Option<AudioSession>),
@@ -144,16 +159,29 @@ struct LegacyBeats {
 
 #[derive(Default)]
 pub(super) struct Streams {
+    // The Windows audio endpoint has one policy owner, but all active displays need independent leases.
+    pub(super) privacy_beats: HashMap<[u8; 32], Instant>,
     pub(super) heartbeat: Option<([u8; 32], Instant)>,
     pub(super) audio: Option<AudioSession>,
     sequence: u64,
     preparing: Option<Preparation>,
+    viewers: Vec<Viewer>,
+    offline_owner: Option<([u8; 32], u64)>,
+    next_presence_check: Option<Instant>,
     legacy_beat: Option<LegacyBeats>,
     // Retain the highest session ID beyond any in-flight TLS request.
     recent: HashMap<[u8; 32], (u64, Instant)>,
 }
 
 impl Streams {
+    pub(super) fn privacy_beat(&mut self, owner: [u8; 32], now: Instant) {
+        self.privacy_beats
+            .retain(|_, last| now.saturating_duration_since(*last) < OWNER_GRACE);
+        self.privacy_beats
+            .entry(owner)
+            .and_modify(|last| *last = (*last).max(now))
+            .or_insert(now);
+    }
     #[cfg(windows)]
     pub(super) fn may_resume(&self, now: Instant) -> bool {
         let grace = Duration::from_secs(20);
@@ -200,6 +228,93 @@ impl Streams {
         })
     }
 
+    fn other_policy(&self, owner: [u8; 32], now: Instant) -> Option<AudioSession> {
+        let s = self.audio.filter(|s| s.owner != owner)?;
+        let age = now.saturating_duration_since(s.last_seen);
+        let owns = !s.ended && (age < OWNER_GRACE || self.offline_owner != Some((s.owner, s.id)));
+        let handing_over = !self.viewers.is_empty() && age < PREPARE_TIMEOUT;
+        (owns || handing_over).then_some(s)
+    }
+
+    pub(super) fn route_conflict(&self, owner: [u8; 32], report: &Report, now: Instant) -> bool {
+        match report.phase {
+            Phase::Prepare | Phase::Live => {
+                self.other_policy(owner, now)
+                    .is_some_and(|s| !same_route(s.sample.output, report.sample.output))
+                    || (report.phase == Phase::Prepare && self.legacy_owns(owner, now))
+            }
+            _ => false,
+        }
+    }
+
+    fn viewer_report(
+        &mut self,
+        owner: [u8; 32],
+        report: &Report,
+        now: Instant,
+        reply: Option<Sender<bool>>,
+    ) -> bool {
+        let existing = self.viewers.iter().position(|v| v.session.owner == owner);
+        if let Some(index) = existing {
+            let previous = &self.viewers[index];
+            if report.id < previous.session.id
+                || (report.id == previous.session.id
+                    && (report.seq < previous.seq
+                        || (previous.live && report.phase == Phase::Prepare)))
+            {
+                return false;
+            }
+            if report.id == previous.session.id
+                && report.seq == previous.seq
+                && (report.sample != previous.session.sample
+                    || previous.live != (report.phase == Phase::Live))
+            {
+                return false;
+            }
+            if report.id == previous.session.id && previous.live && report.seq == previous.seq {
+                return true;
+            }
+        }
+        if existing.is_none_or(|i| self.viewers[i].session.id != report.id)
+            && self
+                .recent
+                .get(&owner)
+                .is_some_and(|(id, _)| report.id <= *id)
+        {
+            return false;
+        }
+        self.recent.insert(owner, (report.id, now));
+        if matches!(report.phase, Phase::End | Phase::Handoff | Phase::Cancel) {
+            if let Some(index) = existing.filter(|i| self.viewers[*i].session.id == report.id) {
+                self.viewers.remove(index);
+            }
+            return true;
+        }
+        let first = existing
+            .filter(|i| self.viewers[*i].session.id == report.id)
+            .map_or(now, |i| self.viewers[i].first);
+        let viewer = Viewer {
+            session: AudioSession {
+                owner,
+                id: report.id,
+                last_seen: now,
+                ended: false,
+                handoff: false,
+                sample: report.sample,
+            },
+            first,
+            seq: report.seq,
+            live: report.phase == Phase::Live,
+            reply,
+        };
+        if let Some(index) = existing {
+            self.viewers[index] = viewer;
+        } else {
+            self.viewers.push(viewer);
+        }
+        true
+    }
+
     fn new_session_allowed(&self, owner: [u8; 32], report: &Report, now: Instant) -> bool {
         if self
             .recent
@@ -221,6 +336,17 @@ impl Streams {
         report: Report,
         now: Instant,
     ) -> Option<Receiver<bool>> {
+        if self.other_policy(owner, now).is_some()
+            || self.viewers.iter().any(|v| v.session.owner == owner)
+        {
+            if self.route_conflict(owner, &report, now) {
+                return None;
+            }
+            let (reply, result) = mpsc::channel();
+            return self
+                .viewer_report(owner, &report, now, Some(reply))
+                .then_some(result);
+        }
         let previous = self.preparing.as_ref();
         let same = previous.is_some_and(|p| (p.session.owner, p.session.id) == (owner, report.id));
         let allowed = match previous {
@@ -249,6 +375,107 @@ impl Streams {
         });
         self.recent.insert(owner, (report.id, now));
         Some(result)
+    }
+
+    /// Select a successor before applying a disconnect. A paired heartbeat alone
+    /// cannot inherit playback policy; Sunshine must see that viewer's media.
+    pub(super) fn apply_shared(
+        &mut self,
+        now: Instant,
+        stopping: bool,
+        media_active: impl Fn() -> bool,
+        mut online: impl FnMut() -> Option<OnlineAudio>,
+        apply: impl FnOnce(PlaybackTarget) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let snapshot = std::cell::OnceCell::new();
+        let mut sessions = || snapshot.get_or_init(&mut online).as_deref();
+        if !stopping {
+            self.viewers.retain(|v| {
+                if v.live {
+                    now.saturating_duration_since(v.session.last_seen) < Duration::from_secs(90)
+                        || sessions().is_some_and(|running| {
+                            running.iter().any(|(owner, since)| {
+                                *owner == v.session.owner && v.session.last_seen >= *since
+                            })
+                        })
+                } else {
+                    now.saturating_duration_since(v.first) < PREPARE_TIMEOUT
+                }
+            });
+        }
+        let Some(primary) = self.audio else {
+            return self.apply(now, stopping, media_active, apply);
+        };
+        let stale = now.saturating_duration_since(primary.last_seen) >= OWNER_GRACE;
+        if stale
+            && !primary.ended
+            && !stopping
+            && self.next_presence_check.is_none_or(|when| now >= when)
+        {
+            self.offline_owner = (!media_active()
+                || sessions().is_some_and(|running| {
+                    !running.iter().any(|(owner, _)| *owner == primary.owner)
+                }))
+            .then_some((primary.owner, primary.id));
+            self.next_presence_check = Some(now + Duration::from_secs(1));
+        }
+        if stale && !primary.ended && !stopping {
+            if let Some(legacy) = &self.legacy_beat {
+                // A legacy peer has no audio policy. Its heartbeats can retire
+                // an abandoned owner only after that peer has taken over streaming.
+                if legacy.owner != primary.owner
+                    && sessions().is_some_and(|running| {
+                        running.iter().any(|(owner, _)| *owner == primary.owner)
+                            || !running.iter().any(|(owner, _)| *owner == legacy.owner)
+                    })
+                {
+                    self.legacy_beat = None;
+                }
+            }
+        }
+        if self.viewers.is_empty() || stopping || self.preparing.is_some() {
+            return self.apply(now, stopping, media_active, apply);
+        }
+        let may_yield =
+            primary.ended || (stale && self.offline_owner == Some((primary.owner, primary.id)));
+        if may_yield {
+            if let Some(index) = self.viewers.iter().position(|v| {
+                v.live
+                    && sessions().is_some_and(|running| {
+                        running.iter().any(|(owner, since)| {
+                            *owner == v.session.owner && v.session.last_seen >= *since
+                        })
+                    })
+            }) {
+                let viewer = self.viewers.remove(index);
+                self.sequence = viewer.seq;
+                self.audio = Some(viewer.session);
+                self.heartbeat = Some((viewer.session.owner, viewer.session.last_seen));
+                self.offline_owner = None;
+                self.next_presence_check = None;
+            }
+        }
+        let current = self.audio.unwrap();
+        let pending = self.viewers.iter().any(|v| !v.live);
+        let waiting_for_media = may_yield
+            && current.ended
+            && media_active()
+            && now.saturating_duration_since(current.last_seen) < PREPARE_TIMEOUT
+            && self.viewers.iter().any(|v| {
+                v.live && now.saturating_duration_since(v.session.last_seen) < OWNER_GRACE
+            });
+        if (pending || waiting_for_media) && current.sample.output == AudioOutput::Controller {
+            // Hold through the narrow gap between the primary END and the
+            // confirmed viewer's first LIVE. The reservation has a fixed expiry.
+            let result = apply(PlaybackTarget::Prepare);
+            for viewer in self.viewers.iter_mut() {
+                if let Some(reply) = viewer.reply.take() {
+                    let _ = reply.send(result.is_ok());
+                }
+            }
+            return result;
+        }
+        self.apply(now, stopping, media_active, apply)
     }
 
     pub(super) fn apply(
@@ -338,6 +565,14 @@ impl Streams {
     }
 
     pub(super) fn update(&mut self, owner: [u8; 32], report: Report, now: Instant) -> bool {
+        if self.viewers.iter().any(|v| v.session.owner == owner)
+            || (report.phase == Phase::Live && self.other_policy(owner, now).is_some())
+        {
+            if self.route_conflict(owner, &report, now) {
+                return false;
+            }
+            return self.viewer_report(owner, &report, now, None);
+        }
         let prepared = self
             .preparing
             .as_ref()
@@ -457,7 +692,7 @@ mod tests {
         let a = [1; 32];
         let b = [2; 32];
         assert!(sessions.update(a, report("5 1 live both sync 45 0").unwrap(), now));
-        assert!(!sessions.update(b, report("2 1 live host mute 10 0").unwrap(), now));
+        assert!(!sessions.update(b, report("2 1 live controller mute 10 0").unwrap(), now));
         assert!(sessions.update(a, report("5 3 handoff both sync 49 0").unwrap(), now));
         assert!(sessions.audio.unwrap().handoff);
         assert!(sessions.update(a, report("6 1 live both sync 55 0").unwrap(), now));
@@ -522,6 +757,148 @@ mod tests {
         assert!(streams.update(owner, end(), now));
         assert!(streams.update(owner, end(), now + OWNER_GRACE));
         assert_eq!(streams.audio.unwrap().last_seen, now);
+    }
+
+    #[test]
+    fn shared_muted_viewer_checks_mixer_and_only_inherits_after_the_primary_exits() {
+        let now = Instant::now();
+        let a = [1; 32];
+        let b = [2; 32];
+        for primary_leaves_first in [false, true] {
+            let mut s = Streams::default();
+            assert!(s.update(a, report("4 1 live controller sync 90 0").unwrap(), now));
+            for muted in [false, true] {
+                let ack = s
+                    .prepare(b, report("3 1 prepare controller mute 23 0").unwrap(), now)
+                    .unwrap();
+                assert!(matches!(ack.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                let applied = s.apply_shared(
+                    now,
+                    false,
+                    || true,
+                    || panic!("no transfer"),
+                    |target| {
+                        assert!(matches!(target, PlaybackTarget::Prepare));
+                        if muted {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("endpoint unavailable"))
+                        }
+                    },
+                );
+                assert_eq!(applied.is_ok(), muted);
+                assert_eq!(ack.recv().unwrap(), muted);
+                assert_eq!(s.audio.unwrap().owner, a);
+            }
+            assert!(s.update(b, report("3 2 live controller mute 23 0").unwrap(), now));
+            assert!(s.route_conflict(b, &report("3 3 live both sync 99 0").unwrap(), now));
+            let (first, end) = if primary_leaves_first {
+                (a, "4 2 end controller sync 90 0")
+            } else {
+                (b, "3 3 end controller mute 23 0")
+            };
+            assert!(s.update(first, report(end).unwrap(), now));
+            if primary_leaves_first {
+                // A delayed engine snapshot must never apply the outgoing unmute between owners.
+                s.apply_shared(
+                    now,
+                    false,
+                    || true,
+                    || None,
+                    |t| {
+                        assert!(matches!(t, PlaybackTarget::Prepare));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+            let expected = if primary_leaves_first { b } else { a };
+            s.apply_shared(
+                now,
+                false,
+                || true,
+                || Some(vec![(expected, now)]),
+                |t| {
+                    let PlaybackTarget::Session(Some(s)) = t else {
+                        panic!("expected a live policy")
+                    };
+                    assert_eq!(s.owner, expected);
+                    assert!(!s.ended);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn live_viewers_share_the_default_route_and_an_idle_certificate_cannot_inherit() {
+        let now = Instant::now();
+        let a = [1; 32];
+        let b = [2; 32];
+        let mut s = Streams::default();
+        assert!(s.update(a, report("4 1 live both sync 90 0").unwrap(), now));
+        let preflight = report("3 1 prepare controller mute 23 0").unwrap();
+        assert!(s.route_conflict(b, &preflight, now));
+        assert!(s.prepare(b, preflight, now).is_none());
+        assert!(s.update(b, report("3 2 live both mute 23 0").unwrap(), now));
+        let later = now + OWNER_GRACE;
+        assert!(s.update(b, report("3 3 live both mute 23 0").unwrap(), later));
+        s.apply_shared(later, false, || true, || Some(vec![(a, now)]), |_| Ok(()))
+            .unwrap();
+        assert_eq!(s.audio.unwrap().owner, a);
+        assert!(s.update(a, report("4 2 end both sync 90 0").unwrap(), later));
+        s.apply_shared(
+            later,
+            false,
+            || true,
+            || Some(vec![(a, now)]),
+            |target| {
+                let PlaybackTarget::Session(Some(last)) = target else {
+                    panic!("expected original owner")
+                };
+                assert_eq!((last.owner, last.ended), (a, true));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_unverified_viewer_has_a_bounded_handoff_and_legacy_cannot_steal_an_open_stream() {
+        let now = Instant::now();
+        let (a, b) = ([1; 32], [2; 32]);
+        let mut s = Streams::default();
+        assert!(s.update(a, report("4 1 live controller sync 90 0").unwrap(), now));
+        for t in [
+            now + OWNER_GRACE,
+            now + OWNER_GRACE + Duration::from_secs(2),
+        ] {
+            s.legacy(b, t);
+            s.apply_shared(t, false, || true, || Some(vec![(a, now)]), |_| Ok(()))
+                .unwrap();
+            assert_eq!(s.audio.unwrap().owner, a);
+            assert!(s.legacy_beat.is_none());
+        }
+        let end_at = now + Duration::from_secs(8);
+        assert!(s.update(b, report("3 1 live controller mute 23 0").unwrap(), end_at));
+        assert!(s.update(a, report("4 2 end controller sync 90 0").unwrap(), end_at));
+        let timeout = end_at + PREPARE_TIMEOUT;
+        assert!(s.update(b, report("3 2 live controller mute 23 0").unwrap(), timeout));
+        s.apply_shared(
+            timeout,
+            false,
+            || true,
+            || Some(vec![(a, now)]),
+            |t| {
+                let PlaybackTarget::Session(Some(s)) = t else {
+                    panic!("expected original disconnect policy")
+                };
+                assert_eq!((s.owner, s.ended), (a, true));
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 
     #[test]

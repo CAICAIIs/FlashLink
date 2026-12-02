@@ -116,6 +116,16 @@ impl<M: Mixer> PlaybackPolicy<M> {
         cleanup
     }
 
+    fn confirm_silence(&mut self, now: Instant) -> io::Result<()> {
+        self.silence_default(now)?;
+        let current = self.mixer.default_endpoint()?;
+        if self.mixer.muted(&current)? {
+            Ok(())
+        } else {
+            Err(io::Error::other("default playback endpoint is not muted"))
+        }
+    }
+
     fn finish(&mut self, session: AudioSession) -> io::Result<()> {
         let current = self.mixer.default_endpoint()?;
         let sample = session.sample;
@@ -213,6 +223,7 @@ mod windows {
 
     pub struct Playback<'a> {
         nearby: &'a Nearby,
+        api: &'a crate::management::Api,
         engine_pid: u32,
         audio_port: u16,
         ui: &'a Sender<Event>,
@@ -221,9 +232,16 @@ mod windows {
     }
 
     impl<'a> Playback<'a> {
-        pub fn new(nearby: &'a Nearby, ui: &'a Sender<Event>, engine_pid: u32, base: u16) -> Self {
+        pub fn new(
+            nearby: &'a Nearby,
+            api: &'a crate::management::Api,
+            ui: &'a Sender<Event>,
+            engine_pid: u32,
+            base: u16,
+        ) -> Self {
             Self {
                 nearby,
+                api,
                 engine_pid,
                 audio_port: base + 11,
                 ui,
@@ -240,15 +258,26 @@ mod windows {
             let snapshot = std::cell::OnceCell::new();
             let media_active =
                 || *snapshot.get_or_init(|| unsafe { flashlink_media_active(pid, port) != 0 });
-            let result =
-                self.nearby
-                    .apply_audio(now, stopping, media_active, |target| match target {
-                        PlaybackTarget::Prepare => self.policy.silence_default(now),
-                        PlaybackTarget::Session(session) => {
-                            self.policy
-                                .update_with_media(session, now, stopping, media_active)
-                        }
-                    });
+            let result = self.nearby.apply_audio(
+                now,
+                stopping,
+                media_active,
+                || {
+                    self.api.media_sessions().ok().map(|sessions| {
+                        sessions
+                            .into_iter()
+                            .map(|s| (s.owner, s.started_by))
+                            .collect()
+                    })
+                },
+                |target| match target {
+                    PlaybackTarget::Prepare => self.policy.confirm_silence(now),
+                    PlaybackTarget::Session(session) => {
+                        self.policy
+                            .update_with_media(session, now, stopping, media_active)
+                    }
+                },
+            );
             if let Err(e) = &result {
                 if !self.error_reported {
                     let _ = self.ui.send(Event::Status(format!(

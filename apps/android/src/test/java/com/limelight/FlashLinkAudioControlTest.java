@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import com.limelight.FlashLinkAudioControl.Reply;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
 public final class FlashLinkAudioControlTest {
-    private static boolean reply(String value) throws IOException {
+    private static Reply reply(String value) throws IOException {
         return FlashLinkAudioControl.readReply(new ByteArrayInputStream(value.getBytes(StandardCharsets.US_ASCII)));
     }
 
@@ -20,16 +21,16 @@ public final class FlashLinkAudioControlTest {
         String first = lease.report(sample);
         assert first.equals("FLASHLINK_STREAM/2 42 1 prepare " + sample);
         int[] calls = {0};
-        boolean accepted = FlashLinkAudioControl.exchange(message -> {
+        Reply accepted = FlashLinkAudioControl.exchange(message -> {
             assert first.equals(message); // Lost OK retries the same session, sequence and phase.
             if (++calls[0] == 1) throw new IOException("lost reply");
-            return true;
+            return Reply.OK;
         }, first, 2);
         lease.confirmed(accepted, 1000);
         assert lease.canStart(1001);
         assert !lease.canStart(4001);
         assert lease.report(sample).equals("FLASHLINK_STREAM/2 42 2 prepare " + sample);
-        lease.confirmed(true, 4100);
+        lease.confirmed(Reply.OK, 4100);
         assert lease.canStart(4100);
         lease.connected();
         assert !lease.canStart(4101);
@@ -42,11 +43,11 @@ public final class FlashLinkAudioControlTest {
 
         for (String end : new String[]{"end", "drop", "handoff"}) {
             lease = new FlashLinkAudioControl.Session(43, true);
-            lease.confirmed(true, 10);
-            lease.confirmed(false, 11);
+            lease.confirmed(Reply.OK, 10);
+            lease.confirmed(Reply.NO, 11);
             assert !lease.canStart(11);
             assert lease.finish(end);
-            lease.confirmed(true, 12); // Previous in-flight reply after cancellation.
+            lease.confirmed(Reply.OK, 12); // Previous in-flight reply after cancellation.
             lease.connected();
             assert !lease.canStart(12);
             assert lease.report(sample).equals("FLASHLINK_STREAM/2 43 1 cancel " + sample);
@@ -55,13 +56,28 @@ public final class FlashLinkAudioControlTest {
         assert lease.report(sample).equals("FLASHLINK_STREAM/2 44 1 live " + sample);
         assert lease.finish("handoff");
         assert lease.report(sample).equals("FLASHLINK_STREAM/2 44 2 handoff " + sample);
+
+        lease = new FlashLinkAudioControl.Session(45, true);
+        lease.confirmed(Reply.OK, 10);
+        assert lease.canStart(10);
+        int[] conflictCalls = {0};
+        Reply conflict = FlashLinkAudioControl.exchange(message -> {
+            conflictCalls[0]++;
+            return reply("AUDIO_ROUTE_IN_USE\n");
+        }, lease.report(sample), 2);
+        assert conflictCalls[0] == 1;
+        assert conflict == Reply.AUDIO_ROUTE_IN_USE;
+        lease.confirmed(conflict, 11);
+        assert !lease.canStart(11);
+        lease.connected();
+        assert lease.preparing();
     }
 
     public static void main(String[] args) throws IOException {
         preflightLifecycle();
-        assert reply("OK\n");
-        assert !reply("NO\n");
-        for (String truncated : new String[]{"", "O", "NO", "XX\n"}) {
+        assert reply("OK\n") == Reply.OK;
+        assert reply("NO\n") == Reply.NO;
+        for (String truncated : new String[]{"", "O", "NO", "XX\n", "AUDIO_ROUTE_IN_USE", "AUDIO_ROUTE_IN_USE_\n"}) {
             try {
                 reply(truncated);
                 throw new AssertionError(truncated);
@@ -71,11 +87,11 @@ public final class FlashLinkAudioControlTest {
         assert FlashLinkAudioControl.capability(message -> {
             assert message.equals("FLASHLINK_AUDIO_CAPS/2");
             if (++attempts[0] == 1) throw new IOException("temporary loss");
-            return true;
+            return Reply.OK;
         }) == 2;
         assert attempts[0] == 2;
-        assert FlashLinkAudioControl.capability(message -> message.endsWith("/1")) == 1;
-        assert FlashLinkAudioControl.capability(message -> false) == 0;
+        assert FlashLinkAudioControl.capability(message -> message.endsWith("/1") ? Reply.OK : Reply.NO) == 1;
+        assert FlashLinkAudioControl.capability(message -> Reply.NO) == 0;
         attempts[0] = 0;
         try {
             FlashLinkAudioControl.capability(message -> {

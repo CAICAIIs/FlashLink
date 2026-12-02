@@ -1,3 +1,5 @@
+#[path = "service_privacy.rs"]
+mod service_privacy;
 use super::{
     check_ports, check_recovery_files, default_executable,
     lan::Nearby,
@@ -9,6 +11,7 @@ use super::{
     windows_job::KillOnClose,
     Options,
 };
+use service_privacy::PrivacySession;
 use std::{
     env, fs,
     net::UdpSocket,
@@ -86,7 +89,7 @@ impl PrivacySetup {
         *self = Self::Checking(action, rx);
     }
 
-    fn poll(&mut self, request: &mut Option<[u8; 32]>, ui: &Sender<Event>) -> Option<[u8; 32]> {
+    fn poll<T>(&mut self, request: &mut Option<T>, ui: &Sender<Event>) -> Option<T> {
         let Self::Checking(action, rx) = self else {
             return None;
         };
@@ -348,48 +351,35 @@ fn run_engine(
     });
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;
-    let mut audio = crate::audio::Playback::new(&nearby, ui, child.id(), base);
+    let mut audio = crate::audio::Playback::new(&nearby, &api, ui, child.id(), base);
     let mut next_poll = Instant::now();
     let mut next_deferred = Instant::now();
     let mut failures = 0;
-    let mut guard: Option<super::privacy::Guard> = None;
+    let mut privacy = PrivacySession::new(dir, &nearby, &api, ui, child.id());
     let mut guard_outcome = None;
-    let mut requested_owner: Option<[u8; 32]> = None;
     let mut last_media = None;
     loop {
-        if let Some(owner) = setup.poll(&mut requested_owner, ui) {
-            let result =
-                privacy_owner(dir, &nearby, active.is_some()).and_then(|(current_owner, beat)| {
-                    if current_owner != owner {
-                        return Err("连接设备已变更。请重新开启防窥模式。".into());
-                    }
-                    super::privacy::Guard::start(dir, child.id(), owner, beat)
-                });
-            let event = match result {
-                Ok(g) => {
-                    guard = Some(g);
-                    Event::Privacy(PrivacyControl::Busy, "正在切换到防窥模式…".into())
-                }
-                Err(e) => Event::Privacy(PrivacyControl::Enable, e),
-            };
-            let _ = ui.send(event);
+        if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
+            privacy.setup_finished(owner, active.is_some());
         }
-        if let Some(g) = guard.as_mut() {
-            if let Some(beat) = nearby.heartbeat(&g.owner) {
-                g.beat(beat);
-            }
+        if let Some(g) = privacy.guard.as_mut() {
             let exited = g.exited();
             let mut ending = false;
             for message in g.messages.try_iter() {
                 if matches!(message.as_str(), "RECOVERING" | "RESTORED") {
                     ending = true;
                 }
+                privacy.confirmed = matches!(message.as_str(), "PRIVATE" | "GRACE");
                 let (control, text) = match message.as_str() {
                     "PRIVATE" => (
                         PrivacyControl::Disable,
                         "防窥模式已开启，只有远程设备显示桌面。",
                     ),
-                    "GRACE" => (PrivacyControl::Disable, "连接中断，正在等待原设备重新连接…"),
+                    "CONFIRMING" => (PrivacyControl::Busy, "正在确认实体屏已关闭…"),
+                    "GRACE" => (
+                        PrivacyControl::Disable,
+                        "连接中断，正在等待已授权设备重新连接…",
+                    ),
                     "DISPLAY_UNSTABLE" => (
                         PrivacyControl::Busy,
                         "显示配置不稳定，正在退出防窥模式并恢复实体屏。",
@@ -397,6 +387,11 @@ fn run_engine(
                     "RECOVERING" => (PrivacyControl::Busy, "串流已结束，正在恢复实体屏。"),
                     "RESTORED" => (PrivacyControl::Busy, "已恢复原显示布局。"),
                     msg => {
+                        if let Some(e) = msg.strip_prefix("ERROR ").or_else(|| {
+                            (msg == "VISIBLE_FALLBACK").then_some("显示配置不稳定，实体屏已恢复。")
+                        }) {
+                            privacy.last_error = Some((e.to_owned(), Instant::now()));
+                        }
                         guard_outcome = Some(
                             match msg {
                                 "VISIBLE" => "已关闭防窥模式，原显示布局已恢复，串流继续。",
@@ -423,7 +418,7 @@ fn run_engine(
                 return pause_engine(&mut child);
             }
             if exited {
-                guard = None;
+                privacy.guard = None;
                 let _ = ui.send(Event::Privacy(
                     PrivacyControl::Enable,
                     guard_outcome
@@ -436,7 +431,7 @@ fn run_engine(
             // The guard marks its own process exit. This also covers the race where the child
             // exits after try_wait above but before RECOVERING arrives on the guard's stdout pipe.
             if exit.code() == Some(super::privacy::ENGINE_EXIT as i32)
-                || (guard.is_some() && dir.join(super::privacy::MARKER).exists())
+                || (privacy.guard.is_some() && dir.join(super::privacy::MARKER).exists())
             {
                 let _ = ui.send(Event::Paused(Desktop::Recovering));
                 return Ok(Exit::DesktopChanged);
@@ -450,42 +445,7 @@ fn run_engine(
         let stopping_for_update = matches!(&command, Ok(Action::StopForUpdate));
         let check_update = stopping_for_update || matches!(&command, Ok(Action::CheckUpdateIdle));
         match command {
-            Ok(Action::SetPrivacy(false)) => {
-                if let Some(g) = guard.as_mut() {
-                    let _ = ui.send(Event::Privacy(
-                        PrivacyControl::Busy,
-                        "正在恢复实体屏…".into(),
-                    ));
-                    if super::lease::sole_owner(dir).ok() == Some(g.owner) {
-                        g.end_by_user(dir);
-                    } else {
-                        g.finish(dir, "guard_owner_unavailable");
-                    }
-                }
-            }
-            Ok(Action::SetPrivacy(true)) if guard.is_none() && requested_owner.is_none() => {
-                if matches!(setup, PrivacySetup::Checked(Ok(Readiness::RestartRequired))) {
-                    setup.show(ui);
-                } else if super::privacy::locked() != Some(false) {
-                    let _ = ui.send(Event::Privacy(
-                        PrivacyControl::Enable,
-                        "请先在本机解锁 Windows 后开启防窥模式。".into(),
-                    ));
-                } else {
-                    let owner =
-                        privacy_owner(dir, &nearby, active.is_some()).map(|(owner, _)| owner);
-                    match (&*setup, owner) {
-                        (PrivacySetup::Checked(Ok(Readiness::Ready)), Err(e)) => {
-                            let _ = ui.send(Event::Privacy(PrivacyControl::Enable, e));
-                        }
-                        (_, owner) => {
-                            requested_owner = owner.ok();
-                            setup.start(SetupAction::Enable);
-                            setup.show(ui);
-                        }
-                    }
-                }
-            }
+            Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
             Ok(Action::ListDevices) => {
                 let _ = ui.send(Event::Devices(api.devices()));
             }
@@ -520,34 +480,22 @@ fn run_engine(
             }
             _ => {}
         }
+        privacy.remote(setup, active.is_some());
         if !check_update && Instant::now() < next_poll {
             continue;
         }
         next_poll = Instant::now() + Duration::from_millis(650);
         audio.poll();
-        if let Some(owner) = requested_owner {
-            if nearby
-                .heartbeat(&owner)
-                .is_none_or(|beat| beat.elapsed() >= super::privacy_time::STALE)
-            {
-                requested_owner = None;
-                let _ = ui.send(Event::Privacy(
-                    PrivacyControl::Busy,
-                    "串流已中断，已取消本次开启。内置组件准备完成后可重新连接。".into(),
-                ));
-            }
-        }
         if super::privacy::locked() != Some(false) {
-            if let Some(g) = guard.as_mut() {
+            if let Some(g) = privacy.guard.as_mut() {
                 g.finish(dir, "guard_desktop_unavailable");
             }
             return pause_engine(&mut child);
         }
-        if let Some(g) = guard.as_mut() {
-            if super::lease::sole_owner(dir).ok() != Some(g.owner) {
-                g.finish(dir, "guard_owner_unavailable");
-            }
-        } else if Instant::now() >= next_deferred && super::privacy::reconcile_deferred_restore(dir)
+        privacy.heartbeat();
+        if privacy.guard.is_none()
+            && Instant::now() >= next_deferred
+            && super::privacy::reconcile_deferred_restore(dir)
         {
             next_deferred = Instant::now() + Duration::from_millis(1500);
         }
@@ -562,7 +510,7 @@ fn run_engine(
                 }
                 failures += 1;
                 if failures >= 3 {
-                    if guard.is_some() {
+                    if privacy.guard.is_some() {
                         super::privacy::record(dir, "guard_management_unavailable");
                     }
                     return Err(format!("无法与本机引擎通信：{e}。请重新开始。"));
@@ -577,8 +525,8 @@ fn run_engine(
             }
             let idle = active.is_none()
                 && pending.is_empty()
-                && guard.is_none()
-                && requested_owner.is_none()
+                && privacy.guard.is_none()
+                && privacy.requested_owner.is_none()
                 && !matches!(setup, PrivacySetup::Checking(..))
                 && !nearby.may_resume()
                 && media_idle
@@ -604,7 +552,7 @@ fn run_engine(
         }
         if active.is_none() {
             for p in pending {
-                if guard.is_some() {
+                if privacy.guard.is_some() {
                     let _ = api.respond(&p.id, None);
                     continue;
                 }
@@ -621,28 +569,6 @@ fn run_engine(
             }
         }
     }
-}
-
-fn privacy_owner(
-    dir: &Path,
-    nearby: &Nearby,
-    pairing: bool,
-) -> Result<([u8; 32], Instant), String> {
-    if super::privacy::locked() != Some(false) {
-        return Err("请在当前已解锁的 Windows 桌面开启防窥模式。".into());
-    }
-    if pairing {
-        return Err("请先处理待授权请求。".into());
-    }
-    if super::privacy::reconcile_deferred_restore(dir) {
-        return Err("正在恢复原显示器布局，请稍后再开启防窥模式。".into());
-    }
-    let owner = super::lease::sole_owner(dir)?;
-    let beat = nearby
-        .heartbeat(&owner)
-        .filter(|ts| ts.elapsed() < super::privacy_time::STALE)
-        .ok_or("请先用已配对的安卓 FlashLink 打开桌面，再开启防窥模式。")?;
-    Ok((owner, beat))
 }
 
 fn log_note(path: &std::path::Path) -> String {

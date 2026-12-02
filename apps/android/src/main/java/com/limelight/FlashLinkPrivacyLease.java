@@ -10,6 +10,7 @@ import android.preference.PreferenceManager;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -24,10 +25,14 @@ import javax.net.ssl.*;
 final class FlashLinkPrivacyLease {
     private static final int INTERVAL_MS = 1800;
     private final Context app;
+    private final String host;
+    private final int base;
+    private final byte[] serverCert;
+    private SSLContext tls;
     private final boolean managed;
     private final FlashLinkAudioControl.Session session;
     interface Preflight {
-        void result(FlashLinkPrivacyLease lease, boolean muted);
+        void result(FlashLinkPrivacyLease lease, FlashLinkAudioControl.Reply reply);
     }
 
     private final Preflight preflight;
@@ -52,9 +57,12 @@ final class FlashLinkPrivacyLease {
                                   boolean managed, Preflight preflight) {
         this.preflight = preflight;
         this.app = context;
+        this.host = host;
+        this.base = base;
+        this.serverCert = serverCert;
         this.managed = managed;
         this.session = new FlashLinkAudioControl.Session(managed ? nextSession(context) : 0, preflight != null);
-        Thread worker = new Thread(() -> run(host, base, serverCert), "FlashLink stream state");
+        Thread worker = new Thread(this::run, "FlashLink stream state");
         worker.setDaemon(true);
         worker.start();
     }
@@ -90,7 +98,16 @@ final class FlashLinkPrivacyLease {
     // Called from the session's connection worker after the host and client are paired.
     static int audioCapability(Context context, String host, int base, byte[] serverCert) throws Exception {
         SSLContext tls = authenticatedTls(context, serverCert);
-        return FlashLinkAudioControl.capability(message -> exchange(tls, host, base, message));
+        return FlashLinkAudioControl.capability(message -> exchange(tls, host, base, message, FlashLinkAudioControl::readReply));
+    }
+
+    private synchronized SSLContext tls() throws Exception {
+        if (tls == null) tls = authenticatedTls(app, serverCert);
+        return tls;
+    }
+
+    FlashLinkPrivacyControl.Reply privacy(FlashLinkPrivacyControl.Action action) throws Exception {
+        return exchange(tls(), host, base, "FLASHLINK_PRIVACY/1 " + action.value, FlashLinkPrivacyControl::readReply);
     }
 
     private static SSLContext authenticatedTls(Context app, byte[] serverCert) throws Exception {
@@ -118,15 +135,18 @@ final class FlashLinkPrivacyLease {
         return tls;
     }
 
-    private static boolean exchange(SSLContext tls, String host, int base, String message) throws IOException {
+    private interface Reader<T> { T read(InputStream input) throws IOException; }
+
+    private static <T> T exchange(SSLContext tls, String host, int base, String message, Reader<T> reply) throws IOException {
         try (Socket raw = new Socket()) {
             raw.connect(new InetSocketAddress(host, base - 8), INTERVAL_MS);
             raw.setSoTimeout(INTERVAL_MS);
             try (SSLSocket stream = (SSLSocket) tls.getSocketFactory().createSocket(raw, host, base - 8, true)) {
                 stream.startHandshake();
+                if (Thread.currentThread().isInterrupted()) throw new IOException("Stream closed");
                 stream.getOutputStream().write((message + "\n").getBytes(StandardCharsets.US_ASCII));
                 stream.getOutputStream().flush();
-                return FlashLinkAudioControl.readReply(stream.getInputStream());
+                return reply.read(stream.getInputStream());
             }
         }
     }
@@ -147,11 +167,11 @@ final class FlashLinkPrivacyLease {
         return lastVolume == null ? null : route + " " + FlashLinkAudio.after(app) + " " + lastVolume;
     }
 
-    private void run(String host, int base, byte[] serverCert) {
+    private void run() {
         boolean reportedFailure = false;
         try {
-            SSLContext tls = authenticatedTls(app, serverCert);
-            FlashLinkAudioControl.Request request = message -> exchange(tls, host, base, message);
+            SSLContext tls = tls();
+            FlashLinkAudioControl.Request request = message -> exchange(tls, host, base, message, FlashLinkAudioControl::readReply);
             while (true) {
                 final String phase;
                 final String message;
@@ -167,11 +187,11 @@ final class FlashLinkPrivacyLease {
                     message = session.report(audio);
                     version = revision;
                 }
-                boolean accepted = false;
+                FlashLinkAudioControl.Reply reply = FlashLinkAudioControl.Reply.NO;
                 try {
                     if (message != null) {
                         int attempts = terminal || phase.equals("prepare") ? 2 : 1;
-                        accepted = FlashLinkAudioControl.exchange(request, message, attempts);
+                        reply = FlashLinkAudioControl.exchange(request, message, attempts);
                     }
                 } catch (IOException ignored) {
                     // The next beat retries live state. Final messages retry the same sequence.
@@ -180,15 +200,16 @@ final class FlashLinkPrivacyLease {
                     // A duplicate prepare can be in flight while the UI promotes this lease to live.
                     synchronized (this) {
                         if (session.preparing()) {
-                            session.confirmed(accepted, android.os.SystemClock.elapsedRealtime());
-                            preflight.result(this, accepted);
-                            if (!accepted) finish("cancel");
+                            session.confirmed(reply, android.os.SystemClock.elapsedRealtime());
+                            preflight.result(this, reply);
+                            if (reply != FlashLinkAudioControl.Reply.OK) finish("cancel");
                         }
                     }
-                } else if (managed && (!accepted || !hasAudio) && !reportedFailure && !phase.equals("cancel")) {
-                    warnUnconfirmed();
+                } else if (managed && (reply != FlashLinkAudioControl.Reply.OK || !hasAudio)
+                        && !reportedFailure && !phase.equals("cancel")) {
+                    warnUnconfirmed(reply);
                     reportedFailure = true;
-                } else if (accepted && hasAudio) {
+                } else if (reply == FlashLinkAudioControl.Reply.OK && hasAudio) {
                     reportedFailure = false;
                 }
                 if (terminal) return;
@@ -199,15 +220,17 @@ final class FlashLinkPrivacyLease {
         } catch (Exception e) {
             android.util.Log.w("FlashLink", "串流状态同步不可用：" + e.getClass().getSimpleName());
             synchronized (this) {
-                if (session.preparing()) preflight.result(this, false);
-                else if (!session.terminal() && managed) warnUnconfirmed();
+                if (session.preparing()) preflight.result(this, FlashLinkAudioControl.Reply.NO);
+                else if (!session.terminal() && managed) warnUnconfirmed(FlashLinkAudioControl.Reply.NO);
             }
         }
     }
 
-    private void warnUnconfirmed() {
+    private void warnUnconfirmed(FlashLinkAudioControl.Reply reply) {
+        String message = reply == FlashLinkAudioControl.Reply.AUDIO_ROUTE_IN_USE
+                ? "其他控制端正在使用电脑声音，电脑未应用本次声音设置。"
+                : "电脑未确认本次声音设置，请检查主机和局域网连接。";
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
-                android.widget.Toast.makeText(app, "电脑未确认本次声音设置，请检查主机和局域网连接。",
-                        android.widget.Toast.LENGTH_LONG).show());
+                android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show());
     }
 }

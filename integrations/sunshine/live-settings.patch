@@ -10,6 +10,21 @@ index 94fbb14..6c366ef 100644
          target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
          target_compile_definitions(${target_name} PRIVATE
                  NVENC_FACTORY_SUFFIX=${sdk_version}
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 1b47397..d409577 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -1270,6 +1270,10 @@ namespace confighttp {
+ 
+     nlohmann::json output_tree;
+     output_tree["named_certs"] = named_certs;
++    auto &active = output_tree["active_sessions"] = nlohmann::json::array();
++    for (const auto &session : rtsp_stream::active_sessions()) {
++      active.push_back({{"cert", session.cert}, {"id", session.id}, {"age_ms", session.age_ms}});
++    }
+     output_tree["status"] = true;
+     send_response(response, output_tree);
+   }
 diff --git a/src/globals.cpp b/src/globals.cpp
 index 60daf39..9b79712 100644
 --- a/src/globals.cpp
@@ -204,6 +219,146 @@ index 4c75058..ca843c3 100644
      /**
       * @brief Encode the next frame using the platform-specific input surface.
       *
+diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
+index 8e33cad..2689315 100644
+--- a/src/nvhttp.cpp
++++ b/src/nvhttp.cpp
+@@ -59,11 +59,16 @@ namespace nvhttp {
+     static std::mutex mutex;
+     return mutex;
+   }
++}  // namespace nvhttp
++
++namespace SimpleWeb {
++  using nvhttp::SunshineHTTPS;
+ 
+   /**
+    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
+    */
+-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
++  template<>
++  class Server<SunshineHTTPS>: public ServerBase<SunshineHTTPS> {
+   public:
+     /**
+      * @brief Initialize the HTTPS server with Sunshine's certificate and key files.
+@@ -71,7 +76,7 @@ namespace nvhttp {
+      * @param certification_file Path to the server certificate file.
+      * @param private_key_file Path to the matching private key file.
+      */
+-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
++    Server(const std::string &certification_file, const std::string &private_key_file):
+         ServerBase<SunshineHTTPS>::ServerBase(443),
+         context(boost::asio::ssl::context::tls_server) {
+       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
+@@ -81,6 +86,12 @@ namespace nvhttp {
+       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
+     }
+ 
++    // Each Request grants its matching Server specialization access to its TLS connection.
++    static crypto::x509_t peer_certificate(const Request &request) {
++      const auto connection = request.connection.lock();
++      return crypto::x509_t {connection ? SSL_get_peer_certificate(connection->socket->native_handle()) : nullptr};
++    }
++
+     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
+     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
+ 
+@@ -148,10 +159,13 @@ namespace nvhttp {
+     }
+   };
+ 
++}  // namespace SimpleWeb
++
++namespace nvhttp {
+   /**
+    * @brief HTTPS server type used for GameStream endpoints requiring TLS.
+    */
+-  using https_server_t = SunshineHTTPSServer;
++  using https_server_t = SimpleWeb::Server<SunshineHTTPS>;
+   /**
+    * @brief Plain HTTP server type used for GameStream endpoints without TLS.
+    */
+@@ -198,10 +212,6 @@ namespace nvhttp {
+   client_t client_root;  ///< In-memory representation of the paired-client database.
+   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
+ 
+-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
+-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
+-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
+-
+   /**
+    * @brief Case-insensitive map used for HTTP headers and query parameters.
+    */
+@@ -466,7 +476,7 @@ namespace nvhttp {
+    * @param args Arguments forwarded to the callable or parser.
+    * @return Constructed launch session object.
+    */
+-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
++  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const req_https_t &request) {
+     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
+ 
+     launch_session->id = ++session_id_counter;
+@@ -510,8 +520,21 @@ namespace nvhttp {
+       launch_session->rtsp_iv_counter = 0;
+     }
+     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
+-    launch_session->client_cert = last_verified_client_cert;
+-    launch_session->client_name = last_verified_client_name;
++    auto certificate = https_server_t::peer_certificate(*request);
++    if (!certificate) {
++      return nullptr;
++    }
++    launch_session->client_cert = crypto::pem(certificate);
++    {
++      std::lock_guard lock {client_auth_mutex()};
++      const auto client = std::ranges::find_if(client_root.named_devices, [&](const auto &entry) {
++        return entry.enabled && entry.cert == launch_session->client_cert;
++      });
++      if (client == client_root.named_devices.end()) {
++        return nullptr;
++      }
++      launch_session->client_name = client->name;
++    }
+ 
+     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
+     unsigned char raw_payload[8];
+@@ -1375,7 +1398,12 @@ namespace nvhttp {
+     }
+ 
+     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+-    auto launch_session = make_launch_session(host_audio, args);
++    auto launch_session = make_launch_session(host_audio, args, request);
++    if (!launch_session) {
++      tree.put("root.<xmlattr>.status_code", 403);
++      tree.put("root.<xmlattr>.status_message", "Paired client is not enabled");
++      return;
++    }
+ 
+     if (rtsp_stream::session_count() == 0) {
+       // The display should be restored in case something fails as there are no other sessions.
+@@ -1490,7 +1518,12 @@ namespace nvhttp {
+     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+     }
+-    const auto launch_session = make_launch_session(host_audio, args);
++    const auto launch_session = make_launch_session(host_audio, args, request);
++    if (!launch_session) {
++      tree.put("root.<xmlattr>.status_code", 403);
++      tree.put("root.<xmlattr>.status_message", "Paired client is not enabled");
++      return;
++    }
+ 
+     if (no_active_sessions) {
+       // We want to prepare display only if there are no active sessions at
+@@ -1666,8 +1699,6 @@ namespace nvhttp {
+         return verified;
+       }
+ 
+-      last_verified_client_cert = pem;
+-      last_verified_client_name = client_name;
+       verified = 1;
+ 
+       return verified;
 diff --git a/src/platform/common.h b/src/platform/common.h
 index 325f913..3acd5d6 100644
 --- a/src/platform/common.h
@@ -409,10 +564,39 @@ index b85dbd2..932aef6 100644
      } catch (winrt::hresult_error &e) {
        BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to create capture session: [0x"sv << util::hex(e.code()).to_string_view() << ']';
 diff --git a/src/rtsp.cpp b/src/rtsp.cpp
-index c7135dd..ef99868 100644
+index c7135dd..05edfd7 100644
 --- a/src/rtsp.cpp
 +++ b/src/rtsp.cpp
-@@ -1257,23 +1257,9 @@ namespace rtsp_stream {
+@@ -640,6 +640,17 @@ namespace rtsp_stream {
+       return (int) _session_slots->size();
+     }
+ 
++    std::vector<active_session_t> active_sessions() {
++      auto lg = _session_slots.lock();
++      std::vector<active_session_t> sessions;
++      for (const auto &slot : *_session_slots) {
++        if (auto session = stream::session::active_identity(*slot)) {
++          sessions.push_back(std::move(*session));
++        }
++      }
++      return sessions;
++    }
++
+     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
+ 
+     /**
+@@ -762,6 +773,10 @@ namespace rtsp_stream {
+     input::terminate_gamepads();
+   }
+ 
++  std::vector<active_session_t> active_sessions() {
++    return server.active_sessions();
++  }
++
+   /**
+    * @brief Terminate active sessions associated with a client certificate.
+    */
+@@ -1257,23 +1272,9 @@ namespace rtsp_stream {
      if (configuredBitrateKbps) {
        BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
  
@@ -439,8 +623,27 @@ index c7135dd..ef99868 100644
      }
  
      if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
+diff --git a/src/rtsp.h b/src/rtsp.h
+index 8fa8dd6..1f60589 100644
+--- a/src/rtsp.h
++++ b/src/rtsp.h
+@@ -65,6 +65,14 @@ namespace rtsp_stream {
+    */
+   int session_count();
+ 
++  /// Authenticated identity of a running stream and time since it entered RUNNING.
++  struct active_session_t {
++    std::string cert;
++    uint32_t id;
++    int64_t age_ms;
++  };
++  std::vector<active_session_t> active_sessions();
++
+   /**
+    * @brief Terminates all running streaming sessions.
+    */
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 1291c9c..6eb2575 100644
+index 1291c9c..8f41fa0 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -365,6 +365,24 @@ namespace stream {
@@ -509,7 +712,7 @@ index 1291c9c..6eb2575 100644
    /**
     * @brief Runtime state for one audio/video streaming session.
     */
-@@ -546,6 +598,10 @@ namespace stream {
+@@ -546,11 +598,16 @@ namespace stream {
        net::peer_t peer;  ///< Connected ENet peer for the control channel.
        std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
  
@@ -520,7 +723,13 @@ index 1291c9c..6eb2575 100644
        platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
        safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
      } control;  ///< Runtime state for the encrypted GameStream control channel.
-@@ -1120,6 +1176,48 @@ namespace stream {
+ 
+     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
++    std::chrono::steady_clock::time_point started_at;
+     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
+     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
+ 
+@@ -1120,6 +1177,48 @@ namespace stream {
      return 0;
    }
  
@@ -569,7 +778,7 @@ index 1291c9c..6eb2575 100644
    /**
     * @brief Send the selected HDR mode to the connected client over the control channel.
     *
-@@ -1190,6 +1288,65 @@ namespace stream {
+@@ -1190,6 +1289,65 @@ namespace stream {
          << "---end stats---";
      });
  
@@ -635,7 +844,7 @@ index 1291c9c..6eb2575 100644
      server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
        BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
  
-@@ -1361,6 +1518,18 @@ namespace stream {
+@@ -1361,6 +1519,18 @@ namespace stream {
                send_feedback_msg(session, *feedback_msg);
              }
  
@@ -654,7 +863,34 @@ index 1291c9c..6eb2575 100644
              auto &hdr_queue = session->control.hdr_queue;
              while (session->control.peer && hdr_queue->peek()) {
                auto hdr_info = hdr_queue->pop();
-@@ -2319,6 +2488,14 @@ namespace stream {
+@@ -2194,6 +2364,16 @@ namespace stream {
+       return session.client_cert;
+     }
+ 
++    std::optional<rtsp_stream::active_session_t> active_identity(session_t &session) {
++      if (session.state.load(std::memory_order_acquire) != state_e::RUNNING) {
++        return std::nullopt;
++      }
++      const auto age = std::chrono::steady_clock::now() - session.started_at;
++      return rtsp_stream::active_session_t {
++        session.client_cert, session.launch_session_id, std::chrono::duration_cast<std::chrono::milliseconds>(age).count()
++      };
++    }
++
+     /**
+      * @brief Stop the active streaming session and prevent new packets from being queued.
+      */
+@@ -2291,7 +2471,8 @@ namespace stream {
+       session.audioThread = std::jthread {audioThread, &session};
+       session.videoThread = std::jthread {videoThread, &session};
+ 
+-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
++      session.started_at = std::chrono::steady_clock::now();
++      session.state.store(state_e::RUNNING, std::memory_order_release);
+ 
+       // If this is the first session, invoke the platform callbacks
+       if (++running_sessions == 1) {
+@@ -2319,6 +2500,14 @@ namespace stream {
  
        session->config = config;
  
@@ -670,7 +906,7 @@ index 1291c9c..6eb2575 100644
        session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
        session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
 diff --git a/src/stream.h b/src/stream.h
-index c0b0f96..418e030 100644
+index c0b0f96..0f0ee1c 100644
 --- a/src/stream.h
 +++ b/src/stream.h
 @@ -41,6 +41,8 @@ namespace stream {
@@ -682,6 +918,13 @@ index c0b0f96..418e030 100644
    namespace session {
      /**
       * @brief Enumerates supported state options.
+@@ -94,5 +96,6 @@ namespace stream {
+      * @return PEM certificate associated with the session's client.
+      */
+     const std::string &client_cert(session_t &session);
++    std::optional<rtsp_stream::active_session_t> active_identity(session_t &session);
+   }  // namespace session
+ }  // namespace stream
 diff --git a/src/video.cpp b/src/video.cpp
 index 843a19a..dcaaf24 100644
 --- a/src/video.cpp

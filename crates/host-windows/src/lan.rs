@@ -8,6 +8,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,6 +20,67 @@ use audio_wire::{Phase, PlaybackTarget, Report, Streams};
 pub const DISCOVERY_PORT: u16 = 47980;
 const LIFETIME: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivacyOp {
+    Status,
+    Enable,
+    Disable,
+    LeaveVisible,
+    LeaveLocked,
+}
+
+impl PrivacyOp {
+    fn parse(line: &[u8]) -> Option<Self> {
+        match line.strip_prefix(b"FLASHLINK_PRIVACY/1 ")? {
+            b"query\n" => Some(Self::Status),
+            b"on\n" => Some(Self::Enable),
+            b"off\n" => Some(Self::Disable),
+            b"leave_restore\n" => Some(Self::LeaveVisible),
+            b"leave_lock\n" => Some(Self::LeaveLocked),
+            _ => None,
+        }
+    }
+}
+
+pub struct PrivacyRequest {
+    pub owner: [u8; 32],
+    pub op: PrivacyOp,
+    pub received_at: Instant,
+    pub deadline: Instant,
+    pub reply: Sender<String>,
+}
+
+fn privacy_response(
+    owner: Option<[u8; 32]>,
+    op: PrivacyOp,
+    received_at: Instant,
+    queue: &SyncSender<PrivacyRequest>,
+) -> String {
+    let Some(owner) = owner else {
+        return "NO\n".into();
+    };
+    let now = Instant::now();
+    let (reply, done) = mpsc::channel();
+    let deadline = now + Duration::from_millis(1500);
+    let busy = "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n";
+    if queue
+        .try_send(PrivacyRequest {
+            owner,
+            op,
+            received_at,
+            deadline,
+            reply,
+        })
+        .is_err()
+    {
+        return busy.into();
+    }
+    match done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(status) => format!("PRIVACY/1 {}\n", status.replace(['\r', '\n'], " ")),
+        Err(_) => busy.into(),
+    }
+}
 
 pub struct Approval {
     pub pin: String,
@@ -174,8 +236,10 @@ fn receive(
     inbox: &Mutex<Inbox>,
     host_code: &str,
     streams: &Mutex<Streams>,
+    privacy: &SyncSender<PrivacyRequest>,
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?.ip();
+    let received_at = Instant::now();
     let socket = DeadlineSocket::new(stream, Duration::from_secs(5))?;
     let conn = ServerConnection::new(tls).map_err(io::Error::other)?;
     let mut encrypted = StreamOwned::new(conn, socket);
@@ -186,12 +250,20 @@ fn receive(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|cert| <[u8; 32]>::from(Sha256::digest(cert.as_ref())));
+    if let Some(op) = PrivacyOp::parse(&line) {
+        let reply = privacy_response(owner, op, received_at, privacy);
+        encrypted.write_all(reply.as_bytes())?;
+        return encrypted.flush();
+    }
+    let mut audio_route_in_use = false;
     let accepted = if line == b"FLASHLINK_AUDIO_CAPS/1\n" || line == b"FLASHLINK_AUDIO_CAPS/2\n" {
         owner.is_some()
     } else if line == b"FLASHLINK_STREAM/1\n" {
         owner.is_some_and(|id| {
             streams.lock().is_ok_and(|mut s| {
-                s.legacy(id, Instant::now());
+                let now = Instant::now();
+                s.privacy_beat(id, received_at);
+                s.legacy(id, now);
                 true
             })
         })
@@ -200,10 +272,18 @@ fn receive(
             let Ok(mut state) = streams.lock() else {
                 return false;
             };
-            if report.phase != Phase::Prepare {
-                return state.update(id, report, Instant::now());
+            let now = Instant::now();
+            if report.phase == Phase::Live {
+                state.privacy_beat(id, received_at);
             }
-            let reply = state.prepare(id, report, Instant::now());
+            if state.route_conflict(id, &report, now) {
+                audio_route_in_use = true;
+                return false;
+            }
+            if report.phase != Phase::Prepare {
+                return state.update(id, report, received_at);
+            }
+            let reply = state.prepare(id, report, now);
             drop(state);
             reply.is_some_and(|reply| reply.recv_timeout(Duration::from_millis(1500)) == Ok(true))
         })
@@ -211,11 +291,18 @@ fn receive(
         parse_pair(&line, peer, host_code)
             .is_some_and(|p| inbox.lock().is_ok_and(|mut q| q.store(p)))
     };
-    encrypted.write_all(if accepted { b"OK\n" } else { b"NO\n" })?;
+    encrypted.write_all(if accepted {
+        b"OK\n"
+    } else if audio_route_in_use {
+        b"AUDIO_ROUTE_IN_USE\n"
+    } else {
+        b"NO\n"
+    })?;
     encrypted.flush()
 }
 
 pub struct Nearby {
+    privacy: Receiver<PrivacyRequest>,
     streams: Arc<Mutex<Streams>>,
     inbox: Arc<Mutex<Inbox>>,
     stop: Arc<AtomicBool>,
@@ -253,6 +340,7 @@ impl Nearby {
         let tls = Arc::new(config);
         let streams = Arc::new(Mutex::new(Streams::default()));
         let active_streams = streams.clone();
+        let (privacy_tx, privacy) = mpsc::sync_channel(8);
         let udp = UdpSocket::bind((bind_address, DISCOVERY_PORT))
             .map_err(|e| io::Error::new(e.kind(), format!("设备发现 UDP {DISCOVERY_PORT}: {e}")))?;
         udp.set_read_timeout(Some(POLL))?;
@@ -299,10 +387,12 @@ impl Nearby {
                         let (tls, queue, count) = (tls.clone(), queue.clone(), active.clone());
                         let host_code = host_code.clone();
                         let reports = active_streams.clone();
+                        let privacy = privacy_tx.clone();
                         if thread::Builder::new()
                             .name("FlashLink pairing".into())
                             .spawn(move || {
-                                let _ = receive(stream, tls, &queue, &host_code, &reports);
+                                let _ =
+                                    receive(stream, tls, &queue, &host_code, &reports, &privacy);
                                 count.fetch_sub(1, Ordering::AcqRel);
                             })
                             .is_err()
@@ -313,6 +403,7 @@ impl Nearby {
                 }
             })?;
         Ok(Self {
+            privacy,
             streams,
             inbox,
             stop,
@@ -321,12 +412,17 @@ impl Nearby {
     }
 
     pub fn heartbeat(&self, owner: &[u8; 32]) -> Option<Instant> {
-        self.streams
-            .lock()
-            .ok()?
-            .heartbeat
-            .filter(|(id, _)| id == owner)
-            .map(|(_, ts)| ts)
+        self.streams.lock().ok()?.privacy_beats.get(owner).copied()
+    }
+
+    pub fn privacy_beat(&self, owner: [u8; 32], received_at: Instant) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.privacy_beat(owner, received_at);
+        }
+    }
+
+    pub fn privacy_requests(&self) -> impl Iterator<Item = PrivacyRequest> + '_ {
+        self.privacy.try_iter()
     }
 
     #[cfg(windows)]
@@ -341,12 +437,13 @@ impl Nearby {
         now: Instant,
         stopping: bool,
         media_active: impl Fn() -> bool,
+        online: impl FnMut() -> Option<audio_wire::OnlineAudio>,
         apply: impl FnOnce(PlaybackTarget) -> io::Result<()>,
     ) -> io::Result<()> {
         self.streams
             .lock()
             .map_err(|_| io::Error::other("stream state unavailable"))?
-            .apply(now, stopping, media_active, apply)
+            .apply_shared(now, stopping, media_active, online, apply)
     }
 
     pub fn take_request(&self, source_ip: IpAddr, pairing_name: &str) -> Option<Approval> {
@@ -370,6 +467,49 @@ impl Drop for Nearby {
 mod tests {
     use super::*;
     const TOKEN: &str = "281202ee7c001f0281202ee7c001f02a";
+
+    #[test]
+    fn privacy_control_requires_a_verified_peer_and_a_complete_command() {
+        assert_eq!(
+            PrivacyOp::parse(b"FLASHLINK_PRIVACY/1 on\n"),
+            Some(PrivacyOp::Enable)
+        );
+        assert_eq!(PrivacyOp::parse(b"FLASHLINK_PRIVACY/1 off "), None);
+        assert_eq!(PrivacyOp::parse(b"FLASHLINK_PRIVACY/1 off name\n"), None);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(
+            privacy_response(None, PrivacyOp::Enable, Instant::now(), &tx),
+            "NO\n"
+        );
+        assert!(rx.try_recv().is_err());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let request = rx.recv().unwrap();
+                assert_eq!(request.owner, [7; 32]);
+                assert_eq!(request.op, PrivacyOp::Enable);
+                assert!(request.deadline > Instant::now());
+                request.reply.send("PREPARING".into()).unwrap();
+            });
+            assert_eq!(
+                privacy_response(Some([7; 32]), PrivacyOp::Enable, Instant::now(), &tx),
+                "PRIVACY/1 PREPARING\n"
+            );
+        });
+    }
+
+    #[test]
+    fn simultaneous_viewers_have_independent_privacy_heartbeats() {
+        let mut streams = Streams::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        streams.privacy_beat([1; 32], now);
+        streams.privacy_beat([2; 32], later);
+        streams.privacy_beat([2; 32], now);
+        assert_eq!(streams.privacy_beats.get(&[1; 32]), Some(&now));
+        assert_eq!(streams.privacy_beats.get(&[2; 32]), Some(&later));
+        streams.privacy_beat([2; 32], now + Duration::from_secs(10));
+        assert!(!streams.privacy_beats.contains_key(&[1; 32]));
+    }
 
     #[test]
     fn discovery_echoes_only_valid_nonces() {
