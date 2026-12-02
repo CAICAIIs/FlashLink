@@ -7,6 +7,7 @@ final class FlashLinkTouchGesture {
         void position(short x, short y, short width, short height);
         void button(boolean right, boolean down);
         void scroll(short amount);
+        void dragReady();
         void transform(float scale, float translationX, float translationY);
     }
 
@@ -19,32 +20,39 @@ final class FlashLinkTouchGesture {
     // A polled game can miss a mouse-down and mouse-up sent in the same frame.
     private static final int CLICK_HOLD_MS = 50;
     private static final int TWO_FINGER_TAP_MS = 320;
-    private enum State { IDLE, TAP, POINT, LONG_PRESS, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
+    private enum State { IDLE, TAP, MOVED, FINGER_SCROLL, DRAG, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
 
     private final Output output;
     private final Timer timer;
-    private final int slop, longPressMs;
+    private final int slop, longPressMs, doubleTapSlop, doubleTapMs;
     private final float trackpadSlop;
     private final float wheelUnitsPerPx;
     private final FlashLinkViewport view = new FlashLinkViewport();
-    private final Runnable longPress = this::longPress;
+    private final Runnable singleTap = this::confirmSingleTap;
+    private final Runnable dragHint;
     private final Runnable release = this::releaseButton;
     private State state = State.IDLE;
     private int firstId, secondId, remainingId;
     private float startX, startY, scrollY, wheelRemainder;
     private float previousX, previousY, startSpan, previousSpan;
     private float firstDownX, firstDownY, secondDownX, secondDownY;
-    private boolean trackpad, twoFingerTapPossible;
-    private long longPressAt, tapDeadline;
+    private boolean trackpad, twoFingerTapPossible, pendingTap;
+    private float tapX, tapY;
+    private long longPressAt, secondDownDeadline, tapDeadline;
     private boolean buttonDown, rightButton;
     private short lastX, lastY;
 
-    FlashLinkTouchGesture(Output output, Timer timer, int slop, int longPressMs, float density) {
+    FlashLinkTouchGesture(Output output, Timer timer, int slop, int longPressMs,
+                          int doubleTapSlop, int doubleTapMs, float density) {
         this.output = output;
         this.timer = timer;
+        dragHint = output::dragReady;
         this.slop = slop;
         trackpadSlop = Math.max(slop, 16f * density);
         this.longPressMs = longPressMs;
+        // Android's full double-tap area can span several adjacent controls on a scaled desktop.
+        this.doubleTapSlop = Math.min(doubleTapSlop, Math.max(slop, Math.round(24f * density)));
+        this.doubleTapMs = doubleTapMs;
         wheelUnitsPerPx = 120f / (32f * density); // One Windows wheel detent per 32 dp.
     }
 
@@ -73,81 +81,119 @@ final class FlashLinkTouchGesture {
     }
 
     void down(int id, float x, float y, long time, boolean trackpadMode) {
-        cancel();
+        if (state != State.IDLE || trackpad != trackpadMode) cancel();
         trackpad = trackpadMode;
+        if (pendingTap) {
+            // Keep the first tap pending while a nearby second contact is being classified.
+            timer.remove(singleTap);
+            float dx = x - tapX, dy = y - tapY;
+            if (time > secondDownDeadline || dx * dx + dy * dy > doubleTapSlop * doubleTapSlop ||
+                    !view.contains(x, y)) confirmSingleTap();
+        }
         if (!trackpad && !view.contains(x, y)) return;
         state = State.TAP;
         firstId = id;
         startX = x;
         startY = y;
         if (trackpad) {
+            releaseButton();
             tapDeadline = time + TWO_FINGER_TAP_MS;
         } else {
-            position(x, y, true);
             longPressAt = time + longPressMs;
-            timer.at(longPressAt, longPress);
+            timer.at(longPressAt, dragHint);
         }
     }
 
-    void move(int id, float x, float y) {
+    void move(int id, float x, float y, long time) {
         if (state == State.LAST_FINGER) {
             if (id != remainingId || leftTapArea(id, x, y)) cancel();
             return;
         }
-        if (state != State.TAP && state != State.POINT) return;
+        if (state != State.TAP && state != State.MOVED && state != State.FINGER_SCROLL && state != State.DRAG) return;
         if (firstId != id || (!trackpad && !view.contains(x, y))) {
             cancel();
             return;
         }
         float dx = x - startX, dy = y - startY;
         if (state == State.TAP && pastSlop(dx, dy)) {
-            timer.remove(longPress);
-            state = State.POINT;
+            confirmSingleTap();
+            if (!trackpad && time >= longPressAt) {
+                state = State.DRAG;
+                pressAt(startX, startY, false);
+            } else {
+                timer.remove(dragHint);
+                state = State.MOVED;
+            }
         }
-        position(x, y, false);
+        if (state == State.MOVED && !trackpad && Math.abs(dy) > slop && Math.abs(dy) >= Math.abs(dx)) {
+            state = State.FINGER_SCROLL;
+            startScroll(dy, slop);
+        }
+        if (state == State.FINGER_SCROLL) scrollTo(y);
+        if (state == State.DRAG) position(x, y, false);
     }
 
     void up(int id, float x, float y, long time) {
-        move(id, x, y);
-        timer.remove(longPress);
+        timer.remove(dragHint);
+        move(id, x, y, time);
         if (state == State.LAST_FINGER && time <= tapDeadline) {
-            click(true);
+            clickAt(startX, startY, true);
         } else if (!trackpad && state == State.TAP) {
-            // Input and the long-press timer can both be waiting behind a busy UI thread.
-            click(time >= longPressAt);
+            if (time >= longPressAt) {
+                confirmSingleTap(); // A stationary hold has no action of its own.
+            } else if (pendingTap) {
+                pendingTap = false;
+                clickAt(tapX, tapY, true);
+            } else {
+                tapX = startX;
+                tapY = startY;
+                secondDownDeadline = time + doubleTapMs;
+                pendingTap = true;
+                timer.at(secondDownDeadline, singleTap);
+            }
+        } else if (state == State.DRAG) {
+            releaseButton();
         }
         state = State.IDLE;
     }
 
-    private void longPress() {
-        if (state != State.TAP) return;
-        state = State.LONG_PRESS;
-        click(true);
+    private void confirmSingleTap() {
+        if (!pendingTap) return;
+        pendingTap = false;
+        clickAt(tapX, tapY, false);
     }
 
-    private void click(boolean right) {
-        // The host or a physical mouse may have moved the cursor since finger-down.
-        if (!trackpad) output.position(lastX, lastY, view.referenceWidth(), view.referenceHeight());
+    private void pressAt(float x, float y, boolean right) {
+        releaseButton();
+        position(x, y, true);
         buttonDown = true;
         rightButton = right;
         output.button(right, true);
+    }
+
+    private void clickAt(float x, float y, boolean right) {
+        pressAt(x, y, right);
         timer.at(timer.now() + CLICK_HOLD_MS, release);
     }
 
     private void releaseButton() {
         if (!buttonDown) return;
+        timer.remove(release);
         buttonDown = false;
         output.button(rightButton, false);
     }
 
     void secondDown(int otherId, float x1, float y1, float x2, float y2) {
-        if ((state != State.TAP && state != State.POINT && state != State.LONG_PRESS) || otherId == firstId ||
+        if ((state != State.TAP && state != State.MOVED && state != State.FINGER_SCROLL && state != State.DRAG) ||
+                otherId == firstId ||
                 (!trackpad && (!view.contains(x1, y1) || !view.contains(x2, y2)))) {
             cancel();
             return;
         }
         boolean firstFingerStill = state == State.TAP && !pastSlop(x1 - startX, y1 - startY);
-        cancel(); // Also release a right press if the first finger waited for the second.
+        timer.remove(dragHint);
+        releaseButton();
+        confirmSingleTap();
         state = State.TWO_FINGERS;
         twoFingerTapPossible = trackpad && firstFingerStill;
         secondId = otherId;
@@ -158,7 +204,6 @@ final class FlashLinkTouchGesture {
         previousX = startX = (x1 + x2) * .5f;
         previousY = startY = (y1 + y2) * .5f;
         previousSpan = startSpan = span(x1, y1, x2, y2);
-        wheelRemainder = 0;
     }
 
     private float span(float x1, float y1, float x2, float y2) {
@@ -213,9 +258,7 @@ final class FlashLinkTouchGesture {
                 state = State.PAN;
             } else if (view.scale() == 1f && Math.abs(dy) > threshold && Math.abs(dy) >= Math.abs(dx)) {
                 state = State.SCROLL;
-                // Scroll the window under the fingers without moving the pointer on every wheel event.
-                position(startX, startY, true);
-                scrollY = startY + Math.copySign(threshold, dy);
+                startScroll(dy, threshold);
             } else {
                 return;
             }
@@ -234,17 +277,30 @@ final class FlashLinkTouchGesture {
             cancel();
             return;
         }
-        float units = (centerY - scrollY) * wheelUnitsPerPx + wheelRemainder;
+        scrollTo(centerY);
+    }
+
+    private void startScroll(float dy, float threshold) {
+        // Anchor the wheel to the original contact even when crossing panes during a swipe.
+        releaseButton();
+        position(startX, startY, true);
+        scrollY = startY + Math.copySign(threshold, dy);
+        wheelRemainder = 0;
+    }
+
+    private void scrollTo(float y) {
+        float units = (y - scrollY) * wheelUnitsPerPx + wheelRemainder;
         short whole = (short)Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, units));
         wheelRemainder = units - whole;
-        scrollY = centerY;
+        scrollY = y;
         if (whole != 0) output.scroll(whole);
     }
 
     void cancel() {
         state = State.IDLE;
-        timer.remove(longPress);
-        timer.remove(release);
+        pendingTap = false;
+        timer.remove(singleTap);
+        timer.remove(dragHint);
         releaseButton();
     }
 }

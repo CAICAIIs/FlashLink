@@ -35,6 +35,8 @@ final class FlashLinkStreamTools {
     private final LinearLayout panel;
     private final ScrollView sheet;
     private TextView resetButton, dragButton;
+    private Page page;
+    private Switch cursorSwitch;
     private boolean zoomed, drag;
     private float lastX, lastY;
     private int trackingPointer = -1;
@@ -70,8 +72,10 @@ final class FlashLinkStreamTools {
     private void open(Page page) {
         game.cancelTouchscreenInput();
         release();
+        this.page = page;
         panel.removeAllViews();
         resetButton = null;
+        cursorSwitch = null;
         LinearLayout header = row();
         if (page != Page.HOME) {
             TextView back = button("‹", () -> open(Page.HOME));
@@ -87,13 +91,21 @@ final class FlashLinkStreamTools {
         else if (page == Page.MOUSE) mousePanel();
         else keyPanel();
         layer.setPanelOpen(true);
+        game.refreshCursor();
+        if (cursorSwitch != null) game.cursor().inspect();
         sheet.scrollTo(0, 0);
     }
+
+    boolean mousePanelOpen() { return page == Page.MOUSE; }
 
     boolean collapse() {
         if (sheet.getVisibility() != View.VISIBLE) return false;
         release();
+        boolean wasMouse = mousePanelOpen();
+        page = null;
+        cursorSwitch = null;
         layer.setPanelOpen(false);
+        if (wasMouse) game.refreshCursor();
         return true;
     }
 
@@ -138,12 +150,15 @@ final class FlashLinkStreamTools {
         LinearLayout.LayoutParams rule = new LinearLayout.LayoutParams(MATCH, dp(1));
         rule.setMargins(dp(3), dp(7), dp(3), 0);
         panel.addView(divider, rule);
+        if (!game.isTouchscreenTrackpad()) {
+            cursorSwitch = new Switch(game);
+            styleSwitch(cursorSwitch);
+            panel.addView(cursorSwitch, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        }
         LinearLayout footer = row();
         Switch status = new Switch(game);
         status.setText("串流状态");
-        status.setTextColor(INK);
-        status.setTextSize(14);
-        status.setPadding(dp(4), 0, dp(8), 0);
+        styleSwitch(status);
         status.setChecked(game.isStatusOverlayEnabled());
         status.setOnCheckedChangeListener((v, enabled) -> game.setStatusOverlayEnabled(enabled));
         footer.addView(status, new LinearLayout.LayoutParams(0, dp(48), 1f));
@@ -151,6 +166,24 @@ final class FlashLinkStreamTools {
         leave.setTextColor(0xffffb7b2);
         leave.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33445566), null, shape(Color.WHITE, 8)));
         footer.addView(leave, new LinearLayout.LayoutParams(dp(76), dp(48)));
+    }
+
+    private void styleSwitch(Switch toggle) {
+        toggle.setTextColor(INK);
+        toggle.setTextSize(14);
+        toggle.setPadding(dp(4), 0, dp(8), 0);
+    }
+
+    void refreshCursorSwitch() {
+        if (cursorSwitch == null) return;
+        FlashLinkCursor cursor = game.cursor();
+        cursorSwitch.setOnCheckedChangeListener(null);
+        cursorSwitch.setEnabled(cursor.supported());
+        cursorSwitch.setChecked(cursor.shown());
+        String label = "显示鼠标指针";
+        if (!cursor.supported()) label += cursor.checking() ? "（检测中）" : "（电脑端暂不支持）";
+        cursorSwitch.setText(label);
+        cursorSwitch.setOnCheckedChangeListener((v, checked) -> game.setDirectCursorVisible(checked));
     }
 
     private void primary(LinearLayout row, String title, String value, int icon, Runnable action) {

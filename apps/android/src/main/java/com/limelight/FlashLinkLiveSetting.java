@@ -4,7 +4,7 @@ package com.limelight;
 /** Owns one player's requests. All calls and callbacks are serialized on the UI thread. */
 final class FlashLinkLiveSetting {
     enum Kind {
-        BITRATE(500, 150000), FRAME_RATE(1, 240), RESOLUTION(0, 0);
+        BITRATE(500, 150000), FRAME_RATE(1, 240), RESOLUTION(0, 0), CURSOR(1, 2);
 
         private final int min, max;
         Kind(int min, int max) { this.min = min; this.max = max; }
@@ -37,6 +37,11 @@ final class FlashLinkLiveSetting {
     void probe() {
         if (state == State.NEW) issue(State.PROBING, 0);
         else if (state == State.UNKNOWN) issue(State.VERIFYING, 0);
+    }
+
+    void refresh() {
+        if (state == State.READY) issue(State.PROBING, 0);
+        else probe();
     }
 
     boolean set(int value) {

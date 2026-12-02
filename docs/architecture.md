@@ -59,6 +59,12 @@ Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和�
 
 Android 分别探测各项能力，按请求编号匹配回执。设置请求超时后会查询实际值。一次应用多项设置时，降帧先于调整尺寸，升帧在尺寸切换后执行，最后调整码率。每步完成后才发下一条请求。操作失败时播放器报告原因和已确认的设置，用户继续使用同一会话。[Sunshine 补丁](../integrations/sunshine/live-settings.patch) · [Moonlight 控制通道](../apps/android/moonlight-common-live-settings.patch) · [Android 请求处理](../apps/android/src/main/java/com/limelight/FlashLinkLiveSetting.java)
 
+## 串流中的系统指针
+
+Android 在同一条加密控制通道发送 `0x6A46`。请求包含非零编号和操作值，`0` 查询、`1` 显示、`2` 隐藏。Windows 通过 `0x6A47` 返回请求编号、状态和当前显示策略。播放器保存直接触控偏好，打开虚拟鼠标或切到触控板时临时请求显示。
+
+Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合成指针。Windows Graphics Capture 使用采集会话自己的指针开关。两个客户端共享同一份桌面采集时优先显示，两者断开后新会话从默认显示开始。[Android 指针控制](../apps/android/src/main/java/com/limelight/FlashLinkCursor.java) · [Windows 采集实现](../integrations/sunshine/live-settings.patch)
+
 ## 串流声音与 Windows 主音量
 
 两个安卓入口读写同一组播放位置和断开偏好。播放器启动前会用已配对证书探测主机能力。支持声音控制时，Moonlight 请求 Sunshine 保留默认播放设备，Windows 继续采集该设备的 WASAPI 回环音频。安卓单独调整串流 `AudioTrack` 的增益，所以「仅电脑播放」也能读到用户真实的媒体音量。老主机沿用 Moonlight 的播放协商。[安卓设置](../apps/android/src/main/java/com/limelight/FlashLinkAudio.java) · [播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)

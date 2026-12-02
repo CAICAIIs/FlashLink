@@ -472,10 +472,11 @@ diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRend
 diff --git a/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java b/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java
 --- a/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java
 +++ b/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java
-@@ -19,5 +19,8 @@
+@@ -19,5 +19,9 @@
  
      void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz);
  
++    default void cursorResult(int id, int status, int visibility) {}
 +    default void resolutionResult(int id, int status, int size) {}
 +    default void frameRateResult(int id, int status, int fps) {}
 +    default void bitrateResult(int id, int status, int kbps) {}
@@ -484,7 +485,7 @@ diff --git a/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java 
 diff --git a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java b/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
 --- a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
 +++ b/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
-@@ -326,6 +326,38 @@
+@@ -326,6 +326,48 @@
          }
      }
  
@@ -507,6 +508,15 @@ diff --git a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java b/app/
 +        return connectionListener == owner && sendFrameRateRequest(id, fps) == 0;
 +    }
 +
++    public static void bridgeClCursorResult(int id, int status, int visibility) {
++        NvConnectionListener listener = connectionListener;
++        if (listener != null) listener.cursorResult(id, status, visibility);
++    }
++
++    public static synchronized boolean requestCursor(NvConnectionListener owner, int id, int visibility) {
++        return connectionListener == owner && sendCursorRequest(id, visibility) == 0;
++    }
++
 +    public static void bridgeClResolutionResult(int id, int status, int size) {
 +        NvConnectionListener listener = connectionListener;
 +        if (listener != null) listener.resolutionResult(id, status, size);
@@ -516,6 +526,7 @@ diff --git a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java b/app/
 +        return connectionListener == owner && sendResolutionRequest(id, size) == 0;
 +    }
 +
++    private static native int sendCursorRequest(int id, int visibility);
 +    private static native int sendResolutionRequest(int id, int size);
 +    private static native int sendFrameRateRequest(int id, int fps);
 +    private static native int sendBitrateRequest(int id, int kbps);
@@ -555,27 +566,29 @@ diff --git a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration
 diff --git a/app/src/main/jni/moonlight-core/callbacks.c b/app/src/main/jni/moonlight-core/callbacks.c
 --- a/app/src/main/jni/moonlight-core/callbacks.c
 +++ b/app/src/main/jni/moonlight-core/callbacks.c
-@@ -37,6 +37,9 @@
+@@ -37,6 +37,10 @@
  static jmethodID BridgeClRumbleTriggersMethod;
  static jmethodID BridgeClSetMotionEventStateMethod;
  static jmethodID BridgeClSetControllerLEDMethod;
 +static jmethodID BridgeClBitrateResultMethod;
++static jmethodID BridgeClCursorResultMethod;
 +static jmethodID BridgeClResolutionResultMethod;
 +static jmethodID BridgeClFrameRateResultMethod;
  static jbyteArray DecodedFrameBuffer;
  static jshortArray DecodedAudioBuffer;
  
-@@ -100,6 +103,9 @@
+@@ -100,6 +104,10 @@
      BridgeClSetHdrModeMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClSetHdrMode", "(Z[B)V");
      BridgeClRumbleTriggersMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClRumbleTriggers", "(SSS)V");
      BridgeClSetMotionEventStateMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClSetMotionEventState", "(SBS)V");
++    BridgeClCursorResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClCursorResult", "(III)V");
 +    BridgeClResolutionResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClResolutionResult", "(III)V");
 +    BridgeClFrameRateResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClFrameRateResult", "(III)V");
 +    BridgeClBitrateResultMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClBitrateResult", "(III)V");
      BridgeClSetControllerLEDMethod = (*env)->GetStaticMethodID(env, clazz, "bridgeClSetControllerLED", "(SBBB)V");
  }
  
-@@ -377,6 +383,36 @@
+@@ -377,6 +385,46 @@
      }
  }
  
@@ -587,6 +600,16 @@ diff --git a/app/src/main/jni/moonlight-core/callbacks.c b/app/src/main/jni/moon
 +JNIEXPORT jint JNICALL
 +Java_com_limelight_nvstream_jni_MoonBridge_sendFrameRateRequest(JNIEnv* env, jclass clazz, jint id, jint fps) {
 +    return LiSendFrameRateRequest((uint32_t)id, (uint32_t)fps);
++}
++
++static void BridgeClCursorResult(uint32_t id, uint32_t status, uint32_t visibility) {
++    JNIEnv* env = GetThreadEnv();
++    (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClCursorResultMethod, (jint)id, (jint)status, (jint)visibility);
++}
++
++JNIEXPORT jint JNICALL
++Java_com_limelight_nvstream_jni_MoonBridge_sendCursorRequest(JNIEnv* env, jclass clazz, jint id, jint visibility) {
++    return LiSendCursorRequest((uint32_t)id, (uint32_t)visibility);
 +}
 +
 +static void BridgeClResolutionResult(uint32_t id, uint32_t status, uint32_t size) {
@@ -612,12 +635,13 @@ diff --git a/app/src/main/jni/moonlight-core/callbacks.c b/app/src/main/jni/moon
  void BridgeClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b) {
      JNIEnv* env = GetThreadEnv();
  
-@@ -413,6 +449,9 @@
+@@ -413,6 +461,10 @@
  };
  
  static CONNECTION_LISTENER_CALLBACKS BridgeConnListenerCallbacks = {
 +        .bitrateResult = BridgeClBitrateResult,
 +        .resolutionResult = BridgeClResolutionResult,
++        .cursorResult = BridgeClCursorResult,
 +        .frameRateResult = BridgeClFrameRateResult,
          .stageStarting = BridgeClStageStarting,
          .stageComplete = BridgeClStageComplete,

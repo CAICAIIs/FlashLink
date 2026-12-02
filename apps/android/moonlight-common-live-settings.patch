@@ -1,7 +1,7 @@
 diff --git a/src/ControlStream.c b/src/ControlStream.c
 --- a/src/ControlStream.c
 +++ b/src/ControlStream.c
-@@ -17,6 +17,13 @@
+@@ -17,6 +17,15 @@
      unsigned short type;
      unsigned short payloadLength;
  } NVCTL_ENET_PACKET_HEADER_V2, *PNVCTL_ENET_PACKET_HEADER_V2;
@@ -12,10 +12,12 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
 +#define FLASHLINK_FPS_RESULT      0x6A43
 +#define FLASHLINK_SIZE_REQUEST    0x6A44
 +#define FLASHLINK_SIZE_RESULT     0x6A45
++#define FLASHLINK_CURSOR_REQUEST  0x6A46
++#define FLASHLINK_CURSOR_RESULT   0x6A47
  
  #define AES_GCM_TAG_LENGTH 16
  typedef struct _NVCTL_ENCRYPTED_PACKET_HEADER {
-@@ -62,6 +69,11 @@
+@@ -62,6 +71,11 @@
              uint8_t g;
              uint8_t b;
          } setControllerLed;
@@ -27,10 +29,14 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
      } data;
      LINKED_BLOCKING_QUEUE_ENTRY entry;
  } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
-@@ -950,6 +962,18 @@
+@@ -950,6 +964,22 @@
              ListenerCallbacks.setHdrMode(hdrEnabled);
              break;
  
++        case FLASHLINK_CURSOR_RESULT:
++            ListenerCallbacks.cursorResult(queuedCb->data.setting.id, queuedCb->data.setting.status,
++                                           queuedCb->data.setting.value);
++            break;
 +        case FLASHLINK_SIZE_RESULT:
 +            ListenerCallbacks.resolutionResult(queuedCb->data.setting.id, queuedCb->data.setting.status,
 +                                               queuedCb->data.setting.value);
@@ -46,7 +52,7 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
          case IDX_SET_MOTION_EVENT:
              // These events are infrequent and cannot be batched
              ListenerCallbacks.setMotionEventState(queuedCb->data.setMotionEventState.controllerNumber,
-@@ -967,7 +991,11 @@
+@@ -967,7 +997,12 @@
  }
  
  static bool needsAsyncCallback(unsigned short packetType) {
@@ -54,17 +60,19 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
 +    return (IS_SUNSHINE() && encryptedControlStream &&
 +            ((packetType == FLASHLINK_BITRATE_RESULT && ListenerCallbacks.bitrateResult != NULL) ||
 +             (packetType == FLASHLINK_FPS_RESULT && ListenerCallbacks.frameRateResult != NULL) ||
++             (packetType == FLASHLINK_CURSOR_RESULT && ListenerCallbacks.cursorResult != NULL) ||
 +             (packetType == FLASHLINK_SIZE_RESULT && ListenerCallbacks.resolutionResult != NULL))) ||
 +           packetType == packetTypes[IDX_RUMBLE_DATA] ||
             packetType == packetTypes[IDX_RUMBLE_TRIGGER_DATA] ||
             packetType == packetTypes[IDX_SET_MOTION_EVENT] ||
             packetType == packetTypes[IDX_SET_RGB_LED] ||
-@@ -988,7 +1016,17 @@
+@@ -988,7 +1023,18 @@
  
      BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
  
 -    if (ctlHdr->type == packetTypes[IDX_RUMBLE_DATA]) {
-+    if (ctlHdr->type == FLASHLINK_BITRATE_RESULT || ctlHdr->type == FLASHLINK_FPS_RESULT || ctlHdr->type == FLASHLINK_SIZE_RESULT) {
++    if (ctlHdr->type == FLASHLINK_BITRATE_RESULT || ctlHdr->type == FLASHLINK_FPS_RESULT || ctlHdr->type == FLASHLINK_SIZE_RESULT ||
++        ctlHdr->type == FLASHLINK_CURSOR_RESULT) {
 +        if (packetLength != (int)sizeof(*ctlHdr) + 12 ||
 +                !BbGet32(&bb, &queuedCb->data.setting.id) ||
 +                !BbGet32(&bb, &queuedCb->data.setting.status) ||
@@ -78,7 +86,7 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
          BbAdvanceBuffer(&bb, 4);
  
          BbGet16(&bb, &queuedCb->data.rumble.controllerNumber);
-@@ -1577,6 +1615,31 @@
+@@ -1577,6 +1623,36 @@
      return 0;
  }
  
@@ -98,6 +106,11 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
 +    return sendLiveSettingRequest(FLASHLINK_BITRATE_REQUEST, id, kbps);
 +}
 +
++int LiSendCursorRequest(uint32_t id, uint32_t visibility) {
++    if (visibility > 2) return -1;
++    return sendLiveSettingRequest(FLASHLINK_CURSOR_REQUEST, id, visibility);
++}
++
 +int LiSendResolutionRequest(uint32_t id, uint32_t size) {
 +    return sendLiveSettingRequest(FLASHLINK_SIZE_REQUEST, id, size);
 +}
@@ -113,17 +126,18 @@ diff --git a/src/ControlStream.c b/src/ControlStream.c
 diff --git a/src/Limelight.h b/src/Limelight.h
 --- a/src/Limelight.h
 +++ b/src/Limelight.h
-@@ -479,6 +479,9 @@
+@@ -479,6 +479,10 @@
      ConnListenerRumbleTriggers rumbleTriggers;
      ConnListenerSetMotionEventState setMotionEventState;
      ConnListenerSetControllerLED setControllerLED;
 +    void (*bitrateResult)(uint32_t id, uint32_t status, uint32_t kbps);
 +    void (*resolutionResult)(uint32_t id, uint32_t status, uint32_t size);
++    void (*cursorResult)(uint32_t id, uint32_t status, uint32_t visibility);
 +    void (*frameRateResult)(uint32_t id, uint32_t status, uint32_t fps);
  } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
  
  // Use this function to zero the connection callbacks when allocated on the stack or heap
-@@ -547,6 +550,16 @@
+@@ -547,6 +551,19 @@
  
  // This function queues a relative mouse move event to be sent to the remote server.
  int LiSendMouseMoveEvent(short deltaX, short deltaY);
@@ -131,6 +145,9 @@ diff --git a/src/Limelight.h b/src/Limelight.h
 +// Query (kbps == 0) or update a paired Sunshine session's target bandwidth.
 +// Serialize with connection start/stop. The bitrateResult callback confirms the host state.
 +int LiSendBitrateRequest(uint32_t id, uint32_t kbps);
++
++// Get (0), show (1), or hide (2) the captured system cursor in the current session.
++int LiSendCursorRequest(uint32_t id, uint32_t visibility);
 +
 +// Query (size == 0) or set a packed stream size (width in high 16 bits).
 +int LiSendResolutionRequest(uint32_t id, uint32_t size);

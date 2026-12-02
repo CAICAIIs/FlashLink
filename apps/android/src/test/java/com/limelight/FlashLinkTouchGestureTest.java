@@ -17,7 +17,7 @@ public final class FlashLinkTouchGestureTest {
 
         Fixture() { this(8, 2); }
         Fixture(int slop, int density) {
-            touch = new FlashLinkTouchGesture(this, this, slop, 500, density);
+            touch = new FlashLinkTouchGesture(this, this, slop, 500, 80 * density, 300, density);
             touch.viewport(50, 100, 1000, 600, 1100, 800);
         }
         public void transform(float scale, float x, float y) {
@@ -32,6 +32,7 @@ public final class FlashLinkTouchGestureTest {
             events.add((right ? "right " : "left ") + (down ? "down" : "up"));
         }
         public void scroll(short amount) { events.add("wheel " + amount); }
+        public void dragReady() { events.add("drag ready"); }
         public long now() { return clock; }
         public void at(long time, Runnable task) { pending.put(task, time); }
         public void remove(Runnable task) { pending.remove(task); }
@@ -64,7 +65,6 @@ public final class FlashLinkTouchGestureTest {
 
         void startTwo(float x1, float x2, float y) {
             touch.down(9, x1, y, clock, false);
-            if (events.size() != 1 || !events.remove(0).startsWith("pos ")) throw new AssertionError(events);
             touch.secondDown(2, x1, y, x2, y);
             if (!touch.isTwoFingerPending()) throw new AssertionError("Second contact was ignored");
         }
@@ -72,7 +72,7 @@ public final class FlashLinkTouchGestureTest {
         void endTwo() {
             if (!touch.isTransforming()) throw new AssertionError("Viewport gesture lost before lift");
             touch.cancel(); // First pointer up, then a move and lift from the remaining pointer.
-            touch.move(9, 550, 390);
+            touch.move(9, 550, 390, clock);
             touch.up(9, 550, 390, clock);
             advance(clock + 600);
             expect();
@@ -81,8 +81,8 @@ public final class FlashLinkTouchGestureTest {
         void tap(float x, float y, String expectedPosition) {
             touch.down(1, x, y, clock, false);
             touch.up(1, x, y, clock + 20);
-            advance(clock + 80);
-            expect(expectedPosition, expectedPosition, "left down", "left up");
+            advance(clock + 400);
+            expect(expectedPosition, "left down", "left up");
         }
     }
 
@@ -92,76 +92,144 @@ public final class FlashLinkTouchGestureTest {
             int x = xy[0] + 50, y = xy[1] + 100;
             f.touch.down(7, x, y, 0, false);
             String position = "pos " + xy[0] + " " + xy[1] + " 1000 600";
-            f.expect(position);
+            f.expect();
             f.advance(24);
             f.touch.up(7, x, y, 24);
-            f.expect(position, "left down");
-            f.advance(73);
+            f.advance(323);
             f.expect();
-            f.advance(74);
+            f.advance(324);
+            f.expect(position, "left down");
+            f.advance(374);
             f.expect("left up");
         }
         for (float[] xy : new float[][]{{49.9f, 500}, {1050, 500}, {500, 99.9f}, {500, 700}}) {
             Fixture f = new Fixture();
             f.touch.down(1, xy[0], xy[1], 0, false);
-            f.touch.move(1, 550, 400);
+            f.touch.move(1, 550, 400, 20);
             f.touch.up(1, 550, 400, 30);
             f.advance(1000);
             f.expect();
         }
         Fixture f = new Fixture();
         f.touch.down(1, 550, 400, 0, false);
-        f.touch.move(1, 1100, 400);
+        f.touch.move(1, 1100, 400, 20);
         f.touch.up(1, 550, 400, 30);
         f.advance(600);
-        f.expect("pos 500 300 1000 600");
+        f.expect();
     }
 
-    private static void tapsAndMovement() {
+    private static void doubleTap() {
         Fixture f = new Fixture();
         f.touch.down(3, 149, 199, 0, false);
         f.advance(30);
         f.touch.up(3, 150, 200, 30);
-        f.advance(50);  // Rapid second tap overlaps the first release timer.
-        f.touch.down(4, 150, 200, 50, false);
-        f.advance(70);
-        f.touch.up(4, 150, 200, 70);
-        f.advance(200);
-        f.expect("pos 99 99 1000 600", "pos 100 100 1000 600", "pos 100 100 1000 600", "left down", "left up",
-                 "pos 100 100 1000 600", "pos 100 100 1000 600", "left down", "left up");
-        f.touch.down(5, 550, 400, 200, false);
-        f.touch.move(5, 600, 400);
-        f.touch.move(5, 550, 400);
+        f.advance(300);
+        f.expect();
+        f.touch.down(4, 153, 201, 300, false);
+        f.advance(350); // The second contact started in time, but lifted after the first deadline.
+        f.touch.up(4, 151, 203, 350);
         f.advance(1000);
-        f.touch.up(5, 550, 400, 1000);
-        f.expect("pos 500 300 1000 600", "pos 550 300 1000 600", "pos 500 300 1000 600");
+        f.expect("pos 99 99 1000 600", "right down", "right up");
+    }
+
+    private static void independentTaps() {
+        Fixture f = new Fixture();
+        f.touch.down(1, 150, 200, 0, false);
+        f.touch.up(1, 150, 200, 10);
+        f.advance(40);
+        f.touch.down(1, 210, 200, 40, false); // Neighboring targets 30 dp apart on the scaled desktop.
+        f.touch.up(1, 210, 200, 60);
+        f.advance(500);
+        f.expect("pos 100 100 1000 600", "left down", "left up",
+                 "pos 160 100 1000 600", "left down", "left up");
+
+        f.touch.down(1, 150, 200, 500, false);
+        f.touch.up(1, 150, 200, 510);
+        // A late DOWN can reach the recognizer before the queued single-tap callback.
+        f.clock = 820;
+        f.touch.down(1, 150, 200, 820, false);
+        f.touch.up(1, 150, 200, 830);
+        f.advance(1300);
+        f.expect("pos 100 100 1000 600", "left down", "left up",
+                 "pos 100 100 1000 600", "left down", "left up");
+    }
+
+    private static void singleFingerScroll() {
+        Fixture f = new Fixture();
+        f.touch.down(1, 550, 400, 0, false);
+        f.touch.move(1, 553, 397, 10); // Jitter remains inside tap slop.
+        f.expect();
+        f.touch.move(1, 552, 328, 40);
+        f.expect("pos 500 300 1000 600", "wheel -120");
+        f.touch.move(1, 590, 392, 90);
+        f.expect("wheel 120"); // Reverse direction without moving the cursor to another pane.
+        f.advance(650); // Pausing in the middle of a scroll must not signal drag readiness.
+        f.expect();
+        f.touch.up(1, 590, 424, 670);
+        f.advance(1000);
+        f.expect("wheel 60");
+
+        f.touch.down(1, 550, 400, 1000, false);
+        f.touch.up(1, 550, 400, 1020);
+        f.touch.down(2, 552, 402, 1060, false);
+        f.touch.move(2, 552, 474, 1100); // Second contact turned into a swipe.
+        f.touch.up(2, 552, 474, 1150);
+        f.advance(1700);
+        f.expect("pos 500 300 1000 600", "left down", "left up", "pos 502 302 1000 600", "wheel 120");
+
+        f.touch.down(2, 550, 400, 1800, false);
+        f.touch.move(2, 600, 400, 1830);
+        f.touch.move(2, 550, 400, 1860);
+        f.touch.up(2, 550, 400, 1900);
+        f.advance(2300);
+        f.expect(); // A horizontal stroke that returns to its starting point is still not a tap.
     }
 
     private static void longPressAndCancel() {
         Fixture f = new Fixture();
         f.touch.down(1, 550, 400, 0, false);
         f.advance(499);
-        f.expect("pos 500 300 1000 600");
+        f.expect();
         f.advance(500);
-        f.expect("pos 500 300 1000 600", "right down");
+        f.expect("drag ready");
         f.touch.up(1, 550, 400, 501);
         f.advance(700);
-        f.expect("right up");
+        f.expect(); // A stationary long press has no button action.
         f.touch.down(1, 550, 400, 700, false);
         f.touch.cancel(); // Mode change, focus loss, interrupted stream or palm rejection.
+        f.touch.up(1, 550, 400, 730);
         f.advance(1500);
-        f.touch.up(1, 550, 400, 1500);
-        f.expect("pos 500 300 1000 600");
+        f.expect();
         f.touch.down(2, 550, 400, 1500, false);
         f.touch.up(2, 550, 400, 1510);
-        f.touch.cancel();
+        f.touch.cancel(); // Within the double-tap window.
         f.advance(2000);
-        f.expect("pos 500 300 1000 600", "pos 500 300 1000 600", "left down", "left up");
+        f.expect();
         f.touch.down(3, 550, 400, 2000, false);
+        f.touch.up(3, 550, 400, 2030);
         f.touch.viewport(5, 10, 600, 1000, 610, 1020);
         f.advance(3000);
-        f.touch.up(3, 550, 400, 3000);
-        f.expect("pos 500 300 1000 600");
+        f.expect();
+    }
+
+    private static void holdThenDrag() {
+        for (boolean cancel : new boolean[] {false, true}) {
+            Fixture f = new Fixture();
+            f.touch.down(3, 550, 400, 0, false);
+            f.advance(500);
+            f.expect("drag ready");
+            f.touch.move(3, 552, 401, 520);
+            f.expect();
+            f.touch.move(3, 600, 402, 540);
+            f.expect("pos 500 300 1000 600", "left down", "pos 550 302 1000 600");
+            f.advance(690);
+            f.expect();
+            f.touch.move(3, 605, 403, 700);
+            if (cancel) f.touch.cancel();
+            f.touch.up(3, 605, 403, 750);
+            f.advance(1300);
+            f.expect("pos 555 303 1000 600", "left up");
+        }
     }
 
     private static void twoFingers() {
@@ -170,13 +238,13 @@ public final class FlashLinkTouchGestureTest {
         f.touch.secondDown(2, 420, 400, 460, 400);
         f.touch.twoMove(2, 460, 402, 9, 420, 402); // New index order and slight jitter.
         f.advance(600);
-        f.expect("pos 370 300 1000 600");
+        f.expect();
         f.touch.twoMove(2, 460, 328, 9, 420, 328);
         f.expect("pos 390 300 1000 600", "wheel -120"); // Slop 8 px, then one detent at 2x.
         f.touch.twoMove(9, 420, 392, 2, 460, 392);
         f.expect("wheel 120");
         f.touch.cancel(); // Either finger lifted. Ignore the remaining finger until a new down.
-        f.touch.move(9, 420, 393);
+        f.touch.move(9, 420, 393, 610);
         f.touch.up(9, 420, 393, 620);
         f.expect();
         f.touch.down(1, 550, 400, 700, false);
@@ -184,7 +252,7 @@ public final class FlashLinkTouchGestureTest {
         f.touch.cancel(); // Two-finger tap; no left or right click.
         f.touch.up(1, 550, 400, 720);
         f.advance(1500);
-        f.expect("pos 500 300 1000 600");
+        f.expect();
     }
 
     private static void pinchPanAndTap() {
@@ -197,6 +265,21 @@ public final class FlashLinkTouchGestureTest {
         f.expectTransform(2, -450, -260);
         // At 2x this off-center pinch keeps the original video point below the midpoint.
         f.tap(500, 360, "pos 900 520 2000 1200");
+        long time = f.clock;
+        f.touch.down(1, 500, 360, time, false);
+        f.touch.up(1, 500, 360, time + 20);
+        f.touch.down(2, 507, 362, time + 90, false);
+        f.touch.up(2, 507, 362, time + 120);
+        f.advance(time + 200);
+        f.expect("pos 900 520 2000 1200", "right down", "right up");
+        f.touch.down(1, 500, 360, time + 250, false);
+        f.touch.up(1, 500, 288, time + 300);
+        f.expect("pos 900 520 2000 1200", "wheel -120");
+        f.touch.down(1, 500, 360, time + 400, false);
+        f.touch.move(1, 530, 370, time + 950);
+        f.touch.up(1, 530, 370, time + 1000);
+        f.advance(time + 1100);
+        f.expect("pos 900 520 2000 1200", "left down", "pos 930 530 2000 1200", "left up");
         for (int xDir : new int[]{1, -1}) {
             for (int yDir : new int[]{1, -1}) {
                 for (int i = 0; i < 3; i++) {
@@ -254,9 +337,9 @@ public final class FlashLinkTouchGestureTest {
         Fixture f = new Fixture();
         f.touch.down(9, 450, 400, 0, false);
         f.advance(500);
-        f.expect("pos 400 300 1000 600", "pos 400 300 1000 600", "right down");
+        f.expect("drag ready");
         f.touch.secondDown(2, 450, 400, 650, 400);
-        f.expect("right up");
+        f.expect();
         f.touch.twoMove(9, 350, 400, 2, 750, 400);
         f.endTwo();
         f.expectTransform(2, -500, -300);
@@ -337,7 +420,7 @@ public final class FlashLinkTouchGestureTest {
     private static void trackpadTapCancellation() {
         Fixture f = trackpadPair();
         f.touch.pointerUp(9);
-        f.touch.move(2, 690, 400);
+        f.touch.move(2, 690, 400, 100);
         f.touch.up(2, 600, 400, 160);
         f.expect();
 
@@ -360,8 +443,8 @@ public final class FlashLinkTouchGestureTest {
 
         f = new Fixture();
         f.touch.down(9, 400, 400, 0, true);
-        f.touch.move(9, 500, 400);
-        f.touch.move(9, 400, 400);
+        f.touch.move(9, 500, 400, 80);
+        f.touch.move(9, 400, 400, 100);
         f.touch.secondDown(2, 400, 400, 600, 400);
         f.touch.pointerUp(2);
         f.touch.up(9, 400, 400, 180);
@@ -375,7 +458,10 @@ public final class FlashLinkTouchGestureTest {
 
     public static void main(String[] args) {
         coordinatesAndBars();
-        tapsAndMovement();
+        doubleTap();
+        independentTaps();
+        singleFingerScroll();
+        holdThenDrag();
         longPressAndCancel();
         twoFingers();
         pinchPanAndTap();

@@ -29,6 +29,7 @@ public final class FlashLinkGame extends Game {
     static final int EXPIRED = RESULT_FIRST_USER + 2;
     static final String LOG = "FlashLinkSession";
     private static final String SHOW_STATUS = "flashlink_stream_status";
+    private static final String DIRECT_CURSOR = "flashlink_direct_cursor";
     private final Handler timer = new Handler();
     private final Runnable expire = () -> endWith(EXPIRED, 0);
     private long recoveryDeadline;
@@ -50,6 +51,20 @@ public final class FlashLinkGame extends Game {
     private final FlashLinkLiveSetting liveBitrate = newSetting(FlashLinkLiveSetting.Kind.BITRATE);
     private final FlashLinkLiveSetting liveFps = newSetting(FlashLinkLiveSetting.Kind.FRAME_RATE);
     private final FlashLinkLiveSetting liveSize = newSetting(FlashLinkLiveSetting.Kind.RESOLUTION);
+    private final FlashLinkCursor cursor = new FlashLinkCursor(new FlashLinkCursor.Listener() {
+        @Override public void send(int id, int value) {
+            settingSender.execute(() -> {
+                if (!MoonBridge.requestCursor(FlashLinkGame.this, id, value))
+                    timer.post(() -> cursor.timeout(id));
+            });
+            timer.postDelayed(() -> cursor.timeout(id), 2000);
+        }
+
+        @Override public void changed(boolean failed) {
+            if (tools != null) tools.refreshCursorSwitch();
+            if (failed) notifySetting("电脑未确认鼠标指针设置。");
+        }
+    });
     private final FlashLinkResolution resolution = new FlashLinkResolution(new FlashLinkResolution.Listener() {
         @Override public boolean request(int size) {
             setDecoderResizing(true);
@@ -189,6 +204,7 @@ public final class FlashLinkGame extends Game {
 
     private void closeLiveSettings() {
         openQualityWhenReady = false;
+        cursor.close();
         liveBitrate.close();
         liveFps.close();
         liveSize.close();
@@ -255,12 +271,32 @@ public final class FlashLinkGame extends Game {
         tools = new FlashLinkStreamTools(this);
         tools.attach();
         tools.setVisible(!isInPictureInPictureMode());
+        refreshCursor();
         liveBitrate.probe();
         liveFps.probe();
         liveSize.probe();
     }
 
     FlashLinkQuality currentQuality() { return activeQuality; }
+
+    @Override public void cursorResult(int id, int status, int value) {
+        timer.post(() -> cursor.response(id, status, value));
+    }
+
+    FlashLinkCursor cursor() { return cursor; }
+
+    void setDirectCursorVisible(boolean visible) {
+        PreferenceManager.getDefaultSharedPreferences(this).edit().putBoolean(DIRECT_CURSOR, visible).apply();
+        cursor.userSelected();
+        refreshCursor();
+    }
+
+    void refreshCursor() {
+        if (tools == null) return;
+        boolean directVisible = PreferenceManager.getDefaultSharedPreferences(this).getBoolean(DIRECT_CURSOR, true);
+        cursor.update(directVisible, isTouchscreenTrackpad(), tools.mousePanelOpen());
+        tools.refreshCursorSwitch();
+    }
 
     boolean isStatusOverlayEnabled() {
         return PreferenceManager.getDefaultSharedPreferences(this).getBoolean(SHOW_STATUS, false);
@@ -421,6 +457,7 @@ public final class FlashLinkGame extends Game {
         setTouchscreenTrackpad(trackpad);
         PreferenceManager.getDefaultSharedPreferences(this).edit()
                 .putBoolean(PreferenceConfiguration.TOUCHSCREEN_TRACKPAD_PREF_STRING, trackpad).apply();
+        refreshCursor();
     }
 
     private boolean managedAudio() {

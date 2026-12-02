@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -27,11 +29,13 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
         video.setPivotX(0);
         video.setPivotY(0);
         Handler handler = new Handler(Looper.getMainLooper());
+        ViewConfiguration config = ViewConfiguration.get(game);
         gesture = new FlashLinkTouchGesture(this, new FlashLinkTouchGesture.Timer() {
             public long now() { return SystemClock.uptimeMillis(); }
             public void at(long time, Runnable task) { handler.postAtTime(task, time); }
             public void remove(Runnable task) { handler.removeCallbacks(task); }
-        }, ViewConfiguration.get(game).getScaledTouchSlop(), ViewConfiguration.getLongPressTimeout(),
+        }, config.getScaledTouchSlop(), ViewConfiguration.getLongPressTimeout(),
+                config.getScaledDoubleTapSlop(), ViewConfiguration.getDoubleTapTimeout(),
                 video.getResources().getDisplayMetrics().density);
         View.OnLayoutChangeListener layout = (v, l, t, r, b, oldL, oldT, oldR, oldB) -> updateViewport();
         video.addOnLayoutChangeListener(layout);
@@ -64,6 +68,11 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
 
     @Override public void scroll(short amount) {
         connection.sendMouseHighResScroll(amount);
+    }
+
+    @Override public void dragReady() {
+        container.performHapticFeedback(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                ? HapticFeedbackConstants.DRAG_START : HapticFeedbackConstants.LONG_PRESS);
     }
 
     void cancel() { gesture.cancel(); }
@@ -103,14 +112,14 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
             case MotionEvent.ACTION_POINTER_UP:
                 for (int i = 0; i < event.getHistorySize(); i++) {
                     float hx = event.getHistoricalX(0, i) + dx, hy = event.getHistoricalY(0, i) + dy;
-                    if (count == 1) gesture.move(first, hx, hy);
+                    if (count == 1) gesture.move(first, hx, hy, event.getHistoricalEventTime(i));
                     else gesture.twoMove(first, hx, hy, event.getPointerId(1),
                             event.getHistoricalX(1, i) + dx, event.getHistoricalY(1, i) + dy);
                 }
                 if (action == MotionEvent.ACTION_UP) {
                     gesture.up(first, x, y, event.getEventTime());
                 } else if (count == 1) {
-                    gesture.move(first, x, y);
+                    gesture.move(first, x, y, event.getEventTime());
                 } else {
                     gesture.twoMove(first, x, y, event.getPointerId(1), event.getX(1) + dx, event.getY(1) + dy);
                     if (action == MotionEvent.ACTION_POINTER_UP) {

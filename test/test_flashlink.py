@@ -27,6 +27,8 @@ OBSERVATIONS = {
     "first_pair": "两端核对确认码并在 Windows 允许后，安卓能进入桌面吗？",
     "trusted_launch": "退出后再点同一设备，能直接连接吗？",
     "interaction": "实际操作时，翻页、右键、滚动、拖动、键盘都生效吗？",
+    "direct_touch": "轻点能推进一句对白，单指双击只打开右键菜单，上下滑能滚动历史记录，按住至轻振后能拖动滑块吗？",
+    "stream_cursor": "在直接触控里隐藏系统指针后，切到触控板、打开虚拟鼠标、再回到直接触控，画面里的箭头能按预期显示和隐藏吗？",
     "viewport": "双指放大后能移动到四角、点中可见按钮，并用「复位视图」恢复整幅桌面吗？",
     "audio": "从首句语音开始，声音连续、左右声道正确，且与画面同步吗？",
     "audio_route": "电脑和安卓原本都有音量时，在串流中依次选「仅手机或平板播放」「仅电脑播放」「两端同时播放」，实际出声的设备是否对应？",
@@ -139,6 +141,7 @@ def development():
     with tempfile.TemporaryDirectory() as java_classes:
         for check_name, name in (("android_recovery", "FlashLinkReconnect"),
                                  ("android_touch", "FlashLinkTouchGesture"),
+                                 ("android_cursor", "FlashLinkCursor"),
                                  ("android_audio", "FlashLinkAudioControl"),
                                  ("android_live_setting", "FlashLinkLiveSetting"),
                                  ("android_frame_rate", "FlashLinkFrameRate"),
@@ -146,7 +149,7 @@ def development():
                                  ("android_quality", "FlashLinkQuality"),
                                  ("android_settings_layout", "FlashLinkSettingsLayout")):
             compile_check = check_name + "_compile"
-            check(compile_check, [jdk_tool("javac"), "-sourcepath", android / "main/java", "-d", java_classes,
+            check(compile_check, [jdk_tool("javac"), "-encoding", "UTF-8", "-sourcepath", android / "main/java", "-d", java_classes,
                   main_java / (name + ".java"), test_java / (name + "Test.java")])
             if checks[compile_check]["status"] == "passed":
                 check(check_name + "_policy", [jdk_tool("java"), "-ea", "-cp", java_classes,

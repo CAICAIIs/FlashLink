@@ -10,11 +10,42 @@ index 94fbb14..6c366ef 100644
          target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
          target_compile_definitions(${target_name} PRIVATE
                  NVENC_FACTORY_SUFFIX=${sdk_version}
+diff --git a/src/globals.cpp b/src/globals.cpp
+index 60daf39..9b79712 100644
+--- a/src/globals.cpp
++++ b/src/globals.cpp
+@@ -7,7 +7,7 @@
+ 
+ safe::mail_t mail::man;
+ thread_pool_util::ThreadPool task_pool;
+-bool display_cursor = true;
++std::atomic_bool display_cursor {true};
+ 
+ #ifdef _WIN32
+ nvprefs::nvprefs_interface nvprefs_instance;
 diff --git a/src/globals.h b/src/globals.h
-index 2c7ee9b..382dd0e 100644
+index 2c7ee9b..14674f1 100644
 --- a/src/globals.h
 +++ b/src/globals.h
-@@ -58,6 +58,12 @@ namespace mail {
+@@ -4,6 +4,8 @@
+  */
+ #pragma once
+ 
++#include <atomic>
++
+ // local includes
+ #include "entry_handler.h"
+ #include "thread_pool.h"
+@@ -16,7 +18,7 @@ extern thread_pool_util::ThreadPool task_pool;
+ /**
+  * @brief A boolean flag to indicate whether the cursor should be displayed.
+  */
+-extern bool display_cursor;
++extern std::atomic_bool display_cursor;
+ 
+ #ifdef _WIN32
+   // Declare global singleton used for NVIDIA control panel modifications
+@@ -58,6 +60,14 @@ namespace mail {
    MAIL(idr);  ///< IDR.
    MAIL(invalidate_ref_frames);  ///< Invalidate ref frames.
    MAIL(gamepad_feedback);  ///< Gamepad feedback.
@@ -24,6 +55,8 @@ index 2c7ee9b..382dd0e 100644
 +  MAIL(framerate_result);  ///< Per-session frame-rate acknowledgement.
 +  MAIL(resolution_request);  ///< Per-session resolution request.
 +  MAIL(resolution_result);  ///< Per-session resolution acknowledgement.
++  MAIL(cursor_request);  ///< Per-session capture cursor request.
++  MAIL(cursor_result);  ///< Per-session capture cursor acknowledgement.
    MAIL(hdr);  ///< HDR.
  #undef MAIL
  
@@ -172,13 +205,16 @@ index 4c75058..ca843c3 100644
       * @brief Encode the next frame using the platform-specific input surface.
       *
 diff --git a/src/platform/common.h b/src/platform/common.h
-index 325f913..f691d03 100644
+index 325f913..3acd5d6 100644
 --- a/src/platform/common.h
 +++ b/src/platform/common.h
-@@ -699,6 +699,12 @@ namespace platf {
+@@ -699,6 +699,15 @@ namespace platf {
  
      display_t() noexcept = default;
  
++    /// Whether this display can control composition of the system cursor.
++    virtual bool supports_cursor_control() const { return false; }
++
 +    /// Whether the capture loop can adjust its pacing without recreating the display.
 +    virtual bool supports_live_framerate() const { return false; }
 +
@@ -189,27 +225,56 @@ index 325f913..f691d03 100644
       * @brief Capture a frame.
       * @param push_captured_image_cb The callback that is called with captured image,
 diff --git a/src/platform/windows/display.h b/src/platform/windows/display.h
-index 514cb31..33aa041 100644
+index 514cb31..6aecba2 100644
 --- a/src/platform/windows/display.h
 +++ b/src/platform/windows/display.h
-@@ -310,6 +310,9 @@ namespace platf::dxgi {
+@@ -310,6 +310,10 @@ namespace platf::dxgi {
  
      capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
  
++    bool supports_cursor_control() const override { return true; }
 +    bool supports_live_framerate() const override { return true; }
 +    void set_capture_framerate(int fps, int fps_x100) override;
 +
      factory1_t factory;  ///< DXGI factory used to enumerate adapters and outputs.
      adapter_t adapter;  ///< DXGI adapter containing the selected output.
      output_t output;  ///< DXGI output duplicated for capture.
-@@ -322,6 +325,7 @@ namespace platf::dxgi {
+@@ -322,6 +326,8 @@ namespace platf::dxgi {
      int width_before_rotation;  ///< Width before rotation.
      int height_before_rotation;  ///< Height before rotation.
  
++    bool previous_cursor_visible = true;  ///< Last DDA cursor policy used for a snapshot.
 +    bool capture_rate_changed = false;  ///< Start a new pacing group on the next iteration.
      int client_frame_rate;  ///< Client frame rate.
      DXGI_RATIONAL client_frame_rate_strict;  ///< Client frame rate strict.
  
+@@ -723,6 +729,8 @@ namespace platf::dxgi {
+     wgc_capture_t();
+     ~wgc_capture_t();
+ 
++    bool cursor_control_supported = false;  ///< WGC supports IsCursorCaptureEnabled on this Windows version.
++
+     /**
+      * @brief Initialize D3D cursor rendering resources for GPU capture.
+      *
+@@ -762,6 +770,8 @@ namespace platf::dxgi {
+     wgc_capture_t dup;
+ 
+   public:
++    bool supports_cursor_control() const override { return dup.cursor_control_supported; }
++
+     /**
+      * @brief Initialize shared D3D capture resources for a GPU frame.
+      *
+@@ -795,6 +805,8 @@ namespace platf::dxgi {
+     wgc_capture_t dup;
+ 
+   public:
++    bool supports_cursor_control() const override { return dup.cursor_control_supported; }
++
+     /**
+      * @brief Initialize Windows Graphics Capture frame-pool resources.
+      *
 diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
 index 151b8a6..ec57020 100644
 --- a/src/platform/windows/display_base.cpp
@@ -251,6 +316,98 @@ index 151b8a6..ec57020 100644
        // Try to continue frame pacing group, snapshot() is called with zero timeout after waiting for client frame interval
        if (frame_pacing_group_start) {
          const uint32_t seconds = (uint64_t) frame_pacing_group_frames * client_frame_rate_adjusted.Denominator / client_frame_rate_adjusted.Numerator;
+diff --git a/src/platform/windows/display_ram.cpp b/src/platform/windows/display_ram.cpp
+index 9a4553b..2edc329 100644
+--- a/src/platform/windows/display_ram.cpp
++++ b/src/platform/windows/display_ram.cpp
+@@ -210,16 +210,24 @@ namespace platf::dxgi {
+     DXGI_OUTDUPL_FRAME_INFO frame_info;
+ 
+     resource_t::pointer res_p {};
++    const bool redraw_cursor = previous_cursor_visible != cursor_visible;
++    if (redraw_cursor) {
++      timeout = 0ms;
++    }
+     auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
+     resource_t res {res_p};
+ 
+-    if (capture_status != capture_e::ok) {
++    if (redraw_cursor && capture_status == capture_e::timeout) {
++      // Recompose the cached desktop even when Windows has no new frame or mouse movement.
++      frame_info = {};
++    } else if (capture_status != capture_e::ok) {
+       return capture_status;
+     }
++    previous_cursor_visible = cursor_visible;
+ 
+     const bool mouse_update_flag = frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0;
+     const bool frame_update_flag = frame_info.AccumulatedFrames != 0 || frame_info.LastPresentTime.QuadPart != 0;
+-    const bool update_flag = mouse_update_flag || frame_update_flag;
++    const bool update_flag = mouse_update_flag || frame_update_flag || redraw_cursor;
+ 
+     if (!update_flag) {
+       return capture_e::timeout;
+@@ -229,6 +237,8 @@ namespace platf::dxgi {
+     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
+       // Translate QueryPerformanceCounter() value to steady_clock time point
+       frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
++    } else if (redraw_cursor) {
++      frame_timestamp = std::chrono::steady_clock::now();
+     }
+ 
+     if (frame_info.PointerShapeBufferSize > 0) {
+diff --git a/src/platform/windows/display_vram.cpp b/src/platform/windows/display_vram.cpp
+index 558c3bf..79b92f8 100644
+--- a/src/platform/windows/display_vram.cpp
++++ b/src/platform/windows/display_vram.cpp
+@@ -1354,16 +1354,24 @@ namespace platf::dxgi {
+     DXGI_OUTDUPL_FRAME_INFO frame_info;
+ 
+     resource_t::pointer res_p {};
++    const bool redraw_cursor = previous_cursor_visible != cursor_visible;
++    if (redraw_cursor) {
++      timeout = 0ms;
++    }
+     auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
+     resource_t res {res_p};
+ 
+-    if (capture_status != capture_e::ok) {
++    if (redraw_cursor && capture_status == capture_e::timeout) {
++      // Recompose the cached desktop even when Windows has no new frame or mouse movement.
++      frame_info = {};
++    } else if (capture_status != capture_e::ok) {
+       return capture_status;
+     }
++    previous_cursor_visible = cursor_visible;
+ 
+     const bool mouse_update_flag = frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0;
+     const bool frame_update_flag = frame_info.LastPresentTime.QuadPart != 0;
+-    const bool update_flag = mouse_update_flag || frame_update_flag;
++    const bool update_flag = mouse_update_flag || frame_update_flag || redraw_cursor;
+ 
+     if (!update_flag) {
+       return capture_e::timeout;
+@@ -1373,6 +1381,8 @@ namespace platf::dxgi {
+     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
+       // Translate QueryPerformanceCounter() value to steady_clock time point
+       frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
++    } else if (redraw_cursor) {
++      frame_timestamp = std::chrono::steady_clock::now();
+     }
+ 
+     if (frame_info.PointerShapeBufferSize > 0) {
+diff --git a/src/platform/windows/display_wgc.cpp b/src/platform/windows/display_wgc.cpp
+index b85dbd2..932aef6 100644
+--- a/src/platform/windows/display_wgc.cpp
++++ b/src/platform/windows/display_wgc.cpp
+@@ -141,6 +141,7 @@ namespace platf::dxgi {
+     try {
+       frame_pool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(uwp_device, static_cast<winrt::Windows::Graphics::DirectX::DirectXPixelFormat>(display->capture_format), 2, item.Size());
+       capture_session = frame_pool.CreateCaptureSession(item);
++      cursor_control_supported = winrt::ApiInformation::IsPropertyPresent(L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsCursorCaptureEnabled");
+       frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
+     } catch (winrt::hresult_error &e) {
+       BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to create capture session: [0x"sv << util::hex(e.code()).to_string_view() << ']';
 diff --git a/src/rtsp.cpp b/src/rtsp.cpp
 index c7135dd..ef99868 100644
 --- a/src/rtsp.cpp
@@ -283,7 +440,7 @@ index c7135dd..ef99868 100644
  
      if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 1291c9c..81c9df9 100644
+index 1291c9c..6eb2575 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -365,6 +365,24 @@ namespace stream {
@@ -352,17 +509,18 @@ index 1291c9c..81c9df9 100644
    /**
     * @brief Runtime state for one audio/video streaming session.
     */
-@@ -546,6 +598,9 @@ namespace stream {
+@@ -546,6 +598,10 @@ namespace stream {
        net::peer_t peer;  ///< Connected ENet peer for the control channel.
        std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
  
 +      live_setting_channel_t<video::bitrate_request_t, video::bitrate_result_t> bitrate;
 +      live_setting_channel_t<video::framerate_request_t, video::framerate_result_t> framerate;
 +      live_setting_channel_t<video::resolution_request_t, video::resolution_result_t> resolution;
++      live_setting_channel_t<video::cursor_request_t, video::cursor_result_t> cursor;
        platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
        safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
      } control;  ///< Runtime state for the encrypted GameStream control channel.
-@@ -1120,6 +1175,45 @@ namespace stream {
+@@ -1120,6 +1176,48 @@ namespace stream {
      return 0;
    }
  
@@ -374,6 +532,9 @@ index 1291c9c..81c9df9 100644
 +  constexpr uint16_t framerate_result_type = 0x6A43;
 +  constexpr uint16_t resolution_request_type = 0x6A44;
 +  constexpr uint16_t resolution_result_type = 0x6A45;
++
++  constexpr uint16_t cursor_request_type = 0x6A46;
++  constexpr uint16_t cursor_result_type = 0x6A47;
 +
 +  /// Decode two little-endian words only from a paired peer's encrypted control stream.
 +  std::optional<std::pair<uint32_t, uint32_t>> read_live_request(const session_t &session, std::string_view payload) {
@@ -408,7 +569,7 @@ index 1291c9c..81c9df9 100644
    /**
     * @brief Send the selected HDR mode to the connected client over the control channel.
     *
-@@ -1190,6 +1284,56 @@ namespace stream {
+@@ -1190,6 +1288,65 @@ namespace stream {
          << "---end stats---";
      });
  
@@ -462,10 +623,19 @@ index 1291c9c..81c9df9 100644
 +      }
 +    });
 +
++    server->map(cursor_request_type, [](session_t *session, const std::string_view &payload) {
++      if (auto request = read_live_request(*session, payload)) {
++        auto [id, value] = *request;
++        if (!session->control.cursor.submit({id, value})) {
++          send_live_result(session, cursor_result_type, id, video::bitrate_status_e::failed, 0);
++        }
++      }
++    });
++
      server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
        BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
  
-@@ -1361,6 +1505,15 @@ namespace stream {
+@@ -1361,6 +1518,18 @@ namespace stream {
                send_feedback_msg(session, *feedback_msg);
              }
  
@@ -478,10 +648,13 @@ index 1291c9c..81c9df9 100644
 +            if (auto result = session->control.resolution.poll(now)) {
 +              send_live_result(session, resolution_result_type, result->id, result->status, result->size);
 +            }
++            if (auto result = session->control.cursor.poll(now)) {
++              send_live_result(session, cursor_result_type, result->id, result->status, result->value);
++            }
              auto &hdr_queue = session->control.hdr_queue;
              while (session->control.peer && hdr_queue->peek()) {
                auto hdr_info = hdr_queue->pop();
-@@ -2319,6 +2472,12 @@ namespace stream {
+@@ -2319,6 +2488,14 @@ namespace stream {
  
        session->config = config;
  
@@ -491,6 +664,8 @@ index 1291c9c..81c9df9 100644
 +      session->control.resolution.requests = mail->event<video::resolution_request_t>(mail::resolution_request);
 +      session->control.framerate.results = mail->event<video::framerate_result_t>(mail::framerate_result);
 +      session->control.resolution.results = mail->event<video::resolution_result_t>(mail::resolution_result);
++      session->control.cursor.requests = mail->event<video::cursor_request_t>(mail::cursor_request);
++      session->control.cursor.results = mail->event<video::cursor_result_t>(mail::cursor_result);
        session->control.connect_data = launch_session.control_connect_data;
        session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
        session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
@@ -508,7 +683,7 @@ index c0b0f96..418e030 100644
      /**
       * @brief Enumerates supported state options.
 diff --git a/src/video.cpp b/src/video.cpp
-index 843a19a..e338612 100644
+index 843a19a..dcaaf24 100644
 --- a/src/video.cpp
 +++ b/src/video.cpp
 @@ -7,6 +7,7 @@
@@ -519,7 +694,7 @@ index 843a19a..e338612 100644
  #include <list>
  #include <thread>
  #include <utility>
-@@ -613,15 +614,113 @@ namespace video {
+@@ -613,15 +614,158 @@ namespace video {
        return result;
      }
  
@@ -586,6 +761,50 @@ index 843a19a..e338612 100644
 +    return {request.id, status, static_cast<uint32_t>(config.framerate)};
 +  }
 +
++  cursor_result_t apply_cursor_request(bool &show, const cursor_request_t &request, bool supported, bool shared) {
++    auto status = bitrate_status_e::applied;
++    if (request.value > 2) {
++      status = bitrate_status_e::invalid;
++    } else if (!supported) {
++      status = bitrate_status_e::unsupported;
++    } else if (shared && request.value == 2) {
++      status = bitrate_status_e::failed;
++    } else if (request.value) {
++      show = request.value == 1;
++    }
++    return {request.id, status, (shared || show) ? 1u : 2u};
++  }
++
++  /// Lives on the capture thread and is discarded with the requesting viewer.
++  struct capture_cursor_t {
++    safe::mail_raw_t::event_t<cursor_request_t> requests;
++    safe::mail_raw_t::event_t<cursor_result_t> results;
++    bool show = true;
++
++    explicit capture_cursor_t(const safe::mail_t &mail):
++        requests(mail->event<cursor_request_t>(mail::cursor_request)),
++        results(mail->event<cursor_result_t>(mail::cursor_result)) {}
++
++    bool poll(bool supported, bool shared) {
++      if (auto request = requests->try_pop()) {
++        results->raise(apply_cursor_request(show, *request, supported, shared));
++      }
++      return shared || show;
++    }
++  };
++
++  /// One captured frame is shared by these encoders. Restore ordinary composition while a second viewer is present.
++  template<class Contexts, class CursorFor>
++  bool capture_cursor_visible(Contexts &contexts, const platf::display_t &display, CursorFor cursor_for) {
++    const bool shared = contexts.size() > 1;
++    bool visible = false;
++    for (auto &ctx : contexts) {
++      // Poll every viewer even if the cursor is already required by another one.
++      visible |= cursor_for(ctx).poll(display.supports_cursor_control(), shared);
++    }
++    return visible && display_cursor.load(std::memory_order_relaxed);
++  }
++
 +  struct live_video_control_t {
 +    safe::mail_raw_t::event_t<bitrate_request_t> requests;
 +    safe::mail_raw_t::event_t<bitrate_result_t> results;
@@ -629,11 +848,12 @@ index 843a19a..e338612 100644
     * @brief Context object used while synchronizing encode sessions.
     */
    struct sync_session_ctx_t {
++    capture_cursor_t cursor;
 +    live_video_control_t live_control;
      safe::signal_t *join_event;  ///< Signal raised when the capture and encode workers should join.
      safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
      safe::mail_raw_t::queue_t<packet_t> packets;  ///< Queue receiving encoded video packets for the stream sender.
-@@ -651,12 +750,26 @@ namespace video {
+@@ -651,12 +795,27 @@ namespace video {
     */
    using encode_e = platf::capture_e;
  
@@ -652,6 +872,7 @@ index 843a19a..e338612 100644
     * @brief Capture thread context shared with the encoder session.
     */
    struct capture_ctx_t {
++    capture_cursor_t cursor;
      img_event_t images;  ///< Queue of captured images waiting for encode.
 -    config_t config;  ///< Stream or encoder configuration captured for the worker.
 +    config_t config;  ///< Capture-thread copy of the active rate.
@@ -661,7 +882,7 @@ index 843a19a..e338612 100644
    };
  
    /**
-@@ -1701,7 +1814,37 @@ namespace video {
+@@ -1701,7 +1860,41 @@ namespace video {
      while (capture_ctx_queue->running()) {
        bool artificial_reinit = false;
  
@@ -669,6 +890,10 @@ index 843a19a..e338612 100644
 +      auto capture_rate = std::pair {capture_ctxs.front().config.framerate, capture_ctxs.front().config.framerateX100};
 +      const bool dynamic_capture = disp->supports_live_framerate() && encoder.name == "nvenc";
 +      bool live_pacing = false;
++      auto update_cursor = [&] {
++        return capture_cursor_visible(capture_ctxs, *disp, [](auto &ctx) -> auto & { return ctx.cursor; });
++      };
++      bool cursor_visible = update_cursor();
        auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
 +        auto fastest = std::chrono::nanoseconds::max();
 +        std::pair<int, int> fastest_rate {};
@@ -699,7 +924,7 @@ index 843a19a..e338612 100644
          KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
            if (!capture_ctx->images->running()) {
              capture_ctx = capture_ctxs.erase(capture_ctx);
-@@ -1709,7 +1852,12 @@ namespace video {
+@@ -1709,7 +1902,12 @@ namespace video {
              continue;
            }
  
@@ -713,7 +938,24 @@ index 843a19a..e338612 100644
              capture_ctx->images->raise(img);
            }
  
-@@ -1897,6 +2045,15 @@ namespace video {
+@@ -1723,6 +1921,7 @@ namespace video {
+         while (capture_ctx_queue->peek()) {
+           capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
+         }
++        cursor_visible = update_cursor();
+ 
+         if (switch_display_event->peek()) {
+           artificial_reinit = true;
+@@ -1732,7 +1931,7 @@ namespace video {
+         return true;
+       };
+ 
+-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
++      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &cursor_visible);
+ 
+       if (artificial_reinit && status != platf::capture_e::error) {
+         status = platf::capture_e::reinit;
+@@ -1897,6 +2096,15 @@ namespace video {
      return 0;
    }
  
@@ -729,7 +971,7 @@ index 843a19a..e338612 100644
    /**
     * @brief Encode one frame through NVENC and queue the resulting packet.
     *
-@@ -1918,11 +2075,7 @@ namespace video {
+@@ -1918,11 +2126,7 @@ namespace video {
        BOOST_LOG(error) << "NvENC frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
      }
  
@@ -742,7 +984,7 @@ index 843a19a..e338612 100644
  
      return 0;
    }
-@@ -2384,6 +2537,115 @@ namespace video {
+@@ -2384,6 +2588,115 @@ namespace video {
      return nullptr;
    }
  
@@ -858,7 +1100,7 @@ index 843a19a..e338612 100644
    /**
     * @brief Run one encode loop for a display capture stream.
     *
-@@ -2401,7 +2663,8 @@ namespace video {
+@@ -2401,7 +2714,8 @@ namespace video {
      int &frame_nr,  // Store progress of the frame number
      safe::mail_t mail,
      img_event_t images,
@@ -868,7 +1110,7 @@ index 843a19a..e338612 100644
      std::shared_ptr<platf::display_t> disp,
      std::unique_ptr<platf::encode_device_t> encode_device,
      safe::signal_t &reinit_event,
-@@ -2413,44 +2676,66 @@ namespace video {
+@@ -2413,44 +2727,66 @@ namespace video {
        return;
      }
  
@@ -963,7 +1205,7 @@ index 843a19a..e338612 100644
      while (true) {
        bool requested_idr_frame = false;
  
-@@ -2473,12 +2758,15 @@ namespace video {
+@@ -2473,12 +2809,15 @@ namespace video {
  
        // Encode at a minimum FPS to avoid image quality issues with static content
        if (!requested_idr_frame || images->peek()) {
@@ -980,7 +1222,7 @@ index 843a19a..e338612 100644
          } else if (!images->running()) {
            break;
          }
-@@ -2498,11 +2786,20 @@ namespace video {
+@@ -2498,11 +2837,20 @@ namespace video {
          break;
        }
  
@@ -1002,7 +1244,18 @@ index 843a19a..e338612 100644
        session->request_normal_frame();
  
        // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
-@@ -2776,6 +3073,8 @@ namespace video {
+@@ -2738,6 +3086,10 @@ namespace video {
+       synced_sessions.emplace_back(std::move(*synced_session));
+     }
+ 
++    auto update_cursor = [&] {
++      return capture_cursor_visible(synced_session_ctxs, *disp, [](auto &ctx) -> auto & { return ctx->cursor; });
++    };
++    bool cursor_visible = update_cursor();
+     auto ec = platf::capture_e::ok;
+     while (encode_session_ctx_queue.running()) {
+       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
+@@ -2776,6 +3128,8 @@ namespace video {
              continue;
            }
  
@@ -1011,17 +1264,35 @@ index 843a19a..e338612 100644
            if (ctx->idr_events->peek()) {
              pos->session->request_idr_frame();
              ctx->idr_events->pop();
-@@ -2890,7 +3189,8 @@ namespace video {
+@@ -2810,6 +3164,8 @@ namespace video {
+           return false;
+         }
+ 
++        cursor_visible = update_cursor();
++
+         return true;
+       };
+ 
+@@ -2819,7 +3175,7 @@ namespace video {
+         return true;
+       };
+ 
+-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
++      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &cursor_visible);
+       switch (status) {
+         case platf::capture_e::reinit:
+         case platf::capture_e::error:
+@@ -2890,7 +3246,8 @@ namespace video {
        return;
      }
  
 -    ref->capture_ctx_queue->raise(capture_ctx_t {images, config});
 +    auto capture_rate = std::make_shared<std::atomic<int>>(0);
-+    ref->capture_ctx_queue->raise(capture_ctx_t {images, config, capture_rate, config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds::max(), {}});
++    ref->capture_ctx_queue->raise(capture_ctx_t {capture_cursor_t {mail}, images, config, capture_rate, config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds::max(), {}});
  
      if (!ref->capture_ctx_queue->running()) {
        return;
-@@ -2946,6 +3246,7 @@ namespace video {
+@@ -2946,6 +3303,7 @@ namespace video {
          frame_nr,
          mail,
          images,
@@ -1029,19 +1300,20 @@ index 843a19a..e338612 100644
          config,
          display,
          std::move(encode_device),
-@@ -2979,6 +3280,7 @@ namespace video {
+@@ -2979,6 +3337,8 @@ namespace video {
        safe::signal_t join_event;
        auto ref = capture_thread_sync.ref();
        ref->encode_session_ctx_queue.raise(sync_session_ctx_t {
++        capture_cursor_t {mail},
 +        live_video_control_t {mail},
          &join_event,
          mail->event<bool>(mail::shutdown),
          mail::man->queue<packet_t>(mail::video_packets),
 diff --git a/src/video.h b/src/video.h
-index 63f3cf5..1708ef3 100644
+index 63f3cf5..ff4068a 100644
 --- a/src/video.h
 +++ b/src/video.h
-@@ -39,8 +39,60 @@ namespace video {
+@@ -39,8 +39,74 @@ namespace video {
      int dynamicRange;  ///< Encoding color depth: 0 = 8-bit, 1 = 10-bit.
      int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
      int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
@@ -1086,6 +1358,20 @@ index 63f3cf5..1708ef3 100644
 +    uint32_t size;
 +  };
 +
++  struct cursor_request_t {
++    uint32_t id;
++    uint32_t value;  ///< 0 queries, 1 shows and 2 hides the system cursor in capture.
++  };
++
++  struct cursor_result_t {
++    uint32_t id;
++    bitrate_status_e status;
++    uint32_t value;
++  };
++
++  /// Apply a paired viewer's cursor preference without hiding the cursor from another viewer.
++  cursor_result_t apply_cursor_request(bool &show, const cursor_request_t &request, bool supported, bool shared);
++
 +  /// Pack two positive dimensions into the paired live-resolution control word.
 +  constexpr uint32_t pack_resolution(int width, int height) {
 +    return (uint32_t(width) << 16) | uint32_t(height);
@@ -1102,7 +1388,7 @@ index 63f3cf5..1708ef3 100644
    namespace amf {
  
      /**
-@@ -424,6 +476,12 @@ namespace video {
+@@ -424,6 +490,12 @@ namespace video {
    struct encode_session_t {
      virtual ~encode_session_t() = default;
  
@@ -1115,7 +1401,7 @@ index 63f3cf5..1708ef3 100644
      /**
       * @brief Convert a captured frame into the encoder's required input representation.
       *
-@@ -451,6 +509,15 @@ namespace video {
+@@ -451,6 +523,15 @@ namespace video {
      virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
    };
  
@@ -1132,13 +1418,31 @@ index 63f3cf5..1708ef3 100644
    extern encoder_t software;
  
 diff --git a/tests/unit/test_video.cpp b/tests/unit/test_video.cpp
-index a7f0426..ac8dcf4 100644
+index a7f0426..79aec66 100644
 --- a/tests/unit/test_video.cpp
 +++ b/tests/unit/test_video.cpp
-@@ -26,6 +26,121 @@ extern "C" {
+@@ -26,6 +26,139 @@ extern "C" {
  
  using namespace std::literals;
  
++TEST(CaptureCursorTest, AppliesPerViewerAndRestoresWhenShared) {
++  bool show = true;
++  const auto set = [&](uint32_t value, bool shared = false, bool supported = true) {
++    auto result = video::apply_cursor_request(show, {42, value}, supported, shared);
++    EXPECT_EQ(result.id, 42u);
++    return result;
++  };
++  EXPECT_EQ(set(0).value, 1u);
++  EXPECT_EQ(set(2).value, 2u);
++  EXPECT_EQ(set(0, true).value, 1u);
++  EXPECT_EQ(set(2, true).status, video::bitrate_status_e::failed);
++  EXPECT_EQ(set(0).value, 2u);
++  EXPECT_EQ(set(42).status, video::bitrate_status_e::invalid);
++  EXPECT_EQ(set(1).value, 1u);
++  EXPECT_EQ(set(2, false, false).status, video::bitrate_status_e::unsupported);
++  EXPECT_EQ(set(0).value, 1u);
++}
++
 +TEST(LiveResolutionTest, RequiresEvenDimensionsWithinTheEncoderBudget) {
 +  EXPECT_TRUE(video::valid_live_resolution(video::pack_resolution(2560, 1440)));
 +  EXPECT_TRUE(video::valid_live_resolution(video::pack_resolution(2160, 4096)));
