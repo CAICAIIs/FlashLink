@@ -16,13 +16,20 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateFontW, DeleteObject, Ellipse, FillRect, GetStockObject, GetSysColor,
-        GetSysColorBrush, RoundRect, SelectObject, SetBkColor, SetDCBrushColor, SetTextColor,
-        COLOR_WINDOW, COLOR_WINDOWTEXT, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_QUALITY, FW_NORMAL,
-        FW_SEMIBOLD, HDC, NULL_PEN,
+        CreateFontW, CreatePen, DeleteObject, DrawTextW, Ellipse, FillRect, GetStockObject,
+        GetSysColor, GetSysColorBrush, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject,
+        SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, UpdateWindow, COLOR_WINDOW,
+        COLOR_WINDOWTEXT, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_QUALITY, DT_CENTER, DT_SINGLELINE,
+        DT_VCENTER, FW_NORMAL, FW_SEMIBOLD, HDC, NULL_BRUSH, NULL_PEN, PS_SOLID, TRANSPARENT,
     },
     System::LibraryLoader::GetModuleHandleW,
-    UI::WindowsAndMessaging::*,
+    UI::{
+        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, WM_MOUSELEAVE},
+        Input::KeyboardAndMouse::{
+            IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_F10,
+        },
+        WindowsAndMessaging::*,
+    },
 };
 
 const RETRY: usize = 1001;
@@ -44,6 +51,63 @@ enum Input {
 }
 thread_local! {static INPUT:RefCell<Vec<Input>>=const{RefCell::new(Vec::new())};}
 thread_local! {static SHELL_RESTARTED:Cell<u32>=const{Cell::new(0)};}
+thread_local! {static BUTTON_PROC:Cell<WNDPROC>=const{Cell::new(None)};}
+thread_local! {static HOVER_BUTTON:Cell<HWND>=const{Cell::new(ptr::null_mut())};}
+thread_local! {static MENU_OPEN:Cell<bool>=const{Cell::new(false)};}
+
+unsafe extern "system" fn button_wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        // IsDialogMessageW sends BM_SETSTYLE on focus changes; ignore it so BS_OWNERDRAW stays intact.
+        BM_SETSTYLE => {
+            InvalidateRect(w, ptr::null(), 0);
+            return 0;
+        }
+        WM_LBUTTONDBLCLK => {
+            return CallWindowProcW(BUTTON_PROC.with(Cell::get), w, WM_LBUTTONDOWN, wp, lp);
+        }
+        WM_MOUSEMOVE => {
+            if HOVER_BUTTON.with(Cell::get) != w {
+                let previous = HOVER_BUTTON.with(|h| h.replace(w));
+                if !previous.is_null() {
+                    InvalidateRect(previous, ptr::null(), 0);
+                }
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: w,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                InvalidateRect(w, ptr::null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            if HOVER_BUTTON.with(Cell::get) == w {
+                HOVER_BUTTON.with(|h| h.set(ptr::null_mut()));
+                InvalidateRect(w, ptr::null(), 0);
+            }
+        }
+        WM_SETCURSOR => {
+            if IsWindowEnabled(w) != 0 {
+                SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
+                return 1;
+            }
+        }
+        WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS => {
+            let result = CallWindowProcW(BUTTON_PROC.with(Cell::get), w, msg, wp, lp);
+            InvalidateRect(w, ptr::null(), 0);
+            return result;
+        }
+        WM_DESTROY => {
+            if HOVER_BUTTON.with(Cell::get) == w {
+                HOVER_BUTTON.with(|h| h.set(ptr::null_mut()));
+            }
+        }
+        _ => {}
+    }
+    CallWindowProcW(BUTTON_PROC.with(Cell::get), w, msg, wp, lp)
+}
+
 unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg != 0 && SHELL_RESTARTED.with(Cell::get) == msg {
         INPUT.with(|q| q.borrow_mut().push(Input::RestoreTray));
@@ -52,6 +116,11 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_ERASEBKGND if standard_palette() => {
             paint_window(w, wp as HDC);
+            1
+        }
+        WM_DRAWITEM if standard_palette() => {
+            let dis = &*(lp as *const DRAWITEMSTRUCT);
+            draw_button(dis);
             1
         }
         WM_CTLCOLORSTATIC if standard_palette() => {
@@ -72,6 +141,20 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             SetTextColor(dc, foreground);
             SetDCBrushColor(dc, background);
             GetStockObject(DC_BRUSH) as LRESULT
+        }
+        WM_SYSKEYDOWN
+            if wp == VK_F10 as usize
+                && (lp & (1 << 29)) == 0
+                && GetWindow(w, GW_OWNER).is_null() =>
+        {
+            INPUT.with(|q| q.borrow_mut().push(Input::Button(desktop_menu::HOST_MENU)));
+            0
+        }
+        WM_SYSCHAR
+            if (wp == 'h' as usize || wp == 'H' as usize) && GetWindow(w, GW_OWNER).is_null() =>
+        {
+            INPUT.with(|q| q.borrow_mut().push(Input::Button(desktop_menu::HOST_MENU)));
+            0
         }
         desktop_menu::TRAY_MESSAGE => {
             let id = match lp as u32 {
@@ -112,11 +195,216 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 const PAPER: u32 = rgb(247, 249, 251);
 const RAIL: u32 = rgb(237, 242, 246);
+const RAIL_BORDER: u32 = rgb(221, 229, 237);
+const CARD_BORDER: u32 = rgb(224, 231, 239);
 const WHITE: u32 = rgb(255, 255, 255);
 const BLUE: u32 = rgb(40, 111, 229);
+const BLUE_HOVER: u32 = rgb(31, 95, 206);
+const BLUE_PRESSED: u32 = rgb(23, 79, 178);
 const SELECTION: u32 = rgb(224, 235, 255);
 const INK: u32 = rgb(23, 29, 36);
 const MUTED: u32 = rgb(75, 89, 103);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonKind {
+    Primary,
+    Tinted,
+    Secondary,
+    Sidebar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ButtonColors {
+    fill: u32,
+    border: u32,
+    text: u32,
+}
+
+fn button_spec(id: usize) -> (ButtonKind, u32) {
+    match id {
+        YES => (ButtonKind::Primary, PAPER),
+        RETRY | desktop_menu::PRIVACY => (ButtonKind::Primary, WHITE),
+        FIREWALL => (ButtonKind::Tinted, WHITE),
+        NO | desktop_menu::HOST_MENU => (ButtonKind::Secondary, PAPER),
+        desktop_menu::DEVICES | desktop_menu::REPORT | LOG | LICENSES | desktop_menu::UPDATE => {
+            (ButtonKind::Sidebar, RAIL)
+        }
+        _ => (ButtonKind::Secondary, PAPER),
+    }
+}
+
+fn button_colors(kind: ButtonKind, disabled: bool, pressed: bool, hovered: bool) -> ButtonColors {
+    if disabled {
+        return match kind {
+            ButtonKind::Primary => ButtonColors {
+                fill: rgb(230, 236, 242),
+                border: rgb(218, 226, 234),
+                text: rgb(142, 154, 166),
+            },
+            ButtonKind::Tinted => ButtonColors {
+                fill: rgb(241, 244, 248),
+                border: rgb(224, 230, 237),
+                text: rgb(148, 159, 171),
+            },
+            ButtonKind::Secondary => ButtonColors {
+                fill: rgb(244, 247, 250),
+                border: rgb(226, 232, 238),
+                text: rgb(148, 159, 171),
+            },
+            ButtonKind::Sidebar => ButtonColors {
+                fill: rgb(241, 244, 248),
+                border: rgb(224, 230, 236),
+                text: rgb(148, 159, 171),
+            },
+        };
+    }
+    match (kind, pressed, hovered) {
+        (ButtonKind::Primary, true, _) => ButtonColors {
+            fill: BLUE_PRESSED,
+            border: BLUE_PRESSED,
+            text: WHITE,
+        },
+        (ButtonKind::Primary, false, true) => ButtonColors {
+            fill: BLUE_HOVER,
+            border: BLUE_HOVER,
+            text: WHITE,
+        },
+        (ButtonKind::Primary, false, false) => ButtonColors {
+            fill: BLUE,
+            border: BLUE,
+            text: WHITE,
+        },
+        (ButtonKind::Tinted, true, _) => ButtonColors {
+            fill: rgb(204, 222, 255),
+            border: BLUE,
+            text: rgb(22, 76, 173),
+        },
+        (ButtonKind::Tinted, false, true) => ButtonColors {
+            fill: rgb(221, 234, 255),
+            border: rgb(154, 189, 248),
+            text: rgb(28, 92, 203),
+        },
+        (ButtonKind::Tinted, false, false) => ButtonColors {
+            fill: rgb(235, 242, 255),
+            border: rgb(191, 212, 251),
+            text: BLUE,
+        },
+        (ButtonKind::Secondary, true, _) => ButtonColors {
+            fill: rgb(229, 236, 244),
+            border: rgb(148, 171, 197),
+            text: INK,
+        },
+        (ButtonKind::Secondary, false, true) => ButtonColors {
+            fill: rgb(242, 246, 250),
+            border: rgb(176, 193, 212),
+            text: INK,
+        },
+        (ButtonKind::Secondary, false, false) => ButtonColors {
+            fill: WHITE,
+            border: rgb(208, 217, 227),
+            text: INK,
+        },
+        (ButtonKind::Sidebar, true, _) => ButtonColors {
+            fill: SELECTION,
+            border: BLUE,
+            text: rgb(25, 86, 194),
+        },
+        (ButtonKind::Sidebar, false, true) => ButtonColors {
+            fill: rgb(243, 247, 255),
+            border: rgb(175, 202, 246),
+            text: BLUE,
+        },
+        (ButtonKind::Sidebar, false, false) => ButtonColors {
+            fill: WHITE,
+            border: rgb(218, 226, 235),
+            text: INK,
+        },
+    }
+}
+
+unsafe fn draw_button(dis: &DRAWITEMSTRUCT) {
+    let dc = dis.hDC;
+    let rect = dis.rcItem;
+    let id = dis.CtlID as usize;
+    let (kind, parent_bg) = button_spec(id);
+    let disabled = (dis.itemState & ODS_DISABLED) != 0;
+    let menu_active = id == desktop_menu::HOST_MENU && MENU_OPEN.with(Cell::get);
+    let pressed = !disabled && (((dis.itemState & ODS_SELECTED) != 0) || menu_active);
+    let hovered = !disabled && HOVER_BUTTON.with(Cell::get) == dis.hwndItem;
+    let focused = !disabled && (dis.itemState & ODS_FOCUS) != 0;
+    let colors = button_colors(kind, disabled, pressed, hovered);
+
+    let brush = GetStockObject(DC_BRUSH);
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, parent_bg);
+    FillRect(dc, &rect, brush);
+
+    let border_pen = CreatePen(PS_SOLID as i32, 1, colors.border);
+    SelectObject(dc, border_pen);
+    SetDCBrushColor(dc, colors.fill);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 12, 12);
+    SelectObject(dc, old_pen);
+    DeleteObject(border_pen);
+
+    if focused {
+        let (focus_color, width, inset, radius) = if kind == ButtonKind::Primary {
+            (WHITE, 1, 3, 8)
+        } else {
+            (BLUE, 2, 1, 10)
+        };
+        let focus_pen = CreatePen(PS_SOLID as i32, width, focus_color);
+        let prev_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let prev_pen = SelectObject(dc, focus_pen);
+        RoundRect(
+            dc,
+            rect.left + inset,
+            rect.top + inset,
+            rect.right - inset,
+            rect.bottom - inset,
+            radius,
+            radius,
+        );
+        SelectObject(dc, prev_pen);
+        SelectObject(dc, prev_brush);
+        DeleteObject(focus_pen);
+    }
+
+    let mut buffer = [0u16; 128];
+    let len = GetWindowTextW(dis.hwndItem, buffer.as_mut_ptr(), buffer.len() as i32);
+    let mut text_rect = rect;
+    if id == desktop_menu::HOST_MENU {
+        text_rect.right -= 16;
+    }
+    if pressed {
+        text_rect.top += 1;
+        text_rect.bottom += 1;
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, colors.text);
+    DrawTextW(
+        dc,
+        buffer.as_ptr(),
+        len,
+        &mut text_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    if id == desktop_menu::HOST_MENU {
+        let cx = rect.right - 16;
+        let cy = (rect.top + rect.bottom) / 2 + if pressed { 1 } else { 0 };
+        let chevron_pen = CreatePen(PS_SOLID as i32, 1, MUTED);
+        let prev_pen = SelectObject(dc, chevron_pen);
+        MoveToEx(dc, cx - 4, cy - 2, ptr::null_mut());
+        LineTo(dc, cx, cy + 2);
+        LineTo(dc, cx + 5, cy - 3);
+        SelectObject(dc, prev_pen);
+        DeleteObject(chevron_pen);
+    }
+
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+}
 
 fn standard_palette() -> bool {
     // Keep the user's system colors in custom and dark/high-contrast color schemes.
@@ -129,6 +417,16 @@ unsafe fn tile(dc: HDC, color: u32, rect: (i32, i32, i32, i32), radius: i32) {
     RoundRect(dc, left, top, right, bottom, radius, radius);
 }
 
+unsafe fn bordered_tile(dc: HDC, fill: u32, border: u32, rect: (i32, i32, i32, i32), radius: i32) {
+    let pen = CreatePen(PS_SOLID as i32, 1, border);
+    let prev_pen = SelectObject(dc, pen);
+    SetDCBrushColor(dc, fill);
+    let (left, top, right, bottom) = rect;
+    RoundRect(dc, left, top, right, bottom, radius, radius);
+    SelectObject(dc, prev_pen);
+    DeleteObject(pen);
+}
+
 unsafe fn paint_window(window: HWND, dc: HDC) {
     let mut bounds = RECT::default();
     GetClientRect(window, &mut bounds);
@@ -139,19 +437,32 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
     FillRect(dc, &bounds, brush);
     if GetWindow(window, GW_OWNER).is_null() {
         tile(dc, RAIL, (0, 0, 180, bounds.bottom), 0);
+        tile(dc, RAIL_BORDER, (179, 0, 181, bounds.bottom), 0);
         tile(dc, SELECTION, (8, 115, 172, 158), 12);
         tile(dc, BLUE, (8, 125, 11, 148), 3);
         // A monitor glyph marks the local computer in the device sidebar.
         tile(dc, BLUE, (20, 127, 43, 143), 4);
         tile(dc, WHITE, (22, 129, 41, 140), 2);
         tile(dc, BLUE, (27, 144, 36, 146), 2);
-        tile(dc, WHITE, (198, 96, bounds.right - 18, 288), 16);
+        bordered_tile(
+            dc,
+            WHITE,
+            CARD_BORDER,
+            (198, 96, bounds.right - 18, 288),
+            16,
+        );
         tile(dc, SELECTION, (214, 110, 247, 143), 10);
         SetDCBrushColor(dc, BLUE);
         Ellipse(dc, 225, 121, 236, 132);
-        tile(dc, WHITE, (198, 300, bounds.right - 18, 455), 16);
+        bordered_tile(
+            dc,
+            WHITE,
+            CARD_BORDER,
+            (198, 300, bounds.right - 18, 455),
+            16,
+        );
     } else {
-        tile(dc, WHITE, (14, 14, bounds.right - 14, 232), 14);
+        bordered_tile(dc, WHITE, CARD_BORDER, (14, 14, bounds.right - 14, 232), 14);
         tile(dc, SELECTION, (28, 162, bounds.right - 28, 219), 12);
     }
     SelectObject(dc, old_pen);
@@ -230,7 +541,14 @@ fn child(
     font: &Font,
 ) -> HWND {
     let (x, y, w, h) = rect;
-    let style = WS_CHILD | WS_VISIBLE | if class == "BUTTON" { WS_TABSTOP } else { 0 };
+    let owner_draw = class == "BUTTON" && standard_palette();
+    let style = WS_CHILD
+        | WS_VISIBLE
+        | if class == "BUTTON" {
+            WS_TABSTOP | if owner_draw { BS_OWNERDRAW as u32 } else { 0 }
+        } else {
+            0
+        };
     unsafe {
         let handle = CreateWindowExW(
             0,
@@ -246,6 +564,12 @@ fn child(
             GetModuleHandleW(ptr::null()),
             ptr::null(),
         );
+        if owner_draw && !handle.is_null() {
+            let previous = SetWindowLongPtrW(handle, GWLP_WNDPROC, button_wndproc as isize);
+            if previous != 0 && BUTTON_PROC.with(Cell::get).is_none() {
+                BUTTON_PROC.with(|slot| slot.set(std::mem::transmute::<isize, WNDPROC>(previous)));
+            }
+        }
         SendMessageW(handle, WM_SETFONT, font.0 as WPARAM, 1);
         handle
     }
@@ -303,7 +627,7 @@ pub fn window(options: Options) -> Result<(), String> {
     if unsafe { RegisterClassW(&wc) } == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    let main = window_handle("FlashLink · Windows 主机", ptr::null_mut(), 758, 536);
+    let main = window_handle("FlashLink · Windows 主机", ptr::null_mut(), 758, 516);
     if main.is_null() {
         return Err(format!(
             "无法打开 Windows 窗口：{}",
@@ -311,6 +635,8 @@ pub fn window(options: Options) -> Result<(), String> {
         ));
     }
     let normal = Font::new(16, false);
+    let button_font = Font::new(15, false);
+    let button_bold = Font::new(15, true);
     let small = Font::new(14, false);
     let heading = Font::new(28, true);
     let title = Font::new(20, true);
@@ -349,14 +675,14 @@ pub fn window(options: Options) -> Result<(), String> {
         (LICENSES, "开源许可", 317),
         (desktop_menu::UPDATE, "检查更新", 362),
     ] {
-        child(main, "BUTTON", label, id, (16, y, 146, 34), &normal);
+        child(main, "BUTTON", label, id, (12, y, 156, 34), &button_font);
     }
     let update_text = child(
         main,
         "STATIC",
         "",
         RAIL_LABEL as _,
-        (16, 408, 152, 52),
+        (12, 408, 156, 52),
         &small,
     );
     let mut last_update_status = "";
@@ -366,8 +692,16 @@ pub fn window(options: Options) -> Result<(), String> {
         "STATIC",
         &name,
         PAGE_TITLE as _,
-        (204, 17, 497, 40),
+        (204, 17, 408, 40),
         &heading,
+    );
+    let host_menu = child(
+        main,
+        "BUTTON",
+        "主机(&H)",
+        desktop_menu::HOST_MENU,
+        (622, 20, 102, 34),
+        &button_font,
     );
     child(
         main,
@@ -402,7 +736,7 @@ pub fn window(options: Options) -> Result<(), String> {
         "允许专用网络连接",
         FIREWALL,
         (216, 239, 156, 34),
-        &normal,
+        &button_font,
     );
     let retry = child(
         main,
@@ -410,7 +744,7 @@ pub fn window(options: Options) -> Result<(), String> {
         "重新启动",
         RETRY,
         (382, 239, 108, 34),
-        &normal,
+        &button_bold,
     );
     child(
         main,
@@ -434,7 +768,7 @@ pub fn window(options: Options) -> Result<(), String> {
         "防窥模式",
         desktop_menu::PRIVACY,
         (216, 413, 156, 34),
-        &normal,
+        &button_bold,
     );
     visible(retry, false);
     enable(firewall, false);
@@ -482,16 +816,22 @@ pub fn window(options: Options) -> Result<(), String> {
         (104, 169, 353, 43),
         &heading,
     );
-    child(consent, "BUTTON", "拒绝", NO, (255, 247, 93, 36), &normal);
+    child(
+        consent,
+        "BUTTON",
+        "拒绝",
+        NO,
+        (255, 247, 93, 36),
+        &button_font,
+    );
     child(
         consent,
         "BUTTON",
         "允许连接",
         YES,
         (359, 247, 117, 36),
-        &normal,
+        &button_bold,
     );
-    desktop_menu::attach_menu(main);
     let mut privacy = PrivacyControl::Busy;
     privacy_control(main, privacy_button, privacy);
     let mut tray = desktop_menu::Tray::install(main);
@@ -679,6 +1019,24 @@ pub fn window(options: Options) -> Result<(), String> {
                     }
                 }
                 Input::Close(w) if w == main => break 'events,
+                Input::Button(desktop_menu::HOST_MENU) => {
+                    MENU_OPEN.with(|open| open.set(true));
+                    unsafe {
+                        InvalidateRect(host_menu, ptr::null(), 0);
+                        UpdateWindow(host_menu);
+                    }
+                    let selected = desktop_menu::host_menu_action(main, host_menu);
+                    MENU_OPEN.with(|open| open.set(false));
+                    unsafe {
+                        InvalidateRect(host_menu, ptr::null(), 0);
+                    }
+                    if selected != 0 {
+                        INPUT.with(|q| q.borrow_mut().push(Input::Button(selected)));
+                        unsafe {
+                            PostMessageW(main, WM_NULL, 0, 0);
+                        }
+                    }
+                }
                 Input::Button(desktop_menu::EXIT) => break 'events,
                 Input::Button(desktop_menu::UPDATE) => {
                     desktop_menu::show(main);
@@ -974,5 +1332,55 @@ mod tests {
         assert_eq!(single_parsed["privacy_events"].as_array().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn button_hierarchy_distinguishes_primary_tinted_secondary_and_sidebar_states() {
+        assert_eq!(button_spec(YES), (ButtonKind::Primary, PAPER));
+        assert_eq!(button_spec(NO), (ButtonKind::Secondary, PAPER));
+        assert_eq!(button_spec(RETRY), (ButtonKind::Primary, WHITE));
+        assert_eq!(
+            button_spec(desktop_menu::PRIVACY),
+            (ButtonKind::Primary, WHITE)
+        );
+        assert_eq!(button_spec(FIREWALL), (ButtonKind::Tinted, WHITE));
+        assert_eq!(
+            button_spec(desktop_menu::HOST_MENU),
+            (ButtonKind::Secondary, PAPER)
+        );
+        for id in [
+            desktop_menu::DEVICES,
+            desktop_menu::REPORT,
+            LOG,
+            LICENSES,
+            desktop_menu::UPDATE,
+        ] {
+            assert_eq!(button_spec(id), (ButtonKind::Sidebar, RAIL));
+        }
+
+        for kind in [
+            ButtonKind::Primary,
+            ButtonKind::Tinted,
+            ButtonKind::Secondary,
+            ButtonKind::Sidebar,
+        ] {
+            let normal = button_colors(kind, false, false, false);
+            let hover = button_colors(kind, false, false, true);
+            let pressed = button_colors(kind, false, true, false);
+            let disabled = button_colors(kind, true, false, false);
+            assert_ne!(normal.fill, hover.fill, "{kind:?} hover fill should differ");
+            assert_ne!(
+                hover.fill, pressed.fill,
+                "{kind:?} pressed fill should differ"
+            );
+            assert_ne!(
+                normal.fill, disabled.fill,
+                "{kind:?} disabled fill should differ"
+            );
+            assert_ne!(
+                normal.text, disabled.text,
+                "{kind:?} disabled text should differ"
+            );
+        }
     }
 }

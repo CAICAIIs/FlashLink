@@ -81,15 +81,17 @@ index 9d13f4b..d04243e 100644
      implementation 'org.bouncycastle:bcpkix-jdk15on:1.70'
      implementation 'org.jcodec:jcodec:0.2.3'
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 7be9a20..4e5f545 100644
+index 7be9a20..bf00bb5 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
-@@ -3,4 +3,5 @@
+@@ -2,6 +2,7 @@
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android">
  
      <uses-permission android:name="android.permission.INTERNET" />
 +    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
      <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
      <uses-permission android:name="android.permission.VIBRATE" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
 @@ -82,12 +83,38 @@
              android:name="android.game_mode_config"
              android:resource="@xml/game_mode_config" />
@@ -130,7 +132,7 @@ index 7be9a20..4e5f545 100644
              android:resizeableActivity="true"
              android:enableOnBackInvokedCallback="true"
              android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection">
-@@ -95,14 +114,7 @@
+@@ -95,14 +122,7 @@
              <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
              <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
  
@@ -145,7 +147,18 @@ index 7be9a20..4e5f545 100644
          </activity>
          <!-- Small hack to support launcher shortcuts without relaunching over and over again when the back button is pressed -->
          <activity
-@@ -142,6 +154,30 @@
+@@ -127,8 +147,9 @@
+             android:name=".preferences.StreamSettings"
+             android:resizeableActivity="true"
+             android:enableOnBackInvokedCallback="true"
++            android:theme="@style/FlashLinkSettingsTheme"
+             android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection"
+-            android:label="Streaming Settings">
++            android:label="@string/fl_settings_title">
+             <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
+             <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
+         </activity>
+@@ -142,6 +163,30 @@
              <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
              <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
          </activity>
@@ -1187,14 +1200,232 @@ index 7c7776b..ce8575e 100644
      }
  }
 diff --git a/app/src/main/java/com/limelight/preferences/StreamSettings.java b/app/src/main/java/com/limelight/preferences/StreamSettings.java
-index f5bd203..e0c923f 100644
+index f5bd203..23987b4 100644
 --- a/app/src/main/java/com/limelight/preferences/StreamSettings.java
 +++ b/app/src/main/java/com/limelight/preferences/StreamSettings.java
+@@ -64,7 +64,7 @@ public class StreamSettings extends Activity {
+ 
+         setContentView(R.layout.activity_stream_settings);
+ 
+-        UiHelper.notifyNewRootView(this);
++        com.limelight.FlashLinkStreamSettings.configureActivity(this);
+     }
+ 
+     @Override
+@@ -113,8 +113,8 @@ public class StreamSettings extends Activity {
+         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+             PreferenceConfiguration newPrefs = PreferenceConfiguration.readPreferences(this);
+             if (!newPrefs.language.equals(previousPrefs.language)) {
+-                // Restart the PC view to apply UI changes
+-                Intent intent = new Intent(this, PcView.class);
++                // Restart FlashLink to apply UI changes
++                Intent intent = new Intent(this, com.limelight.FlashLinkActivity.class);
+                 intent.setFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_NEW_TASK);
+                 startActivity(intent, null);
+             }
+@@ -266,7 +266,7 @@ public class StreamSettings extends Activity {
+         @Override
+         public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
+             View view = super.onCreateView(inflater, container, savedInstanceState);
+-            UiHelper.applyStatusBarPadding(view);
++            com.limelight.FlashLinkStreamSettings.styleList(view);
+             return view;
+         }
+ 
 @@ -275,6 +275,7 @@ public class StreamSettings extends Activity {
              super.onCreate(savedInstanceState);
-
+ 
              addPreferencesFromResource(R.xml.preferences);
 +            com.limelight.FlashLinkAudio.addPreferences((PreferenceCategory) findPreference("category_audio_settings"));
              PreferenceScreen screen = getPreferenceScreen();
-
+ 
              // hide on-screen controls category on non touch screen devices
+@@ -700,6 +701,8 @@ public class StreamSettings extends Activity {
+                     return true;
+                 }
+             });
++
++            com.limelight.FlashLinkStreamSettings.stylePreferences(screen);
+         }
+     }
+ }
+diff --git a/app/src/main/res/layout/activity_stream_settings.xml b/app/src/main/res/layout/activity_stream_settings.xml
+index fa3674b..af3963a 100644
+--- a/app/src/main/res/layout/activity_stream_settings.xml
++++ b/app/src/main/res/layout/activity_stream_settings.xml
+@@ -1,8 +1,54 @@
+-<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
++    android:id="@+id/fl_settings_root"
+     android:layout_width="match_parent"
+     android:layout_height="match_parent"
+-    android:id="@+id/stream_settings"
++    android:background="#F1F5F8"
++    android:orientation="vertical"
+     tools:context=".preferences.StreamSettings">
+ 
+-</RelativeLayout>
+\ No newline at end of file
++    <LinearLayout
++        android:id="@+id/fl_settings_header"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:background="#F1F5F8"
++        android:gravity="center_vertical"
++        android:orientation="horizontal">
++
++        <ImageButton
++            android:id="@+id/fl_settings_back"
++            android:layout_width="48dp"
++            android:layout_height="48dp"
++            android:layout_marginTop="4dp"
++            android:layout_marginBottom="4dp"
++            android:background="?android:attr/selectableItemBackgroundBorderless"
++            android:contentDescription="@string/fl_settings_back"
++            android:scaleType="center"
++            android:src="@drawable/fl_back" />
++
++        <TextView
++            android:id="@+id/fl_settings_title"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="4dp"
++            android:layout_weight="1"
++            android:ellipsize="end"
++            android:fontFamily="sans-serif-medium"
++            android:singleLine="true"
++            android:text="@string/fl_settings_title"
++            android:textColor="#191E25"
++            android:textSize="20sp" />
++    </LinearLayout>
++
++    <View
++        android:layout_width="match_parent"
++        android:layout_height="1px"
++        android:background="#150C2440" />
++
++    <FrameLayout
++        android:id="@+id/stream_settings"
++        android:layout_width="match_parent"
++        android:layout_height="0dp"
++        android:layout_weight="1" />
++</LinearLayout>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 82cf322..98abc39 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -67,7 +67,7 @@
+ 	    Using remote desktop software can also cause this error. Try rebooting your machine or reinstalling GFE.
+     </string>
+     <string name="title_decoding_error">Video Decoder Crashed</string>
+-    <string name="message_decoding_error">Moonlight has crashed due to an incompatibility with this device\'s video decoder. Try adjusting the streaming settings if the crashes continue.</string>
++    <string name="message_decoding_error">The stream player stopped due to a video decoder incompatibility on this device. Try adjusting playback settings if this continues.</string>
+     <string name="title_decoding_reset">Video Settings Reset</string>
+     <string name="message_decoding_reset">Your device\'s video decoder continues to crash at your selected streaming settings. Your streaming settings have been reset to default.</string>
+     <string name="error_usb_prohibited">USB access is prohibited by your device administrator. Check your Knox or MDM settings.</string>
+@@ -177,12 +177,12 @@
+     <string name="summary_seekbar_vibrate_fallback_strength">Amplify or reduce the vibration intensity on your device</string>
+     <string name="suffix_seekbar_vibrate_fallback_strength">%</string>
+     <string name="title_seekbar_deadzone">Adjust analog stick deadzone</string>
+-    <string name="summary_seekbar_deadzone">Note: Some games can enforce a larger deadzone than what Moonlight is configured to use.</string>
++    <string name="summary_seekbar_deadzone">Some games enforce their own stick deadzone; if larger than this setting, the game\'s deadzone takes effect.</string>
+     <string name="suffix_seekbar_deadzone">%</string>
+     <string name="title_checkbox_xb1_driver">Xbox 360/One USB gamepad driver</string>
+     <string name="summary_checkbox_xb1_driver">Enables a built-in USB driver for devices without native Xbox controller support</string>
+     <string name="title_checkbox_usb_bind_all">Override native Xbox gamepad support</string>
+-    <string name="summary_checkbox_usb_bind_all">Use Moonlight\'s USB driver for all supported gamepads, even if native Xbox controller support is present</string>
++    <string name="summary_checkbox_usb_bind_all">Use the built-in USB driver for all supported gamepads, even if native Xbox controller support is present</string>
+     <string name="title_checkbox_mouse_emulation">Mouse emulation via gamepad</string>
+     <string name="summary_checkbox_mouse_emulation">Long pressing the Start button will switch the gamepad into mouse mode</string>
+     <string name="title_checkbox_flip_face_buttons">Flip face buttons</string>
+@@ -223,13 +223,13 @@
+     <string name="title_checkbox_enable_pip">Enable Picture-in-Picture observer mode</string>
+     <string name="summary_checkbox_enable_pip">Allows the stream to be viewed (but not controlled) while multitasking</string>
+     <string name="title_language_list">Language</string>
+-    <string name="summary_language_list">Language to use for Moonlight</string>
++    <string name="summary_language_list">Choose the display language</string>
+     <string name="title_checkbox_small_icon_mode">Use small box art</string>
+     <string name="summary_checkbox_small_icon_mode">Smaller box art in the app grid allows more apps to be visible on screen</string>
+ 
+     <string name="category_host_settings">Host Settings</string>
+     <string name="title_checkbox_enable_sops">Optimize game settings</string>
+-    <string name="summary_checkbox_enable_sops">Allow GFE to modify game settings for optimal streaming</string>
++    <string name="summary_checkbox_enable_sops">Allow the host to modify game settings for optimal streaming</string>
+     <string name="title_checkbox_host_audio">Play audio on PC</string>
+     <string name="summary_checkbox_host_audio">Play audio from the computer and this device</string>
+ 
+@@ -259,7 +259,7 @@
+     <string name="title_troubleshooting">Troubleshooting guide</string>
+     <string name="summary_troubleshooting">View tips for diagnosing and fixing common streaming issues</string>
+     <string name="title_privacy_policy">Privacy policy</string>
+-    <string name="summary_privacy_policy">View Moonlight\'s privacy policy</string>
++    <string name="summary_privacy_policy">View privacy policy</string>
+ 
+     <!-- Toasts -->
+     <string name="toast_controller_type_changed">Gamepad type may be changed due to motion sensor emulation</string>
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index c03cd57..5c48ae6 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -42,7 +42,7 @@
+     <string name="error_unknown_host"> 无法解析主机地址 </string>
+     <string name="error_404">GFE返回了HTTP 404 错误，确保你的电脑显卡支持串流。使用远程桌面软件同样会引起此错误，请尝试重启电脑或重装GFE。</string>
+     <string name="title_decoding_error"> 视频解码器崩溃 </string>
+-    <string name="message_decoding_error">由于与该设备的视频解码器不兼容，Moonlight已崩溃。如果崩溃继续，请尝试调整串流设置。</string>
++    <string name="message_decoding_error">由于与该设备的视频解码器不兼容，串流播放器已异常退出。如果问题持续，请尝试调整播放设置。</string>
+     <string name="title_decoding_reset"> 重置视频设置 </string>
+     <string name="message_decoding_reset"> 由于设备的视频解码器在你选择的串流设置上持续崩溃，已重置你的串流设置。 </string>
+     <string name="error_usb_prohibited"> 设备管理员已禁止USB访问。请检查您的Knox或MDM设置。 </string>
+@@ -108,7 +108,7 @@
+     <string name="title_resolution_list"> 视频分辨率 </string>
+     <string name="summary_resolution_list">高分辨率提升图像清晰度。低分辨率提升在低端设备和较慢网络中的串流体验。</string>
+     <string name="title_fps_list"> 视频帧数 </string>
+-    <string name="summary_fps_list">高帧数提升视频流流畅度。低帧数提升在低端设备中的串流体验。</string>
++    <string name="summary_fps_list">高帧数提升画面流畅度。低帧数提升在低端设备中的串流体验。</string>
+     <string name="title_seekbar_bitrate"> 视频码率 </string>
+     <string name="summary_seekbar_bitrate">高码率提升图像质量。低码率提升在较慢网络中的串流体验。</string>
+     <string name="title_unlock_fps"> 解锁所有可用帧数 </string>
+@@ -133,7 +133,7 @@
+     <string name="title_checkbox_xb1_driver">Xbox 360/One 手柄驱动 </string>
+     <string name="summary_checkbox_xb1_driver"> 为缺少原生Xbox手柄支持的设备启用内置USB驱动 </string>
+     <string name="title_checkbox_usb_bind_all"> 覆盖安卓手柄支持 </string>
+-    <string name="summary_checkbox_usb_bind_all"> 强制Moonlight的USB驱动接管所有受支持的Xbox手柄 </string>
++    <string name="summary_checkbox_usb_bind_all">强制使用内置 USB 驱动接管所有受支持的 Xbox 手柄</string>
+     <string name="title_checkbox_mouse_emulation"> 通过手柄模拟鼠标 </string>
+     <string name="summary_checkbox_mouse_emulation"> 长按开始键将手柄切换为鼠标模式 </string>
+     <string name="title_checkbox_mouse_nav_buttons"> 启用前进后退鼠标键 </string>
+@@ -154,12 +154,12 @@
+     <string name="toast_reset_osc_success"> 屏幕按钮布局已经重置 </string>
+     <string name="category_ui_settings"> 界面设置 </string>
+     <string name="title_language_list"> 语言 </string>
+-    <string name="summary_language_list"> 选择Moonlight显示的语言 </string>
++    <string name="summary_language_list">选择应用界面的显示语言</string>
+     <string name="title_checkbox_small_icon_mode"> 使用小图标 </string>
+     <string name="summary_checkbox_small_icon_mode"> 使用小图标以在屏幕上显示更多项目 </string>
+     <string name="category_host_settings"> 主机设置 </string>
+     <string name="title_checkbox_enable_sops"> 优化游戏设置 </string>
+-    <string name="summary_checkbox_enable_sops"> 允许GFE为最佳串流效果自动更改游戏设置 </string>
++    <string name="summary_checkbox_enable_sops">允许主机为最佳串流效果自动调整游戏设置</string>
+     <string name="title_checkbox_host_audio"> 在电脑上播放声音 </string>
+     <string name="summary_checkbox_host_audio"> 在电脑和本设备同时输出声音 </string>
+     <string name="category_advanced_settings"> 高级设置 </string>
+@@ -237,7 +237,7 @@
+     <string name="pacing_smoothness">优先视频流畅度（可能会显著增大延迟）</string>
+     <string name="summary_setup_guide">查看有关如何设置游戏电脑以进行流传输的说明</string>
+     <string name="title_privacy_policy">隐私政策</string>
+-    <string name="summary_privacy_policy">查看 Moonlight 隐私政策</string>
++    <string name="summary_privacy_policy">查看隐私政策</string>
+     <string name="category_help">帮助</string>
+     <string name="title_setup_guide">安装向导</string>
+     <string name="title_troubleshooting">解决方案向导</string>
+@@ -245,7 +245,7 @@
+     <string name="summary_frame_pacing">指定如何平衡视频延迟和流畅度</string>
+     <string name="pacing_balanced_alt">有FPS限制的平衡</string>
+     <string name="pacing_latency">优先最低延迟</string>
+-    <string name="summary_seekbar_deadzone">注意：有些游戏可以执行一个比Moonlight摇杆配置的更大的盲区。</string>
++    <string name="summary_seekbar_deadzone">部分游戏内置的摇杆死区可能大于此处设置，实际生效范围以两者中较大者为准。</string>
+     <string name="title_checkbox_absolute_mouse_mode">适合远程桌面的鼠标模式</string>
+     <string name="summary_checkbox_absolute_mouse_mode">这可以使得鼠标加速在远程桌面使用中表现得更自然，但它与许多游戏不兼容。</string>
+     <string name="resolution_prefix_native_landscape">（横向）</string>

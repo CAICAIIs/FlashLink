@@ -1,8 +1,8 @@
 use super::wide;
 use crate::management::PairedDevice;
-use std::ptr;
+use std::{cell::RefCell, ptr};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
@@ -14,32 +14,71 @@ pub const REPORT: usize = 2104;
 pub const PRIVACY: usize = 2105;
 pub const RESTORE: usize = 2107;
 pub const UPDATE: usize = 2108;
+pub const HOST_MENU: usize = 2109;
+
+struct PrivacyMenuItem {
+    label: String,
+    enabled: bool,
+}
+
+thread_local! {
+    static PRIVACY_ITEM: RefCell<PrivacyMenuItem> = RefCell::new(PrivacyMenuItem {
+        label: "防窥模式".to_owned(),
+        enabled: false,
+    });
+}
 
 fn add(menu: HMENU, id: usize, title: &str) {
     unsafe { AppendMenuW(menu, MF_STRING, id, wide(title).as_ptr()) };
 }
 
-pub fn attach_menu(window: HWND) {
-    unsafe {
-        let bar = CreateMenu();
-        let actions = CreatePopupMenu();
-        add(actions, PRIVACY, "防窥模式");
-        add(actions, RESTORE, "本机恢复显示…");
-        add(actions, DEVICES, "管理已授权设备…");
-        add(actions, REPORT, "导出测试报告…");
-        add(actions, UPDATE, "检查更新…");
-        add(actions, EXIT, "退出主机");
-        AppendMenuW(bar, MF_POPUP, actions as usize, wide("主机(&H)").as_ptr());
-        SetMenu(window, bar);
-    }
+fn add_item(menu: HMENU, id: usize, title: &str, enabled: bool) {
+    let flags = MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED };
+    unsafe { AppendMenuW(menu, flags, id, wide(title).as_ptr()) };
 }
 
-pub fn set_privacy(window: HWND, label: &str, enabled: bool) {
+fn add_separator(menu: HMENU) {
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null()) };
+}
+
+pub fn set_privacy(_window: HWND, label: &str, enabled: bool) {
+    PRIVACY_ITEM.with(|item| {
+        let mut item = item.borrow_mut();
+        item.label.clear();
+        item.label.push_str(label);
+        item.enabled = enabled;
+    });
+}
+
+pub fn host_menu_action(window: HWND, anchor: HWND) -> usize {
+    let menu = unsafe { CreatePopupMenu() };
+    PRIVACY_ITEM.with(|item| {
+        let item = item.borrow();
+        add_item(menu, PRIVACY, &item.label, item.enabled);
+    });
+    add_separator(menu);
+    add(menu, RESTORE, "本机恢复显示(&R)…");
+    add(menu, DEVICES, "管理已授权设备(&D)…");
+    add(menu, REPORT, "导出测试报告(&E)…");
+    add(menu, UPDATE, "检查更新(&U)…");
+    add_separator(menu);
+    add(menu, EXIT, "退出主机(&X)");
+
     unsafe {
-        let menu = GetSubMenu(GetMenu(window), 0);
-        let flags = MF_BYCOMMAND | MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED };
-        ModifyMenuW(menu, PRIVACY as u32, flags, PRIVACY, wide(label).as_ptr());
-        DrawMenuBar(window);
+        let mut rect = RECT::default();
+        GetWindowRect(anchor, &mut rect);
+        SetForegroundWindow(window);
+        let selected = TrackPopupMenuEx(
+            menu,
+            TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTBUTTON,
+            rect.right,
+            rect.bottom + 4,
+            window,
+            ptr::null(),
+        );
+        PostMessageW(window, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        selected as usize
     }
 }
 
