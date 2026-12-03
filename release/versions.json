@@ -1,4 +1,4 @@
 {
-  "windows": {"version": "0.4.0", "build": 320},
-  "android": {"version": "0.4.0", "build": 320}
+  "windows": {"version": "0.5.0", "build": 322},
+  "android": {"version": "0.5.0", "build": 322}
 }
