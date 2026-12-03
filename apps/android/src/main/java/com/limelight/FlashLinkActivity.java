@@ -92,6 +92,15 @@ public final class FlashLinkActivity extends FlutterActivity {
         MethodChannel channel = new MethodChannel(
                 engine.getDartExecutor().getBinaryMessenger(), "dev.flashlink/player");
         channel.setMethodCallHandler((call, result) -> {
+            if (call.method.equals("getAccent")) {
+                result.success(FlashLinkDesign.accentKey(this));
+                return;
+            }
+            if (call.method.equals("setAccent")) {
+                FlashLinkDesign.setAccent(this, (String) call.arguments);
+                result.success(null);
+                return;
+            }
             if (call.method.equals("appVersion")) {
                 result.success(updates.version());
                 return;

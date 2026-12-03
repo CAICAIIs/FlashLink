@@ -2,14 +2,12 @@
 package com.limelight;
 
 import android.app.Activity;
-import android.graphics.Insets;
 import android.os.Build;
 import android.preference.CheckBoxPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 import android.preference.PreferenceGroup;
 import android.preference.PreferenceScreen;
-import android.view.DisplayCutout;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -17,36 +15,40 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.ListView;
 
-/** Applies the FlashLink light theme chrome, safe-area insets, and card styling to StreamSettings. */
+/** Applies the FlashLink pink-blue chrome, safe-area insets, and card styling to StreamSettings. */
 public final class FlashLinkStreamSettings {
-    private static final int PAPER = 0xfff1f5f8;
     private static final int MAX_LIST_WIDTH_DP = 760;
 
     private FlashLinkStreamSettings() {}
 
     public static void configureActivity(Activity activity) {
+        FlashLinkDesign.Palette palette = FlashLinkDesign.of(activity);
         Window window = activity.getWindow();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.getAttributes().layoutInDisplayCutoutMode =
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(params);
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.setStatusBarColor(PAPER);
-        window.setNavigationBarColor(PAPER);
+        window.setStatusBarColor(palette.paper);
+        window.setNavigationBarColor(palette.paper);
+        int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false);
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
-                int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                controller.setSystemBarsAppearance(lightBars, lightBars);
+                controller.setSystemBarsAppearance(palette.dark ? 0 : lightBars, lightBars);
             }
         } else {
             int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+            if (!palette.dark) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
             }
             window.getDecorView().setSystemUiVisibility(flags);
         }
@@ -64,7 +66,7 @@ public final class FlashLinkStreamSettings {
         int headerStart = dp(activity, 4);
         int headerEnd = dp(activity, 16);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            int[] safe = extractSafeInsets(insets);
+            int[] safe = FlashLinkDesign.safeInsets(insets);
             header.setPadding(safe[0] + headerStart, safe[1], safe[2] + headerEnd, 0);
             content.setPadding(safe[0], 0, safe[2], 0);
             View list = content.findViewById(android.R.id.list);
@@ -79,14 +81,15 @@ public final class FlashLinkStreamSettings {
 
     public static void styleList(View fragmentView) {
         if (fragmentView == null) return;
-        fragmentView.setBackgroundColor(PAPER);
+        int paper = FlashLinkDesign.of(fragmentView.getContext()).paper;
+        fragmentView.setBackgroundColor(paper);
         View listView = fragmentView.findViewById(android.R.id.list);
         if (!(listView instanceof ListView)) return;
         ListView list = (ListView) listView;
         list.setDivider(null);
         list.setDividerHeight(0);
         list.setSelector(android.R.color.transparent);
-        list.setBackgroundColor(PAPER);
+        list.setBackgroundColor(paper);
         list.setClipToPadding(false);
         list.setScrollBarStyle(View.SCROLLBARS_OUTSIDE_OVERLAY);
 
@@ -97,7 +100,7 @@ public final class FlashLinkStreamSettings {
         }
         applyListPadding(list, bottomInset);
         list.setOnApplyWindowInsetsListener((v, insets) -> {
-            int[] safe = extractSafeInsets(insets);
+            int[] safe = FlashLinkDesign.safeInsets(insets);
             applyListPadding((ListView) v, safe[3]);
             return insets;
         });
@@ -170,35 +173,6 @@ public final class FlashLinkStreamSettings {
             side = (widthPx - maxPx) / 2;
         }
         list.setPadding(side, dp(list.getContext(), 4), side, dp(list.getContext(), 24) + bottomInset);
-    }
-
-    private static int[] extractSafeInsets(WindowInsets insets) {
-        if (insets == null) {
-            return new int[] {0, 0, 0, 0};
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            Insets cutout = insets.getInsets(WindowInsets.Type.displayCutout());
-            return FlashLinkSettingsLayout.safePadding(
-                    bars.left, bars.top, bars.right, bars.bottom,
-                    cutout.left, cutout.top, cutout.right, cutout.bottom);
-        }
-        int cutLeft = 0, cutTop = 0, cutRight = 0, cutBottom = 0;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            DisplayCutout cutout = insets.getDisplayCutout();
-            if (cutout != null) {
-                cutLeft = cutout.getSafeInsetLeft();
-                cutTop = cutout.getSafeInsetTop();
-                cutRight = cutout.getSafeInsetRight();
-                cutBottom = cutout.getSafeInsetBottom();
-            }
-        }
-        return FlashLinkSettingsLayout.safePadding(
-                insets.getSystemWindowInsetLeft(),
-                insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(),
-                insets.getSystemWindowInsetBottom(),
-                cutLeft, cutTop, cutRight, cutBottom);
     }
 
     private static int dp(android.content.Context context, int value) {

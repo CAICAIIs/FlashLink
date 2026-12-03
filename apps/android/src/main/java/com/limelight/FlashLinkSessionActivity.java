@@ -1,20 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
+import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.widget.Button;
+import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
+import android.view.animation.PathInterpolator;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.limelight.binding.PlatformBinding;
@@ -33,12 +52,20 @@ import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 
 public final class FlashLinkSessionActivity extends Activity {
-    private TextView status, pinText;
-    private Button closeButton;
+    private static final int PLAY_DESKTOP = 71;
+
+    private enum Phase { CONNECTING, PAIRING, ERROR }
+
+    private TextView status, detail, pinText, closeButton, retryButton;
+    private View phaseDot, pinCard;
+    private ShimmerBar progress;
+    private ScrollView scroll;
+    private LinearLayout column;
     private GLSurfaceView rendererProbe;
+    private ObjectAnimator pulse;
+    private Phase phase = Phase.CONNECTING;
     private final Handler handler = new Handler();
     private boolean resumed;
-    private static final int PLAY_DESKTOP = 71;
     private final FlashLinkReconnect recovery = new FlashLinkReconnect();
     private final Runnable recoveryTimeout = this::expireRecovery;
     private boolean gameOpen;
@@ -49,23 +76,12 @@ public final class FlashLinkSessionActivity extends Activity {
     private final Runnable timeout = () -> fail("配对已超时，请在两端重新发起连接。");
 
     @Override protected void onCreate(Bundle state) {
+        FlashLinkDesign.applyAccent(this);
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        LinearLayout panel = new LinearLayout(this);
-        panel.setGravity(Gravity.CENTER);
-        panel.setPadding(32, 24, 32, 24);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        cacheGlRenderer(panel);
-        TextView title = label(panel, "FlashLink · " + getIntent().getStringExtra(FlashLinkActivity.NAME), 24);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        status = label(panel, "正在连接电脑…", 17);
-        pinText = label(panel, "", 25);
-        pinText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        closeButton = new Button(this);
-        closeButton.setText("取消连接");
-        closeButton.setOnClickListener(v -> finish());
-        panel.addView(closeButton);
-        setContentView(panel);
+        buildInterface();
+        setContentView(root);
+        applyChrome();
         gameOpen = state != null && state.getBoolean("player");
         if (gameOpen) return; // Android will deliver the result of the existing child.
         if (state != null && state.getBoolean("recovering")) {
@@ -75,7 +91,267 @@ public final class FlashLinkSessionActivity extends Activity {
         new Thread(this::connect, "FlashLink Desktop").start();
     }
 
-    private void cacheGlRenderer(LinearLayout panel) {
+    // ---- Pink-blue chrome -------------------------------------------------
+
+    private FrameLayout root;
+
+    private void applyChrome() {
+        FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
+        Window window = getWindow();
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+            window.setNavigationBarContrastEnforced(false);
+        } else {
+            window.setStatusBarColor(palette.paper);
+            window.setNavigationBarColor(palette.paper);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(palette.dark ? 0 : light, light);
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+            if (!palette.dark) {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= 26) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            }
+            window.getDecorView().setSystemUiVisibility(flags);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams params = window.getAttributes();
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(params);
+        }
+    }
+
+    private int pageSide() {
+        int width = getResources().getConfiguration().screenWidthDp;
+        return width >= 1100 ? 40 : width >= 800 ? 32 : 16;
+    }
+
+    private void buildInterface() {
+        final FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
+        root = new FrameLayout(this);
+        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
+                FlashLinkDesign.mix(palette.paper, palette.cover[0], 0.34f),
+                palette.paper,
+                FlashLinkDesign.mix(palette.paper, palette.cover[2], 0.20f)}));
+
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        root.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+
+        FrameLayout frame = new FrameLayout(this);
+        scroll.addView(frame, new ScrollView.LayoutParams(-1, -2));
+
+        column = new LinearLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int width = MeasureSpec.getSize(widthSpec);
+                if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED
+                        && width > dp(560)) {
+                    widthSpec = MeasureSpec.makeMeasureSpec(dp(560), MeasureSpec.EXACTLY);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+        column.setPadding(dp(pageSide()), dp(28), dp(pageSide()), dp(24));
+        frame.addView(column, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+
+        buildBrand(palette);
+        buildStatusCard(palette);
+        buildActions(palette);
+        buildFooter(palette);
+
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int[] safe = FlashLinkDesign.safeInsets(insets);
+            scroll.setPadding(0, safe[1], 0, safe[3]);
+            int side = dp(pageSide());
+            column.setPadding(side + safe[0], dp(28), side + safe[2], dp(24));
+            return insets;
+        });
+        root.requestApplyInsets();
+        updatePhase(Phase.CONNECTING);
+        playEntrance();
+    }
+
+    private void buildBrand(FlashLinkDesign.Palette palette) {
+        LinearLayout brand = new LinearLayout(this);
+        brand.setOrientation(LinearLayout.VERTICAL);
+        brand.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.fl_bolt);
+        mark.setColorFilter(palette.onAccent);
+        GradientDrawable badge = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{FlashLinkDesign.mix(palette.accent, palette.surface, 0.15f), palette.accent});
+        badge.setCornerRadius(dp(18));
+        mark.setBackground(badge);
+        mark.setPadding(dp(15), dp(15), dp(15), dp(15));
+        mark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        brand.addView(mark, new LinearLayout.LayoutParams(dp(58), dp(58)));
+
+        TextView wordmark = text("FlashLink", 25, palette.ink, Typeface.BOLD);
+        wordmark.setGravity(Gravity.CENTER);
+        wordmark.setLetterSpacing(0.01f);
+        LinearLayout.LayoutParams wordParams = new LinearLayout.LayoutParams(-2, -2);
+        wordParams.topMargin = dp(14);
+        brand.addView(wordmark, wordParams);
+
+        String name = getIntent().getStringExtra(FlashLinkActivity.NAME);
+        TextView host = text(name == null || name.isEmpty() ? "这台电脑" : "连接到 " + name,
+                15, palette.muted, Typeface.NORMAL);
+        host.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hostParams = new LinearLayout.LayoutParams(-2, -2);
+        hostParams.topMargin = dp(6);
+        brand.addView(host, hostParams);
+
+        column.addView(brand, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void buildStatusCard(FlashLinkDesign.Palette palette) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(FlashLinkDesign.outlined(palette.surface, palette.outline,
+                FlashLinkDesign.RADIUS_MD, this));
+        card.setPadding(dp(20), dp(18), dp(20), dp(18));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        FrameLayout dotHolder = new FrameLayout(this);
+        phaseDot = new View(this);
+        phaseDot.setBackground(FlashLinkDesign.circle(palette.accent));
+        dotHolder.addView(phaseDot, new FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER));
+        row.addView(dotHolder, new LinearLayout.LayoutParams(dp(18), dp(18)));
+
+        status = text("正在连接电脑…", 17, palette.ink, Typeface.BOLD);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        statusParams.leftMargin = dp(6);
+        row.addView(status, statusParams);
+        card.addView(row);
+
+        detail = text("正在准备安全连接…", 13, palette.muted, Typeface.NORMAL);
+        detail.setLineSpacing(0, 1.35f);
+        LinearLayout.LayoutParams detailParams = new LinearLayout.LayoutParams(-1, -2);
+        detailParams.topMargin = dp(8);
+        card.addView(detail, detailParams);
+
+        progress = new ShimmerBar(this, palette);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-1, dp(4));
+        progressParams.topMargin = dp(14);
+        card.addView(progress, progressParams);
+
+        pinCard = buildPinCard(palette);
+        LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(-1, -2);
+        pinParams.topMargin = dp(14);
+        card.addView(pinCard, pinParams);
+
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+        cardParams.topMargin = dp(26);
+        column.addView(card, cardParams);
+    }
+
+    private View buildPinCard(FlashLinkDesign.Palette palette) {
+        LinearLayout pin = new LinearLayout(this);
+        pin.setOrientation(LinearLayout.VERTICAL);
+        pin.setBackground(FlashLinkDesign.shape(palette.soft, FlashLinkDesign.RADIUS_MD, this));
+        pin.setPadding(dp(16), dp(14), dp(16), dp(14));
+        pin.setVisibility(View.GONE);
+
+        TextView label = text("在电脑上核对验证码", 13, palette.accentText, Typeface.BOLD);
+        pin.addView(label);
+
+        pinText = text("", 34, palette.ink, Typeface.BOLD);
+        pinText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pinText.setLetterSpacing(0.16f);
+        LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(-1, -2);
+        pinParams.topMargin = dp(4);
+        pin.addView(pinText, pinParams);
+
+        TextView hint = text("核对一致后，点击电脑上的「允许」", 13, palette.muted, Typeface.NORMAL);
+        LinearLayout.LayoutParams hintParams = new LinearLayout.LayoutParams(-1, -2);
+        hintParams.topMargin = dp(2);
+        pin.addView(hint, hintParams);
+        return pin;
+    }
+
+    private void buildActions(FlashLinkDesign.Palette palette) {
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+
+        retryButton = action("重试连接", true, palette);
+        retryButton.setOnClickListener(v -> retryConnect());
+        retryButton.setVisibility(View.GONE);
+        actions.addView(retryButton, new LinearLayout.LayoutParams(0, dp(48), 1f));
+
+        closeButton = action("取消连接", false, palette);
+        closeButton.setOnClickListener(v -> finish());
+        LinearLayout.LayoutParams closeParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        closeParams.leftMargin = dp(10);
+        actions.addView(closeButton, closeParams);
+
+        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(-1, -2);
+        actionParams.topMargin = dp(22);
+        column.addView(actions, actionParams);
+    }
+
+    private void buildFooter(FlashLinkDesign.Palette palette) {
+        TextView footer = text("仅在同一局域网内连接 · 两端确认后开始串流",
+                12, palette.muted, Typeface.NORMAL);
+        footer.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(18);
+        column.addView(footer, params);
+
+        cacheGlRenderer(column);
+    }
+
+    private TextView action(String label, boolean filled, FlashLinkDesign.Palette palette) {
+        TextView view = text(label, 15, filled ? palette.onAccent : palette.accentText,
+                Typeface.BOLD);
+        view.setGravity(Gravity.CENTER);
+        view.setMinHeight(dp(48));
+        view.setPadding(dp(18), 0, dp(18), 0);
+        view.setClickable(true);
+        view.setFocusable(true);
+        view.setBackground(filled
+                ? FlashLinkDesign.pressable(palette.accent, Color.TRANSPARENT,
+                        FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.onAccent, 0.22f), this)
+                : FlashLinkDesign.pressable(palette.surface, palette.outline,
+                        FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.accent, 0.16f), this));
+        return view;
+    }
+
+    private TextView text(String value, float size, int color, int style) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextColor(color);
+        view.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
+        view.setTypeface(Typeface.create("sans-serif", style), style);
+        return view;
+    }
+
+    private int dp(float value) {
+        return FlashLinkDesign.dp(this, value);
+    }
+
+    private void cacheGlRenderer(LinearLayout column) {
         // The upstream PC picker normally populates this cache for MediaCodec's driver workarounds.
         GlPreferences prefs = GlPreferences.readPreferences(this);
         if (Build.FINGERPRINT.equals(prefs.savedFingerprint) && !prefs.glRenderer.isEmpty()) return;
@@ -92,18 +368,147 @@ public final class FlashLinkSessionActivity extends Activity {
             public void onDrawFrame(javax.microedition.khronos.opengles.GL10 gl) { }
         });
         rendererProbe.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
-        panel.addView(rendererProbe, 1, 1);
+        column.addView(rendererProbe, 1, 1);
     }
 
-    private TextView label(LinearLayout panel, String text, int size) {
-        TextView view = new TextView(this);
-        view.setGravity(Gravity.CENTER);
-        view.setText(text);
-        view.setTextSize(size);
-        view.setPadding(0, 10, 0, 10);
-        panel.addView(view);
-        return view;
+    // ---- State and motion -------------------------------------------------
+
+    private void playEntrance() {
+        if (FlashLinkDesign.reduced(this) || column == null) return;
+        PathInterpolator curve = new PathInterpolator(0.33f, 1f, 0.68f, 1f);
+        for (int i = 0; i < column.getChildCount(); i++) {
+            View child = column.getChildAt(i);
+            if (child == rendererProbe) continue;
+            child.setAlpha(0f);
+            child.setTranslationY(dp(14));
+            child.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setStartDelay(40L * Math.min(i, 5))
+                    .setDuration(FlashLinkDesign.SLOW)
+                    .setInterpolator(curve)
+                    .start();
+        }
     }
+
+    private void setStatus(CharSequence value) {
+        if (status == null || value == null) return;
+        String next = value.toString();
+        if (next.contentEquals(status.getText())) return;
+        status.animate().cancel();
+        status.setText(next);
+        if (FlashLinkDesign.reduced(this)) {
+            status.setAlpha(1f);
+        } else {
+            status.setAlpha(0.35f);
+            status.animate().alpha(1f).setDuration(FlashLinkDesign.MEDIUM).start();
+        }
+    }
+
+    private void setDetail(CharSequence value) {
+        if (detail != null && value != null
+                && !detail.getText().toString().equals(value.toString())) {
+            detail.setText(value);
+        }
+    }
+
+    private void setStage(String stage) {
+        runOnUiThread(() -> {
+            if (!stopped && phase != Phase.PAIRING && phase != Phase.ERROR) {
+                setDetail("正在" + stage + "…");
+            }
+        });
+    }
+
+    private void showPin(String code) {
+        if (pinText == null || code == null || code.isEmpty()) return;
+        pinText.setText(code);
+        updatePhase(Phase.PAIRING);
+        if (pinCard.getVisibility() != View.VISIBLE) {
+            pinCard.setVisibility(View.VISIBLE);
+            if (!FlashLinkDesign.reduced(this)) {
+                pinCard.setAlpha(0f);
+                pinCard.setScaleX(0.92f);
+                pinCard.setScaleY(0.92f);
+                pinCard.animate()
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(FlashLinkDesign.SLOW)
+                        .setInterpolator(new OvershootInterpolator(0.9f))
+                        .start();
+            }
+        }
+    }
+
+    private void hidePin() {
+        if (pinCard != null) pinCard.setVisibility(View.GONE);
+        if (pinText != null) pinText.setText("");
+        if (phase == Phase.PAIRING) updatePhase(Phase.CONNECTING);
+    }
+
+    private void showRetry() {
+        if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
+    }
+
+    private void hideRetry() {
+        if (retryButton != null) retryButton.setVisibility(View.GONE);
+    }
+
+    private void updatePhase(Phase next) {
+        phase = next;
+        if (phaseDot != null) {
+            FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
+            int color = next == Phase.ERROR ? palette.danger
+                    : palette.accent;
+            phaseDot.setBackground(FlashLinkDesign.circle(color));
+        }
+        if (resumed) applyMotion();
+        else if (progress != null) progress.setRunning(false);
+    }
+
+    private void applyMotion() {
+        boolean active = phase != Phase.ERROR;
+        if (progress != null) progress.setRunning(active);
+        pulseDot(active);
+    }
+
+    private void pulseDot(boolean active) {
+        stopPulse();
+        if (!active || phaseDot == null || FlashLinkDesign.reduced(this)) return;
+        pulse = ObjectAnimator.ofPropertyValuesHolder(phaseDot,
+                PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.55f),
+                PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.55f),
+                PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0.35f));
+        pulse.setDuration(900);
+        pulse.setRepeatCount(ValueAnimator.INFINITE);
+        pulse.setRepeatMode(ValueAnimator.REVERSE);
+        pulse.setInterpolator(new AccelerateDecelerateInterpolator());
+        pulse.start();
+    }
+
+    private void stopPulse() {
+        if (pulse != null) {
+            pulse.cancel();
+            pulse = null;
+        }
+        if (phaseDot != null) {
+            phaseDot.setScaleX(1f);
+            phaseDot.setScaleY(1f);
+            phaseDot.setAlpha(1f);
+        }
+    }
+
+    private void retryConnect() {
+        if (!resumed || isFinishing() || isDestroyed()) return;
+        // Keep Flutter's activity-result recipient and isolate callbacks still
+        // unwinding from the failed attempt, including its expired deadline.
+        Intent retry = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+        startActivity(retry);
+        finish();
+    }
+
+    // ---- Connection flow --------------------------------------------------
 
     private NvHTTP client(ComputerDetails.AddressTuple address, int httpsPort, String uid, X509Certificate cert) throws IOException {
         NvHTTP http = new NvHTTP(address, httpsPort, uid, cert, PlatformBinding.getCryptoProvider(this));
@@ -119,6 +524,7 @@ public final class FlashLinkSessionActivity extends Activity {
             String digest = getIntent().getStringExtra(FlashLinkActivity.ID);
             String host = getIntent().getStringExtra(FlashLinkActivity.HOST);
             int port = getIntent().getIntExtra(FlashLinkActivity.PORT, NvHTTP.DEFAULT_HTTP_PORT);
+            setStage(stage);
             if (recovery.attempts > 1) {
                 try {
                     for (java.util.Map<String, String> nearby : FlashLinkDiscovery.scan(this)) {
@@ -148,6 +554,7 @@ public final class FlashLinkSessionActivity extends Activity {
             if (trusted != null) {
                 try {
                     stage = "验证已配对的电脑";
+                    setStage(stage);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
                 } catch (HostHttpResponseException e) {
                     if (e.getErrorCode() != 401 && e.getErrorCode() != 403) throw e;
@@ -161,19 +568,23 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (stopped) return;
                 handler.postDelayed(timeout, 90000);
                 stage = "发送加密授权请求";
+                setStage(stage);
                 X509Certificate leaf = consent.queue(host, port);
                 http = client(address, port - 5, uid, null);
                 stage = "读取电脑串流信息";
+                setStage(stage);
                 String metadata = http.getServerInfo(false);
                 http.setFlashLinkPairing(consent.token, leaf);
                 runOnUiThread(() -> {
                     if (!stopped) {
-                        status.setText("请核对电脑上的验证码，并在电脑上点击允许。\n本机设备：" + FlashLinkConsent.deviceName());
-                        pinText.setText(consent.verificationCode());
+                        setStatus("请核对电脑上的验证码");
+                        setDetail("在电脑上点击允许 · 本机设备：" + FlashLinkConsent.deviceName());
+                        showPin(consent.verificationCode());
                     }
                 });
                 PairingManager manager = http.getPairingManager();
                 stage = "完成配对挑战";
+                setStage(stage);
                 PairingManager.PairState paired = manager.pair(metadata, consent.pin);
                 if (stopped) return;
                 if (paired != PairingManager.PairState.PAIRED) {
@@ -183,6 +594,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (!leaf.equals(trusted)) throw new CertificateException("Pairing certificate mismatch");
                 http = client(address, port - 5, uid, trusted);
                 stage = "验证配对结果";
+                setStage(stage);
                 details = http.getComputerDetails(http.getAuthenticatedServerInfo());
                 if (details.pairState != PairingManager.PairState.PAIRED) {
                     throw new UserVisibleError("电脑没有确认配对，请重新连接。");
@@ -195,9 +607,16 @@ public final class FlashLinkSessionActivity extends Activity {
             if (stopped) return;
             if (!database.updateComputer(details)) throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
             runOnUiThread(() -> {
-                if (!stopped) { pinText.setText(""); status.setText("正在打开 Windows 桌面…"); }
+                if (!stopped) {
+                    hidePin();
+                    hideRetry();
+                    updatePhase(Phase.CONNECTING);
+                    setStatus("正在打开 Windows 桌面…");
+                    setDetail("已配对 · 正在准备串流");
+                }
             });
             stage = "读取桌面列表";
+            setStage(stage);
             NvApp desktop = http.getAppByName("Desktop");
             if (desktop == null) throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查 Windows 被控端。");
             if (details.runningGameId != 0 && details.runningGameId != desktop.getAppId()) {
@@ -207,6 +626,7 @@ public final class FlashLinkSessionActivity extends Activity {
             game.setClass(this, FlashLinkGame.class);
             game.putExtra(FlashLinkGame.DEADLINE, recovery.deadline);
             stage = "连接电脑声音控制通道";
+            setStage(stage);
             int capability;
             try {
                 capability = FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port, trusted.getEncoded());
@@ -243,21 +663,27 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private void audioUnavailable(Intent game, boolean allowCompatibility) {
         if (stopped || isFinishing() || isDestroyed()) return;
-        android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(this)
+        setDetail("电脑声音控制通道暂时不可用");
+        android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(this)
                 .setTitle("电脑声音控制通道暂时无法连接")
                 .setPositiveButton("重试", (d, w) -> new Thread(this::connect, "FlashLink Desktop").start())
                 .setNegativeButton("返回设备列表", (d, w) -> finish())
                 .setOnCancelListener(d -> finish());
         if (allowCompatibility) {
-            dialog.setMessage("可以重试声音控制，或按兼容模式打开桌面。本次使用兼容模式时，无法在串流中切换播放位置，也无法应用断开后的电脑音量设置。")
+            builder.setMessage("可以重试声音控制，或按兼容模式打开桌面。本次使用兼容模式时，无法在串流中切换播放位置，也无法应用断开后的电脑音量设置。")
                     .setNeutralButton("使用兼容模式", (d, w) -> {
                         if (stopped) return;
                         ready = game;
                         openIfResumed();
                     });
         } else {
-            dialog.setMessage("这台电脑支持声音控制。请检查电脑和局域网后重试，以使用已设置的播放位置和断开策略。");
+            builder.setMessage("这台电脑支持声音控制。请检查电脑和局域网后重试，以使用已设置的播放位置和断开策略。");
         }
+        android.app.AlertDialog dialog = builder.create();
+        dialog.setOnShowListener(d -> {
+            FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
+            FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
+        });
         dialog.show();
     }
 
@@ -297,8 +723,11 @@ public final class FlashLinkSessionActivity extends Activity {
             expireRecovery();
             return;
         }
-        pinText.setText("");
-        status.setText("连接中断，正在尝试重连…");
+        hidePin();
+        hideRetry();
+        updatePhase(Phase.CONNECTING);
+        setStatus("连接中断，正在尝试重连…");
+        setDetail("保持设备在同一 Wi-Fi，稍候会自动恢复");
         closeButton.setText("取消重连");
         handler.removeCallbacks(recoveryTimeout);
         handler.postDelayed(recoveryTimeout, recovery.deadline - now);
@@ -340,26 +769,114 @@ public final class FlashLinkSessionActivity extends Activity {
     private void fail(String message) {
         if (stopped || isFinishing()) return;
         stopWork();
-        pinText.setText("");
-        status.setText(message);
+        hidePin();
+        setStatus(message);
+        setDetail("请确认电脑仍在运行 FlashLink，并检查两端的局域网连接。");
+        showRetry();
         closeButton.setText("返回设备列表");
+        updatePhase(Phase.ERROR);
     }
 
     @Override protected void onResume() {
         super.onResume();
         if (rendererProbe != null) rendererProbe.onResume();
         resumed = true;
+        applyMotion();
         openIfResumed();
     }
     @Override protected void onPause() {
         resumed = false;
+        stopPulse();
+        if (progress != null) progress.setRunning(false);
         if (rendererProbe != null) rendererProbe.onPause();
         super.onPause();
     }
     @Override public void finish() { stopWork(); super.finish(); }
-    @Override protected void onDestroy() { stopWork(); super.onDestroy(); }
+    @Override protected void onDestroy() {
+        stopWork();
+        stopPulse();
+        if (progress != null) progress.setRunning(false);
+        super.onDestroy();
+    }
 
     private static final class UserVisibleError extends Exception {
         UserVisibleError(String message) { super(message); }
+    }
+
+    /** Soft pink-blue loading bar that collapses to a still frame for reduced motion. */
+    private static final class ShimmerBar extends View {
+        private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glide = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        private final int pink, blue;
+        private Shader trackShader, glideShader;
+        private float phase;
+        private boolean running;
+
+        ShimmerBar(Context context, FlashLinkDesign.Palette palette) {
+            super(context);
+            pink = FlashLinkDesign.mix(palette.accent, palette.surface, 0.26f);
+            blue = palette.accent;
+            animator.setDuration(1500);
+            animator.setRepeatCount(ValueAnimator.INFINITE);
+            animator.setInterpolator(new android.view.animation.LinearInterpolator());
+            animator.addUpdateListener(a -> {
+                phase = (float) a.getAnimatedValue();
+                invalidate();
+            });
+        }
+
+        void setRunning(boolean run) {
+            if (run == running) return;
+            running = run;
+            if (run && !FlashLinkDesign.reduced(getContext())) {
+                if (animator.isStarted()) animator.resume();
+                else animator.start();
+            } else {
+                animator.cancel();
+                invalidate();
+            }
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            super.onSizeChanged(w, h, oldW, oldH);
+            float band = Math.max(w * 0.45f, h * 3f);
+            trackShader = new LinearGradient(0, 0, Math.max(1, w), 0,
+                    FlashLinkDesign.mix(pink, blue, 0.15f),
+                    FlashLinkDesign.mix(blue, pink, 0.15f), Shader.TileMode.CLAMP);
+            glideShader = new LinearGradient(0, 0, Math.max(1, band), 0,
+                    new int[]{FlashLinkDesign.alpha(pink, 0f), pink, blue,
+                            FlashLinkDesign.alpha(blue, 0f)}, null, Shader.TileMode.CLAMP);
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (running && !FlashLinkDesign.reduced(getContext()) && !animator.isStarted()) {
+                animator.start();
+            }
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            animator.cancel();
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float radius = h / 2f;
+            track.setShader(trackShader);
+            canvas.drawRoundRect(0, 0, w, h, radius, radius, track);
+            if (!running) return;
+            float band = Math.max(w * 0.45f, h * 3f);
+            float left = FlashLinkDesign.reduced(getContext())
+                    ? w * 0.18f
+                    : phase * (w + band) - band;
+            glide.setShader(glideShader);
+            canvas.save();
+            canvas.translate(left, 0);
+            canvas.drawRoundRect(0, 0, band, h, radius, radius, glide);
+            canvas.restore();
+        }
     }
 }

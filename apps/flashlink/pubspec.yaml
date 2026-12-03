@@ -18,6 +18,19 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  fonts:
+    - family: IBMPlexSansSC
+      fonts:
+        - asset: fonts/IBMPlexSansSC-Regular.otf
+          weight: 400
+        - asset: fonts/IBMPlexSansSC-SemiBold.otf
+          weight: 600
+    - family: IBMPlexMono
+      fonts:
+        - asset: fonts/IBMPlexMono-Regular.ttf
+          weight: 400
+        - asset: fonts/IBMPlexMono-SemiBold.ttf
+          weight: 600
   module:
     androidX: true
     androidPackage: dev.flashlink.ui

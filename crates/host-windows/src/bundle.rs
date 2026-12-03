@@ -82,29 +82,136 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+// Both downloads carry the same UI immediately after the PE. In the single-file
+// download the existing engine, notices and PACK-1 footer follow this overlay.
+struct UiArchive {
+    offset: u64,
+    size: u64,
+    digest: [u8; 32],
+}
+
+impl UiArchive {
+    fn open(file: &mut fs::File, end: u64) -> io::Result<Option<Self>> {
+        let Some(footer) = end.checked_sub(56) else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(footer))?;
+        let mut header = [0; 56];
+        file.read_exact(&mut header)?;
+        if &header[40..] != b"FLASHLINK-UI-001" {
+            return Ok(None);
+        }
+        let size = u64::from_le_bytes(header[32..40].try_into().unwrap());
+        if size == 0 || size > 256 * 1024 * 1024 || size >= footer {
+            return Err(io::Error::other("内置界面长度无效，请重新下载 FlashLink。"));
+        }
+        Ok(Some(Self {
+            offset: footer - size,
+            size,
+            digest: header[..32].try_into().unwrap(),
+        }))
+    }
+}
+
+fn complete_ui(dir: &Path) -> bool {
+    [
+        "flashlink_host.exe",
+        "flutter_windows.dll",
+        "msvcp140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "data/icudtl.dat",
+        "data/app.so",
+        "data/flutter_assets/AssetManifest.bin",
+    ]
+    .iter()
+    .all(|name| {
+        dir.join(name)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
+pub fn prepare_ui() -> io::Result<Option<PathBuf>> {
+    let current = env::current_exe()?;
+    let mut file = fs::File::open(&current)?;
+    let end = Bundle::open(&current)?.map_or(file.metadata()?.len(), |b| b.zip_offset);
+    let Some(ui) = UiArchive::open(&mut file, end)? else {
+        if option_env!("FLASHLINK_UI_ZIP_SHA256").is_some() {
+            return Err(io::Error::other("缺少内置界面，请重新下载 FlashLink。"));
+        }
+        return Ok(None);
+    };
+    let root = appdata()?.join("UI");
+    fs::create_dir_all(&root)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join("unpack.lock"))?;
+    lock.lock()?;
+    let id: String = ui.digest.iter().map(|b| format!("{b:02x}")).collect();
+    if option_env!("FLASHLINK_UI_ZIP_SHA256").is_some_and(|digest| digest != id) {
+        return Err(io::Error::other(
+            "内置界面与主机版本不符，请重新下载 FlashLink。",
+        ));
+    }
+    let installed = root.join(&id);
+    let runner = installed.join("flashlink_host.exe");
+    if complete_ui(&installed) {
+        return Ok(Some(runner));
+    }
+    let stage = root.join(format!("staging-{}", nonce()?));
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        let zip = stage.join("ui.zip");
+        let mut output = fs::File::create_new(&zip)?;
+        file.seek(SeekFrom::Start(ui.offset))?;
+        let copied = io::copy(&mut file.take(ui.size), &mut output)?;
+        drop(output);
+        if copied != ui.size || hash_file(&zip)? != id {
+            return Err(io::Error::other("内置界面校验失败，请重新下载 FlashLink。"));
+        }
+        let runtime = stage.join("runtime");
+        fs::create_dir(&runtime)?;
+        let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\tar.exe");
+        let status = Command::new(tar)
+            .arg("-xf")
+            .arg(zip)
+            .arg("-C")
+            .arg(&runtime)
+            .creation_flags(0x08000000)
+            .status()?;
+        if !status.success() || !complete_ui(&runtime) {
+            return Err(io::Error::other("无法解压完整的 FlashLink 界面。"));
+        }
+        if installed.try_exists()? {
+            // An interrupted/manual cache edit can leave files missing.
+            fs::rename(&installed, stage.join("incomplete"))?;
+        }
+        fs::rename(runtime, &installed)?;
+        Ok(Some(runner))
+    })();
+    let _ = fs::remove_dir_all(stage);
+    result
+}
+
 pub fn write_pure_executable(dest: &Path) -> io::Result<()> {
     let current = env::current_exe()?;
-    let length = match Bundle::open(&current)? {
-        Some(bundle) => Some(bundle.zip_offset),
-        None => None,
-    };
+    let mut src = fs::File::open(&current)?;
+    let end = Bundle::open(&current)?.map_or(src.metadata()?.len(), |b| b.zip_offset);
+    let length = UiArchive::open(&mut src, end)?.map_or(end, |ui| ui.offset);
+    src.seek(SeekFrom::Start(0))?;
     let parent = dest
         .parent()
         .ok_or_else(|| io::Error::other("目标可执行文件路径无效"))?;
     let temp = parent.join(format!("helper-{}.tmp", nonce()?));
-    let mut src = fs::File::open(&current)?;
     let write_res = (|| -> io::Result<()> {
         let mut out = fs::File::create_new(&temp)?;
-        match length {
-            Some(limit) => {
-                let copied = io::copy(&mut (&mut src).take(limit), &mut out)?;
-                if copied != limit {
-                    return Err(io::Error::other("复制主机可执行文件不完整"));
-                }
-            }
-            None => {
-                io::copy(&mut src, &mut out)?;
-            }
+        if io::copy(&mut src.take(length), &mut out)? != length {
+            return Err(io::Error::other("复制主机可执行文件不完整"));
         }
         out.sync_all()
     })();

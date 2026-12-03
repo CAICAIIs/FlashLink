@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <declare-styleable name="FlashLinkPalette">
+        <attr name="flAccentColor" format="color" />
+        <attr name="flOnAccent" format="color" />
+        <attr name="flAccentText" format="color" />
+    </declare-styleable>
+
+    <style name="FlashLinkAccentPink">
+        <item name="flAccentColor">@color/fl_pink_accent</item>
+        <item name="flOnAccent">@color/fl_pink_on_accent</item>
+        <item name="flAccentText">@color/fl_pink_text</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+    </style>
+
+    <style name="FlashLinkAccentBlue">
+        <item name="flAccentColor">@color/fl_blue_accent</item>
+        <item name="flOnAccent">@color/fl_blue_on_accent</item>
+        <item name="flAccentText">@color/fl_blue_text</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+    </style>
+
+    <style name="FlashLinkAccentYellow">
+        <item name="flAccentColor">@color/fl_yellow_accent</item>
+        <item name="flOnAccent">@color/fl_yellow_on_accent</item>
+        <item name="flAccentText">@color/fl_yellow_text</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+    </style>
+
+    <style name="FlashLinkAccentGreen">
+        <item name="flAccentColor">@color/fl_green_accent</item>
+        <item name="flOnAccent">@color/fl_green_on_accent</item>
+        <item name="flAccentText">@color/fl_green_text</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+    </style>
+
+    <style name="FlashLinkAccentMono">
+        <item name="flAccentColor">@color/fl_mono_accent</item>
+        <item name="flOnAccent">@color/fl_mono_on_accent</item>
+        <item name="flAccentText">@color/fl_mono_text</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+    </style>
+</resources>

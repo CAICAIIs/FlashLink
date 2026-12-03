@@ -4,46 +4,52 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'connection.dart';
+import 'design.dart';
 import 'device_cover.dart';
 import 'player.dart';
 import 'session.dart';
 
-void main() => runApp(const FlashLinkApp());
-
-const _ink = Color(0xff191e25);
-const _muted = Color(0xff5d6773);
-const _blue = Color(0xff327bfa);
-const _paper = Color(0xfff1f5f8);
-const _tint = Color(0xffe5ebef);
-const _heading =
-    TextStyle(color: _ink, fontSize: 25, fontWeight: FontWeight.w700);
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await flAccent.load();
+  runApp(const FlashLinkApp());
+}
 
 class FlashLinkApp extends StatelessWidget {
-  const FlashLinkApp({super.key, this.controller});
+  const FlashLinkApp({super.key, this.controller, this.accent});
   final ConnectionController? controller;
+  final FlAccentController? accent;
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
+  Widget build(BuildContext context) {
+    final accentController = accent ?? flAccent;
+    return ValueListenableBuilder<FlAccent>(
+      valueListenable: accentController,
+      builder: (context, selected, _) => MaterialApp(
         title: 'FlashLink',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          useMaterial3: true,
-          colorScheme: ColorScheme.fromSeed(seedColor: _blue)
-              .copyWith(primary: _blue, surface: Colors.white),
-          scaffoldBackgroundColor: _paper,
-          splashFactory: InkRipple.splashFactory,
-        ),
-        home: _Home(controller: controller),
-      );
+        theme: FlTheme.light(accent: selected),
+        darkTheme: FlTheme.dark(accent: selected),
+        home: _Home(controller: controller, accent: accentController),
+      ),
+    );
+  }
 }
 
 enum _Tab { devices, help, settings }
 
 enum _Filter { all, online }
 
+const _destinations = [
+  (Icons.devices_outlined, Icons.devices_rounded, '我的设备'),
+  (Icons.help_outline_rounded, Icons.help_rounded, '连接帮助'),
+  (Icons.tune_outlined, Icons.tune_rounded, '设置'),
+];
+
 class _Home extends StatefulWidget {
-  const _Home({this.controller});
+  const _Home({this.controller, this.accent});
   final ConnectionController? controller;
+  final FlAccentController? accent;
   @override
   State<_Home> createState() => _HomeState();
 }
@@ -107,8 +113,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (wide) return;
     Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (context) => Scaffold(
-              appBar:
-                  AppBar(title: const Text('设备详情'), backgroundColor: _paper),
+              appBar: AppBar(title: const Text('设备详情')),
               body: SafeArea(
                   child: ListenableBuilder(
                       listenable: controller,
@@ -119,166 +124,245 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Widget _detail(NearbyDevice device) {
+    final p = FlPalette.of(context);
     final online =
         controller.nearby.where((d) => d.id == device.id).firstOrNull;
     final opening = controller.activeDevice == device.id;
     final busy = controller.phase != SessionPhase.idle;
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [
-        _Status(
-            online: online != null,
-            uncertain: controller.discoveryError != null),
-        const SizedBox(width: 8),
-        Expanded(
-            child: Text(online?.name ?? device.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: _heading.copyWith(fontSize: 22))),
+    final status = online != null
+        ? FlStatus.online
+        : controller.discoveryError != null
+            ? FlStatus.uncertain
+            : FlStatus.offline;
+    return FlEntrance(
+      key: ValueKey(device.id),
+      child:
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          FlStatusPill(status),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(online?.name ?? device.name,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleLarge)),
+        ]),
+        const SizedBox(height: 16),
+        FlCard(
+            child: Column(children: [
+          AspectRatio(
+              aspectRatio: 16 / 9,
+              child: Stack(fit: StackFit.expand, children: [
+                DeviceCover(available: online != null),
+                DecoratedBox(
+                    decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                            begin: Alignment.center,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                      Colors.transparent,
+                      p.ink.withValues(alpha: .14),
+                    ]))),
+                Material(
+                    type: MaterialType.transparency,
+                    child: InkWell(
+                        onTap: busy || online == null
+                            ? null
+                            : () => _showResult(controller.connect(online)),
+                        child: Align(
+                            alignment: const Alignment(0, .8),
+                            child: FlPageSwitcher(
+                              offset: 4,
+                              child: _ConnectLabel(
+                                  key: ValueKey((opening, online != null)),
+                                  opening: opening,
+                                  online: online != null),
+                            )))),
+              ])),
+          Row(children: [
+            Expanded(
+                child: TextButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () => _showResult(controller.openSettings()),
+                    icon: const Icon(Icons.tune_rounded),
+                    label: const Text('播放设置'))),
+            SizedBox(
+                height: 18,
+                child: VerticalDivider(width: 1, color: p.outline)),
+            Expanded(
+                child: TextButton.icon(
+                    onPressed: controller.scanning ? null : controller.discover,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: const Text('刷新状态'))),
+          ]),
+        ])),
+        const SizedBox(height: 12),
+        FlCard(
+          color: p.blueSoft,
+          padding: const EdgeInsets.all(14),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Icon(Icons.lock_outline_rounded, size: 18, color: p.blue),
+            const SizedBox(width: 10),
+            Expanded(
+                child: Text('首次连接时，请在电脑上核对确认码并允许。电脑屏幕默认显示桌面。需要隐藏时，请在连接后开启防窥模式。',
+                    style: TextStyle(color: p.ink, height: 1.45))),
+          ]),
+        ),
       ]),
-      const SizedBox(height: 16),
-      Material(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
-          clipBehavior: Clip.antiAlias,
-          child: Column(children: [
-            AspectRatio(
-                aspectRatio: 16 / 9,
-                child: Stack(fit: StackFit.expand, children: [
-                  DeviceCover(available: online != null),
-                  const DecoratedBox(
-                      decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                              begin: Alignment.center,
-                              end: Alignment.bottomCenter,
-                              colors: [
-                        Colors.transparent,
-                        Color(0xaa0b2451)
-                      ]))),
-                  Material(
-                      type: MaterialType.transparency,
-                      child: InkWell(
-                          onTap: busy || online == null
-                              ? null
-                              : () => _showResult(controller.connect(online)),
-                          child: Align(
-                              alignment: const Alignment(0, .8),
-                              child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                        opening
-                                            ? '正在连接…'
-                                            : online != null
-                                                ? '进入桌面'
-                                                : '设备不可用',
-                                        style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 18,
-                                            fontWeight: FontWeight.w600)),
-                                    if (online != null)
-                                      const Icon(Icons.chevron_right,
-                                          color: Colors.white),
-                                  ])))),
-                ])),
-            Row(children: [
-              Expanded(
-                  child: TextButton.icon(
-                      onPressed: busy
-                          ? null
-                          : () => _showResult(controller.openSettings()),
-                      icon: const Icon(Icons.tune_rounded),
-                      label: const Text('播放设置'))),
-              const SizedBox(height: 18, child: VerticalDivider(width: 1)),
-              Expanded(
-                  child: TextButton.icon(
-                      onPressed:
-                          controller.scanning ? null : controller.discover,
-                      icon: const Icon(Icons.refresh_rounded),
-                      label: const Text('刷新状态'))),
-            ]),
-          ])),
-    ]);
+    );
   }
 
   @override
-  Widget build(BuildContext context) => AnnotatedRegion<SystemUiOverlayStyle>(
-        value: const SystemUiOverlayStyle(
-            statusBarColor: Colors.transparent,
-            statusBarIconBrightness: Brightness.dark,
-            systemNavigationBarColor: Color(0xfff9fbfc),
-            systemNavigationBarIconBrightness: Brightness.dark),
-        child: Scaffold(
-          bottomNavigationBar: DecoratedBox(
-              decoration: const BoxDecoration(
-                  border: Border(top: BorderSide(color: Color(0x150c2440)))),
-              child: BottomNavigationBar(
-                elevation: 0,
-                backgroundColor: const Color(0xfff9fbfc),
-                selectedItemColor: _blue,
-                unselectedItemColor: _muted,
-                currentIndex: _tab.index,
-                onTap: (i) => _selectTab(_Tab.values[i]),
-                selectedFontSize: 12,
-                unselectedFontSize: 12,
-                items: const [
-                  BottomNavigationBarItem(
-                      icon: Icon(Icons.devices_outlined),
-                      activeIcon: Icon(Icons.devices_rounded),
-                      label: '我的设备'),
-                  BottomNavigationBarItem(
-                      icon: Icon(Icons.help_outline_rounded),
-                      activeIcon: Icon(Icons.help_rounded),
-                      label: '连接帮助'),
-                  BottomNavigationBarItem(
-                      icon: Icon(Icons.tune_rounded), label: '设置'),
-                ],
-              )),
-          body: SafeArea(
-              child: Align(
-                  alignment: Alignment.topCenter,
-                  child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 1140),
-                      child: ListenableBuilder(
-                          listenable: controller,
-                          builder: (context, _) =>
-                              LayoutBuilder(builder: _page))))),
-        ),
-      );
+  Widget build(BuildContext context) {
+    final p = FlPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final rail = MediaQuery.sizeOf(context).width >= 800;
+    final iconBrightness = dark ? Brightness.light : Brightness.dark;
+    final body = SafeArea(
+        left: !rail,
+        child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1140),
+                child: ListenableBuilder(
+                    listenable: controller,
+                    builder: (context, _) => LayoutBuilder(builder: _page)))));
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+          statusBarColor: Colors.transparent,
+          statusBarIconBrightness: iconBrightness,
+          statusBarBrightness: dark ? Brightness.dark : Brightness.light,
+          systemNavigationBarColor: p.surface,
+          systemNavigationBarIconBrightness: iconBrightness),
+      child: Scaffold(
+        bottomNavigationBar: rail
+            ? null
+            : DecoratedBox(
+                decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: p.outline))),
+                child: NavigationBar(
+                  selectedIndex: _tab.index,
+                  onDestinationSelected: (i) => _selectTab(_Tab.values[i]),
+                  animationDuration: FlMotion.of(context, FlMotion.medium),
+                  destinations: [
+                    for (final (icon, active, label) in _destinations)
+                      NavigationDestination(
+                          icon: Icon(icon),
+                          selectedIcon: Icon(active),
+                          label: label),
+                  ],
+                )),
+        body: rail
+            ? Row(children: [
+                SafeArea(
+                    right: false,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                          border:
+                              Border(right: BorderSide(color: p.outline))),
+                      child: NavigationRail(
+                        selectedIndex: _tab.index,
+                        onDestinationSelected: (i) =>
+                            _selectTab(_Tab.values[i]),
+                        labelType: NavigationRailLabelType.all,
+                        leading: const Padding(
+                            padding: EdgeInsets.only(top: 8, bottom: 16),
+                            child: FlBrandMark()),
+                        destinations: [
+                          for (final (icon, active, label) in _destinations)
+                            NavigationRailDestination(
+                                icon: Icon(icon),
+                                selectedIcon: Icon(active),
+                                label: Text(label)),
+                        ],
+                      ),
+                    )),
+                Expanded(child: body),
+              ])
+            : body,
+      ),
+    );
+  }
+
   Widget _page(BuildContext context, BoxConstraints box) {
-    final wide = box.maxWidth >= 800;
-    final padding =
-        EdgeInsets.fromLTRB(wide ? 32 : 16, wide ? 28 : 18, wide ? 32 : 16, 24);
+    final layout = FlLayout.forWidth(box.maxWidth);
+    final wide = layout.twoPane;
+    final padding = layout.pagePadding;
+    final p = FlPalette.of(context);
+    final Widget page;
     if (_tab == _Tab.help) {
-      return ListView(padding: padding, children: const [_Help()]);
+      page = ListView(
+          key: const ValueKey(_Tab.help),
+          padding: padding,
+          children: const [_Help()]);
     } else if (_tab == _Tab.settings) {
-      return ListView(padding: padding, children: [
-        const Text('设置', style: _heading),
-        const SizedBox(height: 18),
-        Material(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(12),
-            clipBehavior: Clip.antiAlias,
-            child: ListTile(
-                leading: const Icon(Icons.tune_rounded, color: _blue),
-                title: const Text('播放设置'),
-                subtitle: const Text('分辨率、帧率、码率与性能统计'),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: controller.phase == SessionPhase.idle
-                    ? () => _showResult(controller.openSettings())
-                    : null)),
-        const SizedBox(height: 12),
-        _UpdateEntry(enabled: controller.phase == SessionPhase.idle),
-      ]);
+      final accentController = widget.accent ?? flAccent;
+      page = ListView(
+          key: const ValueKey(_Tab.settings),
+          padding: padding,
+          children: [
+            const FlHeading('设置'),
+            const SizedBox(height: 18),
+            FlEntrance(
+              child: FlCard(
+                  child: ListTile(
+                      leading: const FlIconBadge(Icons.tune_rounded),
+                      title: const Text('播放设置'),
+                      subtitle: const Text('分辨率、帧率、码率与性能统计'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: controller.phase == SessionPhase.idle
+                          ? () => _showResult(controller.openSettings())
+                          : null)),
+            ),
+            const SizedBox(height: 12),
+            FlEntrance(
+              index: 1,
+              child: FlCard(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(children: [
+                      const FlIconBadge(Icons.palette_outlined, pink: true),
+                      const SizedBox(width: 12),
+                      Text('主题色',
+                          style: Theme.of(context).textTheme.titleMedium),
+                    ]),
+                    const SizedBox(height: 14),
+                    ValueListenableBuilder<FlAccent>(
+                      valueListenable: accentController,
+                      builder: (context, selected, _) => FlAccentPicker(
+                        selected: selected,
+                        onSelected: accentController.select,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            FlEntrance(
+                index: 2,
+                child: _UpdateEntry(
+                    enabled: controller.phase == SessionPhase.idle)),
+          ]);
+    } else {
+      page = _devices(p, wide, padding);
     }
+    return FlPageSwitcher(child: page);
+  }
+
+  Widget _devices(FlPalette p, bool wide, EdgeInsets padding) {
     final nearby = controller.nearby;
     final missing = controller.unavailable;
     final filtered = [...nearby, if (_filter == _Filter.all) ...missing];
     final selected = filtered.where((d) => d.id == _selected).firstOrNull ??
         filtered.firstOrNull;
+    var index = 0;
     final list =
         Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [
-        const Expanded(child: Text('可控设备', style: _heading)),
+      FlHeading('可控设备', trailing: [
         PopupMenuButton<_Filter>(
             tooltip: '筛选设备',
             initialValue: _filter,
@@ -289,23 +373,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 ],
             child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 7),
-                child: DecoratedBox(
-                    decoration: BoxDecoration(
-                        color: _tint, borderRadius: BorderRadius.circular(20)),
-                    child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 5),
-                        child: Row(children: [
-                          const Icon(Icons.devices_rounded, size: 15),
-                          const SizedBox(width: 4),
-                          Text(_filter == _Filter.all ? '全部设备' : '仅在线设备',
-                              style: const TextStyle(fontSize: 13, color: _ink))
-                        ]))))),
+                child: FlChip(
+                    icon: Icons.filter_list_rounded,
+                    label: _filter == _Filter.all ? '全部设备' : '仅在线设备'))),
         IconButton(
             tooltip: '刷新设备',
             icon: const Icon(Icons.refresh_rounded, size: 21),
+            color: p.blue,
             onPressed: controller.scanning ? null : controller.discover),
       ]),
+      const SizedBox(height: 4),
       _Group(
           label: '在线设备',
           count: nearby.length,
@@ -318,14 +395,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               failure: controller.discoveryError,
               onHelp: () => _selectTab(_Tab.help)),
         for (final device in nearby)
-          _DeviceRow(
-              device: device,
-              online: true,
-              opening: controller.activeDevice == device.id,
-              onConnect: controller.phase == SessionPhase.idle
-                  ? () => _showResult(controller.connect(device))
-                  : null,
-              onDetails: () => _openDetail(device, wide)),
+          FlEntrance(
+            key: ValueKey('online-${device.id}'),
+            index: index++,
+            child: _DeviceRow(
+                device: device,
+                online: true,
+                selected: wide && selected?.id == device.id,
+                opening: controller.activeDevice == device.id,
+                onConnect: controller.phase == SessionPhase.idle
+                    ? () => _showResult(controller.connect(device))
+                    : null,
+                onDetails: () => _openDetail(device, wide)),
+          ),
       ],
       if (_filter == _Filter.all && missing.isNotEmpty) ...[
         const SizedBox(height: 12),
@@ -336,14 +418,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             onTap: () => setState(() => _showMissing = !_showMissing)),
         if (_showMissing)
           for (final device in missing)
-            _DeviceRow(
-                device: device,
-                online: false,
-                uncertain: controller.discoveryError != null,
-                onDetails: () => _openDetail(device, wide)),
+            FlEntrance(
+              key: ValueKey('missing-${device.id}'),
+              index: index++,
+              child: _DeviceRow(
+                  device: device,
+                  online: false,
+                  selected: wide && selected?.id == device.id,
+                  uncertain: controller.discoveryError != null,
+                  onDetails: () => _openDetail(device, wide)),
+            ),
       ],
     ]);
     return RefreshIndicator(
+        key: const ValueKey(_Tab.devices),
+        color: p.pink,
         onRefresh: controller.discover,
         child: ListView(
             physics: const AlwaysScrollableScrollPhysics(),
@@ -361,6 +450,54 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 }
 
+class _ConnectLabel extends StatelessWidget {
+  const _ConnectLabel({super.key, required this.opening, required this.online});
+  final bool opening, online;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final fg = online ? (dark ? p.onPink : p.actionText) : p.muted;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+          color: online
+              ? (dark ? p.pink : p.surface.withValues(alpha: .95))
+              : p.surface.withValues(alpha: dark ? .72 : .85),
+          borderRadius: BorderRadius.circular(FlRadius.pill),
+          border: Border.all(color: p.outline),
+          boxShadow: online
+              ? [
+                  BoxShadow(
+                    color: p.pink.withValues(alpha: dark ? .2 : .18),
+                    blurRadius: 14,
+                    offset: const Offset(0, 4),
+                  )
+                ]
+              : null),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 8, 12, 8),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Text(
+              opening
+                  ? '正在连接…'
+                  : online
+                      ? '进入桌面'
+                      : '设备不可用',
+              style: TextStyle(
+                  color: fg,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600)),
+          if (online)
+            Icon(Icons.chevron_right, color: fg)
+          else
+            const SizedBox(width: 6),
+        ]),
+      ),
+    );
+  }
+}
+
 class _UpdateEntry extends StatefulWidget {
   const _UpdateEntry({required this.enabled});
   final bool enabled;
@@ -374,12 +511,9 @@ class _UpdateEntryState extends State<_UpdateEntry> {
   late final _version = _channel.invokeMethod<String>('appVersion');
 
   @override
-  Widget build(BuildContext context) => Material(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        clipBehavior: Clip.antiAlias,
+  Widget build(BuildContext context) => FlCard(
         child: ListTile(
-          leading: const Icon(Icons.system_update_rounded, color: _blue),
+          leading: const FlIconBadge(Icons.system_update_rounded, pink: true),
           title: const Text('检查更新'),
           subtitle: FutureBuilder<String?>(
               future: _version,
@@ -414,46 +548,24 @@ class _Group extends StatelessWidget {
   final bool expanded;
   final VoidCallback onTap;
   @override
-  Widget build(BuildContext context) => Align(
-      alignment: Alignment.centerLeft,
-      child: TextButton(
-          onPressed: onTap,
-          style: TextButton.styleFrom(
-              foregroundColor: _muted,
-              padding: const EdgeInsets.symmetric(horizontal: 4)),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Text('$label $count'),
-            const SizedBox(width: 3),
-            Icon(expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
-                size: 17)
-          ])));
-}
-
-class _Status extends StatelessWidget {
-  const _Status({required this.online, this.uncertain = false});
-  final bool online, uncertain;
-  @override
-  Widget build(BuildContext context) => DecoratedBox(
-      decoration: BoxDecoration(
-          color: const Color(0xda182433),
-          borderRadius: BorderRadius.circular(20)),
-      child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Icon(Icons.circle,
-                size: 7,
-                color:
-                    online ? const Color(0xff38da64) : const Color(0xffbfc6ce)),
-            const SizedBox(width: 3),
-            Text(
-                online
-                    ? '在线'
-                    : uncertain
-                        ? '待确认'
-                        : '未发现',
-                style: const TextStyle(
-                    color: Colors.white, fontSize: 11, height: 1.2))
-          ])));
+  Widget build(BuildContext context) {
+    final p = FlPalette.of(context);
+    return Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton(
+            onPressed: onTap,
+            style: TextButton.styleFrom(
+                foregroundColor: p.muted,
+                padding: const EdgeInsets.symmetric(horizontal: 4)),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Text('$label $count'),
+              const SizedBox(width: 3),
+              AnimatedRotation(
+                  turns: expanded ? .5 : 0,
+                  duration: FlMotion.of(context, FlMotion.medium),
+                  child: const Icon(Icons.keyboard_arrow_down, size: 17)),
+            ])));
+  }
 }
 
 class _DeviceRow extends StatelessWidget {
@@ -461,73 +573,95 @@ class _DeviceRow extends StatelessWidget {
       {required this.device,
       required this.online,
       required this.onDetails,
+      this.selected = false,
       this.opening = false,
       this.uncertain = false,
       this.onConnect});
   final NearbyDevice device;
-  final bool online, opening, uncertain;
+  final bool online, opening, uncertain, selected;
   final VoidCallback? onConnect;
   final VoidCallback onDetails;
   @override
-  Widget build(BuildContext context) => Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
-          clipBehavior: Clip.antiAlias,
-          child: Row(children: [
-            Expanded(
-                child: Semantics(
-                    button: true,
-                    label: online ? '连接 ${device.name}' : '查看 ${device.name}',
-                    child: InkWell(
-                        onTap: online ? onConnect : onDetails,
-                        child: Row(children: [
-                          SizedBox(
-                              width: MediaQuery.sizeOf(context).width < 350
-                                  ? 86
-                                  : 116,
-                              height: 76,
-                              child: Stack(fit: StackFit.expand, children: [
-                                DeviceCover(available: online),
-                                Positioned(
-                                    left: 5,
-                                    top: 5,
-                                    child: _Status(
-                                        online: online, uncertain: uncertain))
-                              ])),
-                          const SizedBox(width: 14),
-                          Expanded(
-                              child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                Text(device.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: 17,
-                                        fontWeight: FontWeight.w500,
-                                        color: online ? _ink : _muted)),
-                                const SizedBox(height: 5),
-                                Row(children: [
-                                  const Icon(Icons.desktop_windows_outlined,
-                                      size: 15, color: _blue),
-                                  const SizedBox(width: 4),
-                                  Expanded(
-                                      child: Text(opening ? '正在连接…' : 'Windows',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                              fontSize: 12, color: _muted)))
-                                ])
-                              ])),
-                        ])))),
-            IconButton(
-                onPressed: onDetails,
-                tooltip: '查看${device.name}详情',
-                icon: const Icon(Icons.chevron_right_rounded,
-                    color: Color(0xff88939d))),
-          ])));
+  Widget build(BuildContext context) {
+    final p = FlPalette.of(context);
+    final status = online
+        ? FlStatus.online
+        : uncertain
+            ? FlStatus.uncertain
+            : FlStatus.offline;
+    return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: FlPressable(
+          enabled: online ? onConnect != null : true,
+          child: AnimatedContainer(
+            duration: FlMotion.of(context, FlMotion.medium),
+            decoration: BoxDecoration(
+                borderRadius: FlRadius.card,
+                border: Border.all(
+                    width: 1.5,
+                    color: selected
+                        ? p.pink.withValues(alpha: .65)
+                        : Colors.transparent)),
+            child: FlCard(
+                child: Row(children: [
+              Expanded(
+                  child: Semantics(
+                      button: true,
+                      label:
+                          online ? '连接 ${device.name}' : '查看 ${device.name}',
+                      child: InkWell(
+                          onTap: online ? onConnect : onDetails,
+                          child: Row(children: [
+                            SizedBox(
+                                width: MediaQuery.sizeOf(context).width < 350
+                                    ? 86
+                                    : 116,
+                                height: 76,
+                                child: Stack(fit: StackFit.expand, children: [
+                                  DeviceCover(available: online),
+                                  Positioned(
+                                      left: 5,
+                                      top: 5,
+                                      child: FlStatusPill(status))
+                                ])),
+                            const SizedBox(width: 14),
+                            Expanded(
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                  Text(device.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.w600,
+                                          color: online ? p.ink : p.muted)),
+                                  const SizedBox(height: 5),
+                                  Row(children: [
+                                    Icon(Icons.desktop_windows_outlined,
+                                        size: 15,
+                                        color: opening ? p.pink : p.blue),
+                                    const SizedBox(width: 4),
+                                    Expanded(
+                                        child: Text(
+                                            opening ? '正在连接…' : 'Windows',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                                fontSize: 12,
+                                                color: p.muted)))
+                                  ])
+                                ])),
+                          ])))),
+              IconButton(
+                  onPressed: onDetails,
+                  tooltip: '查看${device.name}详情',
+                  icon: Icon(Icons.chevron_right_rounded, color: p.muted)),
+            ])),
+          ),
+        ));
+  }
 }
 
 class _Empty extends StatelessWidget {
@@ -537,56 +671,56 @@ class _Empty extends StatelessWidget {
   final String? failure;
   final VoidCallback onHelp;
   @override
-  Widget build(BuildContext context) => Card.filled(
-      margin: EdgeInsets.zero,
-      color: Colors.white,
-      child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 26),
-          child: Column(children: [
-            const Icon(Icons.devices_rounded, color: _blue, size: 42),
-            const SizedBox(height: 12),
-            Text(
-                scanning
-                    ? '正在查找电脑…'
-                    : failure != null
-                        ? '无法查找电脑'
-                        : '暂未发现电脑',
-                style: const TextStyle(
-                    color: _ink, fontSize: 18, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 6),
-            Text(failure ?? '在电脑上打开 FlashLink，并让两端连接同一局域网。',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: _muted, height: 1.5)),
-            TextButton(onPressed: onHelp, child: const Text('首次连接')),
-          ])));
+  Widget build(BuildContext context) => FlEmptyState(
+      icon: failure != null && !scanning
+          ? Icons.wifi_off_rounded
+          : Icons.devices_rounded,
+      busy: scanning,
+      title: scanning
+          ? '正在查找电脑…'
+          : failure != null
+              ? '无法查找电脑'
+              : '暂未发现电脑',
+      message: failure ?? '在电脑上打开 FlashLink，并让两端连接同一局域网。',
+      action: TextButton(onPressed: onHelp, child: const Text('首次连接')));
 }
 
 class _Help extends StatelessWidget {
   const _Help();
+  static const _steps = [
+    (
+      Icons.desktop_windows_rounded,
+      '首次连接',
+      '在已解锁的 Windows 电脑上打开 FlashLink，等待主机显示已就绪。'
+    ),
+    (
+      Icons.wifi_rounded,
+      '在局域网中发现电脑',
+      '手机和平板连接同一网络，电脑也可以使用网线。在“我的设备”下拉刷新，然后点设备名称。'
+    ),
+    (
+      Icons.verified_user_outlined,
+      '核对配对码',
+      '首次连接时核对两端的完整确认码，在电脑上点“允许连接”。之后点同一设备即可进入桌面。'
+    ),
+  ];
+
   @override
   Widget build(BuildContext context) =>
       Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        const Text('连接帮助', style: _heading),
+        const FlHeading('连接帮助'),
         const SizedBox(height: 18),
-        Material(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(12),
-            clipBehavior: Clip.antiAlias,
-            child: const Column(children: [
-              ListTile(
-                  leading: Icon(Icons.desktop_windows_rounded, color: _blue),
-                  title: Text('首次连接'),
-                  subtitle: Text('在已解锁的 Windows 电脑上打开 FlashLink，等待主机显示已就绪。')),
-              Divider(height: 1, indent: 56),
-              ListTile(
-                  leading: Icon(Icons.wifi_rounded, color: _blue),
-                  title: Text('在局域网中发现电脑'),
-                  subtitle: Text('手机和平板连接同一网络，电脑也可以使用网线。在“我的设备”下拉刷新，然后点设备名称。')),
-              Divider(height: 1, indent: 56),
-              ListTile(
-                  leading: Icon(Icons.verified_user_outlined, color: _blue),
-                  title: Text('核对配对码'),
-                  subtitle: Text('首次连接时核对两端的完整确认码，在电脑上点“允许连接”。之后点同一设备即可进入桌面。')),
-            ]))
+        for (final (i, (icon, title, body)) in _steps.indexed) ...[
+          FlEntrance(
+              index: i,
+              child: FlCard(
+                  child: ListTile(
+                      contentPadding:
+                          const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                      leading: FlIconBadge(icon, pink: i.isOdd),
+                      title: Text(title),
+                      subtitle: Text(body)))),
+          const SizedBox(height: 10),
+        ],
       ]);
 }

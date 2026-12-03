@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mirrors FlPalette.dark from apps/flashlink/lib/design/tokens.dart. -->
+    <color name="fl_ink">#FFF4F5F8</color>
+    <color name="fl_ink_disabled">#FF7C6E76</color>
+    <color name="fl_muted">#FFA0A3AD</color>
+    <color name="fl_muted_disabled">#FF7C6E76</color>
+    <color name="fl_paper">#FF121215</color>
+    <color name="fl_surface">#FF1B1B1F</color>
+    <color name="fl_outline">#1FF2F3F7</color>
+    <color name="fl_ripple">#29F4F5F8</color>
+    <color name="fl_danger">#FFF28A9D</color>
+
+    <color name="fl_checkbox_unchecked">#FF211B22</color>
+    <color name="fl_checkbox_border">#FF737680</color>
+    <color name="fl_checkbox_disabled_checked">#FF3D3E44</color>
+    <color name="fl_checkbox_disabled_unchecked">#FF1B1B1F</color>
+    <color name="fl_checkbox_disabled_border">#FF45464E</color>
+    <color name="fl_chevron">#FFA0A3AD</color>
+
+    <color name="fl_pink_accent">#FFF2A2C3</color>
+    <color name="fl_pink_on_accent">#FF421629</color>
+    <color name="fl_pink_text">#FFF1C7DA</color>
+    <color name="fl_blue_accent">#FF8CBDF2</color>
+    <color name="fl_blue_on_accent">#FF12263E</color>
+    <color name="fl_blue_text">#FFBDD6F3</color>
+    <color name="fl_yellow_accent">#FFE8C16E</color>
+    <color name="fl_yellow_on_accent">#FF38290C</color>
+    <color name="fl_yellow_text">#FFECD8AE</color>
+    <color name="fl_green_accent">#FF83CFA9</color>
+    <color name="fl_green_on_accent">#FF102B1F</color>
+    <color name="fl_green_text">#FFB8DFCE</color>
+    <color name="fl_mono_accent">#FFF4F5F8</color>
+    <color name="fl_mono_on_accent">#FF16161B</color>
+    <color name="fl_mono_text">#FFEFF1F6</color>
+    <color name="fl_offline">#FF6F737D</color>
+</resources>

@@ -21,14 +21,16 @@ final class FlashLinkStreamStatus extends TextView {
 
     FlashLinkStreamStatus(Activity activity) {
         super(activity);
+        FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(activity);
         setVisibility(GONE);
         setTextSize(12);
-        setTextColor(0xfff0f5f5);
+        setTextColor(palette.ink);
         setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         setGravity(Gravity.CENTER);
         setPadding(dp(12), dp(4), dp(12), dp(4));
         GradientDrawable pill = new GradientDrawable();
-        pill.setColor(0xcd19242a);
+        pill.setColor(FlashLinkDesign.alpha(palette.paper, 0.84f));
+        pill.setStroke(dp(1), palette.outline);
         pill.setCornerRadius(dp(20));
         setBackground(pill);
         setClickable(false);

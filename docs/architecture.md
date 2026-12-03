@@ -29,7 +29,7 @@ flowchart LR
 
 | 模块 | 当前职责 | 源码入口 |
 | --- | --- | --- |
-| Windows 主机 | Rust 与 Win32 实现主窗口和允许／拒绝弹窗。就绪检查涵盖引擎子进程、GameStream 服务和仅本机可用的 HTTPS 管理接口。Job Object 随主机退出清理 Sunshine。 | [主机编排](../crates/host-windows/src/service.rs)、[本机管理](../crates/host-windows/src/management.rs) |
+| Windows 主机 | Rust 通过本机回环 NDJSON 桥接 Flutter 控制面板，并保留 Win32 主窗口作为界面缺失时的回退。就绪检查涵盖引擎子进程、GameStream 服务和仅本机可用的 HTTPS 管理接口。Job Object 随主机退出清理 Sunshine。 | [主机编排](../crates/host-windows/src/service.rs)、[界面桥接](../crates/host-windows/src/ui_bridge.rs)、[本机管理](../crates/host-windows/src/management.rs) |
 | Windows 媒体引擎 | Sunshine 采集 Windows 桌面及系统声音，选择可用编码器，发送加密串流并执行回传输入。专用配置只发布名为 `Desktop` 的桌面入口。 | [引擎配置](../crates/host-windows/src/profile.rs) |
 | Android 界面与状态 | Flutter 展示附近设备、处理刷新和播放设置。Dart 调用 Rust 的 C ABI 校验目标并分配连接编号；同时只允许一个活动的播放器打开请求，重复点击和旧回调按编号处理。 | [Flutter 控制器](../apps/flashlink/lib/connection.dart)、[Rust C ABI](../crates/client/include/flashlink_client.h) |
 | Android 原生串流 | Java 适配器通过平台通道接收设备选择，负责发现、初次确认、查找已配对主机及启动桌面。Moonlight 完成协议握手、原生视频解码、声音播放和输入回传。媒体帧直接进入原生管线。 | [Android 宿主](../apps/android/src/main/java/com/limelight/FlashLinkActivity.java)、[会话入口](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java)、[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch) |
@@ -75,6 +75,6 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 ## 构建
 
-Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译带会话内画质调整补丁的引擎。打包工具校验官方资源包和引擎构建记录，将新引擎及归档的 SHA-256 编入 Rust 主程序，再生成离线单文件 EXE 和便携 ZIP。单文件版按引擎归档摘要缓存运行时，升级后会解包对应版本。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [Windows 打包](../crates/host-windows/bundle.py)
+Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译带会话内画质调整补丁的引擎。打包工具校验官方资源包和引擎构建记录，将新引擎及归档的 SHA-256 编入 Rust 主程序，再生成离线单文件 EXE 和便携 ZIP。单文件版按引擎归档摘要缓存运行时，升级后会解包对应版本。两种发行格式的 FlashLink.exe 都内置同一套 Flutter 控制面板。主机在当前用户的本地目录按资源 SHA-256 解包，旧版便携更新器可继续通过原有文件清单升级。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [Windows 打包](../crates/host-windows/bundle.py)
 
 Android 构建脚本从固定提交的 Moonlight Android `v12.1` 应用补丁，将 Flutter AAR、Rust 动态库和 Moonlight 原生库打进同一个 APK。[Android 构建](../apps/android/build.py)

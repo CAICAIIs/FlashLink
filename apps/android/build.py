@@ -24,6 +24,7 @@ ORIGIN = "https://github.com/moonlight-stream/moonlight-android.git"
 MODULE = ROOT / "apps/flashlink"
 RUST_TARGET = "aarch64-linux-android"
 RELEASE_CERT_SHA256 = "aed857abe3a382a0d61111bc9f69df5edcff7ee1f73027a28d773816c52f6bbf"
+PLEX_LICENSE = ROOT / "LICENSES/IBM-Plex-OFL-1.1.txt"
 
 
 def run(args, cwd, env=None):
@@ -88,6 +89,7 @@ def prepare(output, origin):
     assets.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "LICENSE", assets / "FlashLink-GPLv3.txt")
     shutil.copy2(ROOT / "LICENSES/FlashLink-MIT.txt", assets)
+    shutil.copy2(PLEX_LICENSE, assets)
     shutil.copy2(host / "LICENSE.txt", assets / "Moonlight-GPLv3.txt")
     shutil.copy2(ANDROID / "NOTICE.txt", assets / "FlashLink-Moonlight.txt")
     shutil.copy2(ROOT / "release/update-key.der", assets.parent / "flashlink-update-key.der")
@@ -203,6 +205,9 @@ def build(output, host, signing_config=None, official=False):
             raise ValueError("Incomplete APK. Missing native libraries: " + ", ".join(missing))
         if package.read("assets/flashlink-update-key.der") != (ROOT / "release/update-key.der").read_bytes():
             raise ValueError("APK update verification key does not match this release")
+        font_notice = f"assets/licenses/{PLEX_LICENSE.name}"
+        if font_notice not in package.namelist() or package.read(font_notice) != PLEX_LICENSE.read_bytes():
+            raise ValueError("APK is missing the complete IBM Plex copyright and font license")
         check_flutter_payload(compiler, aar, package)
     destination = output / f"flashlink-arm64-{variant}.apk"
     if signing_config:

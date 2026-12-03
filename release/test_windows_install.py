@@ -67,28 +67,36 @@ class WindowsInstall(unittest.TestCase):
         shutil.copyfile(self.base / "old.exe", self.exe)
         self.payload = self.sandbox / "download"
         self.archive = {"FlashLink.exe": (self.base / "new.exe").read_bytes(),
-                        "Sunshine/sunshine.exe": b"new engine", "Sunshine/new.dll": b"new file"}
+                        "Sunshine/sunshine.exe": b"new engine", "Sunshine/new.dll": b"new file",
+                        "ui/flashlink_host.exe": b"new ui", "ui/flutter_windows.dll": b"new flutter",
+                        "ui/data/icudtl.dat": b"new icu",
+                        "ui/data/flutter_assets/kernel_blob.bin": b"new kernel"}
 
     def portable(self):
         for name, body in {"Sunshine/sunshine.exe": b"old engine", "Sunshine/old.dll": b"old file",
                            "Sunshine/config/private.conf": b"paired host", "Sunshine/extra.txt": b"user notes",
-                           "unrelated.txt": b"user data"}.items():
+                           "unrelated.txt": b"user data", "ui/flashlink_host.exe": b"old ui",
+                           "ui/flutter_windows.dll": b"old flutter", "ui/data/icudtl.dat": b"old icu",
+                           "ui/data/flutter_assets/old-asset.bin": b"stale asset",
+                           "ui/user-note.txt": b"keep me"}.items():
             item = self.install / name
             item.parent.mkdir(parents=True, exist_ok=True)
             item.write_bytes(body)
         (self.install / "package-files.json").write_text(
-            json.dumps(["FlashLink.exe", "Sunshine/sunshine.exe", "Sunshine/old.dll"]))
+            json.dumps(["FlashLink.exe", "Sunshine/sunshine.exe", "Sunshine/old.dll",
+                        "ui/flashlink_host.exe", "ui/flutter_windows.dll", "ui/data/icudtl.dat",
+                        "ui/data/flutter_assets/old-asset.bin"]))
         with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, data in self.archive.items():
                 archive.writestr(name, data)
             archive.writestr("package-files.json", json.dumps(list(self.archive)))
 
-    def run_helper(self, *, single, reject_hash=False, recover=False):
+    def run_helper(self, *, single, reject_hash=False, recover=False, installer=INSTALLER):
         # Suppress only the modal notification in headless CI. All transaction and restart operations run.
-        script = INSTALLER.read_text(encoding="utf-8-sig")
+        script = installer.read_text(encoding="utf-8-sig")
         dialog = "[void][Windows.Forms.MessageBox]::Show($detail, 'FlashLink 更新失败')"
         self.assertIn(dialog, script)
-        script = script.replace(dialog, "[Console]::Error.WriteLine($detail)")
+        script = script.replace(dialog, "[IO.File]::WriteAllText([IO.Path]::Combine($env:LOCALAPPDATA, 'update-error.txt'), $detail)")
         encoded = base64.b64encode(script.encode("utf-16-le")).decode()
         data = self.payload.read_bytes() if self.payload.is_file() else b""
         env = {**os.environ, "LOCALAPPDATA": str(self.sandbox), "FLASHLINK_UPDATE_PARENT": "2147483647",
@@ -102,6 +110,8 @@ class WindowsInstall(unittest.TestCase):
                                    creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True)
         self.assertEqual(completed.returncode, 0, completed.stderr.decode(errors="replace"))
         self.assertFalse(self.payload.exists())
+        error = self.sandbox / "update-error.txt"
+        return error.read_text(encoding="utf-8-sig") if error.exists() else ""
 
     def observed(self, line):
         log = self.install / "observed.log"
@@ -134,6 +144,61 @@ class WindowsInstall(unittest.TestCase):
         self.assertEqual((self.install / "Sunshine/config/private.conf").read_bytes(), b"paired host")
         self.assertEqual((self.install / "Sunshine/extra.txt").read_bytes(), b"user notes")
         self.assertEqual((self.install / "unrelated.txt").read_bytes(), b"user data")
+
+    @unittest.skipUnless(os.environ.get("FLASHLINK_V040_INSTALLER") and os.environ.get("FLASHLINK_PORTABLE_ZIP"),
+                         "Requires the published v0.4.0 installer and newly packaged ZIP")
+    def test_v040_portable_upgrades_to_current_package(self):
+        # Preserve every real member name, inventory and file. The trial host
+        # sends the update acknowledgement without starting a streaming service.
+        config = self.install / "Sunshine/config/private.conf"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b"paired host")
+        (self.install / "package-files.json").write_text(json.dumps(["FlashLink.exe"]))
+        with zipfile.ZipFile(os.environ["FLASHLINK_PORTABLE_ZIP"]) as package:
+            with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_DEFLATED) as archive:
+                for entry in package.infolist():
+                    data = package.read(entry)
+                    if entry.filename == "FlashLink.exe":
+                        data = (self.base / "new.exe").read_bytes() + data
+                        expected = hashlib.sha256(data).digest()
+                    archive.writestr(entry.filename, data)
+        errors = self.run_helper(single=False, installer=Path(os.environ["FLASHLINK_V040_INSTALLER"]))
+        self.assertEqual(errors, "")
+        self.observed("new|trial|with space|two")
+        self.assertEqual(hashlib.sha256(self.exe.read_bytes()).digest(), expected)
+        self.assertEqual(config.read_bytes(), b"paired host")
+
+    def test_portable_replaces_flutter_ui_and_prunes_stale_assets(self):
+        self.portable()
+        self.run_helper(single=False)
+        self.observed("new|trial|with space|two")
+        for name in ("ui/flashlink_host.exe", "ui/flutter_windows.dll", "ui/data/icudtl.dat",
+                     "ui/data/flutter_assets/kernel_blob.bin"):
+            self.assertEqual((self.install / name).read_bytes(), self.archive[name], name)
+        self.assertFalse((self.install / "ui/data/flutter_assets/old-asset.bin").exists())
+        self.assertEqual((self.install / "ui/user-note.txt").read_bytes(), b"keep me")
+
+    def test_portable_rejects_ui_traversal_entries(self):
+        self.portable()
+        payload = dict(self.archive)
+        payload["ui/../escape.txt"] = b"escape"
+        with zipfile.ZipFile(self.payload, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, data in payload.items():
+                archive.writestr(name, data)
+            archive.writestr("package-files.json", json.dumps(list(payload)))
+        self.run_helper(single=False)
+        self.observed("old|started|with space|two")
+        self.assertFalse((self.sandbox / "escape.txt").exists())
+        self.assertEqual((self.install / "ui/flashlink_host.exe").read_bytes(), b"old ui")
+
+    def test_portable_rejects_inventory_paths_outside_the_allowlist(self):
+        self.portable()
+        (self.install / "package-files.json").write_text(
+            json.dumps(["Sunshine/sunshine.exe", "Sunshine/../../escape.txt"]))
+        self.run_helper(single=False)
+        self.observed("old|started|with space|two")
+        self.assertFalse((self.sandbox / "escape.txt").exists())
+        self.assertEqual((self.install / "Sunshine/sunshine.exe").read_bytes(), b"old engine")
 
     def test_failure_to_start_restores_original_portable_tree(self):
         self.portable()

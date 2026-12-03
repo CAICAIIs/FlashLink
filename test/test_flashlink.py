@@ -17,6 +17,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "apps/flashlink"
+HOST_APP = ROOT / "apps/flashlink_host"
 EVENTS = {"STREAM_STARTED", "STREAM_INTERRUPTED", "RETRY_ATTEMPT", "STREAM_RESUMED",
           "RETRY_EXHAUSTED", "MANUAL_EXIT"}
 VIDEO = re.compile(r"VIDEO width=(\d+) height=(\d+) window_ms=(\d+) received=(\d+) "
@@ -119,16 +120,18 @@ def development():
                 entry["permission_error"] = True
         if name == "rust_tests":
             entry["test_counts"] = [int(v) for v in re.findall(r"test result: ok\. (\d+) passed", run.stdout)]
-        if name == "flutter_tests":
+        if name in ("flutter_tests", "host_flutter_tests"):
             counts = re.findall(r"\b\d+:\d+ \+(\d+)(?: ~(\d+))?(?: -(\d+))?:", run.stdout)
             if counts:
                 passed, skipped, failed = counts[-1]
                 entry.update(passed=int(passed), skipped=int(skipped or 0), failed=int(failed or 0))
         checks[name] = entry
 
+    check("bundle_tests", [sys.executable, "-m", "unittest", "crates/host-windows/test_bundle.py"])
     check("rust_tests", [cargo, "test", "--locked", "--workspace"])
     check("client_ffi_build", [cargo, "build", "--locked", "-p", "flashlink-client"])
     check("flutter_analyze", [flutter, "analyze"], APP)
+    check("host_flutter_analyze", [flutter, "analyze"], HOST_APP)
     libraries = {"Windows": "flashlink_client.dll", "Darwin": "libflashlink_client.dylib",
                  "Linux": "libflashlink_client.so"}
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -137,6 +140,7 @@ def development():
     if checks["client_ffi_build"]["status"] == "passed":
         flutter_test.append("--dart-define=FLASHLINK_TEST_CLIENT_LIBRARY=" + str(native))
     check("flutter_tests", flutter_test, APP)
+    check("host_flutter_tests", [flutter, "test", "--reporter", "expanded"], HOST_APP)
     android = ROOT / "apps/android/src"
     main_java = android / "main/java/com/limelight"
     test_java = android / "test/java/com/limelight"

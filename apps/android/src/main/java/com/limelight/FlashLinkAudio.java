@@ -4,6 +4,8 @@ package com.limelight;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
 import android.preference.ListPreference;
 import android.preference.PreferenceCategory;
 import android.preference.PreferenceManager;
@@ -16,6 +18,7 @@ import android.widget.TextView;
 
 /** The settings screen and the player use the same two persisted choices. */
 public final class FlashLinkAudio {
+    // The player overlay sits on video, so it always uses the dark palette.
     static final String PREFLIGHT = "dev.flashlink.audioPreflight";
     static final String MANAGED = "dev.flashlink.managedAudio";
     private static final String ROUTE = "flashlink_audio_route";
@@ -77,41 +80,63 @@ public final class FlashLinkAudio {
 
     static void show(FlashLinkGame game) {
         if (!game.getIntent().getBooleanExtra(MANAGED, false)) {
-            new AlertDialog.Builder(game).setTitle("串流声音")
-                    .setMessage("当前连接使用兼容音频模式。要在串流中切换播放位置或控制断开后的电脑音量，请确认 Windows 主机已更新、声音控制通道可用后重新连接。")
-                    .setPositiveButton("确定", null).show();
+            notice(game, "串流声音",
+                    "当前连接使用兼容音频模式。要在串流中切换播放位置或控制断开后的电脑音量，请确认 Windows 主机已更新、声音控制通道可用后重新连接。");
             return;
         }
+        FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(game);
         ScrollView scroll = new ScrollView(game);
         LinearLayout panel = new LinearLayout(game);
         panel.setOrientation(LinearLayout.VERTICAL);
-        int pad = Math.round(20 * game.getResources().getDisplayMetrics().density);
-        panel.setPadding(pad, pad / 2, pad, 0);
+        int pad = FlashLinkDesign.dp(game, 20);
+        panel.setPadding(pad, FlashLinkDesign.dp(game, 8), pad, FlashLinkDesign.dp(game, 4));
         scroll.addView(panel);
-        RadioGroup route = group(panel, "声音播放位置", ROUTES, DESTINATIONS, route(game));
-        RadioGroup after = group(panel, "断开后的电脑声音", POLICIES, ACTIONS, after(game));
-        new AlertDialog.Builder(game).setTitle("串流声音").setView(scroll)
+        RadioGroup route = group(game, palette, panel, "声音播放位置", ROUTES, DESTINATIONS, route(game));
+        RadioGroup after = group(game, palette, panel, "断开后的电脑声音", POLICIES, ACTIONS, after(game));
+        AlertDialog dialog = new AlertDialog.Builder(game).setTitle("串流声音").setView(scroll)
                 .setNegativeButton("取消", null)
-                .setPositiveButton("应用", (dialog, which) -> {
+                .setPositiveButton("应用", (d, which) -> {
                     String playback = (String) route.findViewById(route.getCheckedRadioButtonId()).getTag();
                     String disconnect = (String) after.findViewById(after.getCheckedRadioButtonId()).getTag();
                     PreferenceManager.getDefaultSharedPreferences(game).edit()
                             .putString(ROUTE, playback).putString(AFTER, disconnect).apply();
                     game.audioChanged();
-                }).show();
+                }).create();
+        dialog.show();
+        FlashLinkDesign.styleDialog(dialog, game, palette.surface, FlashLinkDesign.RADIUS_LG, 408);
+        FlashLinkDesign.tintDialogButtons(dialog, palette.accent, palette.muted);
     }
 
-    private static RadioGroup group(LinearLayout panel, String title, String[] values,
-                                    String[] labels, String current) {
-        TextView heading = new TextView(panel.getContext());
+    private static void notice(Context context, String title, String message) {
+        FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(context);
+        AlertDialog dialog = new AlertDialog.Builder(context).setTitle(title).setMessage(message)
+                .setPositiveButton("确定", null).create();
+        dialog.setOnShowListener(d -> FlashLinkDesign.tintDialogButtons(dialog, palette.accent, palette.muted));
+        dialog.show();
+    }
+
+    private static RadioGroup group(Context context, FlashLinkDesign.Palette palette, LinearLayout panel, String title,
+                                    String[] values, String[] labels, String current) {
+        TextView heading = new TextView(context);
         heading.setText(title);
+        heading.setTextColor(palette.ink);
+        heading.setTextSize(15);
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setPadding(0, FlashLinkDesign.dp(context, 14), 0, FlashLinkDesign.dp(context, 4));
         panel.addView(heading);
-        RadioGroup group = new RadioGroup(panel.getContext());
+        RadioGroup group = new RadioGroup(context);
+        ColorStateList tint = new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{palette.accent, palette.offline});
         for (int i = 0; i < values.length; i++) {
-            RadioButton option = new RadioButton(panel.getContext());
+            RadioButton option = new RadioButton(context);
             option.setId(View.generateViewId());
             option.setTag(values[i]);
             option.setText(labels[i]);
+            option.setTextColor(palette.ink);
+            option.setTextSize(15);
+            option.setButtonTintList(tint);
+            option.setMinHeight(FlashLinkDesign.dp(context, 48));
             group.addView(option);
             if (current.equals(values[i])) group.check(option.getId());
         }

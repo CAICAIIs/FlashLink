@@ -34,7 +34,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Test release manifest preparation
         run: python3 -m unittest discover -s release -p test_prepare.py
-      - name: Run Rust, Flutter and Android tests
+      - name: Run Rust, Flutter (client and desktop host) and Android tests
         run: python3 test/test_flashlink.py --mode dev
       - name: Upload test report
         if: ${{ !cancelled() }}

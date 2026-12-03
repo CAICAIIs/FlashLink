@@ -4,17 +4,20 @@
     <string name="fl_settings_back">Back</string>
 
     <style name="FlashLinkSettingsBaseTheme" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:colorPrimary">#327bfa</item>
-        <item name="android:colorPrimaryDark">#f1f5f8</item>
-        <item name="android:colorAccent">#327bfa</item>
-        <item name="android:colorControlActivated">#327bfa</item>
-        <item name="android:colorControlHighlight">#22327bfa</item>
-        <item name="android:windowBackground">#f1f5f8</item>
-        <item name="android:statusBarColor">#f1f5f8</item>
+        <item name="flAccentColor">@color/fl_pink_accent</item>
+        <item name="flOnAccent">@color/fl_pink_on_accent</item>
+        <item name="flAccentText">@color/fl_pink_text</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorPrimaryDark">@color/fl_paper</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+        <item name="android:colorControlHighlight">@color/fl_ripple</item>
+        <item name="android:windowBackground">@color/fl_paper</item>
+        <item name="android:statusBarColor">@color/fl_paper</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:navigationBarColor">#f1f5f8</item>
-        <item name="android:textColorPrimary">#191e25</item>
-        <item name="android:textColorSecondary">#5d6773</item>
+        <item name="android:navigationBarColor">@color/fl_paper</item>
+        <item name="android:textColorPrimary">@color/fl_ink</item>
+        <item name="android:textColorSecondary">@color/fl_muted</item>
         <item name="android:alertDialogTheme">@style/FlashLinkSettingsDialogTheme</item>
         <item name="android:dialogTheme">@style/FlashLinkSettingsDialogTheme</item>
     </style>
@@ -22,10 +25,11 @@
     <style name="FlashLinkSettingsTheme" parent="FlashLinkSettingsBaseTheme" />
 
     <style name="FlashLinkSettingsDialogTheme" parent="android:Theme.Material.Light.Dialog.Alert">
-        <item name="android:colorPrimary">#327bfa</item>
-        <item name="android:colorAccent">#327bfa</item>
-        <item name="android:colorControlActivated">#327bfa</item>
-        <item name="android:textColorPrimary">#191e25</item>
-        <item name="android:textColorSecondary">#5d6773</item>
+        <item name="android:colorPrimary">?attr/flAccentColor</item>
+        <item name="android:colorAccent">?attr/flAccentText</item>
+        <item name="android:colorControlActivated">?attr/flAccentColor</item>
+        <item name="android:colorControlHighlight">@color/fl_ripple</item>
+        <item name="android:textColorPrimary">@color/fl_ink</item>
+        <item name="android:textColorSecondary">@color/fl_muted</item>
     </style>
 </resources>

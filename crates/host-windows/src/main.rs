@@ -40,6 +40,8 @@ mod privacy_vdd_protocol;
 mod privacy_vdd_service;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod ui_bridge;
 use std::ffi::OsString;
 #[cfg(any(test, windows))]
 use std::path::Path;

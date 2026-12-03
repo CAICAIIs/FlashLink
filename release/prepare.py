@@ -4,6 +4,7 @@
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -131,6 +132,20 @@ def windows_identity(exe, archive, version, build):
             raise ValueError("Windows host is not an x64 PE executable")
         if application.read(len(host)) != host:
             raise ValueError("Windows EXE and ZIP contain different hosts")
+        if len(host) < 56 or not host.endswith(b"FLASHLINK-UI-001"):
+            raise ValueError("Windows downloads lack the bundled Flutter control panel")
+        ui_digest, ui_size = struct.unpack("<32sQ", host[-56:-16])
+        if not 0 < ui_size < len(host) - 56:
+            raise ValueError("Invalid Flutter bundle length")
+        ui = memoryview(host)[len(host) - 56 - ui_size:-56]
+        if hashlib.sha256(ui).digest() != ui_digest:
+            raise ValueError("Embedded Flutter control panel failed its digest check")
+        with zipfile.ZipFile(io.BytesIO(ui)) as runtime:
+            for name in ("flashlink_host.exe", "flutter_windows.dll", "msvcp140.dll", "vcruntime140.dll",
+                         "vcruntime140_1.dll", "data/app.so", "data/icudtl.dat",
+                         "data/flutter_assets/AssetManifest.bin"):
+                if not runtime.getinfo(name).file_size:
+                    raise ValueError(f"Empty Flutter runtime file: {name}")
         with package.open("Sunshine/sunshine.exe") as engine:
             if file_digest(engine).encode() not in host:
                 raise ValueError("Portable Sunshine differs from the host's pinned digest")

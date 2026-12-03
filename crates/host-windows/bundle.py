@@ -15,6 +15,11 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
+DEFAULT_UI_DIR = ROOT / "apps/flashlink_host/build/windows/x64/runner/Release"
+UI_MAGIC = b"FLASHLINK-UI-001"
+UI_REQUIRED = ("flashlink_host.exe", "flutter_windows.dll", "data/app.so", "data/icudtl.dat",
+               "data/flutter_assets/AssetManifest.bin", "msvcp140.dll", "vcruntime140.dll",
+               "vcruntime140_1.dll")
 DIGEST = "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b"
 ENGINE_COMMIT = "63d35f702ee9e362e43263742981836ec0710384"
 ENGINE_PATCH = ROOT / "integrations/sunshine/live-settings.patch"
@@ -26,7 +31,49 @@ VDD_DIGESTS = {
 }
 
 
-def build_patched_host(original, engine_dir, target):
+def ui_files(release_dir):
+    """Collect the complete release directory, including app-local VC++ runtimes."""
+    release_dir = pathlib.Path(release_dir)
+    if not release_dir.is_dir():
+        raise ValueError(
+            f"Flutter Desktop UI build not found at {release_dir}. Run "
+            "`flutter build windows --release` in apps/flashlink_host or pass --ui-dir.")
+    missing = []
+    for name in UI_REQUIRED:
+        path = release_dir / name
+        if not path.is_file() or not path.stat().st_size:
+            missing.append(name)
+    if missing:
+        raise ValueError(
+            f"Flutter Desktop UI build is incomplete at {release_dir}: missing {', '.join(missing)}")
+    files = {}
+    for path in sorted(release_dir.rglob("*")):
+        relative = path.relative_to(release_dir)
+        if path.is_symlink():
+            raise ValueError(f"The Flutter Desktop UI build contains a symbolic link: {relative}")
+        if path.is_file():
+            files[relative.as_posix()] = path
+    return files
+
+
+def ui_archive(files):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        for name, path in sorted(files.items()):
+            # File contents determine the cache key across machines and rebuilds.
+            archive.writestr(zipfile.ZipInfo(name), path.read_bytes(), zipfile.ZIP_DEFLATED)
+    return output.getvalue()
+
+
+def embed_ui(host, archive):
+    """Both Windows distributions contain the same self-contained GUI host."""
+    if UI_MAGIC not in host:
+        raise ValueError("The supplied host cannot load the Flutter UI; rebuild flashlink-host.")
+    footer = struct.pack("<32sQ16s", hashlib.sha256(archive).digest(), len(archive), UI_MAGIC)
+    return host + archive + footer
+
+
+def build_patched_host(original, engine_dir, target, ui_digest):
     # Keep the pinned runtime assets and replace only the executable. The build
     # script records exactly which source revision and patch produced it.
     binary = (engine_dir / "sunshine.exe").read_bytes()
@@ -45,7 +92,7 @@ def build_patched_host(original, engine_dir, target):
         engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
     archive = output.getvalue()
     zip_hash = hashlib.sha256(archive).hexdigest()
-    env = {**os.environ, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
+    env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
@@ -54,8 +101,8 @@ def build_patched_host(original, engine_dir, target):
         message = json.loads(line)
         if message.get("executable") and message["target"]["name"] == "flashlink-host":
             host = pathlib.Path(message["executable"]).read_bytes()
-            if zip_hash.encode() not in host or exe_hash.encode() not in host:
-                raise ValueError("Host does not contain the expected engine digests")
+            if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest)):
+                raise ValueError("Host does not contain the expected runtime digests")
             return archive, host
     raise ValueError("Cargo did not report the Windows host executable")
 
@@ -71,6 +118,9 @@ def main():
     parser.add_argument("--target", default="x86_64-pc-windows-msvc")
     parser.add_argument("--rust-sysroot", type=pathlib.Path)
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
+    parser.add_argument("--ui-dir", type=pathlib.Path, default=DEFAULT_UI_DIR,
+                        help="Flutter Desktop Release directory embedded in both downloads "
+                             f"(default: {DEFAULT_UI_DIR.relative_to(ROOT)})")
     parser.add_argument("--output", type=pathlib.Path,
                         help="Write a separate EXE/ZIP pair here. By default update dist/ and install/.")
     args = parser.parse_args()
@@ -79,15 +129,20 @@ def main():
         args.output = ROOT / "dist" / "FlashLink-Windows-x64.zip"
     if args.output.suffix.lower() != ".zip":
         parser.error("--output must name the portable .zip archive")
+    try:
+        ui = ui_archive(ui_files(args.ui_dir))
+    except ValueError as error:
+        parser.error(str(error))
     original = args.sunshine_zip.read_bytes()
     if hashlib.sha256(original).hexdigest() != DIGEST:
         parser.error("Sunshine ZIP digest differs from the pinned upstream release")
     if args.engine_dir:
-        original, host = build_patched_host(original, args.engine_dir, args.target)
+        original, host = build_patched_host(original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest())
     else:
         host = args.exe.read_bytes()
         if DIGEST.encode() not in host:
             parser.error("--exe expects a host built for the unmodified upstream runtime")
+    host = embed_ui(host, ui)
     for name, digest in VDD_DIGESTS.items():
         component = (ASSETS / "mttvdd" / name).read_bytes()
         if hashlib.sha256(component).hexdigest() != digest:
@@ -115,6 +170,8 @@ def main():
             out.writestr("NOTICE.txt", notice)
             out.writestr("使用说明.txt", (ASSETS/"使用说明.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8-sig"))
             out.write(ASSETS/"mttvdd/LICENSE", "licenses/MttVDD-LICENSE")
+            out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")
+            out.write(ROOT/"LICENSES/IBM-Plex-OFL-1.1.txt", "licenses/IBM-Plex-OFL-1.1.txt")
             out.write(args.sunshine_license, "licenses/Sunshine-LICENSE")
             with zipfile.ZipFile(io.BytesIO(original)) as engine:
                 for item in engine.infolist():

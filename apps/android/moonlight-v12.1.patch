@@ -119,7 +119,7 @@ index 7be9a20..bf00bb5 100644
 +
 +        <activity android:name=".FlashLinkSessionActivity"
 +            android:exported="false"
-+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
++            android:theme="@style/FlashLinkSessionTheme"
 +            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
 +
          <!-- Samsung DeX support requires explicit placement of android:resizeableActivity="true"
@@ -1203,7 +1203,15 @@ diff --git a/app/src/main/java/com/limelight/preferences/StreamSettings.java b/a
 index f5bd203..23987b4 100644
 --- a/app/src/main/java/com/limelight/preferences/StreamSettings.java
 +++ b/app/src/main/java/com/limelight/preferences/StreamSettings.java
-@@ -64,7 +64,7 @@ public class StreamSettings extends Activity {
+@@ -57,6 +57,7 @@ public class StreamSettings extends Activity {
+     @Override
+     protected void onCreate(Bundle savedInstanceState) {
++        com.limelight.FlashLinkDesign.applyAccent(this);
+         super.onCreate(savedInstanceState);
+ 
+         previousPrefs = PreferenceConfiguration.readPreferences(this);
+ 
+@@ -64,7 +65,7 @@ public class StreamSettings extends Activity {
  
          setContentView(R.layout.activity_stream_settings);
  
@@ -1262,7 +1270,7 @@ index fa3674b..af3963a 100644
      android:layout_width="match_parent"
      android:layout_height="match_parent"
 -    android:id="@+id/stream_settings"
-+    android:background="#F1F5F8"
++    android:background="@color/fl_paper"
 +    android:orientation="vertical"
      tools:context=".preferences.StreamSettings">
  
@@ -1272,7 +1280,7 @@ index fa3674b..af3963a 100644
 +        android:id="@+id/fl_settings_header"
 +        android:layout_width="match_parent"
 +        android:layout_height="wrap_content"
-+        android:background="#F1F5F8"
++        android:background="@color/fl_paper"
 +        android:gravity="center_vertical"
 +        android:orientation="horizontal">
 +
@@ -1297,14 +1305,14 @@ index fa3674b..af3963a 100644
 +            android:fontFamily="sans-serif-medium"
 +            android:singleLine="true"
 +            android:text="@string/fl_settings_title"
-+            android:textColor="#191E25"
++            android:textColor="@color/fl_ink"
 +            android:textSize="20sp" />
 +    </LinearLayout>
 +
 +    <View
 +        android:layout_width="match_parent"
-+        android:layout_height="1px"
-+        android:background="#150C2440" />
++        android:layout_height="2dp"
++        android:background="@drawable/fl_heading_bar" />
 +
 +    <FrameLayout
 +        android:id="@+id/stream_settings"

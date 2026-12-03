@@ -24,7 +24,7 @@ function Assert-RegularPath([string]$path) {
 
 function Member([string]$base, [string]$name) {
     # Only release-owned paths can be installed, removed or restored from a journal.
-    if ($name -cnotmatch '^(FlashLink\.exe|LICENSE|NOTICE\.txt|使用说明\.txt|package-files\.json|(licenses|Sunshine)/.+)$' -or
+    if ($name -cnotmatch '^(FlashLink\.exe|LICENSE|NOTICE\.txt|使用说明\.txt|package-files\.json|(licenses|Sunshine|ui)/.+)$' -or
         $name -match '^Sunshine/config(/|$)' -or $name -match '[\\:<>|?*"\x00-\x1f]') {
         throw "无效的发行包路径：$name"
     }

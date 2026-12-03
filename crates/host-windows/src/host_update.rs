@@ -10,7 +10,10 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, SystemTime},
 };
@@ -138,17 +141,33 @@ impl Drop for Package {
     }
 }
 
-fn download(offer: Offer) -> io::Result<Package> {
+struct Counted<W> {
+    inner: W,
+    done: Arc<AtomicU64>,
+}
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.done.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn download(offer: Offer, done: Arc<AtomicU64>) -> io::Result<Package> {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
     let path = updates_dir()?.join(format!("package-{:032x}.tmp", u128::from_le_bytes(random)));
-    let mut file = fs::File::create_new(&path)?;
+    let file = fs::File::create_new(&path)?;
     let package = Package {
         file: path,
         offer,
         handed_off: false,
     };
     let asset = &package.offer.asset;
+    let mut file = Counted { inner: file, done };
     let count = fetch(&asset.url, asset.size, &mut file)?;
     drop(file);
     let mut hasher = Sha256::new();
@@ -179,8 +198,53 @@ pub struct Client {
     activity: Activity,
     manual: bool,
     offer: Option<Offer>,
+    asking: Option<Offer>,
     package: Option<Package>,
     stop_pending: bool,
+    done: Arc<AtomicU64>,
+    total: u64,
+}
+
+/// Interaction raised by `poll`; the native UI shows MessageBoxes, the bridge forwards them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Info(String),
+    Offer {
+        from: String,
+        version: String,
+        notes: String,
+    },
+}
+
+/// `Some(accept)` answers an offer at once; `None` defers it to `decide`.
+pub trait Prompt {
+    fn visible(&self) -> bool;
+    fn show(&mut self, notice: Notice) -> Option<bool>;
+}
+
+struct Native(HWND);
+impl Prompt for Native {
+    fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.0) != 0 && IsIconic(self.0) == 0 }
+    }
+    fn show(&mut self, notice: Notice) -> Option<bool> {
+        Some(match notice {
+            Notice::Info(text) => {
+                message(self.0, &text, MB_OK);
+                false
+            }
+            Notice::Offer {
+                from,
+                version,
+                notes,
+            } => {
+                let body = format!(
+                    "FlashLink {from} → {version}\r\n\r\n{notes}\r\n\r\n现在下载并在主机空闲时重启更新？"
+                );
+                message(self.0, &body, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES
+            }
+        })
+    }
 }
 
 fn message(window: HWND, body: &str, style: MESSAGEBOX_STYLE) -> i32 {
@@ -198,8 +262,11 @@ impl Client {
             activity: Activity::Idle,
             manual: false,
             offer: None,
+            asking: None,
             package: None,
             stop_pending: false,
+            done: Arc::new(AtomicU64::new(0)),
+            total: 0,
         };
         if check_due() {
             client.check(false);
@@ -208,7 +275,11 @@ impl Client {
     }
     pub fn check(&mut self, manual: bool) {
         self.manual |= manual;
-        if self.activity != Activity::Idle || self.offer.is_some() || self.package.is_some() {
+        if self.activity != Activity::Idle
+            || self.offer.is_some()
+            || self.asking.is_some()
+            || self.package.is_some()
+        {
             return;
         }
         self.activity = Activity::Checking;
@@ -221,7 +292,7 @@ impl Client {
     pub fn status(&self) -> &'static str {
         if self.package.is_some() {
             "已下载，等待主机空闲"
-        } else if self.offer.is_some() {
+        } else if self.offer.is_some() || self.asking.is_some() {
             "有新版本可用"
         } else {
             match self.activity {
@@ -232,37 +303,74 @@ impl Client {
         }
     }
 
+    /// Bytes downloaded and expected size while a package download is running.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        (self.activity == Activity::Downloading).then(|| {
+            (
+                self.done.load(Ordering::Relaxed).min(self.total),
+                self.total,
+            )
+        })
+    }
+
     pub fn cancel_handoff(&mut self) {
         self.package = None;
         self.stop_pending = false;
     }
     pub fn needs_idle(&self) -> bool {
-        self.offer.is_some() || self.package.is_some() || self.activity == Activity::Downloading
+        self.offer.is_some()
+            || self.asking.is_some()
+            || self.package.is_some()
+            || self.activity == Activity::Downloading
     }
     pub fn retry_handoff(&mut self) {
         self.stop_pending = false;
     }
 
+    /// Answer an offer previously deferred by a `Prompt`.
+    pub fn decide(&mut self, accept: bool) {
+        let Some(offer) = self.asking.take() else {
+            return;
+        };
+        if accept {
+            self.start_download(offer);
+        }
+    }
+
+    fn start_download(&mut self, offer: Offer) {
+        self.activity = Activity::Downloading;
+        self.total = offer.asset.size;
+        self.done.store(0, Ordering::Relaxed);
+        let (tx, done) = (self.tx.clone(), self.done.clone());
+        thread::spawn(move || {
+            let _ = tx.send(Task::Downloaded(
+                download(offer, done).map_err(|e| e.to_string()),
+            ));
+        });
+    }
+
     /// Return true once per idle transition to request an authoritative stop from the worker.
     pub fn poll(&mut self, window: HWND, idle: bool) -> bool {
-        for task in self.rx.try_iter() {
+        self.poll_with(&mut Native(window), idle)
+    }
+
+    pub fn poll_with(&mut self, prompt: &mut dyn Prompt, idle: bool) -> bool {
+        for task in self.rx.try_iter().collect::<Vec<_>>() {
             self.activity = Activity::Idle;
             match task {
                 Task::Checked(Ok(offer)) => {
                     self.offer = offer;
                     if self.offer.is_none() && self.manual {
-                        message(
-                            window,
-                            &format!("当前 Windows 版本 {WINDOWS_VERSION} 已是最新版。"),
-                            MB_OK,
-                        );
+                        prompt.show(Notice::Info(format!(
+                            "当前 Windows 版本 {WINDOWS_VERSION} 已是最新版。"
+                        )));
                     }
                 }
                 Task::Checked(Err(e)) if self.manual => {
-                    message(window, &format!("检查更新失败：{e}"), MB_OK);
+                    prompt.show(Notice::Info(format!("检查更新失败：{e}")));
                 }
                 Task::Downloaded(Err(e)) => {
-                    message(window, &format!("更新未完成：{e}"), MB_OK);
+                    prompt.show(Notice::Info(format!("更新未完成：{e}")));
                 }
                 Task::Downloaded(Ok(package)) => {
                     self.package = Some(package);
@@ -273,18 +381,18 @@ impl Client {
                 self.manual = false;
             }
         }
-        if self.manual || (idle && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 })
-        {
+        if self.manual || (idle && prompt.visible()) {
             if let Some(offer) = self.offer.take() {
                 self.manual = false;
-                let body = format!("FlashLink {WINDOWS_VERSION} → {}\r\n\r\n{}\r\n\r\n现在下载并在主机空闲时重启更新？", offer.version, offer.notes);
-                if message(window, &body, MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION) == IDYES {
-                    self.activity = Activity::Downloading;
-                    let tx = self.tx.clone();
-                    thread::spawn(move || {
-                        let _ =
-                            tx.send(Task::Downloaded(download(offer).map_err(|e| e.to_string())));
-                    });
+                let notice = Notice::Offer {
+                    from: WINDOWS_VERSION.into(),
+                    version: offer.version.clone(),
+                    notes: offer.notes.clone(),
+                };
+                match prompt.show(notice) {
+                    Some(true) => self.start_download(offer),
+                    Some(false) => {}
+                    None => self.asking = Some(offer),
                 }
             }
         }

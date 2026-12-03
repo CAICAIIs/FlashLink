@@ -1,0 +1,1548 @@
+//! Loopback NDJSON bridge between the Rust host backend and the Flutter desktop UI.
+//!
+//! One JSON object per line, tagged by `type`. The UI process learns the listening port and a
+//! one-time token from its environment and must authenticate with `hello` before anything else.
+use crate::{
+    host_update::{Client as Updater, Notice, Prompt},
+    privacy_time::Desktop,
+    service::{Action, Event, PrivacyControl},
+    windows_job::KillOnClose,
+    Options,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const PROTOCOL: u32 = 1;
+const ENV_FRONTEND: &str = "FLASHLINK_HOST_UI_EXE";
+const ENV_PORT: &str = "FLASHLINK_UI_PORT";
+const ENV_TOKEN: &str = "FLASHLINK_UI_TOKEN";
+const MAX_LINE: u64 = 64 * 1024;
+const LOG_TAIL: u64 = 256 * 1024;
+const NOTICE_LIMIT: u64 = 1024 * 1024;
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// UI -> backend commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello { token: String, protocol: u32 },
+    RequestSnapshot,
+    ListDevices,
+    RevokeDevice { id: String },
+    RespondConsent { id: String, allow: bool },
+    TogglePrivacy,
+    RestoreDisplay,
+    ConfigureFirewall,
+    ExportReport,
+    RequestLogs,
+    RequestLicenses,
+    CheckUpdate,
+    RespondUpdate { accept: bool },
+    RestartEngine,
+    StopEngine,
+    WindowVisibility { visible: bool },
+    QuitHost,
+}
+
+/// Backend -> UI messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome {
+        protocol: u32,
+        snapshot: Box<Snapshot>,
+    },
+    Snapshot {
+        snapshot: Box<Snapshot>,
+    },
+    Devices {
+        devices: Vec<DeviceInfo>,
+    },
+    Logs {
+        text: String,
+        truncated: bool,
+    },
+    Licenses {
+        text: String,
+    },
+    ReportResult {
+        ok: bool,
+        message: String,
+    },
+    FirewallResult {
+        message: String,
+    },
+    UpdateOffer {
+        from: String,
+        version: String,
+        notes: String,
+    },
+    UpdateNotice {
+        message: String,
+    },
+    Navigate {
+        page: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    ShowWindow,
+    HideWindow,
+    Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineState {
+    Starting,
+    Online,
+    Paused,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub state: EngineState,
+    pub title: String,
+    pub details: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentRequest {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub code: String,
+}
+
+/// What the privacy button would do next; `busy` means it cannot be pressed now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlKind {
+    Enable,
+    Disable,
+    Busy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyInfo {
+    pub control: ControlKind,
+    pub active: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    Available,
+    Downloading,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferInfo {
+    pub from: String,
+    pub version: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateInfo {
+    pub state: UpdateState,
+    pub text: String,
+    pub progress: Option<UpdateProgress>,
+    pub offer: Option<OfferInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub host_name: String,
+    pub host_version: String,
+    pub engine: EngineInfo,
+    pub address: Option<String>,
+    pub port: Option<u16>,
+    pub consent: Option<ConsentRequest>,
+    pub privacy: PrivacyInfo,
+    pub devices: Option<Vec<DeviceInfo>>,
+    pub update: UpdateInfo,
+    pub firewall_available: bool,
+    pub firewall_busy: bool,
+    pub report_busy: bool,
+}
+
+/// Backend view of the host, folded from service events and rendered as snapshots.
+pub struct State {
+    host_name: String,
+    engine: EngineInfo,
+    address: Option<String>,
+    port: Option<u16>,
+    exe: Option<PathBuf>,
+    consent: Option<ConsentRequest>,
+    privacy: PrivacyInfo,
+    devices: Option<Vec<DeviceInfo>>,
+    update: UpdateInfo,
+    firewall_busy: bool,
+    report_busy: bool,
+    dirty: bool,
+}
+
+fn idle_update() -> UpdateInfo {
+    UpdateInfo {
+        state: UpdateState::Idle,
+        text: String::new(),
+        progress: None,
+        offer: None,
+    }
+}
+
+fn busy_privacy(message: &str) -> PrivacyInfo {
+    PrivacyInfo {
+        control: ControlKind::Busy,
+        active: false,
+        message: message.into(),
+    }
+}
+
+fn engine_info(state: EngineState, title: &str, details: &str) -> EngineInfo {
+    EngineInfo {
+        state,
+        title: title.into(),
+        details: details.into(),
+    }
+}
+
+impl State {
+    pub fn new(host_name: String) -> Self {
+        Self {
+            host_name,
+            engine: engine_info(
+                EngineState::Starting,
+                "正在启动串流引擎…",
+                "请保持桌面解锁，并让手机或平板连接同一局域网。",
+            ),
+            address: None,
+            port: None,
+            exe: None,
+            consent: None,
+            privacy: busy_privacy("防窥模式默认关闭。开启后，桌面只在已连接的远程设备上显示。"),
+            devices: None,
+            update: idle_update(),
+            firewall_busy: false,
+            report_busy: false,
+            dirty: true,
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            host_name: self.host_name.clone(),
+            host_version: flashlink_update::WINDOWS_VERSION.to_string(),
+            engine: self.engine.clone(),
+            address: self.address.clone(),
+            port: self.port,
+            consent: self.consent.clone(),
+            privacy: self.privacy.clone(),
+            devices: self.devices.clone(),
+            update: self.update.clone(),
+            firewall_available: self.exe.is_some(),
+            firewall_busy: self.firewall_busy,
+            report_busy: self.report_busy,
+        }
+    }
+
+    pub fn take_snapshot(&mut self) -> Option<Snapshot> {
+        std::mem::take(&mut self.dirty).then(|| self.snapshot())
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.engine.state == EngineState::Online
+    }
+
+    pub fn consent_id(&self) -> Option<&str> {
+        self.consent.as_ref().map(|c| c.id.as_str())
+    }
+
+    pub fn privacy_control(&self) -> ControlKind {
+        self.privacy.control
+    }
+
+    pub fn engine_target(&self) -> Option<(PathBuf, u16)> {
+        Some((self.exe.clone()?, self.port?))
+    }
+
+    pub fn set_update(&mut self, update: UpdateInfo) {
+        if self.update != update {
+            self.update = update;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_firewall_busy(&mut self, busy: bool) {
+        self.firewall_busy = busy;
+        self.dirty = true;
+    }
+
+    pub fn set_report_busy(&mut self, busy: bool) {
+        self.report_busy = busy;
+        self.dirty = true;
+    }
+
+    /// Reset to the starting phase before the engine worker is launched again.
+    pub fn restarting(&mut self) {
+        self.engine = engine_info(
+            EngineState::Starting,
+            "正在启动串流引擎…",
+            "正在检查端口与本机身份。",
+        );
+        self.exe = None;
+        self.port = None;
+        self.consent = None;
+        self.privacy = busy_privacy("正在准备内置防窥功能。");
+        self.dirty = true;
+    }
+
+    pub fn stopped(&mut self) {
+        self.engine = engine_info(
+            EngineState::Stopped,
+            "串流引擎已停止",
+            "点击“重新启动”后，手机和平板即可再次发现这台电脑。",
+        );
+        self.exe = None;
+        self.port = None;
+        self.consent = None;
+        self.privacy = busy_privacy("串流引擎已停止，防窥模式不可用。");
+        self.dirty = true;
+    }
+
+    /// Fold one service event into the state. Returns messages that must go out directly.
+    pub fn apply(&mut self, event: &Event) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
+        match event {
+            Event::UpdateIdle(_) | Event::StoppedForUpdate => return out,
+            Event::Paused(desktop) => {
+                let (title, details, note) = match desktop {
+                    Desktop::Recovering => (
+                        "正在恢复显示",
+                        "恢复原显示配置后，主机会在桌面可用时自动上线。如果 Windows 暂时拒绝恢复，可在本机解锁后通过“本机恢复显示”确认。",
+                        "正在恢复实体屏，请等待恢复完成。",
+                    ),
+                    Desktop::Locked => (
+                        "等待本机解锁",
+                        "Windows 已锁定。请在电脑上解锁，手机和平板随后即可重新发现并直连。",
+                        "请在本机解锁 Windows 后使用防窥模式。",
+                    ),
+                    Desktop::Unknown => (
+                        "正在确认 Windows 桌面状态",
+                        "确认当前用户的桌面已解锁后，主机会自动恢复连接。",
+                        "请在本机解锁 Windows 后使用防窥模式。",
+                    ),
+                    Desktop::Ready => return out,
+                };
+                self.engine = engine_info(EngineState::Paused, title, details);
+                self.exe = None;
+                self.consent = None;
+                self.privacy = busy_privacy(note);
+            }
+            Event::Privacy(control, text) => {
+                self.privacy = PrivacyInfo {
+                    control: match control {
+                        PrivacyControl::Enable => ControlKind::Enable,
+                        PrivacyControl::Disable => ControlKind::Disable,
+                        PrivacyControl::Busy => ControlKind::Busy,
+                    },
+                    active: *control == PrivacyControl::Disable,
+                    message: text.clone(),
+                };
+            }
+            Event::Devices(Ok(devices)) => {
+                let list: Vec<DeviceInfo> = devices
+                    .iter()
+                    .map(|d| DeviceInfo {
+                        id: d.uuid.clone(),
+                        name: d.name.clone(),
+                        enabled: d.enabled,
+                    })
+                    .collect();
+                self.devices = Some(list.clone());
+                out.push(ServerMsg::Devices { devices: list });
+            }
+            Event::Devices(Err(error)) => out.push(ServerMsg::Error {
+                code: "devices".into(),
+                message: error.clone(),
+            }),
+            Event::Status(text) => self.engine.title = text.clone(),
+            Event::Online { base, exe, address } => {
+                self.engine = engine_info(
+                    EngineState::Online,
+                    "已就绪，等待手机或平板连接",
+                    "在手机或平板的“我的设备”中选择这台电脑。首次连接时，两端会显示同一个确认码。",
+                );
+                self.address = Some(address.clone());
+                self.port = Some(*base);
+                self.exe = Some(exe.clone());
+            }
+            Event::Ask {
+                id,
+                name,
+                address,
+                code,
+            } => {
+                self.consent = Some(ConsentRequest {
+                    id: id.clone(),
+                    name: name.clone(),
+                    address: address.clone(),
+                    code: code.clone(),
+                });
+                out.push(ServerMsg::ShowWindow);
+            }
+            Event::Dismiss => self.consent = None,
+            Event::Failed(text) => {
+                self.engine = engine_info(EngineState::Failed, "主机未就绪", text);
+                self.exe = None;
+                self.port = None;
+                self.consent = None;
+                self.privacy = busy_privacy("主机未就绪。请先重新启动串流引擎。");
+            }
+        }
+        self.dirty = true;
+        out
+    }
+}
+
+/// Prefer the developer override, then the bundled release UI, then a loose developer build.
+pub fn frontend_path() -> Option<PathBuf> {
+    if env::var_os(ENV_FRONTEND).is_none_or(|p| p.is_empty()) {
+        match crate::bundle::prepare_ui() {
+            Ok(Some(runner)) => return Some(runner),
+            Ok(None) => {}
+            Err(error) => {
+                crate::gui::notice(&format!(
+                    "无法准备 Flutter 控制面板，将使用基础界面。\n{error}"
+                ));
+                return None;
+            }
+        }
+    }
+    resolve_frontend(
+        env::var_os(ENV_FRONTEND),
+        env::current_exe().ok().as_deref(),
+    )
+}
+
+fn resolve_frontend(over: Option<OsString>, exe: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = over.filter(|p| !p.is_empty()).map(PathBuf::from) {
+        return path.is_file().then_some(path);
+    }
+    let path = exe?.parent()?.join("ui").join("flashlink_host.exe");
+    path.is_file().then_some(path)
+}
+
+/// A fresh 192-bit hex token shared only with the UI process we launch.
+pub fn new_token() -> Result<String, String> {
+    let mut random = [0u8; 24];
+    getrandom::fill(&mut random).map_err(|e| format!("生成界面桥接密钥失败：{e}"))?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Compare without an early exit so the check does not leak how many leading bytes matched.
+pub fn token_matches(expected: &str, given: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), given.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The Flutter UI child process. The kill-on-close job ends it if the host dies without `quit`.
+pub struct Frontend {
+    child: Child,
+    _job: KillOnClose,
+}
+
+impl Frontend {
+    pub fn spawn(exe: &Path, port: u16, token: &str) -> Result<Self, String> {
+        let job = KillOnClose::new().map_err(|e| format!("创建界面进程管理器失败：{e}"))?;
+        let mut command = Command::new(exe);
+        command
+            .env(ENV_PORT, port.to_string())
+            .env(ENV_TOKEN, token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = exe.parent() {
+            command.current_dir(dir);
+        }
+        let mut child = command.spawn().map_err(|e| format!("启动界面失败：{e}"))?;
+        if let Err(e) = job.attach(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("无法管理界面进程：{e}"));
+        }
+        Ok(Self { child, _job: job })
+    }
+
+    pub fn exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Wait for the UI to leave after `quit`, then force it down when the grace period ends.
+    pub fn finish(&mut self, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if self.exited() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A connected, authenticated UI. Only the host loop writes; a reader thread feeds `inbox`.
+pub struct Bridge {
+    writer: TcpStream,
+    inbox: mpsc::Receiver<ClientMsg>,
+    closed: Arc<AtomicBool>,
+}
+
+pub fn encode(msg: &ServerMsg) -> Result<String, String> {
+    let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    line.push('\n');
+    Ok(line)
+}
+
+pub fn decode(line: &str) -> Result<ClientMsg, String> {
+    serde_json::from_str(line.trim()).map_err(|e| format!("无效的界面消息：{e}"))
+}
+
+/// The first line from the UI must be `hello` with the one-time token and our protocol version.
+pub fn check_hello(expected: &str, line: &str) -> Result<(), String> {
+    match decode(line)? {
+        ClientMsg::Hello { token, .. } if !token_matches(expected, &token) => {
+            Err("界面密钥不正确".into())
+        }
+        ClientMsg::Hello { protocol, .. } if protocol != PROTOCOL => {
+            Err(format!("界面协议版本 {protocol} 不受支持"))
+        }
+        ClientMsg::Hello { .. } => Ok(()),
+        _ => Err("界面必须先发送 hello".into()),
+    }
+}
+
+/// Read one complete line of at most `MAX_LINE` bytes; EOF, errors and oversize lines yield `None`.
+fn next_line(reader: &mut BufReader<TcpStream>, line: &mut String) -> Option<()> {
+    line.clear();
+    let n = reader.by_ref().take(MAX_LINE).read_line(line).ok()?;
+    (n > 0 && line.ends_with('\n')).then_some(())
+}
+
+fn accept_ui(listener: &TcpListener, frontend: &mut Frontend) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + HANDSHAKE;
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) if peer.ip().is_loopback() => return Ok(stream),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if frontend.exited() {
+            return Err("界面进程在握手前已退出".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("界面握手超时".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Bridge {
+    /// Bind a loopback port, launch the UI and complete the handshake, or fail so the caller can fall back.
+    pub fn start(exe: &Path, welcome: Snapshot) -> Result<(Self, Frontend), String> {
+        let text = |e: std::io::Error| e.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(text)?;
+        listener.set_nonblocking(true).map_err(text)?;
+        let port = listener.local_addr().map_err(text)?.port();
+        let token = new_token()?;
+        let mut frontend = Frontend::spawn(exe, port, &token)?;
+        let stream = accept_ui(&listener, &mut frontend)?;
+        drop(listener);
+        // Windows accepted sockets inherit the listener's non-blocking mode.
+        stream.set_nonblocking(false).map_err(text)?;
+        stream.set_nodelay(true).map_err(text)?;
+        stream.set_read_timeout(Some(HANDSHAKE)).map_err(text)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(text)?;
+        let mut reader = BufReader::new(stream.try_clone().map_err(text)?);
+        let mut line = String::new();
+        next_line(&mut reader, &mut line).ok_or("界面未完成握手")?;
+        check_hello(&token, &line)?;
+        stream.set_read_timeout(None).map_err(text)?;
+        let (tx, inbox) = mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        thread::spawn(move || {
+            let mut line = String::new();
+            while next_line(&mut reader, &mut line).is_some() {
+                match decode(&line) {
+                    Ok(ClientMsg::Hello { .. }) | Err(_) => {}
+                    Ok(msg) => {
+                        if tx.send(msg).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            flag.store(true, Ordering::SeqCst);
+        });
+        let mut bridge = Self {
+            writer: stream,
+            inbox,
+            closed,
+        };
+        let hello = ServerMsg::Welcome {
+            protocol: PROTOCOL,
+            snapshot: Box::new(welcome),
+        };
+        if !bridge.send(&hello) {
+            return Err("无法向界面发送初始状态".into());
+        }
+        Ok((bridge, frontend))
+    }
+
+    pub fn send(&mut self, msg: &ServerMsg) -> bool {
+        let Ok(line) = encode(msg) else { return false };
+        let sent = self
+            .writer
+            .write_all(line.as_bytes())
+            .and_then(|_| self.writer.flush());
+        if sent.is_err() {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        sent.is_ok()
+    }
+
+    pub fn recv(&self) -> Vec<ClientMsg> {
+        self.inbox.try_iter().collect()
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Ask the UI to exit, then drop the connection.
+    pub fn shutdown(&mut self) {
+        self.send(&ServerMsg::Quit);
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+const LOG_NAME: &str = "flashlink-sunshine.log";
+const NO_LOG: &str = "本次启动尚未生成 Sunshine 日志。请查看窗口内的错误信息。";
+const LICENSE_FALLBACK: &str = "FlashLink 采用 GNU GPL 第 3 版（GPL-3.0-only）。第三方组件的许可证和源码地址见发行包内的开源声明。";
+
+/// Last `max` bytes of a text file, cut after a newline so no partial line leads.
+pub fn read_tail(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > max;
+    if truncated {
+        file.seek(SeekFrom::Start(len - max))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max).read_to_end(&mut bytes)?;
+    if let Some(newline) = bytes.iter().position(|b| *b == b'\n').filter(|_| truncated) {
+        bytes.drain(..=newline);
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+}
+
+fn read_head(path: &Path, max: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(max)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn logs_message(profile_dir: &Path) -> ServerMsg {
+    match read_tail(&profile_dir.join(LOG_NAME), LOG_TAIL) {
+        Ok((text, truncated)) => ServerMsg::Logs { text, truncated },
+        Err(_) => ServerMsg::Logs {
+            text: NO_LOG.into(),
+            truncated: false,
+        },
+    }
+}
+
+/// Open-source notices shipped beside the host exe, or the GPL summary when none is present.
+pub fn licenses_message(exe: Option<&Path>) -> ServerMsg {
+    let dir = exe.and_then(Path::parent);
+    let text = ["OpenSourceNotices.txt", "NOTICE.txt"]
+        .iter()
+        .filter_map(|name| dir.map(|d| d.join(name)))
+        .find(|path| path.is_file())
+        .and_then(|path| read_head(&path, NOTICE_LIMIT))
+        .unwrap_or_else(|| LICENSE_FALLBACK.into());
+    ServerMsg::Licenses { text }
+}
+
+pub fn host_name() -> String {
+    env::var("COMPUTERNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "FlashLink PC".into())
+}
+
+/// Routes updater interactions to the UI; offers are answered later by `respond_update`.
+struct UiPrompt {
+    visible: bool,
+    out: Vec<ServerMsg>,
+}
+
+impl Prompt for UiPrompt {
+    fn visible(&self) -> bool {
+        self.visible
+    }
+
+    fn show(&mut self, notice: Notice) -> Option<bool> {
+        self.out.push(match notice {
+            Notice::Info(message) => ServerMsg::UpdateNotice { message },
+            Notice::Offer {
+                from,
+                version,
+                notes,
+            } => ServerMsg::UpdateOffer {
+                from,
+                version,
+                notes,
+            },
+        });
+        None
+    }
+}
+
+/// The host owns its engine and update state independently of the optional control panel.
+pub struct Session {
+    options: Options,
+    state: State,
+    bridge: Option<Bridge>,
+    frontend: Option<Frontend>,
+    commands: mpsc::Sender<Action>,
+    worker: thread::JoinHandle<()>,
+    event_tx: mpsc::Sender<Event>,
+    events: mpsc::Receiver<Event>,
+    updater: Updater,
+    offer: Option<OfferInfo>,
+    update_idle: bool,
+    next_idle_probe: Instant,
+    ui_visible: bool,
+    testing_startup: bool,
+    reservation: Option<(fs::File, std::net::UdpSocket)>,
+    fw_tx: mpsc::Sender<String>,
+    fw_rx: mpsc::Receiver<String>,
+    report_tx: mpsc::Sender<Result<String, String>>,
+    report_rx: mpsc::Receiver<Result<String, String>>,
+    pub handoff: bool,
+    quit: bool,
+}
+
+impl Session {
+    pub fn new(options: Options, state: State, bridge: Bridge, frontend: Frontend) -> Self {
+        Self {
+            bridge: Some(bridge),
+            frontend: Some(frontend),
+            ..Self::start_host(options, state, crate::gui::start)
+        }
+    }
+
+    fn start_host(
+        options: Options,
+        state: State,
+        start: impl FnOnce(
+            Options,
+            mpsc::Sender<Event>,
+        ) -> (mpsc::Sender<Action>, thread::JoinHandle<()>),
+    ) -> Self {
+        let (event_tx, events) = mpsc::channel();
+        let (commands, worker) = start(options.clone(), event_tx.clone());
+        let (fw_tx, fw_rx) = mpsc::channel();
+        let (report_tx, report_rx) = mpsc::channel();
+        Self {
+            options,
+            state,
+            bridge: None,
+            frontend: None,
+            commands,
+            worker,
+            event_tx,
+            events,
+            updater: Updater::new(),
+            offer: None,
+            update_idle: false,
+            next_idle_probe: Instant::now(),
+            ui_visible: true,
+            testing_startup: env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
+            reservation: None,
+            fw_tx,
+            fw_rx,
+            report_tx,
+            report_rx,
+            handoff: false,
+            quit: false,
+        }
+    }
+
+    fn send(&mut self, msg: &ServerMsg) {
+        if let Some(bridge) = self.bridge.as_mut() {
+            bridge.send(msg);
+        }
+    }
+
+    fn ui_attached(&self) -> bool {
+        self.bridge.as_ref().is_some_and(|b| !b.closed())
+    }
+
+    pub fn needs_launcher(&self, tray_available: bool) -> bool {
+        (!self.ui_attached() && self.ui_visible)
+            || (!tray_available && (!self.ui_attached() || !self.ui_visible))
+    }
+
+    pub fn open_ui(&mut self, exe: &Path) -> Result<(), String> {
+        if self.bridge.is_none() {
+            self.ui_visible = true;
+            let (bridge, frontend) = Bridge::start(exe, self.state.snapshot())?;
+            self.bridge = Some(bridge);
+            self.frontend = Some(frontend);
+        }
+        Ok(())
+    }
+
+    fn acknowledge_startup(&mut self) {
+        if std::mem::take(&mut self.testing_startup) {
+            crate::host_update::acknowledge_startup();
+        }
+    }
+
+    fn drain_events(&mut self) {
+        let events: Vec<Event> = self.events.try_iter().collect();
+        for event in events {
+            match &event {
+                Event::UpdateIdle(idle) => self.update_idle = *idle,
+                Event::StoppedForUpdate => {
+                    self.handoff = true;
+                    self.quit = true;
+                }
+                Event::Paused(_) => {
+                    self.update_idle = false;
+                    self.acknowledge_startup();
+                }
+                Event::Online { .. } => self.acknowledge_startup(),
+                Event::Failed(_) => {
+                    self.update_idle = false;
+                    self.updater.retry_handoff();
+                    if self.testing_startup {
+                        self.quit = true;
+                    }
+                }
+                _ => {}
+            }
+            for msg in self.state.apply(&event) {
+                if matches!(msg, ServerMsg::ShowWindow) {
+                    self.ui_visible = true;
+                }
+                self.send(&msg);
+            }
+        }
+    }
+
+    fn drain_results(&mut self) {
+        let firewall: Vec<String> = self.fw_rx.try_iter().collect();
+        for message in firewall {
+            self.state.set_firewall_busy(false);
+            self.send(&ServerMsg::FirewallResult { message });
+        }
+        let reports: Vec<Result<String, String>> = self.report_rx.try_iter().collect();
+        for result in reports {
+            self.state.set_report_busy(false);
+            let (ok, message) = match result {
+                Ok(path) => (true, path),
+                Err(error) => (false, error),
+            };
+            self.send(&ServerMsg::ReportResult { ok, message });
+        }
+    }
+
+    fn refresh_update(&mut self) {
+        let text = self.updater.status();
+        let progress = self.updater.progress();
+        let state = if progress.is_some() {
+            UpdateState::Downloading
+        } else if text.starts_with("已下载") {
+            UpdateState::Ready
+        } else if text.starts_with("有新版本") {
+            UpdateState::Available
+        } else if text.starts_with("正在检查") {
+            UpdateState::Checking
+        } else {
+            UpdateState::Idle
+        };
+        if state != UpdateState::Available {
+            self.offer = None;
+        }
+        self.state.set_update(UpdateInfo {
+            state,
+            text: text.into(),
+            progress: progress.map(|(done, total)| UpdateProgress { done, total }),
+            offer: self.offer.clone(),
+        });
+    }
+
+    fn poll_update(&mut self) {
+        let stopped = self.worker.is_finished();
+        if !self.updater.needs_idle() {
+            self.update_idle = false;
+        } else if !stopped && Instant::now() >= self.next_idle_probe {
+            let _ = self.commands.send(Action::CheckUpdateIdle);
+            self.next_idle_probe = Instant::now() + Duration::from_secs(1);
+        }
+        let mut prompt = UiPrompt {
+            visible: self.ui_visible && self.ui_attached(),
+            out: Vec::new(),
+        };
+        let idle = (self.update_idle || stopped) && self.state.consent_id().is_none();
+        let stop = self.updater.poll_with(&mut prompt, idle);
+        for msg in prompt.out {
+            if let ServerMsg::UpdateOffer {
+                from,
+                version,
+                notes,
+            } = &msg
+            {
+                self.offer = Some(OfferInfo {
+                    from: from.clone(),
+                    version: version.clone(),
+                    notes: notes.clone(),
+                });
+            }
+            self.send(&msg);
+        }
+        if stop {
+            if stopped {
+                match crate::service::reserve_failed_host(&self.options) {
+                    Ok(guard) => {
+                        self.reservation = Some(guard);
+                        self.handoff = true;
+                        self.quit = true;
+                    }
+                    Err(message) => {
+                        self.updater.cancel_handoff();
+                        self.send(&ServerMsg::UpdateNotice { message });
+                    }
+                }
+            } else {
+                let _ = self.commands.send(Action::StopForUpdate);
+            }
+        }
+        self.refresh_update();
+    }
+}
+
+const NOT_READY: &str = "请先等待主机就绪并处理当前的连接请求。";
+
+/// Tray menu actions; gui.rs translates its menu ids into these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    Open,
+    Devices,
+    Report,
+    Update,
+    Exit,
+}
+
+impl Session {
+    fn error(&mut self, code: &str, message: &str) {
+        self.send(&ServerMsg::Error {
+            code: code.into(),
+            message: message.into(),
+        });
+    }
+
+    fn navigate(&mut self, page: &str) {
+        self.ui_visible = true;
+        self.send(&ServerMsg::ShowWindow);
+        self.send(&ServerMsg::Navigate { page: page.into() });
+    }
+
+    fn ready_for_devices(&self) -> bool {
+        self.state.is_online() && self.state.consent_id().is_none()
+    }
+
+    fn halt_worker(&mut self) {
+        let _ = self.commands.send(Action::Stop);
+        let old = std::mem::replace(&mut self.worker, thread::spawn(|| {}));
+        let _ = old.join();
+        self.update_idle = false;
+        self.drain_events();
+    }
+
+    fn handle(&mut self, msg: ClientMsg) {
+        match msg {
+            ClientMsg::Hello { .. } => {}
+            ClientMsg::RequestSnapshot => self.state.mark_dirty(),
+            ClientMsg::ListDevices => self.list_devices(),
+            ClientMsg::RevokeDevice { id } => {
+                if self.ready_for_devices() {
+                    let _ = self.commands.send(Action::Revoke(id));
+                    let _ = self.commands.send(Action::ListDevices);
+                } else {
+                    self.error("not_ready", NOT_READY);
+                }
+            }
+            ClientMsg::RespondConsent { id, allow } => {
+                if self.state.consent_id() == Some(id.as_str()) {
+                    let _ = self.commands.send(Action::Answer(id, allow));
+                } else {
+                    self.error("stale_consent", "连接请求已结束。");
+                }
+            }
+            ClientMsg::TogglePrivacy => self.toggle_privacy(),
+            ClientMsg::RestoreDisplay => self.restore_display(),
+            ClientMsg::ConfigureFirewall => self.configure_firewall(),
+            ClientMsg::ExportReport => self.export_report(),
+            ClientMsg::RequestLogs => match crate::service::profile_dir(&self.options) {
+                Ok(dir) => self.send(&logs_message(&dir)),
+                Err(message) => self.error("logs", &message),
+            },
+            ClientMsg::RequestLicenses => {
+                let exe = env::current_exe().ok();
+                self.send(&licenses_message(exe.as_deref()));
+            }
+            ClientMsg::CheckUpdate => {
+                self.updater.check(true);
+                self.refresh_update();
+            }
+            ClientMsg::RespondUpdate { accept } => {
+                self.updater.decide(accept);
+                self.offer = None;
+                self.refresh_update();
+            }
+            ClientMsg::RestartEngine => self.restart_engine(),
+            ClientMsg::StopEngine => self.stop_engine(),
+            ClientMsg::WindowVisibility { visible } => self.ui_visible = visible,
+            ClientMsg::QuitHost => self.quit = true,
+        }
+    }
+
+    fn list_devices(&mut self) {
+        if self.ready_for_devices() {
+            let _ = self.commands.send(Action::ListDevices);
+        } else {
+            self.error("not_ready", NOT_READY);
+        }
+    }
+
+    fn toggle_privacy(&mut self) {
+        let control = self.state.privacy_control();
+        if !self.state.is_online() || control == ControlKind::Busy {
+            return;
+        }
+        let enable = control == ControlKind::Enable;
+        if self.commands.send(Action::SetPrivacy(enable)).is_ok() {
+            self.state.privacy.control = ControlKind::Busy;
+            self.state.mark_dirty();
+        }
+    }
+
+    fn restore_display(&mut self) {
+        if self.state.is_online() {
+            self.error(
+                "restore_blocked",
+                "请先结束隐私模式。串流服务停止后可在本机恢复显示。",
+            );
+            return;
+        }
+        if let Err(message) = crate::service::profile_dir(&self.options)
+            .and_then(|dir| crate::privacy::request_local_restore(&dir))
+        {
+            self.error("restore", &message);
+        }
+    }
+
+    fn configure_firewall(&mut self) {
+        let Some((engine, base)) = self.state.engine_target() else {
+            return;
+        };
+        if self.state.firewall_busy {
+            return;
+        }
+        self.state.set_firewall_busy(true);
+        let tx = self.fw_tx.clone();
+        thread::spawn(move || {
+            let status = crate::gui::firewall_setup(&engine, base)
+                .unwrap_or_else(|e| format!("专用网络设置失败：{e}"));
+            let _ = tx.send(status);
+        });
+    }
+
+    fn export_report(&mut self) {
+        if self.state.report_busy {
+            return;
+        }
+        let dir = match crate::service::profile_dir(&self.options) {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.error("report", &message);
+                return;
+            }
+        };
+        self.state.set_report_busy(true);
+        let tx = self.report_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(crate::gui::export_report(&dir));
+        });
+    }
+
+    fn restart_engine(&mut self) {
+        self.halt_worker();
+        self.state.restarting();
+        let (commands, worker) = crate::gui::start(self.options.clone(), self.event_tx.clone());
+        self.commands = commands;
+        self.worker = worker;
+    }
+
+    fn stop_engine(&mut self) {
+        self.halt_worker();
+        self.state.stopped();
+    }
+
+    pub fn tray(&mut self, action: TrayAction) {
+        match action {
+            TrayAction::Open => {
+                self.ui_visible = true;
+                self.send(&ServerMsg::ShowWindow);
+            }
+            TrayAction::Devices => self.navigate("devices"),
+            TrayAction::Report => self.export_report(),
+            TrayAction::Update => {
+                self.navigate("update");
+                self.updater.check(true);
+                self.refresh_update();
+            }
+            TrayAction::Exit => self.quit = true,
+        }
+    }
+
+    /// One pass of the host loop; returns true once the host should shut down.
+    pub fn tick(&mut self) -> bool {
+        self.drain_events();
+        self.drain_results();
+        self.poll_update();
+        // The reader marks EOF only after enqueuing the final command (possibly quit_host).
+        // Observe that flag before draining, so a close racing this tick is handled next time.
+        let disconnected = self.bridge.as_ref().is_some_and(Bridge::closed);
+        let messages = self.bridge.as_ref().map(Bridge::recv).unwrap_or_default();
+        for msg in messages {
+            self.handle(msg);
+        }
+        if let Some(snapshot) = self.state.take_snapshot() {
+            self.send(&ServerMsg::Snapshot {
+                snapshot: Box::new(snapshot),
+            });
+        }
+        if disconnected {
+            self.bridge.take();
+            self.frontend.take();
+        }
+        self.quit
+    }
+
+    /// Tell the UI to quit, stop the engine, and start the installer when an update was handed off.
+    pub fn finish(mut self) -> Result<(), String> {
+        if let Some(mut bridge) = self.bridge.take() {
+            bridge.shutdown();
+        }
+        if let Some(mut frontend) = self.frontend.take() {
+            frontend.finish(Duration::from_secs(3));
+        }
+        let _ = self.commands.send(Action::Stop);
+        let _ = self.worker.join();
+        if self.handoff {
+            self.updater
+                .launch()
+                .map_err(|e| format!("启动更新程序失败，请重新打开主机。{e}"))?;
+        }
+        drop(self.reservation.take());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management::PairedDevice;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("flashlink-ui-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn online() -> Event {
+        Event::Online {
+            base: 47989,
+            exe: PathBuf::from("sunshine.exe"),
+            address: "192.168.1.5".into(),
+        }
+    }
+
+    fn hello(token: &str, protocol: u32) -> String {
+        serde_json::json!({"type": "hello", "token": token, "protocol": protocol}).to_string()
+    }
+
+    #[test]
+    fn a_lost_panel_keeps_the_worker_until_an_explicit_quit() {
+        let mut session =
+            Session::start_host(Options::default(), State::new("pc".into()), |_, events| {
+                let (commands, rx) = mpsc::channel();
+                let worker = thread::spawn(move || {
+                    events.send(online()).unwrap();
+                    while let Ok(command) = rx.recv() {
+                        if matches!(command, Action::Stop) {
+                            break;
+                        }
+                    }
+                });
+                (commands, worker)
+            });
+        // Simulate EOF with the final incoming messages already in the reader's queue.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (writer, _) = listener.accept().unwrap();
+        let (tx, inbox) = mpsc::channel();
+        tx.send(ClientMsg::WindowVisibility { visible: false })
+            .unwrap();
+        session.bridge = Some(Bridge {
+            writer,
+            inbox,
+            closed: Arc::new(AtomicBool::new(true)),
+        });
+        assert!(!session.tick());
+        assert!(session.bridge.is_none());
+        assert!(!session.worker.is_finished());
+        assert!(!session.needs_launcher(true));
+        assert!(session.needs_launcher(false));
+        session.tray(TrayAction::Exit);
+        assert!(session.tick());
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn client_messages_use_snake_case_tags() {
+        let line = r#"{"type":"respond_consent","id":"a","allow":true}"#;
+        let expected = ClientMsg::RespondConsent {
+            id: "a".into(),
+            allow: true,
+        };
+        assert_eq!(decode(line).unwrap(), expected);
+        let toggle = decode("{\"type\":\"toggle_privacy\"}\n").unwrap();
+        assert_eq!(toggle, ClientMsg::TogglePrivacy);
+        let respond = decode(r#"{"type":"respond_update","accept":false}"#).unwrap();
+        assert_eq!(respond, ClientMsg::RespondUpdate { accept: false });
+        assert!(decode(r#"{"type":"nope"}"#).is_err());
+        assert!(decode("not json").is_err());
+    }
+
+    #[test]
+    fn server_messages_round_trip_as_single_lines() {
+        let messages = vec![
+            ServerMsg::Quit,
+            ServerMsg::Navigate {
+                page: "update".into(),
+            },
+            ServerMsg::Logs {
+                text: "a\nb".into(),
+                truncated: true,
+            },
+            ServerMsg::Welcome {
+                protocol: PROTOCOL,
+                snapshot: Box::new(State::new("PC".into()).snapshot()),
+            },
+        ];
+        for msg in messages {
+            let line = encode(&msg).unwrap();
+            assert!(line.ends_with('\n'));
+            assert_eq!(line.matches('\n').count(), 1);
+            let back: ServerMsg = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(back, msg);
+        }
+        let quit = encode(&ServerMsg::Quit).unwrap();
+        assert_eq!(quit.trim_end(), r#"{"type":"quit"}"#);
+    }
+
+    #[test]
+    fn tokens_are_random_hex_and_compared_exactly() {
+        let (a, b) = (new_token().unwrap(), new_token().unwrap());
+        assert_eq!(a.len(), 48);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert!(token_matches(&a, &a.clone()));
+        assert!(!token_matches(&a, &b));
+        assert!(!token_matches(&a, &a[..47]));
+        assert!(!token_matches("", "x"));
+    }
+
+    #[test]
+    fn handshake_requires_hello_with_the_token_and_protocol() {
+        let token = new_token().unwrap();
+        assert!(check_hello(&token, &hello(&token, PROTOCOL)).is_ok());
+        assert!(check_hello(&token, &hello("wrong", PROTOCOL)).is_err());
+        assert!(check_hello(&token, &hello(&token, PROTOCOL + 1)).is_err());
+        assert!(check_hello(&token, r#"{"type":"request_snapshot"}"#).is_err());
+        assert!(check_hello(&token, "garbage").is_err());
+    }
+
+    #[test]
+    fn snapshot_is_emitted_once_per_change() {
+        let mut state = State::new("PC".into());
+        let first = state.take_snapshot().unwrap();
+        assert_eq!(first.engine.state, EngineState::Starting);
+        assert_eq!(first.host_name, "PC");
+        assert!(!first.firewall_available);
+        assert!(state.take_snapshot().is_none());
+        state.mark_dirty();
+        assert!(state.take_snapshot().is_some());
+        let update = UpdateInfo {
+            state: UpdateState::Downloading,
+            text: "x".into(),
+            progress: Some(UpdateProgress { done: 1, total: 2 }),
+            offer: None,
+        };
+        state.set_update(update.clone());
+        assert!(state.take_snapshot().is_some());
+        state.set_update(update);
+        assert!(state.take_snapshot().is_none());
+    }
+
+    #[test]
+    fn online_event_exposes_address_and_firewall_target() {
+        let mut state = State::new("PC".into());
+        assert!(state.apply(&online()).is_empty());
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.engine.state, EngineState::Online);
+        assert_eq!(snapshot.address.as_deref(), Some("192.168.1.5"));
+        assert_eq!(snapshot.port, Some(47989));
+        assert!(snapshot.firewall_available);
+        assert!(state.is_online());
+        let target = state.engine_target();
+        assert_eq!(target, Some((PathBuf::from("sunshine.exe"), 47989)));
+    }
+
+    #[test]
+    fn consent_request_raises_the_window_until_dismissed() {
+        let mut state = State::new("PC".into());
+        state.apply(&online());
+        let ask = Event::Ask {
+            id: "pair-1".into(),
+            name: "Pixel".into(),
+            address: "192.168.1.9".into(),
+            code: "1234".into(),
+        };
+        assert_eq!(state.apply(&ask), vec![ServerMsg::ShowWindow]);
+        let consent = state.snapshot().consent.unwrap();
+        assert_eq!(consent.code, "1234");
+        assert_eq!(consent.name, "Pixel");
+        assert_eq!(state.consent_id(), Some("pair-1"));
+        assert!(state.apply(&Event::Dismiss).is_empty());
+        assert!(state.snapshot().consent.is_none());
+        assert!(state.consent_id().is_none());
+    }
+
+    #[test]
+    fn privacy_events_map_to_control_and_active_flag() {
+        let mut state = State::new("PC".into());
+        state.apply(&Event::Privacy(PrivacyControl::Disable, "on".into()));
+        let privacy = state.snapshot().privacy;
+        assert_eq!(privacy.control, ControlKind::Disable);
+        assert!(privacy.active);
+        assert_eq!(privacy.message, "on");
+        assert_eq!(state.privacy_control(), ControlKind::Disable);
+        state.apply(&Event::Privacy(PrivacyControl::Enable, String::new()));
+        assert!(!state.snapshot().privacy.active);
+        assert_eq!(state.privacy_control(), ControlKind::Enable);
+    }
+
+    #[test]
+    fn failure_pause_and_restart_reset_the_engine_view() {
+        let mut state = State::new("PC".into());
+        state.apply(&online());
+        state.apply(&Event::Failed("port busy".into()));
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.engine.state, EngineState::Failed);
+        assert_eq!(snapshot.engine.details, "port busy");
+        assert!(!snapshot.firewall_available);
+        assert!(!state.is_online());
+        state.apply(&Event::Paused(Desktop::Locked));
+        assert_eq!(state.snapshot().engine.state, EngineState::Paused);
+        state.restarting();
+        assert_eq!(state.snapshot().engine.state, EngineState::Starting);
+        state.stopped();
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.engine.state, EngineState::Stopped);
+        assert_eq!(snapshot.privacy.control, ControlKind::Busy);
+        assert!(snapshot.port.is_none());
+    }
+
+    #[test]
+    fn device_lists_are_forwarded_and_cached() {
+        let mut state = State::new("PC".into());
+        let devices = vec![PairedDevice {
+            uuid: "u1".into(),
+            name: "Pixel".into(),
+            enabled: true,
+        }];
+        let out = state.apply(&Event::Devices(Ok(devices)));
+        let expected = vec![DeviceInfo {
+            id: "u1".into(),
+            name: "Pixel".into(),
+            enabled: true,
+        }];
+        assert_eq!(
+            out,
+            vec![ServerMsg::Devices {
+                devices: expected.clone()
+            }]
+        );
+        assert_eq!(state.snapshot().devices, Some(expected));
+        let out = state.apply(&Event::Devices(Err("boom".into())));
+        let error = ServerMsg::Error {
+            code: "devices".into(),
+            message: "boom".into(),
+        };
+        assert_eq!(out, vec![error]);
+    }
+
+    #[test]
+    fn frontend_lookup_prefers_the_override_then_the_ui_folder() {
+        let dir = temp_dir("frontend");
+        let exe = dir.join("FlashLink.exe");
+        assert!(resolve_frontend(None, Some(exe.as_path())).is_none());
+        assert!(resolve_frontend(None, None).is_none());
+        fs::create_dir_all(dir.join("ui")).unwrap();
+        let ui = dir.join("ui").join("flashlink_host.exe");
+        fs::write(&ui, b"").unwrap();
+        assert_eq!(
+            resolve_frontend(None, Some(exe.as_path())),
+            Some(ui.clone())
+        );
+        let empty = Some(OsString::new());
+        assert_eq!(resolve_frontend(empty, Some(exe.as_path())), Some(ui));
+        let custom = dir.join("custom.exe");
+        let missing = Some(custom.clone().into_os_string());
+        assert!(resolve_frontend(missing, Some(exe.as_path())).is_none());
+        fs::write(&custom, b"").unwrap();
+        let present = Some(custom.clone().into_os_string());
+        assert_eq!(resolve_frontend(present, Some(exe.as_path())), Some(custom));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn log_tail_starts_on_a_line_boundary() {
+        let dir = temp_dir("tail");
+        let log = dir.join(LOG_NAME);
+        fs::write(&log, "aaaa\nbbbb\ncccc\n").unwrap();
+        let (text, truncated) = read_tail(&log, 8).unwrap();
+        assert!(truncated);
+        assert_eq!(text, "cccc\n");
+        let (text, truncated) = read_tail(&log, 100).unwrap();
+        assert!(!truncated);
+        assert_eq!(text, "aaaa\nbbbb\ncccc\n");
+        assert!(read_tail(&dir.join("missing.txt"), 8).is_err());
+        let ServerMsg::Logs { text, truncated } = logs_message(&dir) else {
+            panic!("expected logs");
+        };
+        assert!(!truncated);
+        assert_eq!(text, "aaaa\nbbbb\ncccc\n");
+        fs::remove_file(&log).unwrap();
+        let empty = ServerMsg::Logs {
+            text: NO_LOG.into(),
+            truncated: false,
+        };
+        assert_eq!(logs_message(&dir), empty);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn licenses_fall_back_to_the_gpl_summary() {
+        let dir = temp_dir("licenses");
+        let exe = dir.join("FlashLink.exe");
+        let fallback = ServerMsg::Licenses {
+            text: LICENSE_FALLBACK.into(),
+        };
+        assert_eq!(licenses_message(None), fallback);
+        assert_eq!(licenses_message(Some(exe.as_path())), fallback);
+        fs::write(dir.join("NOTICE.txt"), "notice").unwrap();
+        let found = ServerMsg::Licenses {
+            text: "notice".into(),
+        };
+        assert_eq!(licenses_message(Some(exe.as_path())), found);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn framing_accepts_a_line_and_rejects_oversize_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let writer = thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(br#"{"type":"quit_host"}"#).unwrap();
+            stream.write_all(b"\n").unwrap();
+            let big = vec![b'a'; MAX_LINE as usize + 10];
+            let _ = stream.write_all(&big);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        assert!(next_line(&mut reader, &mut line).is_some());
+        assert_eq!(decode(&line).unwrap(), ClientMsg::QuitHost);
+        assert!(next_line(&mut reader, &mut line).is_none());
+        drop(reader);
+        writer.join().unwrap();
+    }
+}

@@ -21,6 +21,20 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+          cache: true
+      - name: Test the Flutter desktop host
+        working-directory: apps/flashlink_host
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --reporter expanded
+      - name: Build the Flutter desktop host
+        working-directory: apps/flashlink_host
+        run: flutter build windows --release
       - name: Run workspace tests on Windows
         run: cargo test --locked --workspace
       - name: Test Windows update and rollback
@@ -46,7 +60,24 @@ jobs:
         run: |
           curl.exe -fL --retry 3 -o target/sunshine/upstream.zip https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-lite.zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip target/sunshine/upstream.zip --sunshine-license target/sunshine/engine/Sunshine-LICENSE --output dist/FlashLink-Windows-x64.zip
+          python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip target/sunshine/upstream.zip --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release --output dist/FlashLink-Windows-x64.zip
+      - name: Smoke test the Flutter window in both Windows downloads
+        shell: pwsh
+        run: ./crates/host-windows/test_packaged_ui.ps1 -PackageDirectory dist
+      - name: Check out the published v0.4.0 update script
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: 574bb1e66be9682c9f005c4b39be5396fe1b2fb8
+          path: target/v040
+          sparse-checkout: crates/host-windows/assets/install-update.ps1
+          sparse-checkout-cone-mode: false
+      - name: Upgrade the v0.4.0 portable install with the current ZIP
+        shell: pwsh
+        run: |
+          $env:FLASHLINK_V040_INSTALLER = (Resolve-Path target/v040/crates/host-windows/assets/install-update.ps1)
+          $env:FLASHLINK_PORTABLE_ZIP = (Resolve-Path dist/FlashLink-Windows-x64.zip)
+          python -m unittest discover -s release -p test_windows_install.py -k v040
       - name: Launch the packaged engine without the build toolchain on PATH
         shell: pwsh
         run: |

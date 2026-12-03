@@ -4,6 +4,9 @@ FlashLink is distributed under the GNU General Public License, version 3 only
 (GPL-3.0-only). See FlashLink-GPLv3.txt in assets/licenses. For portions
 previously released under MIT, the original notice is in FlashLink-MIT.txt.
 Third-party components retain their respective licenses and copyright notices.
+The bundled IBM Plex Sans SC and IBM Plex Mono fonts are distributed under
+the SIL Open Font License 1.1. See assets/licenses/IBM-Plex-OFL-1.1.txt for
+the IBM copyright notice and the complete license.
 FlashLink source, patches and build instructions are in the same repository
 revision as the APK in install/ at https://github.com/RicardoMin/FlashLink.
 
