@@ -149,6 +149,7 @@ def development():
                                  ("android_touch", "FlashLinkTouchGesture"),
                                  ("android_cursor", "FlashLinkCursor"),
                                  ("android_privacy", "FlashLinkPrivacyControl"),
+                                 ("android_displays", "FlashLinkDisplayControl"),
                                  ("android_audio", "FlashLinkAudioControl"),
                                  ("android_live_setting", "FlashLinkLiveSetting"),
                                  ("android_frame_rate", "FlashLinkFrameRate"),

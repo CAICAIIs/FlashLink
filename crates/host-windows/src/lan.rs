@@ -43,29 +43,62 @@ impl PrivacyOp {
     }
 }
 
-pub struct PrivacyRequest {
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamOp {
+    Privacy(PrivacyOp),
+    Displays(Option<String>),
+}
+
+impl StreamOp {
+    fn parse(line: &[u8]) -> Option<Self> {
+        if let Some(op) = PrivacyOp::parse(line) {
+            return Some(Self::Privacy(op));
+        }
+        let command = line
+            .strip_prefix(b"FLASHLINK_DISPLAYS/1 ")?
+            .strip_suffix(b"\n")?;
+        if command == b"list" {
+            return Some(Self::Displays(None));
+        }
+        let id = command.strip_prefix(b"select ")?;
+        if !(1..=128).contains(&id.len())
+            || id == b"-"
+            || !id
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return None;
+        }
+        Some(Self::Displays(Some(std::str::from_utf8(id).ok()?.into())))
+    }
+}
+
+pub struct StreamRequest {
     pub owner: [u8; 32],
-    pub op: PrivacyOp,
+    pub op: StreamOp,
     pub received_at: Instant,
     pub deadline: Instant,
     pub reply: Sender<String>,
 }
 
-fn privacy_response(
+fn stream_response(
     owner: Option<[u8; 32]>,
-    op: PrivacyOp,
+    op: StreamOp,
     received_at: Instant,
-    queue: &SyncSender<PrivacyRequest>,
+    queue: &SyncSender<StreamRequest>,
 ) -> String {
     let Some(owner) = owner else {
         return "NO\n".into();
     };
     let now = Instant::now();
     let (reply, done) = mpsc::channel();
-    let deadline = now + Duration::from_millis(1500);
-    let busy = "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n";
+    let (budget, busy) = match op {
+        StreamOp::Displays(_) => (4500, "DISPLAYS/1 UNAVAILABLE\n"),
+        StreamOp::Privacy(_) => (1500, "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n"),
+    };
+    let deadline = now + Duration::from_millis(budget);
     if queue
-        .try_send(PrivacyRequest {
+        .try_send(StreamRequest {
             owner,
             op,
             received_at,
@@ -77,7 +110,7 @@ fn privacy_response(
         return busy.into();
     }
     match done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(status) => format!("PRIVACY/1 {}\n", status.replace(['\r', '\n'], " ")),
+        Ok(response) => response,
         Err(_) => busy.into(),
     }
 }
@@ -133,7 +166,7 @@ fn token_ok(token: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn display_name(s: &str) -> String {
+pub(super) fn display_name(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(64).collect::<String>().trim().to_owned()
 }
 
@@ -236,7 +269,7 @@ fn receive(
     inbox: &Mutex<Inbox>,
     host_code: &str,
     streams: &Mutex<Streams>,
-    privacy: &SyncSender<PrivacyRequest>,
+    controls: &SyncSender<StreamRequest>,
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?.ip();
     let received_at = Instant::now();
@@ -250,8 +283,8 @@ fn receive(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|cert| <[u8; 32]>::from(Sha256::digest(cert.as_ref())));
-    if let Some(op) = PrivacyOp::parse(&line) {
-        let reply = privacy_response(owner, op, received_at, privacy);
+    if let Some(op) = StreamOp::parse(&line) {
+        let reply = stream_response(owner, op, received_at, controls);
         encrypted.write_all(reply.as_bytes())?;
         return encrypted.flush();
     }
@@ -302,7 +335,7 @@ fn receive(
 }
 
 pub struct Nearby {
-    privacy: Receiver<PrivacyRequest>,
+    controls: Receiver<StreamRequest>,
     streams: Arc<Mutex<Streams>>,
     inbox: Arc<Mutex<Inbox>>,
     stop: Arc<AtomicBool>,
@@ -340,7 +373,7 @@ impl Nearby {
         let tls = Arc::new(config);
         let streams = Arc::new(Mutex::new(Streams::default()));
         let active_streams = streams.clone();
-        let (privacy_tx, privacy) = mpsc::sync_channel(8);
+        let (control_tx, controls) = mpsc::sync_channel(8);
         let udp = UdpSocket::bind((bind_address, DISCOVERY_PORT))
             .map_err(|e| io::Error::new(e.kind(), format!("设备发现 UDP {DISCOVERY_PORT}: {e}")))?;
         udp.set_read_timeout(Some(POLL))?;
@@ -387,12 +420,12 @@ impl Nearby {
                         let (tls, queue, count) = (tls.clone(), queue.clone(), active.clone());
                         let host_code = host_code.clone();
                         let reports = active_streams.clone();
-                        let privacy = privacy_tx.clone();
+                        let controls = control_tx.clone();
                         if thread::Builder::new()
                             .name("FlashLink pairing".into())
                             .spawn(move || {
                                 let _ =
-                                    receive(stream, tls, &queue, &host_code, &reports, &privacy);
+                                    receive(stream, tls, &queue, &host_code, &reports, &controls);
                                 count.fetch_sub(1, Ordering::AcqRel);
                             })
                             .is_err()
@@ -403,7 +436,7 @@ impl Nearby {
                 }
             })?;
         Ok(Self {
-            privacy,
+            controls,
             streams,
             inbox,
             stop,
@@ -421,8 +454,8 @@ impl Nearby {
         }
     }
 
-    pub fn privacy_requests(&self) -> impl Iterator<Item = PrivacyRequest> + '_ {
-        self.privacy.try_iter()
+    pub fn control_requests(&self) -> impl Iterator<Item = StreamRequest> + '_ {
+        self.controls.try_iter()
     }
 
     #[cfg(windows)]
@@ -469,6 +502,31 @@ mod tests {
     const TOKEN: &str = "281202ee7c001f0281202ee7c001f02a";
 
     #[test]
+    fn display_commands_require_a_complete_id_and_a_verified_peer() {
+        assert_eq!(
+            StreamOp::parse(b"FLASHLINK_DISPLAYS/1 list\n"),
+            Some(StreamOp::Displays(None))
+        );
+        assert_eq!(
+            StreamOp::parse(b"FLASHLINK_DISPLAYS/1 select abc-_9\n"),
+            Some(StreamOp::Displays(Some("abc-_9".into())))
+        );
+        for invalid in ["-", "", "x y", "x/", "id\r", &"a".repeat(129)] {
+            assert_eq!(
+                StreamOp::parse(format!("FLASHLINK_DISPLAYS/1 select {invalid}\n").as_bytes()),
+                None
+            );
+        }
+        assert_eq!(StreamOp::parse(b"FLASHLINK_DISPLAYS/1 list"), None);
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(
+            stream_response(None, StreamOp::Displays(None), Instant::now(), &tx),
+            "NO\n"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn privacy_control_requires_a_verified_peer_and_a_complete_command() {
         assert_eq!(
             PrivacyOp::parse(b"FLASHLINK_PRIVACY/1 on\n"),
@@ -478,7 +536,12 @@ mod tests {
         assert_eq!(PrivacyOp::parse(b"FLASHLINK_PRIVACY/1 off name\n"), None);
         let (tx, rx) = mpsc::sync_channel(1);
         assert_eq!(
-            privacy_response(None, PrivacyOp::Enable, Instant::now(), &tx),
+            stream_response(
+                None,
+                StreamOp::Privacy(PrivacyOp::Enable),
+                Instant::now(),
+                &tx
+            ),
             "NO\n"
         );
         assert!(rx.try_recv().is_err());
@@ -486,12 +549,17 @@ mod tests {
             scope.spawn(move || {
                 let request = rx.recv().unwrap();
                 assert_eq!(request.owner, [7; 32]);
-                assert_eq!(request.op, PrivacyOp::Enable);
+                assert_eq!(request.op, StreamOp::Privacy(PrivacyOp::Enable));
                 assert!(request.deadline > Instant::now());
-                request.reply.send("PREPARING".into()).unwrap();
+                request.reply.send("PRIVACY/1 PREPARING\n".into()).unwrap();
             });
             assert_eq!(
-                privacy_response(Some([7; 32]), PrivacyOp::Enable, Instant::now(), &tx),
+                stream_response(
+                    Some([7; 32]),
+                    StreamOp::Privacy(PrivacyOp::Enable),
+                    Instant::now(),
+                    &tx
+                ),
                 "PRIVACY/1 PREPARING\n"
             );
         });

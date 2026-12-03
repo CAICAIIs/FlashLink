@@ -1,7 +1,7 @@
 //! Both the Windows button and remote controls use one machine-wide display transaction.
 use super::{Event, PrivacyControl, PrivacySetup, SetupAction};
 use crate::{
-    lan::{Nearby, PrivacyOp},
+    lan::{Nearby, PrivacyOp, StreamOp},
     lease::PairedClients,
     management::{Api, MediaSession},
     privacy::{self, Guard},
@@ -239,7 +239,7 @@ impl<'a> PrivacySession<'a> {
     pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool) {
         // Use one authenticated engine snapshot for this batch of simultaneous viewers.
         // Reflect a LEAVE immediately in the rest of the batch, before RTSP teardown.
-        let requests: Vec<_> = self.nearby.privacy_requests().take(8).collect();
+        let requests: Vec<_> = self.nearby.control_requests().take(8).collect();
         if requests.is_empty() {
             return;
         }
@@ -254,10 +254,26 @@ impl<'a> PrivacySession<'a> {
                     return Err("请先在本机解锁 Windows。".into());
                 }
                 let session = caller(online, request.owner, request.received_at)?;
-                if !matches!(request.op, PrivacyOp::LeaveVisible | PrivacyOp::LeaveLocked) {
+                let op = match &request.op {
+                    StreamOp::Privacy(op) => *op,
+                    StreamOp::Displays(selection) => {
+                        if self.guard.is_some()
+                            || self.requested_owner.is_some()
+                            || self.dir.join(privacy::MARKER).try_exists().unwrap_or(true)
+                        {
+                            return Ok("DISPLAYS/1 PRIVATE\n".to_owned());
+                        }
+                        return self.api.displays(
+                            session.id,
+                            selection.as_deref(),
+                            request.deadline,
+                        );
+                    }
+                };
+                if !matches!(op, PrivacyOp::LeaveVisible | PrivacyOp::LeaveLocked) {
                     self.nearby.privacy_beat(session.owner, request.received_at);
                 }
-                match request.op {
+                match op {
                     PrivacyOp::Status => (),
                     PrivacyOp::Enable if self.guard.is_none() && self.requested_owner.is_none() => {
                         Self::readiness(setup)?;
@@ -270,19 +286,23 @@ impl<'a> PrivacySession<'a> {
                             self.requested_owner = None;
                         }
                         if self.viewers.leave(key(&session), online) {
-                            self.end(matches!(request.op, PrivacyOp::LeaveLocked));
+                            self.end(matches!(op, PrivacyOp::LeaveLocked));
                         }
                         online.retain(|s| key(s) != key(&session));
-                        return Ok("LEAVING");
+                        return Ok("PRIVACY/1 LEAVING\n".to_owned());
                     }
                 }
                 self.status(setup)
+                    .map(|status| format!("PRIVACY/1 {status}\n"))
             })();
-            let _ = request.reply.send(
-                reply
-                    .map(str::to_owned)
-                    .unwrap_or_else(|e| format!("UNAVAILABLE {e}")),
-            );
+            let _ = request
+                .reply
+                .send(reply.unwrap_or_else(|e| match request.op {
+                    StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n".to_owned(),
+                    StreamOp::Privacy(_) => {
+                        format!("PRIVACY/1 UNAVAILABLE {}\n", e.replace(['\r', '\n'], " "))
+                    }
+                }));
         }
     }
 

@@ -9,6 +9,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.SystemClock;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -29,7 +30,7 @@ import com.limelight.binding.input.evdev.EvdevListener;
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
     private final FlashLinkDesign.Palette palette;
-    private enum Page { HOME, MOUSE, KEYS }
+    private enum Page { HOME, MOUSE, KEYS, DISPLAYS }
     private final FlashLinkGame game;
     private final FlashLinkControlDock layer;
     private final LinearLayout panel;
@@ -38,6 +39,7 @@ final class FlashLinkStreamTools {
     private Page page;
     private Switch cursorSwitch;
     private Switch privacySwitch;
+    private LinearLayout displayChoices;
     private TextView privacyReason;
     private CheckBox lockOnExit;
     private boolean zoomed, drag;
@@ -82,6 +84,7 @@ final class FlashLinkStreamTools {
         resetButton = null;
         cursorSwitch = null;
         privacySwitch = null;
+        displayChoices = null;
         LinearLayout header = row();
         if (page != Page.HOME) {
             TextView back = button("‹", () -> open(Page.HOME));
@@ -89,12 +92,18 @@ final class FlashLinkStreamTools {
             back.setContentDescription("返回控制中心");
             header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        TextView title = label(page == Page.MOUSE ? "虚拟鼠标" : page == Page.KEYS ? "快捷键" : "控制中心", 18, palette.ink);
+        TextView title = label(page == Page.MOUSE ? "虚拟鼠标" : page == Page.KEYS ? "快捷键" :
+                page == Page.DISPLAYS ? "切换显示器" : "控制中心", 18, palette.ink);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setPadding(dp(6), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(WRAP, dp(48)));
         if (page == Page.HOME) homePanel();
         else if (page == Page.MOUSE) mousePanel();
+        else if (page == Page.DISPLAYS) {
+            displayChoices = new LinearLayout(game);
+            displayChoices.setOrientation(LinearLayout.VERTICAL);
+            panel.addView(displayChoices);
+        }
         else keyPanel();
         boolean fresh = sheet.getVisibility() != View.VISIBLE;
         layer.setPanelOpen(true);
@@ -106,12 +115,13 @@ final class FlashLinkStreamTools {
         }
         game.refreshCursor();
         if (cursorSwitch != null) game.cursor().inspect();
-        game.privacyMenuChanged();
+        game.controlMenuChanged();
         sheet.scrollTo(0, 0);
     }
 
     boolean mousePanelOpen() { return page == Page.MOUSE; }
     boolean homeOpen() { return page == Page.HOME; }
+    boolean displaysOpen() { return page == Page.DISPLAYS; }
 
     private void animateOpen() {
         if (FlashLinkDesign.reduced(game)) return;
@@ -131,8 +141,9 @@ final class FlashLinkStreamTools {
         page = null;
         cursorSwitch = null;
         privacySwitch = null;
+        displayChoices = null;
         layer.setPanelOpen(false);
-        game.privacyMenuChanged();
+        game.controlMenuChanged();
         if (wasMouse) game.refreshCursor();
         return true;
     }
@@ -162,7 +173,6 @@ final class FlashLinkStreamTools {
             collapse();
             game.showQualitySettings();
         });
-
         LinearLayout actions = row();
         tool(actions, "虚拟鼠标", R.drawable.fl_mouse, () -> open(Page.MOUSE));
         tool(actions, "快捷键", R.drawable.fl_keys, () -> open(Page.KEYS));
@@ -172,6 +182,14 @@ final class FlashLinkStreamTools {
         tool(actions, "声音", R.drawable.fl_sound, () -> { collapse(); FlashLinkAudio.show(game); });
         resetButton = tool(actions, "复位视图", R.drawable.fl_fit, () -> { game.resetViewport(); collapse(); });
         showViewReset(zoomed);
+
+        TextView displays = button("切换显示器", () -> open(Page.DISPLAYS));
+        displays.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        displays.setPadding(dp(10), 0, dp(8), 0);
+        displays.setCompoundDrawablePadding(dp(8));
+        displays.setCompoundDrawablesRelative(icon(R.drawable.fl_display, 18, palette.accent), null,
+                icon(R.drawable.fl_chevron_right, 16, palette.muted), null);
+        addCell(row(), displays, 48);
 
         View divider = new View(game);
         divider.setBackgroundColor(palette.outline);
@@ -212,6 +230,45 @@ final class FlashLinkStreamTools {
                 palette.outline, FlashLinkDesign.RADIUS_SM,
                 FlashLinkDesign.alpha(palette.danger, 0.20f), game));
         footer.addView(leave, new LinearLayout.LayoutParams(dp(76), dp(48)));
+    }
+
+    void refreshDisplays() {
+        if (displayChoices == null) return;
+        FlashLinkDisplayControl control = game.displays();
+        FlashLinkDisplayControl.Reply reply = control.reply();
+        displayChoices.removeAllViews();
+        if (!control.notice().isEmpty()) {
+            TextView message = label(control.notice(), 14, palette.muted);
+            message.setPadding(dp(6), dp(8), dp(6), dp(8));
+            displayChoices.addView(message);
+        }
+        if (reply != null && reply.status == FlashLinkDisplayControl.Status.OK) {
+            for (String id : reply.names.keySet()) {
+                String name = reply.label(id);
+                boolean selected = id.equals(reply.current);
+                TextView choice = button(name, () -> control.select(id));
+                choice.setSingleLine();
+                choice.setEllipsize(TextUtils.TruncateAt.END);
+                choice.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                choice.setPadding(dp(8), 0, dp(8), 0);
+                choice.setSelected(selected);
+                choice.setEnabled(!selected);
+                if (selected) {
+                    choice.setText("✓  " + name);
+                    choice.setTextColor(palette.accent);
+                    choice.setContentDescription(name + "，当前显示器");
+                }
+                displayChoices.addView(choice, new LinearLayout.LayoutParams(MATCH, dp(48)));
+            }
+            if (reply.names.size() > 1) {
+                TextView shared = label("切换后，其他已连接设备也会看到所选屏幕。", 13, palette.muted);
+                shared.setPadding(dp(6), dp(8), dp(6), dp(4));
+                displayChoices.addView(shared);
+            }
+        }
+        if (!control.pending() && (reply == null || reply.status != FlashLinkDisplayControl.Status.LEGACY)) {
+            displayChoices.addView(button("刷新", control::refresh), new LinearLayout.LayoutParams(MATCH, dp(48)));
+        }
     }
 
     private ColorStateList controlTint() {

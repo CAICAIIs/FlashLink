@@ -110,6 +110,12 @@ final class FlashLinkPrivacyLease {
         return exchange(tls(), host, base, "FLASHLINK_PRIVACY/1 " + action.value, FlashLinkPrivacyControl::readReply);
     }
 
+    FlashLinkDisplayControl.Reply displays(String id) throws Exception {
+        String request = id == null ? "list" : "select " + id;
+        return exchange(tls(), host, base, "FLASHLINK_DISPLAYS/1 " + request,
+                FlashLinkDisplayControl::readReply, 5500);
+    }
+
     private static SSLContext authenticatedTls(Context app, byte[] serverCert) throws Exception {
         LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(app);
         X509KeyManager key = new X509KeyManager() {
@@ -138,6 +144,11 @@ final class FlashLinkPrivacyLease {
     private interface Reader<T> { T read(InputStream input) throws IOException; }
 
     private static <T> T exchange(SSLContext tls, String host, int base, String message, Reader<T> reply) throws IOException {
+        return exchange(tls, host, base, message, reply, INTERVAL_MS);
+    }
+
+    private static <T> T exchange(SSLContext tls, String host, int base, String message,
+                                  Reader<T> reply, int readTimeoutMs) throws IOException {
         try (Socket raw = new Socket()) {
             raw.connect(new InetSocketAddress(host, base - 8), INTERVAL_MS);
             raw.setSoTimeout(INTERVAL_MS);
@@ -146,6 +157,7 @@ final class FlashLinkPrivacyLease {
                 if (Thread.currentThread().isInterrupted()) throw new IOException("Stream closed");
                 stream.getOutputStream().write((message + "\n").getBytes(StandardCharsets.US_ASCII));
                 stream.getOutputStream().flush();
+                stream.setSoTimeout(readTimeoutMs);
                 return reply.read(stream.getInputStream());
             }
         }

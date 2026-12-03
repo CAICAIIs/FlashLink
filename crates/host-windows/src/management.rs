@@ -64,6 +64,93 @@ pub struct MediaSession {
 }
 
 #[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct CaptureDisplay {
+    id: String,
+    name: String,
+}
+
+#[cfg(windows)]
+#[derive(serde::Deserialize)]
+struct CaptureDisplays {
+    current: String,
+    displays: Vec<CaptureDisplay>,
+}
+
+#[cfg(windows)]
+impl CaptureDisplays {
+    fn wire(self) -> Result<String, String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        if !(1..=32).contains(&self.displays.len()) {
+            return Err("没有可选显示器".into());
+        }
+        let mut lines = String::new();
+        let mut current = "-".to_owned();
+        for (i, display) in self.displays.iter().enumerate() {
+            let id = URL_SAFE_NO_PAD.encode(display.id.as_bytes());
+            if id.is_empty() || id.len() > 128 {
+                return Err("显示器标识无效".into());
+            }
+            if self.current == display.id {
+                current = id.clone();
+            }
+            let mut name = crate::lan::display_name(&display.name);
+            if name.is_empty() {
+                name = format!("显示器 {}", i + 1);
+            }
+            lines.push_str(&format!("{id} {name}\n"));
+        }
+        Ok(format!(
+            "DISPLAYS/1 OK {current} {}\n{lines}",
+            self.displays.len()
+        ))
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn capture_display_list_encodes_ids_and_limits_names_to_one_wire_line() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let id = "{first-display}";
+    let encoded = URL_SAFE_NO_PAD.encode(id);
+    let displays = || {
+        vec![
+            CaptureDisplay {
+                id: id.into(),
+                name: "外接\n屏\u{202e}".into(),
+            },
+            CaptureDisplay {
+                id: "x".into(),
+                name: "".into(),
+            },
+        ]
+    };
+    let wire = CaptureDisplays {
+        current: id.into(),
+        displays: displays(),
+    }
+    .wire()
+    .unwrap();
+    assert_eq!(
+        wire,
+        format!("DISPLAYS/1 OK {encoded} 2\n{encoded} 外接屏\neA 显示器 2\n")
+    );
+    let detached = CaptureDisplays {
+        current: "gone".into(),
+        displays: displays(),
+    }
+    .wire()
+    .unwrap();
+    assert!(detached.starts_with("DISPLAYS/1 OK - 2\n"));
+    assert!(CaptureDisplays {
+        current: String::new(),
+        displays: Vec::new()
+    }
+    .wire()
+    .is_err());
+}
+
+#[cfg(windows)]
 pub struct Api {
     port: u16,
     authorization: String,
@@ -92,13 +179,24 @@ impl Api {
     }
 
     fn request(&self, method: &str, path: &'static str, body: Value) -> Result<Value, String> {
+        let timeout = std::time::Duration::from_secs(if method == "POST" { 12 } else { 3 });
+        self.request_with_timeout(method, path, body, timeout)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &'static str,
+        body: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{Ipv4Addr, SocketAddr, TcpStream};
         use std::time::Duration;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        let stream =
-            TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
-        let timeout = Some(Duration::from_secs(if method == "POST" { 12 } else { 3 }));
+        let stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2)))
+            .map_err(|e| e.to_string())?;
+        let timeout = Some(timeout);
         stream
             .set_read_timeout(timeout)
             .map_err(|e| e.to_string())?;
@@ -222,6 +320,30 @@ impl Api {
                 })
             })
             .collect()
+    }
+
+    pub fn displays(
+        &self,
+        session: u32,
+        selection: Option<&str>,
+        deadline: std::time::Instant,
+    ) -> Result<String, String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut body = json!({"session": session});
+        if let Some(encoded) = selection {
+            let raw = URL_SAFE_NO_PAD
+                .decode(encoded)
+                .map_err(|_| "显示器标识无效")?;
+            body["id"] = String::from_utf8(raw).map_err(|_| "显示器标识无效")?.into();
+        }
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or("请求已过期")?;
+        let result =
+            self.request_with_timeout("POST", "/api/flashlink/displays", body, remaining)?;
+        let list: CaptureDisplays = serde_json::from_value(result).map_err(|e| e.to_string())?;
+        list.wire()
     }
 
     pub fn revoke(&self, uuid: &str) -> Result<(), String> {

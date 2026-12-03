@@ -21,6 +21,7 @@ import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
 public final class FlashLinkGame extends Game {
@@ -44,6 +45,16 @@ public final class FlashLinkGame extends Game {
     // A delayed privacy reply must not stall the periodic audio/stream heartbeat.
     private final ExecutorService privacySender = Executors.newSingleThreadExecutor();
     private final Runnable privacyPoll = () -> privacy().poll();
+    private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
+    private Future<?> displayTask;
+    private final FlashLinkDisplayControl displays = new FlashLinkDisplayControl(new FlashLinkDisplayControl.Listener() {
+        @Override public void request(long token, String id) { requestDisplays(token, id); }
+        @Override public void changed() { if (tools != null) tools.refreshDisplays(); }
+        @Override public void selected(String name) {
+            if (tools != null && tools.displaysOpen()) tools.collapse();
+            notifySetting("已切换到 " + name);
+        }
+    });
     private final FlashLinkPrivacyControl privacy = new FlashLinkPrivacyControl(new FlashLinkPrivacyControl.Listener() {
         @Override public void send(FlashLinkPrivacyControl.Action action) { sendPrivacy(action); }
         @Override public void changed() {
@@ -225,6 +236,8 @@ public final class FlashLinkGame extends Game {
     }
 
     private void closeLiveSettings() {
+        displays.menu(false);
+        displaySender.shutdownNow();
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
@@ -306,7 +319,28 @@ public final class FlashLinkGame extends Game {
 
     FlashLinkPrivacyControl privacy() { return privacy; }
 
-    void privacyMenuChanged() { privacy.menu(foreground && tools != null && tools.homeOpen()); }
+    FlashLinkDisplayControl displays() { return displays; }
+
+    void controlMenuChanged() {
+        privacy.menu(foreground && tools != null && tools.homeOpen());
+        displays.menu(foreground && tools != null && tools.displaysOpen() && !displaySender.isShutdown());
+    }
+
+    private void requestDisplays(long token, String id) {
+        FlashLinkPrivacyLease lease = privacyLease;
+        if (displayTask != null) displayTask.cancel(false);
+        displayTask = displaySender.submit(() -> {
+            FlashLinkDisplayControl.Reply reply = null;
+            try {
+                if (lease != null) reply = lease.displays(id);
+            } catch (Exception error) {
+                Log.d(LOG, "Display request unavailable: " + error.getClass().getSimpleName());
+            }
+            FlashLinkDisplayControl.Reply result = reply;
+            timer.post(() -> displays.complete(token, result));
+        });
+        timer.postDelayed(() -> displays.complete(token, null), 9000);
+    }
 
     boolean lockOnPrivacyExit() {
         return PreferenceManager.getDefaultSharedPreferences(this).getBoolean(LOCK_ON_PRIVACY_EXIT, true);
@@ -614,7 +648,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
-        privacyMenuChanged();
+        controlMenuChanged();
         refreshStatusOverlay();
         prepareSurface();
     }
@@ -624,7 +658,7 @@ public final class FlashLinkGame extends Game {
     }
     @Override protected void onPause() {
         foreground = false;
-        privacyMenuChanged();
+        controlMenuChanged();
         refreshStatusOverlay();
         if (pendingSurface != null) closeLease(false);
         releaseControls();
