@@ -2,7 +2,6 @@
 package com.limelight;
 
 import android.app.AlertDialog;
-import android.app.ProgressDialog;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -13,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
+import android.widget.ProgressBar;
 
 import androidx.core.content.FileProvider;
 
@@ -145,20 +145,22 @@ final class FlashLinkUpdates {
     }
 
     private void offer(FlashLinkAndroidRelease release) {
-        show(new AlertDialog.Builder(activity).setTitle("FlashLink 有新版本")
+        show(FlashLinkDesign.dialogBuilder(activity, false).setTitle("FlashLink 有新版本")
                 .setMessage(version() + " → " + release.version + "\n\n" + release.notes)
                 .setNegativeButton("稍后", null)
                 .setPositiveButton("下载更新", (d, w) -> download(release, false)));
     }
 
     private void download(FlashLinkAndroidRelease release, boolean cachedOnly) {
-        showProgress(true);
+        ProgressBar progress = showProgress(true);
         int token = ++generation;
         task = worker.submit(() -> {
             try {
                 File apk = release.prepareApk(activity, cachedOnly, percent -> activity.runOnUiThread(() -> {
-                    if (generation == token && dialog instanceof ProgressDialog)
-                        ((ProgressDialog) dialog).setProgress(percent);
+                    if (generation == token && dialog != null) {
+                        progress.setProgress(percent);
+                        dialog.setMessage("正在下载并验证安装包… " + percent + "%");
+                    }
                 }));
                 finish(token, () -> whenVisible(() -> install(release, apk)));
             } catch (Exception e) {
@@ -171,7 +173,7 @@ final class FlashLinkUpdates {
     private void install(FlashLinkAndroidRelease release, File apk) {
         try {
             if (Build.VERSION.SDK_INT >= 26 && !activity.getPackageManager().canRequestPackageInstalls()) {
-                show(new AlertDialog.Builder(activity).setTitle("允许安装 FlashLink 更新")
+                show(FlashLinkDesign.dialogBuilder(activity, false).setTitle("允许安装 FlashLink 更新")
                         .setMessage("请在系统设置中允许来自 FlashLink 的安装请求，然后返回确认更新。")
                         .setNegativeButton("取消", null).setPositiveButton("打开设置", (d, w) -> {
                             try {
@@ -213,21 +215,26 @@ final class FlashLinkUpdates {
         });
     }
 
-    private void showProgress(boolean downloading) {
-        dismiss();
-        ProgressDialog progress = new ProgressDialog(activity);
-        progress.setTitle(downloading ? "正在准备更新" : "正在检查更新");
-        progress.setMessage(downloading ? "正在下载并验证安装包…" : "当前版本 " + version());
-        if (downloading) progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
-        progress.setCancelable(true);
-        progress.setButton(ProgressDialog.BUTTON_NEGATIVE, "取消", (d, w) -> cancel());
-        progress.setOnCancelListener(d -> cancel());
-        remember(progress);
-        progress.show();
+    private ProgressBar showProgress(boolean downloading) {
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(activity, false)
+                .setTitle(downloading ? "正在准备更新" : "正在检查更新")
+                .setMessage(downloading ? "正在下载并验证安装包…" : "当前版本 " + version())
+                .setNegativeButton("取消", (d, w) -> cancel())
+                .setOnCancelListener(d -> cancel());
+        ProgressBar bar = new ProgressBar(builder.getContext(), null, android.R.attr.progressBarStyleHorizontal);
+        int side = FlashLinkDesign.dp(activity, 24);
+        bar.setPadding(side, FlashLinkDesign.dp(activity, 12), side, 0);
+        if (downloading || !FlashLinkDesign.reduced(activity)) {
+            bar.setIndeterminate(!downloading);
+            builder.setView(bar);
+        }
+        show(builder);
+        return bar;
     }
 
     private void message(String title, String text) {
-        show(new AlertDialog.Builder(activity).setTitle(title).setMessage(text).setPositiveButton("知道了", null));
+        show(FlashLinkDesign.dialogBuilder(activity, false).setTitle(title).setMessage(text)
+                .setPositiveButton("知道了", null));
     }
 
     private void show(AlertDialog.Builder builder) {
@@ -235,6 +242,9 @@ final class FlashLinkUpdates {
         AlertDialog next = builder.create();
         remember(next);
         next.show();
+        FlashLinkDesign.Palette palette = FlashLinkDesign.of(next.getContext());
+        FlashLinkDesign.styleDialog(next, activity, palette.surface, FlashLinkDesign.RADIUS_LG, 408);
+        FlashLinkDesign.tintDialogButtons(next, palette.accentText, palette.muted);
     }
 
     private void remember(AlertDialog shown) {

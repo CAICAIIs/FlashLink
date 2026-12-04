@@ -5,15 +5,9 @@ import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.LinearGradient;
-import android.graphics.Paint;
-import android.graphics.Shader;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
@@ -58,7 +52,7 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private TextView status, detail, pinText, closeButton, retryButton;
     private View phaseDot, pinCard;
-    private ShimmerBar progress;
+    private FlashLinkConnectionScreen.Progress progress;
     private ScrollView scroll;
     private LinearLayout column;
     private GLSurfaceView rendererProbe;
@@ -90,7 +84,7 @@ public final class FlashLinkSessionActivity extends Activity {
         new Thread(this::connect, "FlashLink Desktop").start();
     }
 
-    // ---- Pink-blue chrome -------------------------------------------------
+    // ---- Connection layout -------------------------------------------------
 
     private FrameLayout root;
 
@@ -140,10 +134,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private void buildInterface() {
         final FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
         root = new FrameLayout(this);
-        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
-                FlashLinkDesign.mix(palette.paper, palette.cover[0], 0.34f),
-                palette.paper,
-                FlashLinkDesign.mix(palette.paper, palette.cover[2], 0.20f)}));
+        root.setBackground(FlashLinkConnectionScreen.backdrop(palette));
 
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -191,16 +182,7 @@ public final class FlashLinkSessionActivity extends Activity {
         brand.setOrientation(LinearLayout.VERTICAL);
         brand.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.fl_bolt);
-        mark.setColorFilter(palette.onAccent);
-        GradientDrawable badge = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{FlashLinkDesign.mix(palette.accent, palette.surface, 0.15f), palette.accent});
-        badge.setCornerRadius(dp(18));
-        mark.setBackground(badge);
-        mark.setPadding(dp(15), dp(15), dp(15), dp(15));
-        mark.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        ImageView mark = FlashLinkConnectionScreen.mark(this, palette);
         brand.addView(mark, new LinearLayout.LayoutParams(dp(58), dp(58)));
 
         TextView wordmark = text("FlashLink", 25, palette.ink, Typeface.BOLD);
@@ -251,7 +233,7 @@ public final class FlashLinkSessionActivity extends Activity {
         detailParams.topMargin = dp(8);
         card.addView(detail, detailParams);
 
-        progress = new ShimmerBar(this, palette);
+        progress = new FlashLinkConnectionScreen.Progress(this, palette);
         LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-1, dp(4));
         progressParams.topMargin = dp(14);
         card.addView(progress, progressParams);
@@ -667,7 +649,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private void audioUnavailable(Intent game, boolean allowCompatibility) {
         if (stopped || isFinishing() || isDestroyed()) return;
         setDetail("电脑声音控制通道暂时不可用");
-        android.app.AlertDialog.Builder builder = new android.app.AlertDialog.Builder(this)
+        android.app.AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(this, false)
                 .setTitle("电脑声音控制通道暂时无法连接")
                 .setPositiveButton("重试", (d, w) -> new Thread(this::connect, "FlashLink Desktop").start())
                 .setNegativeButton("返回设备列表", (d, w) -> finish())
@@ -685,6 +667,7 @@ public final class FlashLinkSessionActivity extends Activity {
         android.app.AlertDialog dialog = builder.create();
         dialog.setOnShowListener(d -> {
             FlashLinkDesign.Palette palette = FlashLinkDesign.of(this);
+            FlashLinkDesign.styleDialog(dialog, this, palette.surface, FlashLinkDesign.RADIUS_LG, 440);
             FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
         });
         dialog.show();
@@ -707,7 +690,9 @@ public final class FlashLinkSessionActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request != PLAY_DESKTOP) return;
         gameOpen = false;
-        if (result == FlashLinkGame.EXPIRED) {
+        if (result == FlashLinkGame.STREAM_FAILED && data != null) {
+            fail(data.getStringExtra(FlashLinkGame.ERROR_TITLE), data.getStringExtra(FlashLinkGame.ERROR_DETAIL));
+        } else if (result == FlashLinkGame.EXPIRED) {
             expireRecovery();
         } else if (result == FlashLinkGame.NETWORK_LOST && data != null) {
             long deadline = data.getLongExtra(FlashLinkGame.DEADLINE, 0);
@@ -770,11 +755,15 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void fail(String message) {
+        fail(message, "请确认电脑仍在运行 FlashLink，并检查两端的局域网连接。");
+    }
+
+    private void fail(String title, String reason) {
         if (stopped || isFinishing()) return;
         stopWork();
         hidePin();
-        setStatus(message);
-        setDetail("请确认电脑仍在运行 FlashLink，并检查两端的局域网连接。");
+        setStatus(title);
+        setDetail(reason);
         showRetry();
         closeButton.setText("返回设备列表");
         updatePhase(Phase.ERROR);
@@ -806,80 +795,4 @@ public final class FlashLinkSessionActivity extends Activity {
         UserVisibleError(String message) { super(message); }
     }
 
-    /** Soft pink-blue loading bar that collapses to a still frame for reduced motion. */
-    private static final class ShimmerBar extends View {
-        private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint glide = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
-        private final int pink, blue;
-        private Shader trackShader, glideShader;
-        private float phase;
-        private boolean running;
-
-        ShimmerBar(Context context, FlashLinkDesign.Palette palette) {
-            super(context);
-            pink = FlashLinkDesign.mix(palette.accent, palette.surface, 0.26f);
-            blue = palette.accent;
-            animator.setDuration(1500);
-            animator.setRepeatCount(ValueAnimator.INFINITE);
-            animator.setInterpolator(new android.view.animation.LinearInterpolator());
-            animator.addUpdateListener(a -> {
-                phase = (float) a.getAnimatedValue();
-                invalidate();
-            });
-        }
-
-        void setRunning(boolean run) {
-            if (run == running) return;
-            running = run;
-            if (run && !FlashLinkDesign.reduced(getContext())) {
-                if (animator.isStarted()) animator.resume();
-                else animator.start();
-            } else {
-                animator.cancel();
-                invalidate();
-            }
-        }
-
-        @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
-            super.onSizeChanged(w, h, oldW, oldH);
-            float band = Math.max(w * 0.45f, h * 3f);
-            trackShader = new LinearGradient(0, 0, Math.max(1, w), 0,
-                    FlashLinkDesign.mix(pink, blue, 0.15f),
-                    FlashLinkDesign.mix(blue, pink, 0.15f), Shader.TileMode.CLAMP);
-            glideShader = new LinearGradient(0, 0, Math.max(1, band), 0,
-                    new int[]{FlashLinkDesign.alpha(pink, 0f), pink, blue,
-                            FlashLinkDesign.alpha(blue, 0f)}, null, Shader.TileMode.CLAMP);
-        }
-
-        @Override protected void onAttachedToWindow() {
-            super.onAttachedToWindow();
-            if (running && !FlashLinkDesign.reduced(getContext()) && !animator.isStarted()) {
-                animator.start();
-            }
-        }
-
-        @Override protected void onDetachedFromWindow() {
-            animator.cancel();
-            super.onDetachedFromWindow();
-        }
-
-        @Override protected void onDraw(Canvas canvas) {
-            float w = getWidth(), h = getHeight();
-            if (w <= 0 || h <= 0) return;
-            float radius = h / 2f;
-            track.setShader(trackShader);
-            canvas.drawRoundRect(0, 0, w, h, radius, radius, track);
-            if (!running) return;
-            float band = Math.max(w * 0.45f, h * 3f);
-            float left = FlashLinkDesign.reduced(getContext())
-                    ? w * 0.18f
-                    : phase * (w + band) - band;
-            glide.setShader(glideShader);
-            canvas.save();
-            canvas.translate(left, 0);
-            canvas.drawRoundRect(0, 0, band, h, radius, radius, glide);
-            canvas.restore();
-        }
-    }
 }

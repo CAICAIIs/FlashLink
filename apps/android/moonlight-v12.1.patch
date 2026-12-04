@@ -92,6 +92,15 @@ index 7be9a20..bf00bb5 100644
      <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
      <uses-permission android:name="android.permission.VIBRATE" />
      <uses-permission android:name="android.permission.WAKE_LOCK" />
+@@ -49,7 +50,7 @@
+         android:isGame="true"
+         android:banner="@drawable/atv_banner"
+         android:appCategory="game"
+-        android:icon="@mipmap/ic_launcher"
++        android:icon="@mipmap/fl_launcher"
+         android:installLocation="auto"
+         android:gwpAsanMode="always"
+         android:localeConfig="@xml/locales_config"
 @@ -82,12 +83,38 @@
              android:name="android.game_mode_config"
              android:resource="@xml/game_mode_config" />
@@ -107,7 +116,7 @@ index 7be9a20..bf00bb5 100644
 +        <activity
 +            android:name=".FlashLinkActivity"
 +            android:exported="true"
-+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
++            android:theme="@style/FlashLinkSessionTheme"
 +            android:hardwareAccelerated="true"
 +            android:windowSoftInputMode="adjustResize"
 +            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode">

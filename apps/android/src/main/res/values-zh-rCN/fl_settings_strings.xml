@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="fl_avc_unavailable">这台设备不支持串流所需的 H.264 硬件解码，无法显示电脑画面。</string>
     <string name="fl_settings_title">播放设置</string>
     <string name="fl_settings_back">返回</string>
 </resources>

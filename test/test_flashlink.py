@@ -156,6 +156,7 @@ def development():
                                  ("android_audio", "FlashLinkAudioControl"),
                                  ("android_live_setting", "FlashLinkLiveSetting"),
                                  ("android_frame_rate", "FlashLinkFrameRate"),
+                                 ("android_stream_metrics", "FlashLinkStreamMetrics"),
                                  ("android_resolution", "FlashLinkResolution"),
                                  ("android_quality", "FlashLinkQuality"),
                                  ("android_settings_layout", "FlashLinkSettingsLayout"),

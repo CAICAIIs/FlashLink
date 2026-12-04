@@ -343,14 +343,15 @@ final class FlashLinkStreamTools {
 
     private void textDialog() {
         collapse();
-        EditText entry = new EditText(game);
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(game, true);
+        EditText entry = new EditText(builder.getContext());
         entry.setHint("发送到电脑");
         entry.setTextColor(palette.ink);
         entry.setHintTextColor(palette.muted);
         entry.setSingleLine(true);
         entry.setImeOptions(EditorInfo.IME_ACTION_SEND);
         entry.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1024)});
-        AlertDialog dialog = new AlertDialog.Builder(game).setTitle("输入文字").setView(entry)
+        AlertDialog dialog = builder.setTitle("输入文字").setView(entry)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("发送", (d, which) -> {
                     String value = entry.getText().toString();
@@ -368,7 +369,7 @@ final class FlashLinkStreamTools {
         dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         dialog.show();
         FlashLinkDesign.styleDialog(dialog, game, palette.surface, FlashLinkDesign.RADIUS_LG, 408);
-        FlashLinkDesign.tintDialogButtons(dialog, palette.accent, palette.muted);
+        FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
         entry.requestFocus();
     }
 

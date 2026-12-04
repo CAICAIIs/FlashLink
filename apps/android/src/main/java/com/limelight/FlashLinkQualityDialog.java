@@ -45,9 +45,9 @@ final class FlashLinkQualityDialog {
 
     FlashLinkQualityDialog(FlashLinkGame game, FlashLinkQuality active) {
         this.game = game;
-        palette = FlashLinkDesign.overVideo(game);
         this.active = active;
-        builder = new AlertDialog.Builder(game, android.R.style.Theme_Material_Dialog_Alert);
+        builder = FlashLinkDesign.dialogBuilder(game, true);
+        palette = FlashLinkDesign.of(builder.getContext());
         form = new LinearLayout(builder.getContext());
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(24), dp(12), dp(24), 0);
@@ -121,7 +121,7 @@ final class FlashLinkQualityDialog {
         if (width > 0) dialog.getWindow().setLayout(width, WindowManager.LayoutParams.WRAP_CONTENT);
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(palette.muted);
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(new ColorStateList(
-                new int[][]{{-android.R.attr.state_enabled}, {}}, new int[]{palette.offline, palette.accent}));
+                new int[][]{{-android.R.attr.state_enabled}, {}}, new int[]{palette.offline, palette.accentText}));
         Supplier<FlashLinkQuality> selection = () -> {
             RadioButton checked = quality.findViewById(quality.getCheckedRadioButtonId());
             FlashLinkQuality.Preset preset = (FlashLinkQuality.Preset) checked.getTag();

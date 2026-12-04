@@ -1,27 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
-import android.app.Activity;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.SystemClock;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
-/** Read-only badge. Samples arrive from the decoder once per completed statistics window. */
-final class FlashLinkStreamStatus extends TextView {
-    private volatile boolean sampling;
-    private int fps = -1;
-    private boolean poorConnection;
-    // The decoder stops publishing windows when no more frames arrive.
-    private final Runnable stale = () -> showRate(0);
+import com.limelight.nvstream.jni.MoonBridge;
 
-    FlashLinkStreamStatus(Activity activity) {
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/** Read-only badge. Network RTT continues to refresh when video frames stop arriving. */
+final class FlashLinkStreamStatus extends TextView {
+    private final FlashLinkGame owner;
+    private final int warningColor;
+    private volatile ScheduledExecutorService sampler;
+    private FlashLinkStreamMetrics metrics;
+    private boolean poorConnection;
+    private final Runnable frameTimeout = this::render;
+
+    FlashLinkStreamStatus(FlashLinkGame activity) {
         super(activity);
+        owner = activity;
         FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(activity);
+        warningColor = palette.danger;
         setVisibility(GONE);
         setTextSize(12);
         setTextColor(palette.ink);
@@ -29,7 +41,7 @@ final class FlashLinkStreamStatus extends TextView {
         setGravity(Gravity.CENTER);
         setPadding(dp(12), dp(4), dp(12), dp(4));
         GradientDrawable pill = new GradientDrawable();
-        pill.setColor(FlashLinkDesign.alpha(palette.paper, 0.84f));
+        pill.setColor(FlashLinkDesign.alpha(palette.soft, 0.90f));
         pill.setStroke(dp(1), palette.outline);
         pill.setCornerRadius(dp(20));
         setBackground(pill);
@@ -59,34 +71,63 @@ final class FlashLinkStreamStatus extends TextView {
     }
 
     void setShown(boolean shown) {
-        if (sampling == shown) return;
-        sampling = shown;
-        removeCallbacks(stale);
+        if ((sampler != null) == shown) return;
+        removeCallbacks(frameTimeout);
         setVisibility(shown ? View.VISIBLE : View.GONE);
-        if (shown) {
-            showRate(-1);
-            requestApplyInsets();
-            postDelayed(stale, 2500);
+        if (!shown) {
+            ScheduledExecutorService session = sampler;
+            sampler = null;
+            session.shutdownNow();
+            return;
         }
+        metrics = new FlashLinkStreamMetrics(SystemClock.uptimeMillis());
+        render();
+        requestApplyInsets();
+        postDelayed(frameTimeout, FlashLinkStreamMetrics.FRAME_TIMEOUT_MS);
+
+        ScheduledExecutorService session = Executors.newSingleThreadScheduledExecutor(
+                task -> new Thread(task, "FlashLink stream RTT"));
+        sampler = session;
+        session.scheduleWithFixedDelay(() -> {
+            long packedRtt = MoonBridge.getEstimatedRttInfo(owner);
+            post(() -> {
+                if (sampler != session) return;
+                metrics.updateRtt(packedRtt);
+                render();
+            });
+        }, 0, 1, TimeUnit.SECONDS);
     }
 
     void onSample(int renderedFps) {
-        if (!sampling) return;
+        ScheduledExecutorService session = sampler;
+        if (session == null) return;
+        long sampledAt = SystemClock.uptimeMillis();
         post(() -> {
-            if (!sampling) return;
-            showRate(renderedFps);
-            removeCallbacks(stale);
-            postDelayed(stale, 2500);
+            if (sampler != session) return;
+            metrics.updateFrames(renderedFps, sampledAt);
+            render();
+            removeCallbacks(frameTimeout);
+            long expiresAt = sampledAt + FlashLinkStreamMetrics.FRAME_TIMEOUT_MS;
+            postDelayed(frameTimeout, Math.max(0, expiresAt - SystemClock.uptimeMillis()));
         });
     }
 
     void setPoorConnection(boolean poor) {
         poorConnection = poor;
-        if (sampling) showRate(fps);
+        if (sampler != null) render();
     }
 
-    private void showRate(int rate) {
-        fps = rate;
-        setText((poorConnection ? "网络不稳" : "已连接") + "  ·  " + (rate < 0 ? "—" : rate + "帧"));
+    @Override protected void onDetachedFromWindow() {
+        setShown(false);
+        super.onDetachedFromWindow();
+    }
+
+    private void render() {
+        SpannableStringBuilder text = new SpannableStringBuilder(metrics.latencyText());
+        if (metrics.highlightLatency(poorConnection)) {
+            text.setSpan(new ForegroundColorSpan(warningColor), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        text.append("  ·  ").append(metrics.frameRateText(SystemClock.uptimeMillis()));
+        setText(text);
     }
 }

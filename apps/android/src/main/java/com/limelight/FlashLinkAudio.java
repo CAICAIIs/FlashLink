@@ -84,16 +84,18 @@ public final class FlashLinkAudio {
                     "当前连接使用兼容音频模式。要在串流中切换播放位置或控制断开后的电脑音量，请确认 Windows 主机已更新、声音控制通道可用后重新连接。");
             return;
         }
-        FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(game);
-        ScrollView scroll = new ScrollView(game);
-        LinearLayout panel = new LinearLayout(game);
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(game, true);
+        Context context = builder.getContext();
+        FlashLinkDesign.Palette palette = FlashLinkDesign.of(context);
+        ScrollView scroll = new ScrollView(context);
+        LinearLayout panel = new LinearLayout(context);
         panel.setOrientation(LinearLayout.VERTICAL);
         int pad = FlashLinkDesign.dp(game, 20);
         panel.setPadding(pad, FlashLinkDesign.dp(game, 8), pad, FlashLinkDesign.dp(game, 4));
         scroll.addView(panel);
-        RadioGroup route = group(game, palette, panel, "声音播放位置", ROUTES, DESTINATIONS, route(game));
-        RadioGroup after = group(game, palette, panel, "断开后的电脑声音", POLICIES, ACTIONS, after(game));
-        AlertDialog dialog = new AlertDialog.Builder(game).setTitle("串流声音").setView(scroll)
+        RadioGroup route = group(context, palette, panel, "声音播放位置", ROUTES, DESTINATIONS, route(game));
+        RadioGroup after = group(context, palette, panel, "断开后的电脑声音", POLICIES, ACTIONS, after(game));
+        AlertDialog dialog = builder.setTitle("串流声音").setView(scroll)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("应用", (d, which) -> {
                     String playback = (String) route.findViewById(route.getCheckedRadioButtonId()).getTag();
@@ -104,15 +106,17 @@ public final class FlashLinkAudio {
                 }).create();
         dialog.show();
         FlashLinkDesign.styleDialog(dialog, game, palette.surface, FlashLinkDesign.RADIUS_LG, 408);
-        FlashLinkDesign.tintDialogButtons(dialog, palette.accent, palette.muted);
+        FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
     }
 
     private static void notice(Context context, String title, String message) {
-        FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(context);
-        AlertDialog dialog = new AlertDialog.Builder(context).setTitle(title).setMessage(message)
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(context, true);
+        FlashLinkDesign.Palette palette = FlashLinkDesign.of(builder.getContext());
+        AlertDialog dialog = builder.setTitle(title).setMessage(message)
                 .setPositiveButton("确定", null).create();
-        dialog.setOnShowListener(d -> FlashLinkDesign.tintDialogButtons(dialog, palette.accent, palette.muted));
         dialog.show();
+        FlashLinkDesign.styleDialog(dialog, context, palette.surface, FlashLinkDesign.RADIUS_LG, 408);
+        FlashLinkDesign.tintDialogButtons(dialog, palette.accentText, palette.muted);
     }
 
     private static RadioGroup group(Context context, FlashLinkDesign.Palette palette, LinearLayout panel, String title,

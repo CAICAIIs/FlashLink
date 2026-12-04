@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Keep the FlashLink bolt inside the adaptive icon's mask-safe area. -->
+    <group android:scaleX="2.8" android:scaleY="2.8"
+        android:translateX="20.4" android:translateY="20.4">
+        <path android:fillColor="#FF232429"
+            android:pathData="M13.5,2 L5,13 L11,13 L10,22 L19,10.5 L13,10.5 Z" />
+    </group>
+</vector>

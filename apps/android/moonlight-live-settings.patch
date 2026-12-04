@@ -9,7 +9,18 @@ diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/l
  
      private InputCaptureProvider inputCaptureProvider;
      private int modifierFlags = 0;
-@@ -388,6 +389,7 @@
+@@ -216,9 +217,7 @@
+         // Inflate the content
+         setContentView(R.layout.activity_game);
+ 
+-        // Start the spinner
+-        spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_establishing_title),
+-                getResources().getString(R.string.conn_establishing_msg), true);
++        showConnectionProgress();
+ 
+         // Read the stream preferences
+         prefConfig = PreferenceConfiguration.readPreferences(this);
+@@ -388,6 +387,7 @@
          decoderRenderer = new MediaCodecDecoderRenderer(
                  this,
                  prefConfig,
@@ -17,10 +28,22 @@ diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/l
                  new CrashListener() {
                      @Override
                      public void notifyCrash(Exception e) {
-@@ -1184,6 +1186,43 @@
-         finish();
-     }
+@@ -538,8 +538,7 @@
+             }
  
+             // If we can't find an AVC decoder, we can't proceed
+-            Dialog.displayDialog(this, getResources().getString(R.string.conn_error_title),
+-                    "This device or ROM doesn't support hardware accelerated H.264 playback.", true);
++            showConnectionFailure(getString(R.string.conn_error_title), getString(R.string.fl_avc_unavailable));
+             return;
+         }
+ 
+@@ -1182,6 +1181,43 @@
+         }
+ 
+         finish();
++    }
++
 +    // Weak-network hints and renderer statistics share this session's PreferenceConfiguration.
 +    protected final void updateStreamBitrate(int kbps, boolean remember) {
 +        prefConfig.bitrate = kbps;
@@ -56,15 +79,30 @@ diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/l
 +        decoderRenderer.updateStreamFrameRate(fps, getWindowManager().getDefaultDisplay().getRefreshRate());
 +        setSurfaceFrameRate(streamView.getHolder().getSurface(), true);
 +        if (remember) PreferenceConfiguration.saveStreamFrameRate(this, fps);
-+    }
-+
-     private void setInputGrabState(boolean grab) {
-         // Grab/ungrab the mouse cursor
-         if (grab) {
-@@ -2305,6 +2344,22 @@
-     public void stageComplete(String stage) {
      }
  
+     private void setInputGrabState(boolean grab) {
+@@ -2287,6 +2323,15 @@
+         return handleMotionEvent(view, event);
+     }
+ 
++    protected void showConnectionProgress() {
++        spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_establishing_title),
++                getResources().getString(R.string.conn_establishing_msg), true);
++    }
++
++    protected void showConnectionFailure(String title, String detail) {
++        Dialog.displayDialog(this, title, detail, true);
++    }
++
+     protected String stageProgressMessage(String stage) {
+         return getResources().getString(R.string.conn_starting) + " " + stage;
+     }
+@@ -2306,6 +2351,22 @@
+     @Override
+     public void stageComplete(String stage) {
+     }
++
 +    @Override public void onStreamSizeChanged(int width, int height) {
 +        runOnUiThread(() -> {
 +            if (connected && !stopInProgress && !isFinishing()) onStreamSizePresented(width, height);
@@ -80,11 +118,29 @@ diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/l
 +    }
 +
 +    protected void recoverOversizedStream(int size) {}
-+
+ 
      @Override public void onFirstFrameSubmitted(int width, int height, int fps) {
          FlashLinkQuality active = new FlashLinkQuality(width, height, fps, prefConfig.bitrate);
-         runOnUiThread(() -> {
-@@ -2646,37 +2701,25 @@
+@@ -2398,7 +2459,7 @@
+                         dialogText += "\n\n" + getResources().getString(R.string.nettest_text_blocked);
+                     }
+ 
+-                    Dialog.displayDialog(Game.this, getResources().getString(R.string.conn_error_title), dialogText, true);
++                    showConnectionFailure(getString(R.string.conn_error_title), dialogText);
+                 }
+             }
+         });
+@@ -2476,8 +2537,7 @@
+                                     MoonBridge.stringifyPortFlags(portFlags, "\n");
+                         }
+ 
+-                        Dialog.displayDialog(Game.this, getResources().getString(R.string.conn_terminated_title),
+-                                message, true);
++                        showConnectionFailure(getString(R.string.conn_terminated_title), message);
+                     }
+                     else {
+                         finish();
+@@ -2648,37 +2708,25 @@
  
      @Override
      public void surfaceCreated(SurfaceHolder holder) {
@@ -485,7 +541,7 @@ diff --git a/app/src/main/java/com/limelight/nvstream/NvConnectionListener.java 
 diff --git a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java b/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
 --- a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
 +++ b/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
-@@ -326,6 +326,48 @@
+@@ -326,6 +326,52 @@
          }
      }
  
@@ -495,6 +551,10 @@ diff --git a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java b/app/
 +    }
 +
 +    // startConnection()/stopConnection() own this same monitor during native setup/teardown.
++    public static synchronized long getEstimatedRttInfo(NvConnectionListener owner) {
++        return connectionListener == owner ? getEstimatedRttInfo() : -1L;
++    }
++
 +    public static synchronized boolean requestBitrate(NvConnectionListener owner, int id, int kbps) {
 +        return connectionListener == owner && sendBitrateRequest(id, kbps) == 0;
 +    }

@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.provider.Settings;
+import android.view.ContextThemeWrapper;
 import android.view.DisplayCutout;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -97,11 +98,25 @@ public final class FlashLinkDesign {
 
     // Controls over streamed video use dark surfaces even when the phone uses light mode.
     public static Palette overVideo(Context context) {
-        if (isDark(context)) return of(context);
+        return of(videoContext(context));
+    }
+
+    private static Context videoContext(Context context) {
+        if (isDark(context)) return context;
         Configuration config = new Configuration(context.getResources().getConfiguration());
         config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK)
                 | Configuration.UI_MODE_NIGHT_YES;
-        return of(context.createConfigurationContext(config));
+        // Keep the activity's window manager/token when a dialog uses the dark configuration.
+        ContextThemeWrapper wrapper = new ContextThemeWrapper(context, R.style.FlashLinkSessionTheme);
+        wrapper.applyOverrideConfiguration(config);
+        return wrapper;
+    }
+
+    static AlertDialog.Builder dialogBuilder(Context context, boolean overVideo) {
+        Context base = overVideo ? videoContext(context) : context;
+        AlertDialog.Builder builder = new AlertDialog.Builder(base, R.style.FlashLinkSessionDialogTheme);
+        applyAccent(builder.getContext());
+        return builder;
     }
 
     public static int dp(Context context, float value) {

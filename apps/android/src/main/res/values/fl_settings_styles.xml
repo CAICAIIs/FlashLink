@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="fl_avc_unavailable">This device does not support the H.264 hardware decoder required for streaming.</string>
     <string name="fl_settings_title">Playback settings</string>
     <string name="fl_settings_back">Back</string>
 
