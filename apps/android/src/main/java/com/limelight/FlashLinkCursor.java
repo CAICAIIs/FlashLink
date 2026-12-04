@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
-/** Coordinates the saved direct-touch preference with temporary mouse controls on this stream. */
+/** Uses the saved cursor preference in direct touch and a visible pointer in trackpad mode. */
 final class FlashLinkCursor implements FlashLinkLiveSetting.Listener {
     private static final int VISIBLE = 1, HIDDEN = 2;
     interface Listener {
@@ -21,8 +21,8 @@ final class FlashLinkCursor implements FlashLinkLiveSetting.Listener {
 
     FlashLinkCursor(Listener listener) { this.listener = listener; }
 
-    void update(boolean directVisible, boolean trackpad, boolean mousePanel) {
-        int next = directVisible || trackpad || mousePanel ? VISIBLE : HIDDEN;
+    void update(boolean directVisible, boolean trackpad) {
+        int next = directVisible || trackpad ? VISIBLE : HIDDEN;
         if (next != desired) rechecked = false;
         desired = next;
         if (setting.probing()) setting.probe();

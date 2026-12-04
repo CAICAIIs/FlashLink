@@ -61,7 +61,7 @@ Android 分别探测各项能力，按请求编号匹配回执。设置请求超
 
 ## 串流中的系统指针
 
-Android 在同一条加密控制通道发送 `0x6A46`。请求包含非零编号和操作值，`0` 查询、`1` 显示、`2` 隐藏。Windows 通过 `0x6A47` 返回请求编号、状态和当前显示策略。播放器保存直接触控偏好，打开虚拟鼠标或切到触控板时临时请求显示。
+Android 在同一条加密控制通道发送 `0x6A46`。请求包含非零编号和操作值，`0` 查询、`1` 显示、`2` 隐藏。Windows 通过 `0x6A47` 返回请求编号、状态和当前显示策略。播放器切到触控板时请求显示指针，切回直接触控时恢复用户保存的偏好。
 
 Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合成指针。Windows Graphics Capture 使用采集会话自己的指针开关。两个客户端共享同一份桌面采集时优先显示，两者断开后新会话从默认显示开始。[Android 指针控制](../apps/android/src/main/java/com/limelight/FlashLinkCursor.java) · [Windows 采集实现](../integrations/sunshine/live-settings.patch)
 

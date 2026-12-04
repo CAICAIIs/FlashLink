@@ -34,7 +34,7 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
         video.setPivotY(0);
         Handler handler = new Handler(Looper.getMainLooper());
         ViewConfiguration config = ViewConfiguration.get(game);
-        threeFinger = new FlashLinkThreeFingerGesture(this, config.getScaledTouchSlop());
+        threeFinger = new FlashLinkThreeFingerGesture(this, config.getScaledTouchSlop(), game.trackpadMotion);
         gesture = new FlashLinkTouchGesture(this, new FlashLinkTouchGesture.Timer() {
             public long now() { return SystemClock.uptimeMillis(); }
             public void at(long time, Runnable task) { handler.postAtTime(task, time); }

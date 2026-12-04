@@ -11,7 +11,8 @@ public final class FlashLinkThreeFingerGestureTest {
 
     private static final class Fixture implements FlashLinkThreeFingerGesture.Output {
         final List<String> events = new ArrayList<>();
-        final FlashLinkThreeFingerGesture chord = new FlashLinkThreeFingerGesture(this, 8);
+        final FlashLinkTrackpadMotion motion = new FlashLinkTrackpadMotion();
+        final FlashLinkThreeFingerGesture chord = new FlashLinkThreeFingerGesture(this, 8, motion);
 
         Fixture(boolean trackpad) { chord.begin(IDS, X, Y, 0, trackpad); }
         public void button(boolean right, boolean down) {
@@ -59,6 +60,15 @@ public final class FlashLinkThreeFingerGestureTest {
         f.chord.lift(true, 120);
         f.chord.cancel();
         f.expect("press", "11,0", "1,3", "release");
+
+        f = new Fixture(true);
+        f.motion.setSensitivity(3);
+        f.chord.sample(3, IDS, new float[]{59, 109, 159}, Y);
+        f.motion.setSensitivity(30);
+        f.chord.sample(3, IDS, new float[]{59.25f, 109.25f, 159.25f}, Y);
+        f.chord.sample(3, IDS, new float[]{60, 110, 160}, Y);
+        f.chord.lift(true, 100);
+        f.expect("press", "3,0", "1,0", "2,0", "release");
 
         for (boolean trackpad : new boolean[]{true, false}) {
             f = new Fixture(trackpad);

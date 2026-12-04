@@ -515,7 +515,7 @@ index 15de902..5c82cb0 100644
  zipStoreBase=GRADLE_USER_HOME
  zipStorePath=wrapper/dists
 diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
-index 42bc0c7..d34c0d1 100644
+index 42bc0c7..fef1473 100644
 --- a/app/src/main/java/com/limelight/Game.java
 +++ b/app/src/main/java/com/limelight/Game.java
 @@ -96,7 +96,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
@@ -611,10 +611,12 @@ index 42bc0c7..d34c0d1 100644
              inputCaptureProvider.disableCapture();
          }
 
-@@ -1502,6 +1513,47 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -1502,6 +1513,49 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          return true;
      }
 
++    protected final FlashLinkTrackpadMotion trackpadMotion = new FlashLinkTrackpadMotion();
++
 +    protected final boolean isTouchscreenTrackpad() {
 +        return prefConfig.touchscreenTrackpad;
 +    }
@@ -629,7 +631,7 @@ index 42bc0c7..d34c0d1 100644
 +            else {
 +                touchContextMap[i] = new RelativeTouchContext(conn, i,
 +                        REFERENCE_HORIZ_RES, REFERENCE_VERT_RES,
-+                        streamView, prefConfig);
++                        streamView, prefConfig, trackpadMotion);
 +            }
 +        }
 +    }
@@ -659,7 +661,7 @@ index 42bc0c7..d34c0d1 100644
      private TouchContext getTouchContext(int actionIndex)
      {
          if (actionIndex < touchContextMap.length) {
-@@ -1567,8 +1619,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -1567,8 +1621,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          // For the containing background view, we must subtract the origin
          // of the StreamView to get video-relative coordinates.
          if (view != streamView) {
@@ -670,7 +672,7 @@ index 42bc0c7..d34c0d1 100644
          }
 
          normalizedX = Math.max(normalizedX, 0.0f);
-@@ -2015,6 +2067,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2015,6 +2069,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      return true;
                  }
 
@@ -709,10 +711,13 @@ index 42bc0c7..d34c0d1 100644
                  // If this is the parent view, we'll offset our coordinates to appear as if they
                  // are relative to the StreamView like our StreamView touch events are.
                  float xOffset, yOffset;
-@@ -2032,21 +2116,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
-                 int eventX = (int)(event.getX(actionIndex) + xOffset);
-                 int eventY = (int)(event.getY(actionIndex) + yOffset);
+@@ -2029,23 +2115,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
+                 int actionIndex = event.getActionIndex();
+
+-                int eventX = (int)(event.getX(actionIndex) + xOffset);
+-                int eventY = (int)(event.getY(actionIndex) + yOffset);
+-
 -                // Special handling for 3 finger gesture
 -                if (event.getActionMasked() == MotionEvent.ACTION_POINTER_DOWN &&
 -                        event.getPointerCount() == 3) {
@@ -727,11 +732,12 @@ index 42bc0c7..d34c0d1 100644
 -
 -                    return true;
 -                }
--
++                float eventX = event.getX(actionIndex) + xOffset;
++                float eventY = event.getY(actionIndex) + yOffset;
+
                  // TODO: Re-enable native touch when have a better solution for handling
                  // cancelled touches from Android gestures and 3 finger taps to activate
-                 // the software keyboard.
-@@ -2072,16 +2141,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2072,16 +2143,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      break;
                  case MotionEvent.ACTION_POINTER_UP:
                  case MotionEvent.ACTION_UP:
@@ -748,7 +754,40 @@ index 42bc0c7..d34c0d1 100644
                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
                          context.cancelTouch();
                      }
-@@ -2165,8 +2224,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2095,8 +2156,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                     if (actionIndex == 0 && event.getPointerCount() > 1 && !context.isCancelled()) {
+                         // The original secondary touch now becomes primary
+                         context.touchDownEvent(
+-                                (int)(event.getX(1) + xOffset),
+-                                (int)(event.getY(1) + yOffset),
++                                event.getX(1) + xOffset,
++                                event.getY(1) + yOffset,
+                                 event.getEventTime(), false);
+                     }
+                     break;
+@@ -2110,8 +2171,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                             if (aTouchContextMap.getActionIndex() < event.getPointerCount())
+                             {
+                                 aTouchContextMap.touchMoveEvent(
+-                                        (int)(event.getHistoricalX(aTouchContextMap.getActionIndex(), i) + xOffset),
+-                                        (int)(event.getHistoricalY(aTouchContextMap.getActionIndex(), i) + yOffset),
++                                        event.getHistoricalX(aTouchContextMap.getActionIndex(), i) + xOffset,
++                                        event.getHistoricalY(aTouchContextMap.getActionIndex(), i) + yOffset,
+                                         event.getHistoricalEventTime(i));
+                             }
+                         }
+@@ -2122,8 +2183,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                         if (aTouchContextMap.getActionIndex() < event.getPointerCount())
+                         {
+                             aTouchContextMap.touchMoveEvent(
+-                                    (int)(event.getX(aTouchContextMap.getActionIndex()) + xOffset),
+-                                    (int)(event.getY(aTouchContextMap.getActionIndex()) + yOffset),
++                                    event.getX(aTouchContextMap.getActionIndex()) + xOffset,
++                                    event.getY(aTouchContextMap.getActionIndex()) + yOffset,
+                                     event.getEventTime());
+                         }
+                     }
+@@ -2165,8 +2226,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          else {
              // For the containing background view, we must subtract the origin
              // of the StreamView to get video-relative coordinates.
@@ -759,7 +798,7 @@ index 42bc0c7..d34c0d1 100644
          }
 
          if (event.getPointerCount() == 1 && event.getActionIndex() == 0 &&
-@@ -2226,13 +2285,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2226,13 +2287,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          return handleMotionEvent(view, event);
      }
 
@@ -778,7 +817,7 @@ index 42bc0c7..d34c0d1 100644
                  }
              }
          });
-@@ -2242,8 +2305,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2242,8 +2307,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
      public void stageComplete(String stage) {
      }
 
@@ -808,7 +847,7 @@ index 42bc0c7..d34c0d1 100644
              connecting = connected = false;
              updatePipAutoEnter();
 
-@@ -2260,9 +2344,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2260,9 +2346,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
              new Thread() {
                  public void run() {
                      conn.stop();
@@ -831,7 +870,7 @@ index 42bc0c7..d34c0d1 100644
      }
 
      @Override
-@@ -2428,6 +2525,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2428,6 +2527,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      spinner = null;
                  }
 
@@ -839,7 +878,7 @@ index 42bc0c7..d34c0d1 100644
                  connected = true;
                  connecting = false;
                  updatePipAutoEnter();
-@@ -2519,6 +2617,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2519,6 +2619,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          controllerHandler.handleSetControllerLED(controllerNumber, r, g, b);
      }
 
@@ -854,7 +893,7 @@ index 42bc0c7..d34c0d1 100644
      @Override
      public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
          if (!surfaceCreated) {
-@@ -2527,12 +2633,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2527,12 +2635,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
          if (!attemptedConnection) {
              attemptedConnection = true;
@@ -870,10 +909,40 @@ index 42bc0c7..d34c0d1 100644
          }
      }
 diff --git a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java b/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
-index 7ed8f09..22b65c8 100644
+index 7ed8f09..f365ee7 100644
 --- a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
 +++ b/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
-@@ -50,39 +50,13 @@ public class RelativeTouchContext implements TouchContext {
+@@ -4,15 +4,16 @@ import android.os.Handler;
+ import android.os.Looper;
+ import android.view.View;
+
++import com.limelight.FlashLinkTrackpadMotion;
+ import com.limelight.nvstream.NvConnection;
+ import com.limelight.nvstream.input.MouseButtonPacket;
+ import com.limelight.preferences.PreferenceConfiguration;
+
+-public class RelativeTouchContext implements TouchContext {
+-    private int lastTouchX = 0;
+-    private int lastTouchY = 0;
+-    private int originalTouchX = 0;
+-    private int originalTouchY = 0;
++public class RelativeTouchContext implements TouchContext, FlashLinkTrackpadMotion.Output {
++    private float lastTouchX = 0;
++    private float lastTouchY = 0;
++    private float originalTouchX = 0;
++    private float originalTouchY = 0;
+     private long originalTouchTime = 0;
+     private boolean cancelled;
+     private boolean confirmedMove;
+@@ -30,6 +31,7 @@ public class RelativeTouchContext implements TouchContext {
+     private final View targetView;
+     private final PreferenceConfiguration prefConfig;
+     private final Handler handler;
++    private final FlashLinkTrackpadMotion motion;
+
+     private final Runnable dragTimerRunnable = new Runnable() {
+         @Override
+@@ -50,39 +52,13 @@ public class RelativeTouchContext implements TouchContext {
          }
      };
 
@@ -920,7 +989,62 @@ index 7ed8f09..22b65c8 100644
 
      private static final int TAP_MOVEMENT_THRESHOLD = 20;
      private static final int TAP_DISTANCE_THRESHOLD = 25;
-@@ -184,6 +158,7 @@ public class RelativeTouchContext implements TouchContext {
+@@ -93,8 +69,10 @@ public class RelativeTouchContext implements TouchContext {
+
+     public RelativeTouchContext(NvConnection conn, int actionIndex,
+                                 int referenceWidth, int referenceHeight,
+-                                View view, PreferenceConfiguration prefConfig)
++                                View view, PreferenceConfiguration prefConfig,
++                                FlashLinkTrackpadMotion motion)
+     {
++        this.motion = motion;
+         this.conn = conn;
+         this.actionIndex = actionIndex;
+         this.referenceWidth = referenceWidth;
+@@ -110,10 +88,10 @@ public class RelativeTouchContext implements TouchContext {
+         return actionIndex;
+     }
+
+-    private boolean isWithinTapBounds(int touchX, int touchY)
++    private boolean isWithinTapBounds(float touchX, float touchY)
+     {
+-        int xDelta = Math.abs(touchX - originalTouchX);
+-        int yDelta = Math.abs(touchY - originalTouchY);
++        float xDelta = Math.abs(touchX - originalTouchX);
++        float yDelta = Math.abs(touchY - originalTouchY);
+         return xDelta <= TAP_MOVEMENT_THRESHOLD &&
+                 yDelta <= TAP_MOVEMENT_THRESHOLD;
+     }
+@@ -146,8 +124,9 @@ public class RelativeTouchContext implements TouchContext {
+     }
+
+     @Override
+-    public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger)
++    public boolean touchDownEvent(float eventX, float eventY, long eventTime, boolean isNewFinger)
+     {
++        motion.reset();
+         // Get the view dimensions to scale inputs on this touch
+         xFactor = referenceWidth / (double)targetView.getWidth();
+         yFactor = referenceHeight / (double)targetView.getHeight();
+@@ -171,12 +150,16 @@ public class RelativeTouchContext implements TouchContext {
+     }
+
+     @Override
+-    public void touchUpEvent(int eventX, int eventY, long eventTime)
++    public void touchUpEvent(float eventX, float eventY, long eventTime)
+     {
+         if (cancelled) {
+             return;
+         }
+
++        // Android can deliver the last movement only with UP, even for a fast swipe.
++        touchMoveEvent(eventX, eventY, eventTime);
++        motion.reset();
++
+         // Cancel the drag timer
+         cancelDragTimer();
+
+@@ -184,6 +167,7 @@ public class RelativeTouchContext implements TouchContext {
 
          if (confirmedDrag) {
              // Raise the button after a drag
@@ -928,7 +1052,7 @@ index 7ed8f09..22b65c8 100644
              conn.sendMouseButtonUp(buttonIndex);
          }
          else if (isTap(eventTime))
-@@ -193,9 +168,9 @@ public class RelativeTouchContext implements TouchContext {
+@@ -193,9 +177,9 @@ public class RelativeTouchContext implements TouchContext {
 
              // Release the mouse button in 100ms to allow for apps that use polling
              // to detect mouse button presses.
@@ -941,7 +1065,107 @@ index 7ed8f09..22b65c8 100644
          }
      }
 
-@@ -309,8 +284,12 @@ public class RelativeTouchContext implements TouchContext {
+@@ -208,7 +192,7 @@ public class RelativeTouchContext implements TouchContext {
+         handler.removeCallbacks(dragTimerRunnable);
+     }
+
+-    private void checkForConfirmedMove(int eventX, int eventY) {
++    private void checkForConfirmedMove(float eventX, float eventY) {
+         // If we've already confirmed something, get out now
+         if (confirmedMove || confirmedDrag) {
+             return;
+@@ -238,7 +222,7 @@ public class RelativeTouchContext implements TouchContext {
+     }
+
+     @Override
+-    public boolean touchMoveEvent(int eventX, int eventY, long eventTime)
++    public boolean touchMoveEvent(float eventX, float eventY, long eventTime)
+     {
+         if (cancelled) {
+             return true;
+@@ -249,68 +233,53 @@ public class RelativeTouchContext implements TouchContext {
+             checkForConfirmedMove(eventX, eventY);
+             checkForConfirmedScroll();
+
+-            // We only send moves and drags for the primary touch point
+-            if (actionIndex == 0) {
+-                int deltaX = eventX - lastTouchX;
+-                int deltaY = eventY - lastTouchY;
+-
+-                // Scale the deltas based on the factors passed to our constructor
+-                deltaX = (int) Math.round((double) Math.abs(deltaX) * xFactor);
+-                deltaY = (int) Math.round((double) Math.abs(deltaY) * yFactor);
+-
+-                // Fix up the signs
+-                if (eventX < lastTouchX) {
+-                    deltaX = -deltaX;
+-                }
+-                if (eventY < lastTouchY) {
+-                    deltaY = -deltaY;
+-                }
+-
+-                if (pointerCount == 2) {
+-                    if (confirmedScroll) {
++            // Keep wheel units independent of the pointer sensitivity.
++            if (actionIndex == 0 && pointerCount == 2) {
++                if (confirmedScroll) {
++                    int deltaY = (int)Math.round((eventY - lastTouchY) * yFactor);
++                    if (deltaY != 0) {
+                         conn.sendMouseHighResScroll((short)(deltaY * SCROLL_SPEED_FACTOR));
++                        lastTouchY = eventY;
+                     }
+                 } else {
+-                    if (prefConfig.absoluteMouseMode) {
+-                        conn.sendMouseMoveAsMousePosition(
+-                                (short) deltaX,
+-                                (short) deltaY,
+-                                (short) targetView.getWidth(),
+-                                (short) targetView.getHeight());
+-                    }
+-                    else {
+-                        conn.sendMouseMove((short) deltaX, (short) deltaY);
+-                    }
+-                }
+-
+-                // If the scaling factor ended up rounding deltas to zero, wait until they are
+-                // non-zero to update lastTouch that way devices that report small touch events often
+-                // will work correctly
+-                if (deltaX != 0) {
+-                    lastTouchX = eventX;
+-                }
+-                if (deltaY != 0) {
+                     lastTouchY = eventY;
+                 }
+-            }
+-            else {
+-                lastTouchX = eventX;
++            } else {
++                if (actionIndex == 0) {
++                    motion.move((eventX - lastTouchX) * xFactor, (eventY - lastTouchY) * yFactor, this);
++                }
+                 lastTouchY = eventY;
+             }
++            lastTouchX = eventX;
+         }
+
+         return true;
+     }
+
++    @Override
++    public void relativeMove(int dx, int dy) {
++        if (prefConfig.absoluteMouseMode) {
++            conn.sendMouseMoveAsMousePosition((short)dx, (short)dy,
++                    (short)targetView.getWidth(), (short)targetView.getHeight());
++        } else {
++            conn.sendMouseMove((short)dx, (short)dy);
++        }
++    }
++
+     @Override
+     public void cancelTouch() {
++        motion.reset();
+         cancelled = true;
+
          // Cancel the drag timer
          cancelDragTimer();
 
@@ -1437,3 +1661,57 @@ index c03cd57..5c48ae6 100644
      <string name="title_checkbox_absolute_mouse_mode">适合远程桌面的鼠标模式</string>
      <string name="summary_checkbox_absolute_mouse_mode">这可以使得鼠标加速在远程桌面使用中表现得更自然，但它与许多游戏不兼容。</string>
      <string name="resolution_prefix_native_landscape">（横向）</string>
+diff --git a/app/src/main/java/com/limelight/binding/input/touch/AbsoluteTouchContext.java b/app/src/main/java/com/limelight/binding/input/touch/AbsoluteTouchContext.java
+index d5fb470..65ed008 100644
+--- a/app/src/main/java/com/limelight/binding/input/touch/AbsoluteTouchContext.java
++++ b/app/src/main/java/com/limelight/binding/input/touch/AbsoluteTouchContext.java
+@@ -81,8 +81,9 @@ public class AbsoluteTouchContext implements TouchContext {
+     }
+
+     @Override
+-    public boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger)
++    public boolean touchDownEvent(float x, float y, long eventTime, boolean isNewFinger)
+     {
++        int eventX = (int)x, eventY = (int)y;
+         if (!isNewFinger) {
+             // We don't handle finger transitions for absolute mode
+             return true;
+@@ -118,8 +119,9 @@ public class AbsoluteTouchContext implements TouchContext {
+     }
+
+     @Override
+-    public void touchUpEvent(int eventX, int eventY, long eventTime)
++    public void touchUpEvent(float x, float y, long eventTime)
+     {
++        int eventX = (int)x, eventY = (int)y;
+         if (cancelled) {
+             return;
+         }
+@@ -190,8 +192,9 @@ public class AbsoluteTouchContext implements TouchContext {
+     }
+
+     @Override
+-    public boolean touchMoveEvent(int eventX, int eventY, long eventTime)
++    public boolean touchMoveEvent(float x, float y, long eventTime)
+     {
++        int eventX = (int)x, eventY = (int)y;
+         if (cancelled) {
+             return true;
+         }
+diff --git a/app/src/main/java/com/limelight/binding/input/touch/TouchContext.java b/app/src/main/java/com/limelight/binding/input/touch/TouchContext.java
+index a04388f..bcaf266 100644
+--- a/app/src/main/java/com/limelight/binding/input/touch/TouchContext.java
++++ b/app/src/main/java/com/limelight/binding/input/touch/TouchContext.java
+@@ -3,9 +3,9 @@ package com.limelight.binding.input.touch;
+ public interface TouchContext {
+     int getActionIndex();
+     void setPointerCount(int pointerCount);
+-    boolean touchDownEvent(int eventX, int eventY, long eventTime, boolean isNewFinger);
+-    boolean touchMoveEvent(int eventX, int eventY, long eventTime);
+-    void touchUpEvent(int eventX, int eventY, long eventTime);
++    boolean touchDownEvent(float eventX, float eventY, long eventTime, boolean isNewFinger);
++    boolean touchMoveEvent(float eventX, float eventY, long eventTime);
++    void touchUpEvent(float eventX, float eventY, long eventTime);
+     void cancelTouch();
+     boolean isCancelled();
+ }

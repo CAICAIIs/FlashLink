@@ -9,11 +9,13 @@ import android.preference.PreferenceCategory;
 import android.preference.PreferenceGroup;
 import android.preference.PreferenceScreen;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.ListView;
+import android.widget.LinearLayout;
 
 /** Applies the FlashLink pink-blue chrome, safe-area insets, and card styling to StreamSettings. */
 public final class FlashLinkStreamSettings {
@@ -109,6 +111,25 @@ public final class FlashLinkStreamSettings {
 
     public static void stylePreferences(PreferenceScreen screen) {
         if (screen == null) return;
+        Preference input = screen.findPreference("category_input_settings");
+        if (input instanceof PreferenceCategory && screen.findPreference(FlashLinkTrackpadPreferences.KEY) == null) {
+            Preference sensitivity = new Preference(screen.getContext()) {
+                @Override protected View onCreateView(ViewGroup parent) {
+                    // Keep the same card background as adjacent settings, with the slider as its content.
+                    LinearLayout card = (LinearLayout) super.onCreateView(parent);
+                    card.removeAllViews();
+                    FlashLinkTrackpadSlider slider = new FlashLinkTrackpadSlider(getContext(), FlashLinkDesign.of(getContext()));
+                    int side = dp(getContext(), 16);
+                    slider.setPadding(side, dp(getContext(), 14), side, 0);
+                    card.addView(slider);
+                    return card;
+                }
+            };
+            sensitivity.setKey(FlashLinkTrackpadPreferences.KEY);
+            sensitivity.setTitle(FlashLinkTrackpadSlider.TITLE);
+            sensitivity.setPersistent(false);
+            ((PreferenceCategory) input).addPreference(sensitivity);
+        }
         Preference uiCategory = screen.findPreference("category_ui_settings");
         if (uiCategory instanceof PreferenceCategory) {
             Preference smallIcons = ((PreferenceCategory) uiCategory).findPreference("checkbox_small_icon_mode");

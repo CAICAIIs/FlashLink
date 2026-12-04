@@ -2,6 +2,7 @@
 package com.limelight;
 
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
@@ -41,6 +42,11 @@ public final class FlashLinkGame extends Game {
     private volatile FlashLinkStreamStatus streamStatus;
     private boolean poorConnection;
     private FlashLinkStreamTouch streamTouch;
+    private final SharedPreferences.OnSharedPreferenceChangeListener trackpadPreferenceChanged = (prefs, key) -> {
+        if (key == null || FlashLinkTrackpadPreferences.KEY.equals(key)) {
+            trackpadMotion.setSensitivity(FlashLinkTrackpadPreferences.read(this));
+        }
+    };
     private FlashLinkPrivacyLease privacyLease;
     // A delayed privacy reply must not stall the periodic audio/stream heartbeat.
     private final ExecutorService privacySender = Executors.newSingleThreadExecutor();
@@ -255,6 +261,9 @@ public final class FlashLinkGame extends Game {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        PreferenceManager.getDefaultSharedPreferences(this)
+                .registerOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
+        trackpadMotion.setSensitivity(FlashLinkTrackpadPreferences.read(this));
         recoveryDeadline = getIntent().getLongExtra(DEADLINE, 0);
         if (recoveryDeadline > 0) {
             timer.postDelayed(expire, Math.max(0, recoveryDeadline - SystemClock.elapsedRealtime()));
@@ -393,7 +402,7 @@ public final class FlashLinkGame extends Game {
     void refreshCursor() {
         if (tools == null) return;
         boolean directVisible = PreferenceManager.getDefaultSharedPreferences(this).getBoolean(DIRECT_CURSOR, true);
-        cursor.update(directVisible, isTouchscreenTrackpad(), tools.mousePanelOpen());
+        cursor.update(directVisible, isTouchscreenTrackpad());
         refreshCursorUi();
     }
 
@@ -562,7 +571,6 @@ public final class FlashLinkGame extends Game {
     }
 
     void toggleTouchMode() {
-        if (tools != null) tools.release();
         boolean trackpad = !isTouchscreenTrackpad();
         setTouchscreenTrackpad(trackpad);
         PreferenceManager.getDefaultSharedPreferences(this).edit()
@@ -644,7 +652,7 @@ public final class FlashLinkGame extends Game {
 
     private void releaseControls() {
         cancelTouchscreenInput();
-        if (tools != null) tools.release();
+        if (tools != null) tools.clearModeHint();
     }
 
     void leaveStream() {
@@ -705,6 +713,8 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected void onDestroy() {
+        PreferenceManager.getDefaultSharedPreferences(this)
+                .unregisterOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         closeLiveSettings();
         releaseControls();
         if (streamTouch != null) streamTouch.close();

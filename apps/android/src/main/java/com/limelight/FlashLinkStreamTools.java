@@ -3,16 +3,13 @@ package com.limelight;
 
 import android.app.AlertDialog;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -24,27 +21,23 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
-import com.limelight.binding.input.evdev.EvdevListener;
-
 /** In-session controls opened from the floating button. */
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
     private final FlashLinkDesign.Palette palette;
-    private enum Page { HOME, MOUSE, KEYS, DISPLAYS }
+    private enum Page { HOME, KEYS, DISPLAYS }
     private final FlashLinkGame game;
     private final FlashLinkControlDock layer;
     private final LinearLayout panel;
     private final ScrollView sheet;
-    private TextView resetButton, dragButton;
+    private TextView resetButton;
     private Page page;
     private Switch cursorSwitch;
     private Switch privacySwitch;
     private LinearLayout displayChoices;
     private TextView privacyReason;
     private CheckBox lockOnExit;
-    private boolean zoomed, drag;
-    private float lastX, lastY;
-    private int trackingPointer = -1;
+    private boolean zoomed;
 
     FlashLinkStreamTools(FlashLinkGame game) {
         this.game = game;
@@ -53,7 +46,8 @@ final class FlashLinkStreamTools {
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(12), dp(6), dp(12), dp(6));
         sheet = new ScrollView(game);
-        sheet.setBackground(shape(FlashLinkDesign.alpha(palette.surface, 0.96f), (int) FlashLinkDesign.RADIUS_LG));
+        sheet.setBackground(FlashLinkDesign.shape(FlashLinkDesign.alpha(palette.surface, 0.96f),
+                FlashLinkDesign.RADIUS_LG, game));
         sheet.setClipToOutline(true);
         sheet.setFillViewport(false);
         sheet.setElevation(dp(8));
@@ -78,7 +72,7 @@ final class FlashLinkStreamTools {
 
     private void open(Page page) {
         game.cancelTouchscreenInput();
-        release();
+        layer.clearModeHint();
         this.page = page;
         panel.removeAllViews();
         resetButton = null;
@@ -92,13 +86,12 @@ final class FlashLinkStreamTools {
             back.setContentDescription("返回控制中心");
             header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        TextView title = label(page == Page.MOUSE ? "虚拟鼠标" : page == Page.KEYS ? "快捷键" :
+        TextView title = label(page == Page.KEYS ? "快捷键" :
                 page == Page.DISPLAYS ? "切换显示器" : "控制中心", 18, palette.ink);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setPadding(dp(6), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(WRAP, dp(48)));
         if (page == Page.HOME) homePanel();
-        else if (page == Page.MOUSE) mousePanel();
         else if (page == Page.DISPLAYS) {
             displayChoices = new LinearLayout(game);
             displayChoices.setOrientation(LinearLayout.VERTICAL);
@@ -119,7 +112,6 @@ final class FlashLinkStreamTools {
         sheet.scrollTo(0, 0);
     }
 
-    boolean mousePanelOpen() { return page == Page.MOUSE; }
     boolean homeOpen() { return page == Page.HOME; }
     boolean displaysOpen() { return page == Page.DISPLAYS; }
 
@@ -136,15 +128,13 @@ final class FlashLinkStreamTools {
 
     boolean collapse() {
         if (sheet.getVisibility() != View.VISIBLE) return false;
-        release();
-        boolean wasMouse = mousePanelOpen();
+        layer.clearModeHint();
         page = null;
         cursorSwitch = null;
         privacySwitch = null;
         displayChoices = null;
         layer.setPanelOpen(false);
         game.controlMenuChanged();
-        if (wasMouse) game.refreshCursor();
         return true;
     }
 
@@ -153,14 +143,8 @@ final class FlashLinkStreamTools {
         layer.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
-    void release() {
+    void clearModeHint() {
         layer.clearModeHint();
-        trackingPointer = -1;
-        if (drag) {
-            game.mouseButtonEvent(EvdevListener.BUTTON_LEFT, false);
-            drag = false;
-            dragButton.setText("拖动");
-        }
     }
 
     private void homePanel() {
@@ -176,22 +160,14 @@ final class FlashLinkStreamTools {
             game.showQualitySettings();
         });
         LinearLayout actions = row();
-        tool(actions, "虚拟鼠标", R.drawable.fl_mouse, () -> open(Page.MOUSE));
         tool(actions, "快捷键", R.drawable.fl_keys, () -> open(Page.KEYS));
         tool(actions, "系统键盘", R.drawable.fl_keyboard, () -> { collapse(); game.toggleKeyboard(); });
-        actions = row();
         tool(actions, "输入文字", R.drawable.fl_text, this::textDialog);
+        actions = row();
         tool(actions, "声音", R.drawable.fl_sound, () -> { collapse(); FlashLinkAudio.show(game); });
+        tool(actions, "切换显示器", R.drawable.fl_display, () -> open(Page.DISPLAYS));
         resetButton = tool(actions, "复位视图", R.drawable.fl_fit, () -> { game.resetViewport(); collapse(); });
         showViewReset(zoomed);
-
-        TextView displays = button("切换显示器", () -> open(Page.DISPLAYS));
-        displays.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        displays.setPadding(dp(10), 0, dp(8), 0);
-        displays.setCompoundDrawablePadding(dp(8));
-        displays.setCompoundDrawablesRelative(icon(R.drawable.fl_display, 18, palette.accent), null,
-                icon(R.drawable.fl_chevron_right, 16, palette.muted), null);
-        addCell(row(), displays, 48);
 
         View divider = new View(game);
         divider.setBackgroundColor(palette.outline);
@@ -214,7 +190,9 @@ final class FlashLinkStreamTools {
         lockOnExit.setOnCheckedChangeListener((v, lock) -> game.lockOnPrivacyExit(lock));
         panel.addView(lockOnExit);
         refreshPrivacy();
-        if (!game.isTouchscreenTrackpad()) {
+        if (game.isTouchscreenTrackpad()) {
+            panel.addView(new FlashLinkTrackpadSlider(game, palette), new LinearLayout.LayoutParams(MATCH, WRAP));
+        } else {
             cursorSwitch = new Switch(game);
             styleSwitch(cursorSwitch);
             panel.addView(cursorSwitch, new LinearLayout.LayoutParams(MATCH, dp(48)));
@@ -348,64 +326,6 @@ final class FlashLinkStreamTools {
         return icon;
     }
 
-    private void mousePanel() {
-        TextView pad = button("触控板", () -> click(EvdevListener.BUTTON_LEFT));
-        pad.setContentDescription("滑动以移动指针，轻点以单击");
-        pad.setBackground(shape(palette.soft, (int) FlashLinkDesign.RADIUS_SM));
-        pad.setOnTouchListener(new View.OnTouchListener() {
-            private float startX, startY;
-            private boolean moved;
-            @Override public boolean onTouch(View view, MotionEvent event) {
-                int action = event.getActionMasked();
-                if (action == MotionEvent.ACTION_DOWN) {
-                    view.getParent().requestDisallowInterceptTouchEvent(true);
-                    trackingPointer = event.getPointerId(0);
-                    lastX = startX = event.getX();
-                    lastY = startY = event.getY();
-                    moved = false;
-                } else if (action == MotionEvent.ACTION_MOVE) {
-                    int i = event.findPointerIndex(trackingPointer);
-                    if (i >= 0) {
-                        float x = event.getX(i), y = event.getY(i);
-                        if (!moved) moved = Math.hypot(x - startX, y - startY) > dp(3);
-                        if (moved) {
-                            int dx = Math.round(x - lastX), dy = Math.round(y - lastY);
-                            if (dx != 0 || dy != 0) game.mouseMove(dx, dy);
-                            lastX += dx;
-                            lastY += dy;
-                        }
-                    }
-                } else if (action == MotionEvent.ACTION_CANCEL) {
-                    release();
-                } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
-                        && event.getPointerId(event.getActionIndex()) == trackingPointer) {
-                    if (!moved && !drag) view.performClick();
-                    trackingPointer = -1;
-                }
-                return true;
-            }
-        });
-        panel.addView(pad, new LinearLayout.LayoutParams(MATCH, dp(90)));
-        LinearLayout row = row();
-        item(row, "左键", () -> click(EvdevListener.BUTTON_LEFT));
-        item(row, "中键", () -> click(EvdevListener.BUTTON_MIDDLE));
-        item(row, "右键", () -> click(EvdevListener.BUTTON_RIGHT));
-        row = row();
-        item(row, "上滚", () -> game.mouseVScroll((byte)1));
-        item(row, "下滚", () -> game.mouseVScroll((byte)-1));
-        dragButton = item(row, "拖动", () -> {
-            drag = !drag;
-            game.mouseButtonEvent(EvdevListener.BUTTON_LEFT, drag);
-            dragButton.setText(drag ? "松开" : "拖动");
-        });
-    }
-
-    private void click(int button) {
-        release();
-        game.mouseButtonEvent(button, true);
-        game.mouseButtonEvent(button, false);
-    }
-
     private void keyPanel() {
         LinearLayout row = row();
         item(row, "空格", () -> key(KeyEvent.KEYCODE_SPACE));
@@ -458,10 +378,9 @@ final class FlashLinkStreamTools {
         return row;
     }
 
-    private TextView item(LinearLayout row, String label, Runnable action) {
+    private void item(LinearLayout row, String label, Runnable action) {
         TextView view = button(label, action);
         addCell(row, view, 48);
-        return view;
     }
 
     private void addCell(LinearLayout row, View view, int minimumHeight) {
@@ -492,10 +411,6 @@ final class FlashLinkStreamTools {
     private RippleDrawable tileBackground(int color) {
         return FlashLinkDesign.pressable(color, palette.outline, FlashLinkDesign.RADIUS_SM,
                 FlashLinkDesign.alpha(palette.accent, 0.26f), game);
-    }
-
-    private GradientDrawable shape(int color, int radius) {
-        return FlashLinkDesign.shape(color, radius, game);
     }
 
     private int dp(int size) {

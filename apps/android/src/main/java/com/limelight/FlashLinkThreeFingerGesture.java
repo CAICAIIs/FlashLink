@@ -3,23 +3,24 @@ package com.limelight;
 
 /** Owns a three-finger chord until all contacts lift. Android may reorder the pointer indices. */
 final class FlashLinkThreeFingerGesture {
-    interface Output {
+    interface Output extends FlashLinkTrackpadMotion.Output {
         void button(boolean right, boolean down);
-        void relativeMove(int dx, int dy);
         void toggleKeyboard();
     }
 
     private static final int TAP_MS = 300;
     private final Output output;
+    private final FlashLinkTrackpadMotion motion;
     private final float slopSquared;
     private final int[] ids = new int[3];
     private final float[] startX = new float[3], startY = new float[3];
     private boolean active, allowDrag, tap, pressed;
     private long deadline;
-    private int emittedX, emittedY;
+    private float lastX, lastY;
 
-    FlashLinkThreeFingerGesture(Output output, int slop) {
+    FlashLinkThreeFingerGesture(Output output, int slop, FlashLinkTrackpadMotion motion) {
         this.output = output;
+        this.motion = motion;
         slopSquared = (float)slop * slop;
     }
 
@@ -32,7 +33,8 @@ final class FlashLinkThreeFingerGesture {
         active = tap = true;
         allowDrag = trackpad;
         deadline = firstDownTime + TAP_MS;
-        emittedX = emittedY = 0;
+        lastX = lastY = 0;
+        motion.reset();
     }
 
     void sample(int count, int[] contacts, float[] xs, float[] ys) {
@@ -58,10 +60,9 @@ final class FlashLinkThreeFingerGesture {
             tap = false;
             output.button(false, true);
         }
-        int x = Math.round(dx), y = Math.round(dy);
-        if (x != emittedX || y != emittedY) output.relativeMove(x - emittedX, y - emittedY);
-        emittedX = x;
-        emittedY = y;
+        motion.move(dx - lastX, dy - lastY, output);
+        lastX = dx;
+        lastY = dy;
     }
 
     void lift(boolean last, long time) {
@@ -69,6 +70,7 @@ final class FlashLinkThreeFingerGesture {
         allowDrag = false;
         if (pressed) {
             pressed = false;
+            motion.reset();
             output.button(false, false);
         }
         if (last && active) {
