@@ -45,6 +45,7 @@ class FakePlayer implements Player {
   final launched = <Object>[];
   late VoidCallback opened;
   int scans = 0;
+  String? lastAddress;
   int settingsCount = 0;
   Object? fail;
   Completer<List<NearbyDevice>>? pendingScan;
@@ -66,7 +67,8 @@ class FakePlayer implements Player {
   Future<void> openSettings() async => settingsCount++;
 
   @override
-  Future<List<NearbyDevice>> discover() async {
+  Future<List<NearbyDevice>> discover({String? address}) async {
+    lastAddress = address;
     scans++;
     if (fail case final err?) throw err;
     if (pendingScan case final pending?) return pending.future;
@@ -102,6 +104,37 @@ void main() {
     scan.complete([]);
     await request;
     expect(player.coverRequests, isEmpty);
+  });
+
+  test('connects to a paired host by its saved address when broadcast is silent', () async {
+    final core = FakeCore();
+    final player = FakePlayer()
+      ..devices = []
+      ..paired = [const PairedDeviceCover(device)];
+    final controller = ConnectionController(() => core, player);
+    addTearDown(controller.dispose);
+    await controller.discover();
+    await pumpEventQueue();
+    final launch = controller.connect(controller.unavailable.single);
+    expect(core.requested, device.host);
+    expect(player.launched[2], device.id);
+    player.exit.complete();
+    await launch;
+  });
+
+  test('manual IP uses only the directed discovery response and its fingerprint', () async {
+    final player = FakePlayer()..devices = [];
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    expect(await controller.connectAddress('192.168.1.67'), isNotNull);
+    expect(player.launched, isEmpty);
+    player.devices = [device];
+    final launch = controller.connectAddress('192.168.1.67');
+    await pumpEventQueue();
+    expect(player.lastAddress, '192.168.1.67');
+    expect(player.launched[2], device.id);
+    player.exit.complete();
+    await launch;
   });
 
   test('cover requests use paired identity, run independently, handle removal',
@@ -274,6 +307,27 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('enters a manual IP from the empty device list', (tester) async {
+    final core = FakeCore();
+    final player = FakePlayer()..devices = [];
+    final controller = ConnectionController(() => core, player);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('输入电脑 IP'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '192.168.1.67');
+    player.devices = [device];
+    await tester.tap(find.widgetWithText(TextButton, '连接'));
+    await tester.pump();
+    expect(player.lastAddress, '192.168.1.67');
+    expect(core.requested, device.host);
+    expect(player.launched[2], device.id);
+    player.exit.complete();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('pairing errors are shown once without leaking into settings',
       (tester) async {

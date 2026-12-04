@@ -34,8 +34,12 @@ fn main() {
   </compatibility>
 </assembly>
 "#;
+        println!("cargo:rerun-if-changed=assets/app_icon.ico");
+        println!("cargo:rerun-if-changed=assets/tray_icon.ico");
         winresource::WindowsResource::new()
             .set_manifest(MANIFEST)
+            .set_icon_with_id("assets/app_icon.ico", "1")
+            .set_icon_with_id("assets/tray_icon.ico", "2")
             .set("ProductName", "FlashLink")
             .set("FileDescription", "FlashLink Windows Host")
             .set("OriginalFilename", "FlashLink.exe")

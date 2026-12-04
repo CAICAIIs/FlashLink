@@ -1,0 +1,40 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <path
+        android:pathData="M568,166 L242,594 L522,594"
+        android:strokeWidth="92"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="200"
+                android:startY="140"
+                android:endX="680"
+                android:endY="640"
+                android:startColor="#FFFAACC9"
+                android:endColor="#FFE0669A" />
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M502,430 L782,430 L456,858"
+        android:strokeWidth="92"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="340"
+                android:startY="380"
+                android:endX="820"
+                android:endY="880"
+                android:startColor="#FF90C2F9"
+                android:endColor="#FF4A8BE0" />
+        </aapt:attr>
+    </path>
+</vector>

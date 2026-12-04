@@ -3,8 +3,12 @@ use crate::management::PairedDevice;
 use std::{cell::RefCell, ptr};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
+
+const APP_ICON_RESOURCE_ID: usize = 1;
+const TRAY_ICON_RESOURCE_ID: usize = 2;
 
 pub const TRAY_MESSAGE: u32 = WM_APP + 41;
 pub const OPEN: usize = 2101;
@@ -88,6 +92,47 @@ pub struct Tray {
     pub shell_restarted: u32,
 }
 
+pub fn load_app_icon() -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        let icon = LoadImageW(
+            module,
+            APP_ICON_RESOURCE_ID as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        ) as HICON;
+        if !icon.is_null() {
+            icon
+        } else {
+            LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+        }
+    }
+}
+
+fn load_tray_icon() -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        let width = GetSystemMetrics(SM_CXSMICON);
+        let height = GetSystemMetrics(SM_CYSMICON);
+        for id in [TRAY_ICON_RESOURCE_ID, APP_ICON_RESOURCE_ID] {
+            let icon = LoadImageW(
+                module,
+                id as *const u16,
+                IMAGE_ICON,
+                width,
+                height,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            ) as HICON;
+            if !icon.is_null() {
+                return icon;
+            }
+        }
+        LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+    }
+}
+
 impl Tray {
     pub fn install(window: HWND) -> Self {
         let mut data = NOTIFYICONDATAW {
@@ -96,7 +141,7 @@ impl Tray {
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY_MESSAGE,
-            hIcon: unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) },
+            hIcon: load_tray_icon(),
             ..Default::default()
         };
         let tip = wide("FlashLink · 局域网主机");
@@ -169,17 +214,13 @@ pub fn select_device(window: HWND, devices: &[PairedDevice]) -> Option<String> {
             .take(64)
             .collect();
         let status = if device.enabled { "" } else { " · 已禁用" };
-        let label = format!(
-            "{}  ·  {}{status}",
-            name.replace('&', "&&"),
-            device.uuid.chars().take(8).collect::<String>()
-        );
+        let label = format!("{}  ·  {}{status}", name.replace('&', "&&"), device.uuid);
         add(menu, index + 1, &label);
     }
     let device = devices.get(popup(window, menu).checked_sub(1)?)?;
     let question = format!(
-        "移除设备「{}」？这会结束它当前的连接，下次需要在电脑上重新授权。",
-        device.name
+        "移除设备「{}」？这会结束它当前的连接，下次需要在电脑上重新授权。\r\n\r\n设备 ID：{}",
+        device.name, device.uuid
     );
     let answer = unsafe {
         MessageBoxW(

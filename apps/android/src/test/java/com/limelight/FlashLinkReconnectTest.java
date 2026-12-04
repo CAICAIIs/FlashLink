@@ -4,6 +4,18 @@ package com.limelight;
 /** Host-JVM regression test for the exact recovery policy used by the Android APK. */
 public final class FlashLinkReconnectTest {
     public static void main(String[] args) {
+        FlashLinkReconnect.PlaybackLoss pip = new FlashLinkReconnect.PlaybackLoss();
+        assert pip.takeDeadline(true) == 0;
+        pip.record(5000, 1000, 0);
+        assert pip.takeDeadline(false) == 0;
+        pip.record(7000, 1000, 0);
+        assert pip.takeDeadline(true) == 20000; // Original deadline, even when resumed after expiry.
+        assert pip.takeDeadline(true) == 0;
+        pip.record(10000, 9000, 15000);
+        assert pip.takeDeadline(true) == 15000; // An unstable recovery retains its deadline.
+        pip.record(40000, 20000, 15000);
+        assert pip.takeDeadline(true) == 55000; // A stable session starts a fresh recovery window.
+
         FlashLinkReconnect retry = new FlashLinkReconnect();
         retry.interrupted(1000, 0);
         assert retry.deadline == 16000;

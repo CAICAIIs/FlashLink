@@ -172,30 +172,100 @@ class FlIconBadge extends StatelessWidget {
   }
 }
 
-/// Brand mark: a rounded square with the active theme gradient and a bolt.
+/// Brand mark: the interlocking pink-and-blue FlashLink lightning emblem on a
+/// soft blush-to-sky white tile.
 class FlBrandMark extends StatelessWidget {
   const FlBrandMark({super.key, this.size = 36});
   final double size;
 
+  static const _tileGradient = [Color(0xfffff9fc), Color(0xfff6faff)];
+  static const _tileBorder = Color(0x248291be);
+
   @override
   Widget build(BuildContext context) {
-    final p = FlPalette.of(context);
     return ExcludeSemantics(
       child: Container(
         width: size,
         height: size,
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(size * .3),
-          border: p.buttonBordered ? Border.all(color: p.outline) : null,
-          gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: p.brandGradient),
+          borderRadius: BorderRadius.circular(size * 246 / 1024),
+          border: Border.all(
+            color: _tileBorder,
+            width: size <= 32 ? 1.0 : 0.8,
+          ),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: _tileGradient,
+          ),
         ),
-        child: Icon(Icons.bolt_rounded, color: p.buttonFg, size: size * .66),
+        child: CustomPaint(
+          painter: _FlBrandMarkPainter(small: size <= 32),
+        ),
       ),
     );
   }
+}
+
+class _FlBrandMarkPainter extends CustomPainter {
+  const _FlBrandMarkPainter({required this.small});
+
+  final bool small;
+
+  static const _pinkColors = [Color(0xfffaacc9), Color(0xffe0669a)];
+  static const _blueColors = [Color(0xff90c2f9), Color(0xff4a8be0)];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.shortestSide / 1024.0;
+    final dx = (size.width - size.shortestSide) / 2.0;
+    final dy = (size.height - size.shortestSide) / 2.0;
+    canvas.save();
+    canvas.translate(dx, dy);
+    canvas.scale(s, s);
+
+    final strokeWidth = small ? 106.0 : 92.0;
+
+    final pinkPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..shader = const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: _pinkColors,
+      ).createShader(const Rect.fromLTRB(200, 140, 680, 640));
+
+    final bluePaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..shader = const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: _blueColors,
+      ).createShader(const Rect.fromLTRB(340, 380, 820, 880));
+
+    final pinkPath = Path()
+      ..moveTo(568, 166)
+      ..lineTo(242, 594)
+      ..lineTo(522, 594);
+
+    final bluePath = Path()
+      ..moveTo(502, 430)
+      ..lineTo(782, 430)
+      ..lineTo(456, 858);
+
+    canvas.drawPath(pinkPath, pinkPaint);
+    canvas.drawPath(bluePath, bluePaint);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _FlBrandMarkPainter oldDelegate) =>
+      oldDelegate.small != small;
 }
 
 /// Interactive 5-option theme accent selector (粉/蓝/黄/绿/黑白) placed inside Settings.

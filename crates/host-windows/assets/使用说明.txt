@@ -2,7 +2,7 @@ FlashLink Windows 主机
 
 1. 在 Windows 10/11 x64 电脑上双击 FlashLink-Windows-x64.exe。首次运行会在当前用户下准备内置引擎。
    使用便携 ZIP 时，请先解压整个压缩包，再运行其中的 FlashLink.exe。两种下载均内置控制面板，首次运行会自动解压。
-   首次启动会显示 FlashLink 的准备说明。点击“确定”后，主机会自动校验随包提供的 FlashLink 串流引擎，并准备防窥虚拟屏驱动和服务。
+   首次启动会显示 FlashLink 的准备说明。点击“确定”后，主机会校验串流引擎。首次需要防窥时，请在 Windows 主机上点“开启防窥模式”来准备虚拟屏驱动和服务。
    若 Windows 防火墙询问是否允许 FlashLink 或 FlashLink 串流引擎（FlashLinkStream.exe）访问网络，请允许专用网络。防窥虚拟屏的管理员授权用于配置显示驱动和服务，取消该授权仍可普通串流。若 Windows 要求重启，重启后即可使用防窥功能。
    窗口显示“已就绪，等待手机或平板连接”后，保持主机运行。电脑需要已登录并解锁。
 2. 手机或平板连接同一局域网，在 FlashLink 的“我的设备”列表选择这台电脑。
@@ -19,3 +19,6 @@ FlashLink Windows 主机
 
 主机启动失败时，窗口会报告阶段和错误。点击“查看日志”可查看引擎诊断。
 配置与日志保存在 %LOCALAPPDATA%\FlashLink\DemoHost。
+
+卸载时先关闭防窥，确认实体屏已恢复，再退出主机。配对数据可以保留。若安装过防窥驱动或配置过防火墙，还需单独处理系统组件，可通过以下链接查看服务与设备的核对和卸载步骤。
+https://github.com/RicardoMin/FlashLink/blob/main/docs/usage.md#卸载-windows-主机

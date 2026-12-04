@@ -341,6 +341,10 @@ sealed class ServerMessage {
   ///
   /// Throws [HostProtocolException] for malformed or unknown frames.
   static ServerMessage decode(String line) {
+    return fromMap(decodeFrame(line));
+  }
+
+  static Map<String, Object?> decodeFrame(String line) {
     final Object? raw;
     try {
       raw = jsonDecode(line.trim());
@@ -351,6 +355,10 @@ sealed class ServerMessage {
     if (map == null) {
       throw const HostProtocolException('主机发送了无法解析的界面消息。');
     }
+    return map;
+  }
+
+  static ServerMessage fromMap(Map<String, Object?> map) {
     final type = map['type'];
     switch (type) {
       case 'welcome':

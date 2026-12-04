@@ -31,6 +31,20 @@ final class FlashLinkDiscovery {
     private static final int PORT = 47980;
 
     static List<Map<String, String>> scan(Context context) throws IOException {
+        return scan(context, null);
+    }
+
+    static List<Map<String, String>> scan(Context context, String address) throws IOException {
+        InetAddress target = null;
+        if (address != null) {
+            if (address.contains(":") || !android.util.Patterns.IP_ADDRESS.matcher(address).matches()) {
+                throw new IllegalArgumentException("Expected an IPv4 address");
+            }
+            target = InetAddress.getByName(address);
+            if (target.isLoopbackAddress() || target.isAnyLocalAddress() || target.isMulticastAddress()) {
+                throw new IllegalArgumentException("Expected a LAN host address");
+            }
+        }
         ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         Set<Network> networks = new LinkedHashSet<>();
         Network active = cm.getActiveNetwork();
@@ -44,13 +58,18 @@ final class FlashLinkDiscovery {
             }
             LinkProperties link = cm.getLinkProperties(network);
             if (link != null && link.getInterfaceName() != null) {
-                return scan(network, link);
+                if (target == null) return scan(network, broadcastTargets(link), null);
+                for (RouteInfo route : link.getRoutes()) {
+                    if (!route.isDefaultRoute() && route.matches(target)) {
+                        return scan(network, Collections.singleton(target), target);
+                    }
+                }
             }
         }
         throw new IOException("No Wi-Fi or Ethernet network");
     }
 
-    private static List<Map<String, String>> scan(Network network, LinkProperties link) throws IOException {
+    private static Set<InetAddress> broadcastTargets(LinkProperties link) throws IOException {
         Set<InetAddress> destinations = new LinkedHashSet<>();
         NetworkInterface nic = NetworkInterface.getByName(link.getInterfaceName());
         if (nic != null) {
@@ -65,12 +84,17 @@ final class FlashLinkDiscovery {
                 destinations.add(route.getGateway());
             }
         }
+        return destinations;
+    }
+
+    private static List<Map<String, String>> scan(Network network, Set<InetAddress> destinations,
+                                                   InetAddress target) throws IOException {
         String nonce = UUID.randomUUID().toString().replace("-", "");
         byte[] request = ("FLASHLINK_DISCOVER/1 " + nonce + "\n").getBytes(StandardCharsets.US_ASCII);
         Map<String, Map<String, String>> found = new LinkedHashMap<>();
         try (DatagramSocket socket = new DatagramSocket()) {
             network.bindSocket(socket);
-            socket.setBroadcast(true);
+            socket.setBroadcast(target == null);
             IOException sendError = null;
             boolean sent = false;
             for (InetAddress dest : destinations) {
@@ -91,6 +115,7 @@ final class FlashLinkDiscovery {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                 try { socket.receive(packet); } catch (SocketTimeoutException e) { break; }
                 if (!(packet.getAddress() instanceof Inet4Address) || packet.getPort() != PORT
+                        || (target != null && !target.equals(packet.getAddress()))
                         || packet.getLength() >= buffer.length) continue;
                 String line = new String(buffer, 0, packet.getLength(), StandardCharsets.UTF_8);
                 if (!line.endsWith("\n")) continue;
@@ -107,6 +132,7 @@ final class FlashLinkDiscovery {
                 pc.put("name", name);
                 pc.put("host", packet.getAddress().getHostAddress() + ":" + port);
                 found.putIfAbsent(fields[3], pc);
+                if (target != null) break;
             }
         }
         return new ArrayList<>(found.values());

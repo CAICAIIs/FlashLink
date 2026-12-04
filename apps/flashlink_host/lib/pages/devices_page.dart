@@ -28,7 +28,7 @@ class DevicesPage extends StatelessWidget {
       builder: (dialogContext) => AlertDialog(
         icon: Icon(Icons.link_off_rounded, color: palette.danger),
         title: const Text('撤销设备授权？'),
-        content: Text('$name 将被立即断开，下次连接需要重新配对并确认配对码。'),
+        content: Text('$name 将被立即断开，下次连接需要重新配对并确认配对码。\n\n设备 ID：${device.id}'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),

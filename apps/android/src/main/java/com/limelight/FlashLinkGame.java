@@ -46,6 +46,7 @@ public final class FlashLinkGame extends Game {
     private final Handler timer = new Handler();
     private final Runnable expire = () -> endWith(EXPIRED, 0);
     private long recoveryDeadline;
+    private final FlashLinkReconnect.PlaybackLoss playbackLoss = new FlashLinkReconnect.PlaybackLoss();
     private long startedAt;
     private boolean foreground;
     private FlashLinkConnectionScreen connectingScreen;
@@ -572,14 +573,7 @@ public final class FlashLinkGame extends Game {
                 new Thread(() -> super.connectionTerminated(code), "FlashLink stream error").start();
                 return;
             }
-            if (!foreground) return;
-            long now = SystemClock.elapsedRealtime();
-            long deadline = recoveryDeadline;
-            if (deadline == 0 || (startedAt > 0 && now - startedAt >= FlashLinkReconnect.WINDOW_MS)) {
-                deadline = now + FlashLinkReconnect.WINDOW_MS;
-            }
-            Log.i(LOG, "STREAM_INTERRUPTED");
-            endWith(NETWORK_LOST, deadline);
+            transportInterrupted();
         });
     }
 
@@ -587,11 +581,26 @@ public final class FlashLinkGame extends Game {
         if (isFinishing()) return;
         runOnUiThread(() -> { if (startedAt == 0) closeLease(false); });
         if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
-            runOnUiThread(() -> { if (foreground) endWith(NETWORK_LOST, recoveryDeadline); });
+            runOnUiThread(this::transportInterrupted);
         } else {
             timer.removeCallbacks(expire);
             super.stageFailed(stage, ports, error);
         }
+    }
+
+    private void transportInterrupted() {
+        if (isFinishing() || isDestroyed()) return;
+        timer.removeCallbacks(expire);
+        playbackLoss.record(SystemClock.elapsedRealtime(), startedAt, recoveryDeadline);
+        Log.i(LOG, "STREAM_INTERRUPTED");
+        returnInterruptedPlayback();
+    }
+
+    private boolean returnInterruptedPlayback() {
+        long deadline = playbackLoss.takeDeadline(foreground);
+        if (deadline == 0) return false;
+        endWith(SystemClock.elapsedRealtime() >= deadline ? EXPIRED : NETWORK_LOST, deadline);
+        return true;
     }
 
     private void endWith(int result, long deadline) {
@@ -860,6 +869,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        if (returnInterruptedPlayback()) return;
         controlMenuChanged();
         refreshStatusOverlay();
         prepareSurface();

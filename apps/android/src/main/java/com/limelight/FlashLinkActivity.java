@@ -135,10 +135,13 @@ public final class FlashLinkActivity extends FlutterActivity {
                 return;
             }
             if (call.method.equals("discover")) {
+                String address = call.argument("address");
                 new Thread(() -> {
                     try {
-                        java.util.List<java.util.Map<String, String>> devices = FlashLinkDiscovery.scan(this);
+                        java.util.List<java.util.Map<String, String>> devices = FlashLinkDiscovery.scan(this, address);
                         runOnUiThread(() -> result.success(devices));
+                    } catch (IllegalArgumentException e) {
+                        runOnUiThread(() -> result.error("invalid_address", "请输入同一局域网内电脑的 IPv4 地址。", null));
                     } catch (Exception e) {
                         runOnUiThread(() -> result.error("discovery_failed", "无法搜索附近电脑，请检查局域网连接。", null));
                     }

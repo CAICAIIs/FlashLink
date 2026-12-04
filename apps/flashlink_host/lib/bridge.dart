@@ -79,6 +79,8 @@ class TcpHostBridge implements HostBridgeClient {
   Socket? _socket;
   StreamSubscription<String>? _lines;
   bool _closed = false;
+  StringBuffer? _document;
+  String? _documentType;
 
   @override
   Stream<ServerMessage> get messages => _messages.stream;
@@ -154,13 +156,36 @@ class TcpHostBridge implements HostBridgeClient {
 
   void _receive(String line) {
     if (line.trim().isEmpty) return;
-    if (line.length > maxWireLineBytes) {
+    if (line.length > maxWireLineBytes || utf8.encode(line).length > maxWireLineBytes) {
+      _document = null;
       _errors.add(const HostBridgeException(
           '主机发送的界面消息超过 64 KiB，已忽略。'));
       return;
     }
     try {
-      _messages.add(ServerMessage.decode(line));
+      final frame = ServerMessage.decodeFrame(line);
+      final type = frame['type'];
+      if ((type == 'logs' || type == 'licenses') && frame.containsKey('first')) {
+        if (frame['first'] == true) {
+          _document = StringBuffer();
+          _documentType = type as String;
+        }
+        final buffer = _document;
+        final part = frame['text'];
+        // The packager accepts up to 16 MiB of notices. The log tail is 256 KiB.
+        final maxChars = type == 'licenses' ? 16 * 1024 * 1024 : 256 * 1024;
+        if (buffer == null || type != _documentType || part is! String ||
+            frame['first'] is! bool || frame['more'] is! bool ||
+            buffer.length + part.length > maxChars) {
+          _document = null;
+          throw const HostProtocolException('主机发送的文档不完整。');
+        }
+        buffer.write(part);
+        if (frame['more'] == true) return;
+        frame['text'] = buffer.toString();
+        _document = null;
+      }
+      _messages.add(ServerMessage.fromMap(frame));
     } on HostProtocolException catch (error) {
       _errors.add(error);
     } on FormatException catch (error) {

@@ -33,17 +33,18 @@ pub const CLIENT_PIPE_ACCESS: u32 = PIPE_RIGHT_READ_DATA
 /// `FILE_CREATE_PIPE_INSTANCE`.
 pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100083;;;IU)";
 pub const MAX_LINE_BYTES: usize = 128;
-/// Protocol/ACL revision reported by `STATUS`. Legacy PR test builds returned
-/// unversioned `"READY"` (treated as version 1) with a wider `GW` pipe ACL;
-/// bumping to version 2 forces `prepare()` to upgrade existing helper services.
-pub const HELPER_PROTOCOL_VERSION: u32 = 2;
+/// V3 distinguishes explicit release from loss of the guard process. A new guard
+/// uses ACQUIRE_PROTECTED so a helper replacement race cannot select v2 semantics.
+pub const HELPER_PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
     Acquire,
+    AcquireProtected,
     Release,
     Disable,
+    RestoreLocal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +60,10 @@ pub fn parse_request(line: &str) -> Option<Request> {
     match line.trim() {
         "STATUS" => Some(Request::Status),
         "ACQUIRE" => Some(Request::Acquire),
+        "ACQUIRE_PROTECTED" => Some(Request::AcquireProtected),
         "RELEASE" => Some(Request::Release),
         "DISABLE" => Some(Request::Disable),
+        "RESTORE_LOCAL" => Some(Request::RestoreLocal),
         _ => None,
     }
 }
@@ -69,8 +72,10 @@ pub fn format_request(req: Request) -> &'static str {
     match req {
         Request::Status => "STATUS\n",
         Request::Acquire => "ACQUIRE\n",
+        Request::AcquireProtected => "ACQUIRE_PROTECTED\n",
         Request::Release => "RELEASE\n",
         Request::Disable => "DISABLE\n",
+        Request::RestoreLocal => "RESTORE_LOCAL\n",
     }
 }
 
@@ -121,42 +126,105 @@ pub enum LeaseAction {
     Noop,
 }
 
-/// Refcounted lease state machine for `Root\MttVDD`.
-/// `Root\MttVDD` is enabled on the `0 -> 1` transition and disabled on `1 -> 0`.
+/// The logon time distinguishes a subsequent user of a recycled WTS session ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseOwner {
+    pub session: u32,
+    pub logon: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Wait,
+    Disconnect,
+    Disable,
+}
+
+#[derive(Default)]
+pub struct RecoveryWatch {
+    attempt: Option<(u64, std::time::Instant, bool)>,
+}
+
+impl RecoveryWatch {
+    pub fn poll(
+        &mut self,
+        generation: u64,
+        now: std::time::Instant,
+        hidden: Option<bool>,
+    ) -> RecoveryAction {
+        if self.attempt.is_none_or(|a| a.0 != generation) {
+            self.attempt = Some((generation, now, false));
+        }
+        let (_, since, requested) = self.attempt.as_mut().unwrap();
+        if hidden == Some(true) {
+            RecoveryAction::Disable
+        } else if hidden == Some(false)
+            && !*requested
+            && now.duration_since(*since) >= std::time::Duration::from_secs(3)
+        {
+            // The user's recovery guard normally locks first. If the entire host
+            // died, request one disconnect, then await positive WTS confirmation.
+            *requested = true;
+            RecoveryAction::Disconnect
+        } else {
+            RecoveryAction::Wait
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct LeaseTracker {
     active_leases: usize,
+    owner: Option<LeaseOwner>,
+    pub generation: u64,
 }
 
 impl LeaseTracker {
-    pub fn acquire(&mut self) -> LeaseAction {
-        self.active_leases += 1;
-        if self.active_leases == 1 {
-            LeaseAction::Enable
-        } else {
-            LeaseAction::Noop
+    pub fn recover(owner: Option<LeaseOwner>) -> Self {
+        Self {
+            owner,
+            ..Self::default()
         }
     }
 
-    pub fn release(&mut self) -> LeaseAction {
+    pub fn acquire(&mut self, owner: LeaseOwner) -> Option<LeaseAction> {
+        // An abandoned session retains the display until a verified recovery.
+        if self.owner.is_some() && (self.owner != Some(owner) || self.active_leases == 0) {
+            return None;
+        }
+        self.owner = Some(owner);
+        self.active_leases += 1;
+        Some(if self.active_leases == 1 {
+            self.generation = self.generation.wrapping_add(1);
+            LeaseAction::Enable
+        } else {
+            LeaseAction::Noop
+        })
+    }
+
+    pub fn release(&mut self, explicit: bool) -> LeaseAction {
         if self.active_leases == 0 {
             return LeaseAction::Noop;
         }
         self.active_leases -= 1;
-        if self.active_leases == 0 {
+        if self.active_leases == 0 && explicit {
             LeaseAction::Disable
         } else {
             LeaseAction::Noop
         }
     }
 
-    pub fn can_force_disable(&self) -> bool {
-        self.active_leases == 0
+    pub fn pending(&self) -> Option<LeaseOwner> {
+        self.owner.filter(|_| self.active_leases == 0)
     }
 
-    #[cfg(test)]
-    pub fn active_count(&self) -> usize {
-        self.active_leases
+    pub fn can_recover(&self, session: u32) -> bool {
+        self.active_leases == 0 && self.owner.is_none_or(|owner| owner.session == session)
+    }
+
+    pub fn disabled(&mut self) {
+        debug_assert_eq!(self.active_leases, 0);
+        self.owner = None;
     }
 }
 
@@ -288,8 +356,10 @@ mod tests {
         for req in [
             Request::Status,
             Request::Acquire,
+            Request::AcquireProtected,
             Request::Release,
             Request::Disable,
+            Request::RestoreLocal,
         ] {
             assert_eq!(parse_request(format_request(req)), Some(req));
         }
@@ -316,6 +386,7 @@ mod tests {
         let legacy = parse_response("READY\n");
         assert_eq!(legacy, Some(Response::Ready(1)));
         assert!(!is_helper_current(legacy.as_ref()));
+        assert!(!is_helper_current(parse_response("READY 2\n").as_ref()));
 
         let current = parse_response(&format!("READY {HELPER_PROTOCOL_VERSION}\n"));
         assert_eq!(current, Some(Response::Ready(HELPER_PROTOCOL_VERSION)));
@@ -330,23 +401,54 @@ mod tests {
     #[test]
     fn lease_tracker_enables_on_first_acquire_and_disables_on_last_release() {
         let mut tracker = LeaseTracker::default();
-        assert!(tracker.can_force_disable());
-        assert_eq!(tracker.acquire(), LeaseAction::Enable);
-        assert!(!tracker.can_force_disable());
-        assert_eq!(tracker.active_count(), 1);
-        assert_eq!(tracker.acquire(), LeaseAction::Noop);
-        assert_eq!(tracker.active_count(), 2);
-        assert_eq!(tracker.release(), LeaseAction::Noop);
-        assert!(!tracker.can_force_disable());
-        assert_eq!(tracker.release(), LeaseAction::Disable);
-        assert!(tracker.can_force_disable());
-        assert_eq!(tracker.release(), LeaseAction::Noop);
+        let owner = LeaseOwner {
+            session: 4,
+            logon: 120,
+        };
+        assert_eq!(tracker.acquire(owner), Some(LeaseAction::Enable));
+        assert_eq!(tracker.acquire(owner), Some(LeaseAction::Noop));
+        assert_eq!(tracker.release(false), LeaseAction::Noop);
+        assert!(!tracker.can_recover(4));
+        assert_eq!(tracker.release(true), LeaseAction::Disable);
+        tracker.disabled();
+        assert_eq!(tracker.pending(), None);
+        assert_eq!(tracker.acquire(owner), Some(LeaseAction::Enable));
+        assert_eq!(tracker.release(false), LeaseAction::Noop);
+        assert_eq!(tracker.pending(), Some(owner));
+        assert!(!tracker.can_recover(5));
+        assert_eq!(tracker.acquire(owner), None);
     }
 
     #[test]
     fn persists_reduced_set_reapply_only_when_vdd_is_dynamically_managed() {
         assert_eq!(reapply_persistence(true), ApplyPersistence::SaveToDatabase);
         assert_eq!(reapply_persistence(false), ApplyPersistence::Transient);
+    }
+
+    #[test]
+    fn lost_guard_waits_for_confirmed_protection_and_never_repeatedly_disconnects() {
+        use std::time::{Duration, Instant};
+        let mut watch = RecoveryWatch::default();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        assert_eq!(watch.poll(1, start, Some(false)), RecoveryAction::Wait);
+        assert_eq!(watch.poll(1, later, None), RecoveryAction::Wait);
+        assert_eq!(
+            watch.poll(1, later, Some(false)),
+            RecoveryAction::Disconnect
+        );
+        assert_eq!(
+            watch.poll(1, later + Duration::from_secs(30), Some(false)),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            watch.poll(1, later + Duration::from_secs(31), Some(true)),
+            RecoveryAction::Disable
+        );
+        assert_eq!(
+            watch.poll(2, later + Duration::from_secs(32), Some(false)),
+            RecoveryAction::Wait
+        );
     }
 
     #[test]

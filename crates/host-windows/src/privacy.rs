@@ -104,11 +104,26 @@ pub fn record(dir: &Path, event: &str) {
     }
 }
 pub fn locked() -> Option<bool> {
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return None;
+    }
+    let details = session_details(session).ok()?;
+    if details.SessionState == WTSDisconnected
+        || details.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK
+    {
+        Some(true)
+    } else if details.SessionState == WTSActive
+        && details.SessionFlags as u32 == WTS_SESSIONSTATE_UNLOCK
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn session_details(session: u32) -> io::Result<WTSINFOEX_LEVEL1_W> {
     unsafe {
-        let mut session = 0;
-        if ProcessIdToSessionId(std::process::id(), &mut session) == 0 {
-            return None;
-        }
         let (mut buffer, mut len) = (ptr::null_mut(), 0);
         if WTSQuerySessionInformationW(
             ptr::null_mut(),
@@ -118,27 +133,18 @@ pub fn locked() -> Option<bool> {
             &mut len,
         ) == 0
         {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         let result = if len as usize >= size_of::<WTSINFOEXW>() && !buffer.is_null() {
             let info = &*buffer.cast::<WTSINFOEXW>();
-            if info.Level == 1 {
-                let details = &info.Data.WTSInfoExLevel1;
-                match (details.SessionId == session, details.SessionFlags as u32) {
-                    (true, WTS_SESSIONSTATE_LOCK) => Some(true),
-                    (true, WTS_SESSIONSTATE_UNLOCK) if details.SessionState == WTSActive => {
-                        Some(false)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
+            (info.Level == 1).then(|| info.Data.WTSInfoExLevel1)
         } else {
             None
         };
         WTSFreeMemory(buffer.cast());
         result
+            .filter(|d| d.SessionId == session)
+            .ok_or_else(|| io::Error::other("无法确认桌面会话"))
     }
 }
 fn restore(dir: &Path, journal: &Journal, original: Option<&Topology>) -> Result<(), String> {
@@ -259,20 +265,20 @@ fn report(s: &str) {
 
 // LockWorkStation queues the lock asynchronously. Removing the VDD can light up the
 // physical display immediately, so wait for WTS confirmation while still holding its lease.
-fn lock_before_restore(dir: &Path, journal: &Journal) {
+fn lock_before_restore(dir: &Path, journal: &Journal) -> bool {
     let mut retry = Instant::now();
     record(dir, "guard_waiting_for_lock");
     loop {
         let state = locked();
         if state == Some(true) {
             record(dir, "guard_lock_confirmed");
-            return;
+            return false;
         }
         if state == Some(false)
             && fs::read_to_string(dir.join(MANUAL)).is_ok_and(|id| id == journal.transaction)
         {
             record(dir, "guard_local_restore_confirmed");
-            return;
+            return true;
         }
         if Instant::now() >= retry {
             unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() };
@@ -332,10 +338,10 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     let marker = dir.join(MARKER);
     if marker.try_exists().map_err(|e| e.to_string())? {
         let journal = Journal::read(dir)?;
-        // A lost guard also loses its VDD handle. Windows may have already recalled
-        // the physical layout, but the uncommitted transaction still requires a lock.
-        lock_before_restore(dir, &journal);
-        privacy_vdd_service::ensure_disabled_if_managed();
+        // The service keeps the virtual output on an abandoned lease until this
+        // login is locked, or its local user explicitly requests visible recovery.
+        let local_override = lock_before_restore(dir, &journal);
+        privacy_vdd_service::ensure_disabled_if_managed(local_override);
         let _ = privacy_display::wait_for_mttvdd_state(dir, false, Duration::from_secs(2));
         if journal.restored() {
             return journal.clear(dir);

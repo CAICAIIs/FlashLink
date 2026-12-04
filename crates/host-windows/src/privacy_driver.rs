@@ -552,6 +552,15 @@ pub fn prepare(window: HWND) -> Result<Readiness, String> {
     prepare_with(inspect, || launch(window))
 }
 
+pub fn inspect_for_startup() -> Result<Readiness, String> {
+    match inspect().map_err(|error| error.to_string())? {
+        Component::Installed(readiness) => Ok(readiness),
+        Component::Missing | Component::NeedsConfiguration => {
+            Err("本机的防窥显示组件尚未准备好。".into())
+        }
+    }
+}
+
 fn prepare_with(
     inspect: impl Fn() -> io::Result<Component>,
     install: impl FnOnce() -> io::Result<Readiness>,

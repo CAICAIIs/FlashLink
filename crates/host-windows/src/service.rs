@@ -84,7 +84,11 @@ impl PrivacySetup {
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(super::privacy_driver::prepare(std::ptr::null_mut()));
+            let result = match action {
+                SetupAction::Startup => super::privacy_driver::inspect_for_startup(),
+                SetupAction::Enable => super::privacy_driver::prepare(std::ptr::null_mut()),
+            };
+            let _ = tx.send(result);
         });
         *self = Self::Checking(action, rx);
     }
@@ -112,7 +116,11 @@ impl PrivacySetup {
     fn show(&self, ui: &Sender<Event>) {
         use PrivacyControl::{Busy, Enable};
         let (control, message) = match self {
-            Self::New | Self::Checking(..) => (
+            Self::New | Self::Checking(SetupAction::Startup, _) => (
+                Busy,
+                "正在检查本机防窥组件。普通串流可直接使用。".into(),
+            ),
+            Self::Checking(SetupAction::Enable, _) => (
                 Busy,
                 "正在检查防窥虚拟屏。若 Windows 请求 FlashLink 的管理员授权，请确认以配置显示驱动和服务。".into(),
             ),
@@ -124,7 +132,7 @@ impl PrivacySetup {
                 Busy,
                 "驱动已安装，Windows 要求重启电脑。重启后可开启防窥，当前仍可普通串流。".into(),
             ),
-            Self::Checked(Err(e)) => (Enable, format!("点击“开启防窥模式”可重试。\r\n{e}")),
+            Self::Checked(Err(e)) => (Enable, format!("{e}\r\n可在 Windows 主机上点击“开启防窥模式”重试。")),
         };
         let _ = ui.send(Event::Privacy(control, message));
     }

@@ -32,7 +32,7 @@ const ENV_PORT: &str = "FLASHLINK_UI_PORT";
 const ENV_TOKEN: &str = "FLASHLINK_UI_TOKEN";
 const MAX_LINE: u64 = 64 * 1024;
 const LOG_TAIL: u64 = 256 * 1024;
-const NOTICE_LIMIT: u64 = 1024 * 1024;
+const NOTICE_LIMIT: u64 = 16 * 1024 * 1024; // Same upper bound as the bundle footer.
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// UI -> backend commands.
@@ -538,10 +538,37 @@ pub struct Bridge {
     closed: Arc<AtomicBool>,
 }
 
-pub fn encode(msg: &ServerMsg) -> Result<String, String> {
-    let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-    line.push('\n');
-    Ok(line)
+/// The reader publishes a document only after its last frame. Split on UTF-8
+/// boundaries and budget six wire bytes per input byte for JSON escaping.
+fn write_message(writer: &mut impl Write, msg: &ServerMsg) -> std::io::Result<()> {
+    let (kind, text, truncated) = match msg {
+        ServerMsg::Logs { text, truncated } => ("logs", text, *truncated),
+        ServerMsg::Licenses { text } => ("licenses", text, false),
+        _ => {
+            writer.write_all(&serde_json::to_vec(msg)?)?;
+            return writer.write_all(b"\n");
+        }
+    };
+    const TEXT_BYTES: usize = (MAX_LINE as usize - 128) / 6;
+    let mut remaining = text.as_str();
+    let mut first = true;
+    loop {
+        let mut end = remaining.len().min(TEXT_BYTES);
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, rest) = remaining.split_at(end);
+        let frame = serde_json::json!({
+            "type": kind, "text": part, "truncated": truncated, "first": first, "more": !rest.is_empty()
+        });
+        writer.write_all(&serde_json::to_vec(&frame)?)?;
+        writer.write_all(b"\n")?;
+        if rest.is_empty() {
+            return Ok(());
+        }
+        remaining = rest;
+        first = false;
+    }
 }
 
 pub fn decode(line: &str) -> Result<ClientMsg, String> {
@@ -662,11 +689,7 @@ impl Bridge {
     }
 
     pub fn send(&mut self, msg: &ServerMsg) -> bool {
-        let Ok(line) = encode(msg) else { return false };
-        let sent = self
-            .writer
-            .write_all(line.as_bytes())
-            .and_then(|_| self.writer.flush());
+        let sent = write_message(&mut self.writer, msg).and_then(|_| self.writer.flush());
         if sent.is_err() {
             self.closed.store(true, Ordering::SeqCst);
         }
@@ -1369,14 +1392,42 @@ mod tests {
             },
         ];
         for msg in messages {
-            let line = encode(&msg).unwrap();
+            let mut bytes = Vec::new();
+            write_message(&mut bytes, &msg).unwrap();
+            let line = String::from_utf8(bytes).unwrap();
             assert!(line.ends_with('\n'));
             assert_eq!(line.matches('\n').count(), 1);
             let back: ServerMsg = serde_json::from_str(line.trim()).unwrap();
             assert_eq!(back, msg);
         }
-        let quit = encode(&ServerMsg::Quit).unwrap();
-        assert_eq!(quit.trim_end(), r#"{"type":"quit"}"#);
+    }
+
+    #[test]
+    fn large_documents_preserve_unicode_and_stay_within_frame_limit() {
+        let original = "😀\0\n中".repeat(90_000);
+        for msg in [
+            ServerMsg::Logs {
+                text: original.clone(),
+                truncated: true,
+            },
+            ServerMsg::Licenses {
+                text: original.clone(),
+            },
+        ] {
+            let mut bytes = Vec::new();
+            write_message(&mut bytes, &msg).unwrap();
+            let wire = String::from_utf8(bytes).unwrap();
+            let mut restored = String::new();
+            let mut lines = wire.lines().peekable();
+            while let Some(line) = lines.next() {
+                assert!(line.len() < MAX_LINE as usize);
+                let frame: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(frame["first"], restored.is_empty());
+                assert_eq!(frame["more"], lines.peek().is_some());
+                restored.push_str(frame["text"].as_str().unwrap());
+            }
+            assert_eq!(restored, original);
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use flashlink_update::{
     windows_release, Asset, FEED_URL, MAX_FEED_BYTES, WINDOWS_BUILD, WINDOWS_VERSION,
 };
 use sha2::{Digest, Sha256};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -16,6 +17,9 @@ use std::{
     },
     thread,
     time::{Duration, SystemTime},
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
@@ -119,6 +123,34 @@ struct Package {
     file: PathBuf,
     offer: Offer,
     handed_off: bool,
+    install_lock: Option<fs::File>,
+}
+
+fn reserve_install(root: &Path) -> io::Result<fs::File> {
+    if fs::symlink_metadata(root)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("安装目录是重解析点"));
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root.join("install.lock"))?;
+    if lock.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("更新锁是重解析点"));
+    }
+    // A writable existing lock alone doesn't prove that we can stage the update beside the EXE.
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
+    let probe = root.join(format!(
+        ".flashlink-probe-{:032x}",
+        u128::from_le_bytes(nonce)
+    ));
+    fs::create_dir(&probe)?;
+    fs::remove_dir(probe)?;
+    Ok(lock)
 }
 impl Drop for Package {
     fn drop(&mut self) {
@@ -152,6 +184,7 @@ fn download(offer: Offer, done: Arc<AtomicU64>) -> io::Result<Package> {
         file: path,
         offer,
         handed_off: false,
+        install_lock: None,
     };
     let asset = &package.offer.asset;
     let mut file = Counted { inner: file, done };
@@ -187,7 +220,6 @@ pub struct Client {
     offer: Option<Offer>,
     asking: Option<Offer>,
     package: Option<Package>,
-    stop_pending: bool,
     done: Arc<AtomicU64>,
     total: u64,
 }
@@ -251,7 +283,6 @@ impl Client {
             offer: None,
             asking: None,
             package: None,
-            stop_pending: false,
             done: Arc::new(AtomicU64::new(0)),
             total: 0,
         };
@@ -302,7 +333,6 @@ impl Client {
 
     pub fn cancel_handoff(&mut self) {
         self.package = None;
-        self.stop_pending = false;
     }
     pub fn needs_idle(&self) -> bool {
         self.offer.is_some()
@@ -311,7 +341,9 @@ impl Client {
             || self.activity == Activity::Downloading
     }
     pub fn retry_handoff(&mut self) {
-        self.stop_pending = false;
+        if let Some(package) = &mut self.package {
+            package.install_lock = None;
+        }
     }
 
     /// Answer an offer previously deferred by a `Prompt`.
@@ -384,13 +416,34 @@ impl Client {
             }
         }
         if !idle {
-            self.stop_pending = false;
+            self.retry_handoff();
+            return false;
         }
-        if self.package.is_some() && idle && !self.stop_pending {
-            self.stop_pending = true;
-            return true;
+        let Some(package) = &mut self.package else {
+            return false;
+        };
+        if package.install_lock.is_some() {
+            return false;
         }
-        false
+        let lock = env::current_exe().and_then(|exe| {
+            reserve_install(
+                exe.parent()
+                    .ok_or_else(|| io::Error::other("无法定位安装目录"))?,
+            )
+        });
+        match lock {
+            Ok(lock) => {
+                package.install_lock = Some(lock);
+                true
+            }
+            Err(error) => {
+                self.package = None;
+                prompt.show(Notice::Info(format!(
+                    "当前安装目录无法开始更新：{error}。请检查目录写入权限及是否有其他更新正在运行。主机仍在运行。"
+                )));
+                false
+            }
+        }
     }
 
     pub fn launch(&mut self) -> io::Result<()> {
@@ -398,7 +451,6 @@ impl Client {
             .package
             .take()
             .ok_or_else(|| io::Error::other("更新包不可用"))?;
-        self.stop_pending = false;
         installer(&env::current_exe()?)?
             .env("FLASHLINK_UPDATE_RECOVER", "0")
             .env("FLASHLINK_UPDATE_FILE", &package.file)
@@ -522,6 +574,23 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::time::Instant;
+
+    #[test]
+    fn checks_install_directory_and_reserves_it_before_requesting_shutdown() {
+        let root = env::temp_dir().join(format!("flashlink-install-probe-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("install.lock");
+        fs::create_dir(&path).unwrap();
+        assert!(reserve_install(&root).is_err());
+        fs::remove_dir(&path).unwrap();
+        let reservation = reserve_install(&root).unwrap();
+        assert!(reserve_install(&root).is_err());
+        drop(reservation);
+        drop(reserve_install(&root).unwrap());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
 
     #[test]
     fn updater_tunnels_https_through_the_configured_proxy() {

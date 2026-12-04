@@ -105,11 +105,13 @@ final class FlashLinkConnectionScreen extends Dialog {
 
     static ImageView mark(Context context, FlashLinkDesign.Palette palette) {
         ImageView mark = new ImageView(context);
-        mark.setImageResource(R.drawable.fl_bolt);
-        mark.setColorFilter(palette.onAccent);
-        mark.setBackground(FlashLinkDesign.gradient(new int[]{
-                FlashLinkDesign.mix(palette.accent, palette.surface, 0.15f), palette.accent}, 18, context));
-        int inset = FlashLinkDesign.dp(context, 15);
+        mark.setImageResource(R.drawable.fl_brand_mark);
+        GradientDrawable badge = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFFFFF9FC, 0xFFF6FAFF});
+        badge.setCornerRadius(FlashLinkDesign.dp(context, 15));
+        badge.setStroke(FlashLinkDesign.dp(context, 1), 0x248291BE);
+        mark.setBackground(badge);
+        int inset = FlashLinkDesign.dp(context, 4);
         mark.setPadding(inset, inset, inset, inset);
         mark.setScaleType(ImageView.ScaleType.FIT_CENTER);
         mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);

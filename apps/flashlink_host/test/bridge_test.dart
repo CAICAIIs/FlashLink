@@ -190,6 +190,36 @@ void main() {
     expect(errors, isEmpty);
   });
 
+  test('reassembles large notices and logs and emits only complete documents', () async {
+    final harness = await _Harness.start();
+    final bridge = TcpHostBridge(port: harness.server.port, token: _token);
+    addTearDown(() async {
+      await bridge.close();
+      await harness.close();
+    });
+    final messages = <ServerMessage>[];
+    final subscription = bridge.messages.listen(messages.add);
+    addTearDown(subscription.cancel);
+    await bridge.connect();
+    final socket = await harness.takeConnection();
+    final part = '许可😀\n' * 1000;
+    for (final type in ['licenses', 'logs']) {
+        final count = type == 'licenses' ? 240 : 20;
+        for (var i = 0; i < count; ++i) {
+        socket.add(utf8.encode('${jsonEncode({
+            'type': type, 'text': part, 'first': i == 0, 'more': i + 1 < count,
+          'truncated': type == 'logs',
+        })}\n'));
+      }
+    }
+    await socket.flush();
+    await _waitFor(() => messages.length == 2);
+      expect((messages.first as LicensesMessage).text, part * 240);
+    final logs = messages.last as LogsMessage;
+      expect(logs.text, part * 20);
+    expect(logs.truncated, isTrue);
+  });
+
   test('malformed frames are reported without ending the stream', () async {
     final harness = await _Harness.start();
     final bridge = TcpHostBridge(

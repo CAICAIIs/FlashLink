@@ -36,7 +36,7 @@ final class PairedDeviceCover {
 }
 
 abstract interface class Player {
-  Future<List<NearbyDevice>> discover();
+  Future<List<NearbyDevice>> discover({String? address});
   Future<List<PairedDeviceCover>> loadPairedCovers();
   Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device);
   Future<void> launch(String host, String name, String deviceId, int attemptId,
@@ -50,8 +50,9 @@ final class AndroidPlayer implements Player {
   final MethodChannel channel;
 
   @override
-  Future<List<NearbyDevice>> discover() async {
-    final rows = await channel.invokeListMethod<Object?>('discover');
+  Future<List<NearbyDevice>> discover({String? address}) async {
+    final rows = await channel.invokeListMethod<Object?>(
+        'discover', address == null ? null : {'address': address});
     if (rows == null) throw const FormatException('Missing discovery result');
     return [for (final row in rows) NearbyDevice.fromMap(row as Map)];
   }

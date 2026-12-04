@@ -209,8 +209,13 @@ impl<'a> PrivacySession<'a> {
             PrivacySetup::Checked(Ok(Readiness::RestartRequired)) => {
                 Err("驱动已安装，请先重启电脑。".into())
             }
-            PrivacySetup::Checked(Err(e)) => Err(format!("请在电脑上检查防窥组件并重试。{e}")),
-            _ => Err("电脑正在准备防窥组件，请在本机确认 Windows 管理员授权。".into()),
+            PrivacySetup::Checked(Err(e)) => {
+                Err(format!("{e} 请在 Windows 主机上点击“开启防窥模式”。"))
+            }
+            PrivacySetup::Checking(SetupAction::Enable, _) => {
+                Err("电脑正在准备防窥组件，请在本机确认 Windows 管理员授权。".into())
+            }
+            _ => Err("电脑正在检查本机防窥组件，请稍后重试。".into()),
         }
     }
 

@@ -123,12 +123,36 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             )));
   }
 
+  Future<void> _connectByAddress() async {
+    var address = '';
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('输入电脑 IP'),
+        content: TextField(
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: '电脑的局域网 IPv4 地址'),
+          onChanged: (value) => address = value.trim(),
+          onSubmitted: (value) => Navigator.pop(context, value.trim()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.pop(context, address), child: const Text('连接')),
+        ],
+      ),
+    );
+    if (result != null && mounted) await _showResult(controller.connectAddress(result));
+  }
+
   Widget _detail(NearbyDevice device) {
     final p = FlPalette.of(context);
     final online =
         controller.nearby.where((d) => d.id == device.id).firstOrNull;
+    final saved = controller.coverFor(device.id);
+    final available = online != null || saved != null;
     final opening = controller.activeDevice == device.id;
-    final busy = controller.phase != SessionPhase.idle;
+    final busy = controller.phase != SessionPhase.idle || controller.locating;
     final status = online != null
         ? FlStatus.online
         : controller.discoveryError != null
@@ -169,17 +193,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 Material(
                     type: MaterialType.transparency,
                     child: InkWell(
-                        onTap: busy || online == null
+                        onTap: busy || !available
                             ? null
-                            : () => _showResult(controller.connect(online)),
+                            : () => _showResult(controller.connect(device)),
                         child: Align(
                             alignment: const Alignment(0, .8),
                             child: FlPageSwitcher(
                               offset: 4,
                               child: _ConnectLabel(
-                                  key: ValueKey((opening, online != null)),
+                                  key: ValueKey((opening, online != null, saved != null)),
                                   opening: opening,
-                                  online: online != null),
+                                  online: online != null,
+                                  saved: saved != null),
                             )))),
               ])),
           Row(children: [
@@ -366,6 +391,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final list =
         Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       FlHeading('可控设备', trailing: [
+        IconButton(
+            onPressed: controller.phase == SessionPhase.idle && !controller.locating
+                ? _connectByAddress
+                : null,
+            tooltip: '输入电脑 IP',
+            icon: controller.locating
+                ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.add_rounded)),
         PopupMenuButton<_Filter>(
             tooltip: '筛选设备',
             initialValue: _filter,
@@ -458,22 +491,23 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 }
 
 class _ConnectLabel extends StatelessWidget {
-  const _ConnectLabel({super.key, required this.opening, required this.online});
-  final bool opening, online;
+  const _ConnectLabel({super.key, required this.opening, required this.online, required this.saved});
+  final bool opening, online, saved;
 
   @override
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final fg = online ? (dark ? p.onPink : p.actionText) : p.muted;
+    final enabled = online || saved;
+    final fg = enabled ? (dark ? p.onPink : p.actionText) : p.muted;
     return DecoratedBox(
       decoration: BoxDecoration(
-          color: online
+          color: enabled
               ? (dark ? p.pink : p.surface.withValues(alpha: .95))
               : p.surface.withValues(alpha: dark ? .72 : .85),
           borderRadius: BorderRadius.circular(FlRadius.pill),
           border: Border.all(color: p.outline),
-          boxShadow: online
+          boxShadow: enabled
               ? [
                   BoxShadow(
                     color: p.pink.withValues(alpha: dark ? .2 : .18),
@@ -490,12 +524,12 @@ class _ConnectLabel extends StatelessWidget {
                   ? '正在连接…'
                   : online
                       ? '进入桌面'
-                      : '设备不可用',
+                      : saved ? '尝试上次地址' : '设备不可用',
               style: TextStyle(
                   color: fg,
                   fontSize: 16,
                   fontWeight: FontWeight.w600)),
-          if (online)
+          if (enabled)
             Icon(Icons.chevron_right, color: fg)
           else
             const SizedBox(width: 6),
@@ -520,7 +554,7 @@ class _UpdateEntryState extends State<_UpdateEntry> {
   @override
   Widget build(BuildContext context) => FlCard(
         child: ListTile(
-          leading: const FlIconBadge(Icons.system_update_rounded, pink: true),
+          leading: const FlBrandMark(size: 38),
           title: const Text('检查更新'),
           subtitle: FutureBuilder<String?>(
               future: _version,

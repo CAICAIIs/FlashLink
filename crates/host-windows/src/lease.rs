@@ -114,16 +114,30 @@ mod tests {
         assert!(verifier
             .verify_client_cert(&leaf, &[], UnixTime::now())
             .is_ok());
-        write(json!([{"cert":a},{"cert":b,"enabled":true}]));
+        let first = json!({"uuid":"dev-1","name":"Pixel 9","cert":a,"enabled":true});
+        let mut second = json!({"uuid":"dev-2","name":"Pixel 9","cert":b,"enabled":true});
+        write(json!([first, second]));
         assert!(verifier
             .verify_client_cert(&other, &[], UnixTime::now())
             .is_ok());
         assert!(verifier
             .verify_client_cert(&leaf, &[], UnixTime::now())
             .is_ok());
-        write(json!([{"cert":a,"enabled":false},{"cert":b,"enabled":true}]));
+        // The host disables the selected UUID before it removes the record.
+        second["enabled"] = false.into();
+        write(json!([first, second]));
         assert!(verifier
             .verify_client_cert(&leaf, &[], UnixTime::now())
+            .is_ok());
+        assert!(verifier
+            .verify_client_cert(&other, &[], UnixTime::now())
+            .is_err());
+        write(json!([first]));
+        assert!(verifier
+            .verify_client_cert(&leaf, &[], UnixTime::now())
+            .is_ok());
+        assert!(verifier
+            .verify_client_cert(&other, &[], UnixTime::now())
             .is_err());
         fs::remove_dir_all(dir).unwrap();
     }

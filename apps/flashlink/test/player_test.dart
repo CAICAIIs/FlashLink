@@ -34,6 +34,16 @@ void main() {
     expect(await player.refreshDeviceCover(paired.device), isNull);
   });
 
+  test('sends a manual address only for directed discovery', () async {
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'discover');
+      expect(call.arguments, {'address': '192.168.1.7'});
+      return [];
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    expect(await AndroidPlayer(channel).discover(address: '192.168.1.7'), isEmpty);
+  });
+
   test('decodes discovered device identities and opens native settings',
       () async {
     final calls = <String>[];

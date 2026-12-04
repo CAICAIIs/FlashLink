@@ -45,7 +45,7 @@ flowchart LR
 
 Flutter 呈现手机设备列表及平板的列表／详情双栏。串流打开后由 Android 原生播放器管理覆盖在画面上的鼠标和工具面板。重连逻辑监听实际媒体回调，使用单调时钟、退避间隔与 15 秒期限；只使用已配对身份，主动断开不触发重连。播放器将分时段的接收帧、提交至 Surface 的帧以及丢帧写入诊断计数。[原生播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [重连策略](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java)
 
-Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 中的主程序都嵌入了 MttVDD 驱动、签名目录和默认配置。主机启动时自动检查并准备防窥驱动和服务，只在需要写入系统配置时请求管理员授权。主窗口和 Sunshine 继续以用户权限运行。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
+Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 中的主程序都嵌入了 MttVDD 驱动、签名目录和默认配置。启动时只检查本机防窥组件。用户在 Windows 主机上开启防窥且需要写入系统配置时，才会看到管理员授权提示。主窗口和 Sunshine 继续以用户权限运行。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
 
 Android 通过同一条双向 TLS 控制通道查询和切换防窥。Windows 主机用客户端证书同时核对已启用的配对记录及 Sunshine 当前运行的串流。Sunshine 在 launch/resume 的 TLS 连接上取得客户端证书。多个控制端共享同一个显示守护进程，只有守护进程核实当前仅有 MttVDD 虚拟输出后才回报「已开启」。最后一台设备主动退出时按其选择恢复显示。所有会话失去心跳约 5 秒后进入 15 秒宽限期，超时后守护进程结束串流并等待 Windows 确认锁定，再释放虚拟显示器并恢复实体屏。已授权串流期间的持续显示故障仍使用原布局回退，并向用户报告防窥已退出。[显示拓扑](../crates/host-windows/src/privacy_display.rs) · [隐私守护进程](../crates/host-windows/src/privacy.rs) · [会话控制](../crates/host-windows/src/service_privacy.rs)
 

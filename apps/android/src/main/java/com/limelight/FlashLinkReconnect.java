@@ -8,6 +8,24 @@ final class FlashLinkReconnect {
     long deadline;
     int attempts;
 
+    // A visible PiP player is paused. Keep the first loss until it returns to full screen.
+    static final class PlaybackLoss {
+        private long deadline;
+
+        void record(long now, long startedAt, long previousDeadline) {
+            if (deadline != 0) return;
+            boolean stable = startedAt > 0 && now - startedAt >= WINDOW_MS;
+            deadline = previousDeadline == 0 || stable ? now + WINDOW_MS : previousDeadline;
+        }
+
+        long takeDeadline(boolean resumed) {
+            if (!resumed) return 0;
+            long result = deadline;
+            deadline = 0;
+            return result;
+        }
+    }
+
     void interrupted(long now, long previousDeadline) {
         deadline = previousDeadline > 0 ? previousDeadline : now + WINDOW_MS;
         attempts = 0;

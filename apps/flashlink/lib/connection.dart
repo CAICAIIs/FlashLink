@@ -24,6 +24,8 @@ final class ConnectionController extends ChangeNotifier {
   bool _disposed = false;
   bool _loadingCovers = false;
   bool _devicesPageActive = true;
+  bool _locating = false;
+  bool get locating => _locating;
 
   bool get canPlayCover => _devicesPageActive && phase == SessionPhase.idle;
   PairedDeviceCover? coverFor(String id) => _paired[id];
@@ -121,12 +123,35 @@ final class ConnectionController extends ChangeNotifier {
   }
 
   Future<String?> connect(NearbyDevice device) async {
-    if (_disposed ||
-        phase != SessionPhase.idle ||
-        !_visible.contains(device.id)) {
-      return null;
+    if (_locating) return null;
+    final target = _visible.contains(device.id)
+        ? _known[device.id]
+        : _paired[device.id]?.device;
+    return target == null ? null : _launch(target);
+  }
+
+  Future<String?> connectAddress(String address) async {
+    if (_disposed || _locating || phase != SessionPhase.idle) return null;
+    _locating = true;
+    _refresh();
+    try {
+      final matches = await _player.discover(address: address);
+      if (_disposed || !_devicesPageActive) return null;
+      if (matches.isEmpty) return '这台电脑没有应答，请检查 IP 并确认主机已就绪。';
+      if (matches.length != 1) return '这个地址返回了多个设备，请确认电脑 IP 后重试。';
+      return _launch(matches.single);
+    } on PlatformException catch (e) {
+      return e.message ?? '无法连接这台电脑，请检查局域网。';
+    } on FormatException {
+      return '电脑返回的设备信息无效，请检查 IP 后重试。';
+    } finally {
+      _locating = false;
+      _refresh();
     }
-    final target = _known[device.id]!;
+  }
+
+  Future<String?> _launch(NearbyDevice target) async {
+    if (_disposed || phase != SessionPhase.idle) return null;
     final SessionCore core;
     final int attemptId;
     try {

@@ -154,7 +154,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('devices can be listed and revoked when the host becomes ready',
+  testWidgets('same-name devices stay distinct and only the chosen ID is revoked',
       (tester) async {
     final (_, bridge) = await _pumpConnected(
       tester,
@@ -170,24 +170,39 @@ void main() {
     expect(bridge.commands.where((c) => c.type == 'list_devices'), hasLength(1));
     bridge.emit(const DevicesMessage(devices: [
       DeviceInfo(id: 'dev-1', name: 'Pixel 9', enabled: true),
+      DeviceInfo(id: 'dev-2', name: 'Pixel 9', enabled: true),
     ]));
     await tester.pumpAndSettle();
-    expect(find.text('Pixel 9'), findsOneWidget);
-    expect(find.text('已启用'), findsOneWidget);
-    expect(find.textContaining('设备 ID：dev-1'), findsOneWidget);
+    expect(find.text('Pixel 9'), findsNWidgets(2));
+    expect(find.text('已启用'), findsNWidgets(2));
+    expect(find.text('设备 ID：dev-1'), findsOneWidget);
+    expect(find.text('设备 ID：dev-2'), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey<String>('revoke-dev-1')));
+    await tester.tap(find.byKey(const ValueKey<String>('revoke-dev-2')));
     await tester.pumpAndSettle();
     expect(find.text('撤销设备授权？'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.textContaining('设备 ID：dev-2'),
+      ),
+      findsOneWidget,
+    );
 
     await tester.tap(find.byKey(const ValueKey<String>('revoke-confirm')));
     await tester.pumpAndSettle();
-    final revoke = bridge.commands
-        .lastWhere((command) => command.type == 'revoke_device');
-    expect(revoke.toJson(), <String, Object?>{
+    final revoked = bridge.commands
+        .where((command) => command.type == 'revoke_device');
+    expect(revoked.single.toJson(), <String, Object?>{
       'type': 'revoke_device',
-      'id': 'dev-1',
+      'id': 'dev-2',
     });
+    bridge.emit(const DevicesMessage(devices: [
+      DeviceInfo(id: 'dev-1', name: 'Pixel 9', enabled: true),
+    ]));
+    await tester.pumpAndSettle();
+    expect(find.text('设备 ID：dev-1'), findsOneWidget);
+    expect(find.text('设备 ID：dev-2'), findsNothing);
 
     await tester.pumpWidget(const SizedBox());
   });

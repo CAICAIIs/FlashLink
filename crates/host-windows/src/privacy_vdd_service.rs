@@ -1,11 +1,11 @@
 //! Minimal, strictly scoped Windows service (`FlashLinkVddHelper`) that enables
 //! FlashLink's managed `Root\MttVDD` virtual display only while a privacy guard
-//! holds an active named-pipe lease, and automatically disables it on release,
-//! guard crash/disconnect, or system boot.
+//! holds a named-pipe lease. After loss of the guard it first protects the
+//! owning Windows session, then disables the virtual display.
 //!
 //! Security boundary:
 //! - Installed into admin-protected `Program Files\FlashLink Virtual Display 25.7.23`.
-//! - Accepts zero paths, device IDs, or commands beyond the 4 fixed protocol verbs.
+//! - Only accepts fixed protocol verbs; the kernel supplies the client's session ID.
 //! - Refuses to touch `Root\MttVDD` unless `VDDPATH` points to FlashLink's own directory.
 //! - Pipe DACL restricts access to LocalSystem, Administrators, and Interactive Users,
 //!   and rejects all remote clients (`PIPE_REJECT_REMOTE_CLIENTS`).
@@ -14,11 +14,14 @@ use super::{
     bundle, privacy_driver,
     privacy_vdd_protocol::{
         apply_service_update, format_request, format_response, is_helper_current, parse_request,
-        parse_response, service_command_line, LeaseAction, LeaseTracker, Request, Response,
-        StopOutcome, HELPER_EXE_NAME, HELPER_PROTOCOL_VERSION, MAX_LINE_BYTES, PIPE_NAME,
-        PIPE_SDDL, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME,
+        parse_response, service_command_line, LeaseAction, LeaseTracker, RecoveryAction,
+        RecoveryWatch, Request, Response, StopOutcome, HELPER_EXE_NAME, HELPER_PROTOCOL_VERSION,
+        MAX_LINE_BYTES, PIPE_NAME, PIPE_SDDL, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME,
+        SERVICE_NAME,
     },
 };
+#[path = "privacy_vdd_recovery.rs"]
+mod recovery;
 use std::{
     ffi::c_void,
     io,
@@ -28,7 +31,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -401,18 +404,23 @@ fn write_all_overlapped(pipe: HANDLE, data: &[u8], stop_event: HANDLE) -> io::Re
 
 struct ServerLeaseGuard {
     tracker: Arc<Mutex<LeaseTracker>>,
+    wake: mpsc::Sender<()>,
     active: bool,
 }
 
+fn disable_and_clear(tracker: &mut LeaseTracker) -> io::Result<()> {
+    set_mttvdd_enabled(false)?;
+    recovery::clear()?;
+    tracker.disabled();
+    Ok(())
+}
+
 impl ServerLeaseGuard {
-    fn release_now(&mut self) -> io::Result<()> {
-        if !self.active {
-            return Ok(());
-        }
+    fn release(mut self) -> io::Result<()> {
         self.active = false;
         let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.release() == LeaseAction::Disable {
-            set_mttvdd_enabled(false)?;
+        if guard.release(true) == LeaseAction::Disable {
+            disable_and_clear(&mut guard)?;
         }
         Ok(())
     }
@@ -420,14 +428,104 @@ impl ServerLeaseGuard {
 
 impl Drop for ServerLeaseGuard {
     fn drop(&mut self) {
-        let _ = self.release_now();
+        // EOF includes a killed guard. Keep the VDD attached until WTS confirms
+        // the owner's desktop is hidden or the owner's recovery process releases it.
+        if self.active {
+            self.tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(false);
+        }
+        let _ = self.wake.send(());
     }
+}
+
+fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Response> {
+    if !privacy_driver::uses_flashlink_directory() {
+        return Err(Response::Unmanaged);
+    }
+    let owner = recovery::owner(raw).map_err(|e| Response::Err(e.to_string()))?;
+    match tracker.acquire(owner) {
+        Some(LeaseAction::Enable) => {
+            if let Err(e) = recovery::save(owner) {
+                tracker.release(true);
+                tracker.disabled();
+                return Err(Response::Err(e.to_string()));
+            }
+            match set_mttvdd_enabled(true) {
+                Ok(true) => Ok(()),
+                result => {
+                    tracker.release(true);
+                    let _ = disable_and_clear(tracker);
+                    Err(result
+                        .err()
+                        .map_or(Response::Unmanaged, |e| Response::Err(e.to_string())))
+                }
+            }
+        }
+        Some(LeaseAction::Noop) => Ok(()),
+        _ => Err(Response::Busy),
+    }
+}
+
+fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<()>) {
+    let mut watch = RecoveryWatch::default();
+    while !STOPPING.load(Ordering::Acquire) {
+        let mut leases = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(owner) = leases.pending() else {
+            drop(leases);
+            if changes.recv().is_err() {
+                break;
+            }
+            continue;
+        };
+        match watch.poll(leases.generation, Instant::now(), recovery::hidden(owner)) {
+            RecoveryAction::Disable => {
+                let _ = disable_and_clear(&mut leases);
+            }
+            RecoveryAction::Disconnect => {
+                // Service session 0 cannot LockWorkStation on the user's desktop.
+                // This targets only the session identified by the kernel on ACQUIRE.
+                unsafe {
+                    windows_sys::Win32::System::RemoteDesktop::WTSDisconnectSession(
+                        ptr::null_mut(),
+                        owner.session,
+                        0,
+                    );
+                }
+            }
+            RecoveryAction::Wait => {}
+        }
+        drop(leases);
+        if matches!(
+            changes.recv_timeout(Duration::from_millis(500)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            break;
+        }
+    }
+}
+
+fn requested_release(pipe: HANDLE, stop: HANDLE) -> bool {
+    while !STOPPING.load(Ordering::Acquire) {
+        match read_line_overlapped(pipe, stop) {
+            Ok(Some(line)) if parse_request(&line) == Some(Request::Release) => return true,
+            Ok(Some(_)) => {
+                if write_all_overlapped(pipe, b"ERR bad command\n", stop).is_err() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    false
 }
 
 fn handle_client(
     pipe: OwnedHandle,
     tracker: Arc<Mutex<LeaseTracker>>,
     stop_event: Arc<OwnedHandle>,
+    wake: mpsc::Sender<()>,
 ) {
     let raw = pipe.as_raw_handle();
     let stop_raw = stop_event.as_raw_handle();
@@ -443,15 +541,21 @@ fn handle_client(
                 };
                 let _ = write_all_overlapped(raw, format_response(&resp).as_bytes(), stop_raw);
             }
-            Some(Request::Disable) => {
+            Some(op @ (Request::Disable | Request::RestoreLocal)) => {
                 let resp = {
-                    let guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
                     if !privacy_driver::uses_flashlink_directory() {
                         Response::Unmanaged
-                    } else if !guard.can_force_disable() {
+                    } else if !recovery::pipe_session(raw).is_ok_and(|id| guard.can_recover(id))
+                        || guard.pending().is_some_and(|owner| {
+                            recovery::hidden(owner) != Some(true)
+                                && !(op == Request::RestoreLocal
+                                    && recovery::owner(raw).ok() == Some(owner))
+                        })
+                    {
                         Response::Busy
                     } else {
-                        match set_mttvdd_enabled(false) {
+                        match disable_and_clear(&mut guard) {
                             Ok(_) => Response::Ok,
                             Err(e) => Response::Err(e.to_string()),
                         }
@@ -459,33 +563,17 @@ fn handle_client(
                 };
                 let _ = write_all_overlapped(raw, format_response(&resp).as_bytes(), stop_raw);
             }
-            Some(Request::Acquire) => {
+            Some(Request::Acquire | Request::AcquireProtected) => {
                 let acquired = {
                     let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
-                    if !privacy_driver::uses_flashlink_directory() {
-                        Err(Response::Unmanaged)
-                    } else {
-                        match guard.acquire() {
-                            LeaseAction::Enable => match set_mttvdd_enabled(true) {
-                                Ok(true) => Ok(()),
-                                Ok(false) => {
-                                    guard.release();
-                                    Err(Response::Unmanaged)
-                                }
-                                Err(e) => {
-                                    guard.release();
-                                    Err(Response::Err(e.to_string()))
-                                }
-                            },
-                            LeaseAction::Noop => Ok(()),
-                            LeaseAction::Disable => unreachable!(),
-                        }
-                    }
+                    acquire_display(raw, &mut guard)
                 };
+                let _ = wake.send(());
                 match acquired {
                     Ok(()) => {
-                        let mut lease_guard = ServerLeaseGuard {
+                        let lease_guard = ServerLeaseGuard {
                             tracker: Arc::clone(&tracker),
+                            wake,
                             active: true,
                         };
                         if write_all_overlapped(
@@ -494,35 +582,17 @@ fn handle_client(
                             stop_raw,
                         )
                         .is_ok()
+                            && requested_release(raw, stop_raw)
                         {
-                            // Hold the lease until explicit RELEASE, client disconnect/crash, or service stop.
-                            while !STOPPING.load(Ordering::Acquire) {
-                                match read_line_overlapped(raw, stop_raw) {
-                                    Ok(Some(next))
-                                        if parse_request(&next) == Some(Request::Release) =>
-                                    {
-                                        let resp = match lease_guard.release_now() {
-                                            Ok(()) => Response::Ok,
-                                            Err(e) => Response::Err(e.to_string()),
-                                        };
-                                        let _ = write_all_overlapped(
-                                            raw,
-                                            format_response(&resp).as_bytes(),
-                                            stop_raw,
-                                        );
-                                        break;
-                                    }
-                                    Ok(Some(_)) => {
-                                        let _ = write_all_overlapped(
-                                            raw,
-                                            format_response(&Response::Err("bad command".into()))
-                                                .as_bytes(),
-                                            stop_raw,
-                                        );
-                                    }
-                                    Ok(None) | Err(_) => break,
-                                }
-                            }
+                            let resp = match lease_guard.release() {
+                                Ok(()) => Response::Ok,
+                                Err(e) => Response::Err(e.to_string()),
+                            };
+                            let _ = write_all_overlapped(
+                                raw,
+                                format_response(&resp).as_bytes(),
+                                stop_raw,
+                            );
                         }
                     }
                     Err(resp) => {
@@ -563,12 +633,21 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let stop_event = Arc::new(stop_event);
     STOP_EVENT_RAW.store(stop_event.as_raw_handle() as usize, Ordering::Release);
 
-    // Boot/startup invariant: if FlashLink manages MttVDD, keep it disabled whenever
-    // no privacy session holds a lease so a prior power loss or crash never leaves a
-    // black screen at Windows logon.
-    let _ = set_mttvdd_enabled(false);
+    // A fresh boot has no retained lease. A service restart within the same
+    // Windows login must recover that lease before changing the topology.
+    let pending = match recovery::read() {
+        Ok(owner) => owner,
+        Err(error) => {
+            STOP_EVENT_RAW.store(0, Ordering::Release);
+            report_service_status(SERVICE_STOPPED, error.raw_os_error().unwrap_or(1) as u32, 0);
+            return;
+        }
+    };
+    if pending.is_none() {
+        let _ = set_mttvdd_enabled(false);
+    }
 
-    let tracker = Arc::new(Mutex::new(LeaseTracker::default()));
+    let tracker = Arc::new(Mutex::new(LeaseTracker::recover(pending)));
     let first_pipe = match create_pipe_instance(true) {
         Ok(p) => p,
         Err(e) => {
@@ -578,6 +657,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         }
     };
     report_service_status(SERVICE_RUNNING, NO_ERROR, 0);
+    let (wake, changes) = mpsc::channel();
+    {
+        let tracker = Arc::clone(&tracker);
+        thread::spawn(move || recover_abandoned(tracker, changes));
+    }
 
     let mut next_pipe = Some(first_pipe);
     if let Ok(connect_ev) = create_event(true) {
@@ -613,14 +697,15 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
             if connected && !STOPPING.load(Ordering::Acquire) {
                 let t = Arc::clone(&tracker);
                 let stop_ev = Arc::clone(&stop_event);
-                thread::spawn(move || handle_client(pipe, t, stop_ev));
+                let wake = wake.clone();
+                thread::spawn(move || handle_client(pipe, t, stop_ev, wake));
             }
         }
     }
 
-    // Ensure MttVDD is disabled when the service shuts down cleanly.
-    let _lock = tracker.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = set_mttvdd_enabled(false);
+    // Keep an outstanding boot-local recovery record and its VDD across a service
+    // restart. A shutdown cannot make an unconfirmed desktop visible.
+    let _ = wake.send(());
     STOP_EVENT_RAW.store(0, Ordering::Release);
     report_service_status(SERVICE_STOPPED, NO_ERROR, 0);
 }
@@ -891,30 +976,35 @@ fn read_line_sync(handle: HANDLE) -> io::Result<String> {
 
 /// Active lease on FlashLink's dynamically managed `Root\MttVDD` device.
 /// While this handle remains open, `Root\MttVDD` stays enabled. Calling `release()`
-/// or dropping it (including process crash/termination) disables `Root\MttVDD`.
+/// explicitly allows display restoration. Dropping the handle selects protected recovery.
 pub struct VddLease {
-    pipe: Option<OwnedHandle>,
+    pipe: OwnedHandle,
 }
 
 impl VddLease {
     /// Attempt to acquire a dynamic MttVDD lease from `FlashLinkVddHelper`.
-    /// Returns `Ok(None)` when the helper service is not installed or does not
-    /// manage MttVDD on this machine (allowing graceful fallback to legacy static MttVDD).
+    /// A separately installed static MttVDD can operate without this service.
+    /// A FlashLink-managed driver requires the protected-lease protocol.
     pub fn try_acquire() -> Result<Option<Self>, String> {
         let Some(pipe) = open_client_pipe().map_err(|e| format!("连接虚拟屏辅助服务失败：{e}"))?
         else {
-            return Ok(None);
+            return if privacy_driver::uses_flashlink_directory() {
+                Err("防窥辅助服务不可用，请在电脑上重新准备防窥组件。".into())
+            } else {
+                Ok(None)
+            };
         };
         write_sync(
             pipe.as_raw_handle(),
-            format_request(Request::Acquire).as_bytes(),
+            format_request(Request::AcquireProtected).as_bytes(),
         )
         .map_err(|e| format!("请求启用虚拟屏失败：{e}"))?;
         let line = read_line_sync(pipe.as_raw_handle())
             .map_err(|e| format!("等待虚拟屏启用结果失败：{e}"))?;
         match parse_response(&line) {
-            Some(Response::Ok) => Ok(Some(Self { pipe: Some(pipe) })),
-            Some(Response::Unmanaged) => Ok(None),
+            Some(Response::Ok) => Ok(Some(Self { pipe })),
+            Some(Response::Unmanaged) if !privacy_driver::uses_flashlink_directory() => Ok(None),
+            Some(Response::Busy) => Err("电脑正在恢复上次防窥会话，请稍后重试。".into()),
             Some(Response::Err(msg)) => Err(format!("动态启用虚拟屏失败：{msg}")),
             _ => Err("虚拟屏辅助服务返回了无效响应".into()),
         }
@@ -922,15 +1012,8 @@ impl VddLease {
 
     /// Explicitly release the lease and wait for `FlashLinkVddHelper` to finish
     /// disabling `Root\MttVDD` before restoring physical displays.
-    pub fn release(mut self) -> io::Result<()> {
-        self.release_inner()
-    }
-
-    fn release_inner(&mut self) -> io::Result<()> {
-        let Some(pipe) = self.pipe.take() else {
-            return Ok(());
-        };
-        let raw = pipe.as_raw_handle();
+    pub fn release(self) -> io::Result<()> {
+        let raw = self.pipe.as_raw_handle();
         write_sync(raw, format_request(Request::Release).as_bytes())?;
         let line = read_line_sync(raw)?;
         match parse_response(&line) {
@@ -938,12 +1021,6 @@ impl VddLease {
             Some(Response::Err(msg)) => Err(io::Error::other(msg)),
             _ => Err(io::Error::other("unexpected release response")),
         }
-    }
-}
-
-impl Drop for VddLease {
-    fn drop(&mut self) {
-        let _ = self.release_inner();
     }
 }
 
@@ -969,10 +1046,15 @@ fn is_ready_named(pipe_name: &str) -> bool {
 
 /// Best-effort recovery hook: if `FlashLinkVddHelper` is running and no active
 /// lease is held, ensure `Root\MttVDD` is disabled.
-pub fn ensure_disabled_if_managed() {
+pub fn ensure_disabled_if_managed(local_override: bool) {
     if let Ok(Some(pipe)) = open_client_pipe() {
         let raw = pipe.as_raw_handle();
-        if write_sync(raw, format_request(Request::Disable).as_bytes()).is_ok() {
+        let request = if local_override {
+            Request::RestoreLocal
+        } else {
+            Request::Disable
+        };
+        if write_sync(raw, format_request(request).as_bytes()).is_ok() {
             let _ = read_line_sync(raw);
         }
     }
@@ -1070,10 +1152,10 @@ mod tests {
         assert!(found_iu, "PIPE_SDDL must contain an Interactive Users ACE");
     }
 
-    fn serve_one_status_reply(
+    fn serve_test_connection(
         pipe_name: &str,
         sddl: &str,
-        reply: String,
+        connected_client: impl FnOnce(HANDLE, HANDLE) + Send + 'static,
     ) -> thread::JoinHandle<()> {
         let server = create_pipe_instance_named(pipe_name, sddl, true).unwrap();
         let stop_event = create_event(true).unwrap();
@@ -1092,13 +1174,64 @@ mod tests {
                     _ => false,
                 };
             assert!(connected);
-            let req = read_line_overlapped(raw, stop_raw).unwrap().unwrap();
-            assert_eq!(parse_request(&req), Some(Request::Status));
-            write_all_overlapped(raw, reply.as_bytes(), stop_raw).unwrap();
+            connected_client(raw, stop_raw);
             unsafe {
                 DisconnectNamedPipe(raw);
             }
         })
+    }
+
+    fn serve_one_status_reply(
+        pipe_name: &str,
+        sddl: &str,
+        reply: String,
+    ) -> thread::JoinHandle<()> {
+        serve_test_connection(pipe_name, sddl, move |raw, stop| {
+            let req = read_line_overlapped(raw, stop).unwrap().unwrap();
+            assert_eq!(parse_request(&req), Some(Request::Status));
+            write_all_overlapped(raw, reply.as_bytes(), stop).unwrap();
+        })
+    }
+
+    #[test]
+    fn guard_pipe_eof_retains_display_until_confirmed_recovery() {
+        use crate::privacy_vdd_protocol::LeaseOwner;
+        let owner = LeaseOwner {
+            session: 42,
+            logon: 7,
+        };
+        let tracker = Arc::new(Mutex::new(LeaseTracker::default()));
+        tracker.lock().unwrap().acquire(owner).unwrap();
+        let pipe_name = format!(r"\\.\pipe\FlashLinkGuardCrashTest-{}", std::process::id());
+        let service = Arc::clone(&tracker);
+        let server = serve_test_connection(&pipe_name, PIPE_SDDL, move |pipe, stop| {
+            let _guard = ServerLeaseGuard {
+                tracker: service,
+                wake: mpsc::channel().0,
+                active: true,
+            };
+            write_all_overlapped(pipe, b"OK\n", stop).unwrap();
+            assert!(!requested_release(pipe, stop));
+        });
+        let pipe = open_client_pipe_named(&pipe_name).unwrap().unwrap();
+        assert_eq!(read_line_sync(pipe.as_raw_handle()).unwrap(), "OK");
+        write_sync(pipe.as_raw_handle(), b"RELE").unwrap();
+        // Termination drops the handle mid-command. No system service, driver,
+        // registry, session lock or physical display participates in this test.
+        drop(VddLease { pipe });
+        server.join().unwrap();
+        let mut tracker = tracker.lock().unwrap();
+        assert_eq!(tracker.pending(), Some(owner));
+        assert_eq!(tracker.acquire(owner), None);
+        let mut watch = RecoveryWatch::default();
+        assert_eq!(
+            watch.poll(tracker.generation, Instant::now(), Some(false)),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            watch.poll(tracker.generation, Instant::now(), Some(true)),
+            RecoveryAction::Disable
+        );
     }
 
     #[test]
