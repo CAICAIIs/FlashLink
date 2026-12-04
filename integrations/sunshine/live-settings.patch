@@ -748,7 +748,7 @@ index 2c7ee9b..c7f2559 100644
  #undef MAIL
  
 diff --git a/src/input.cpp b/src/input.cpp
-index a12514d..aed897b 100644
+index a12514d..dcf4ea4 100644
 --- a/src/input.cpp
 +++ b/src/input.cpp
 @@ -10,6 +10,7 @@ extern "C" {
@@ -961,7 +961,25 @@ index a12514d..aed897b 100644
        return;
      }
  
-@@ -2027,6 +2091,7 @@ namespace input {
+@@ -1410,6 +1474,17 @@ namespace input {
+    * @param packet The touch packet.
+    */
+   void passthrough(std::shared_ptr<input_t> &input, PSS_TOUCH_PACKET packet) {
++#ifdef _WIN32
++    // The Windows backend ends contacts by ID. A display switch can clear the
++    // viewport between DOWN and UP, while the same input session remains alive.
++    if (packet->eventType == LI_TOUCH_EVENT_UP || packet->eventType == LI_TOUCH_EVENT_CANCEL || packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
++      platf::touch_input_t end {};
++      end.eventType = packet->eventType;
++      end.pointerId = util::endian::little(packet->pointerId);
++      platf::touch_update(input->client_context.get(), {}, end);
++      return;
++    }
++#endif
+     const auto pointer_data = prepare_absolute_pointer_data(input, packet);
+     if (!pointer_data) {
+       return;
+@@ -2027,6 +2102,7 @@ namespace input {
      // 'entry' backs the 'payload' pointer, so they must remain in scope together
      std::vector<uint8_t> entry;
      PNV_INPUT_HEADER payload;
@@ -969,7 +987,7 @@ index a12514d..aed897b 100644
  
      // Lock the input queue while batching, but release it before sending
      // the input to the OS. This avoids potentially lengthy lock contention
-@@ -2062,8 +2127,15 @@ namespace input {
+@@ -2062,8 +2138,15 @@ namespace input {
            i++;
          }
        }
@@ -985,7 +1003,7 @@ index a12514d..aed897b 100644
      // Print the final input packet
      input::print((void *) payload);
  
-@@ -2072,9 +2144,13 @@ namespace input {
+@@ -2072,9 +2155,13 @@ namespace input {
        case MOUSE_MOVE_REL_MAGIC_GEN5:
          passthrough(input, (PNV_REL_MOUSE_MOVE_PACKET) payload);
          break;
@@ -1001,7 +1019,7 @@ index a12514d..aed897b 100644
        case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
        case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
          passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload);
-@@ -2138,6 +2214,7 @@ namespace input {
+@@ -2138,6 +2225,7 @@ namespace input {
  
      {
        std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -1009,7 +1027,7 @@ index a12514d..aed897b 100644
        input->input_queue.push_back(std::move(input_data));
      }
      task_pool.push(passthrough_next_message, input);
-@@ -2200,6 +2277,7 @@ namespace input {
+@@ -2200,6 +2288,7 @@ namespace input {
     * @param input Retained stream input state to reset.
     */
    void reset_input_state(const std::shared_ptr<input_t> &input) {
@@ -1017,7 +1035,7 @@ index a12514d..aed897b 100644
      reset_mouse_buttons();
      reset_keyboard_keys();
      reset_gamepads(input);
-@@ -2209,6 +2287,7 @@ namespace input {
+@@ -2209,6 +2298,7 @@ namespace input {
     * @brief Reset the object to its initial empty state.
     */
    void reset(std::shared_ptr<input_t> &input) {

@@ -3,11 +3,14 @@ package com.limelight;
 
 /** Finger gestures in the stationary input container. All input and timers run on the UI thread. */
 final class FlashLinkTouchGesture {
+    enum Contact { DOWN, MOVE, UP, CANCEL }
+
     interface Output {
         void position(short x, short y, short width, short height);
         void button(boolean right, boolean down);
         void scroll(short amount);
-        void dragReady();
+        boolean touch(Contact phase, int id, float x, float y);
+        void longPressFeedback();
         void fingerContact(float x, float y, long time, boolean start);
         void clearFeedback();
         void transform(float scale, float translationX, float translationY);
@@ -22,39 +25,35 @@ final class FlashLinkTouchGesture {
     // A polled game can miss a mouse-down and mouse-up sent in the same frame.
     private static final int CLICK_HOLD_MS = 50;
     private static final int TWO_FINGER_TAP_MS = 320;
-    private enum State { IDLE, TAP, MOVED, FINGER_SCROLL, DRAG, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
+    private enum State { IDLE, TAP, MOVED, LONG_PRESS, NATIVE_SLIDE, MOUSE_DRAG, TWO_FINGERS, LAST_FINGER, SCROLL, PAN, PINCH }
 
     private final Output output;
     private final Timer timer;
-    private final int slop, longPressMs, doubleTapSlop, doubleTapMs;
+    private final int slop, longPressMs;
     private final float trackpadSlop;
     private final float wheelUnitsPerPx;
     private final FlashLinkViewport view = new FlashLinkViewport();
-    private final Runnable singleTap = this::confirmSingleTap;
-    private final Runnable dragHint;
+    private final Runnable hold = this::longPress;
+    private final Runnable retryCancel = this::cancelContact;
     private final Runnable release = this::releaseButton;
     private State state = State.IDLE;
     private int firstId, secondId, remainingId;
     private float startX, startY, scrollY, wheelRemainder;
     private float previousX, previousY, startSpan, previousSpan;
     private float firstDownX, firstDownY, secondDownX, secondDownY;
-    private boolean trackpad, twoFingerTapPossible, pendingTap;
-    private float tapX, tapY;
-    private long longPressAt, secondDownDeadline, tapDeadline;
+    private boolean trackpad, twoFingerTapPossible;
+    private long longPressAt, tapDeadline;
+    private int activeContact = -1;
+    private long retryUntil;
     private boolean buttonDown, rightButton;
     private short lastX, lastY;
 
-    FlashLinkTouchGesture(Output output, Timer timer, int slop, int longPressMs,
-                          int doubleTapSlop, int doubleTapMs, float density) {
+    FlashLinkTouchGesture(Output output, Timer timer, int slop, int longPressMs, float density) {
         this.output = output;
         this.timer = timer;
-        dragHint = output::dragReady;
         this.slop = slop;
         trackpadSlop = Math.max(slop, 16f * density);
         this.longPressMs = longPressMs;
-        // Android's full double-tap area can span several adjacent controls on a scaled desktop.
-        this.doubleTapSlop = Math.min(doubleTapSlop, Math.max(slop, Math.round(24f * density)));
-        this.doubleTapMs = doubleTapMs;
         wheelUnitsPerPx = 120f / (32f * density); // One Windows wheel detent per 32 dp.
     }
 
@@ -84,14 +83,8 @@ final class FlashLinkTouchGesture {
 
     void down(int id, float x, float y, long time, boolean trackpadMode) {
         if (state != State.IDLE || trackpad != trackpadMode) cancel();
+        else if (activeContact >= 0) endNativeSlide(); // Retry a previous release before any new input.
         trackpad = trackpadMode;
-        if (pendingTap) {
-            // Keep the first tap pending while a nearby second contact is being classified.
-            timer.remove(singleTap);
-            float dx = x - tapX, dy = y - tapY;
-            if (time > secondDownDeadline || dx * dx + dy * dy > doubleTapSlop * doubleTapSlop ||
-                    !view.contains(x, y)) confirmSingleTap();
-        }
         if (!trackpad && !view.contains(x, y)) return;
         state = State.TAP;
         firstId = id;
@@ -103,7 +96,7 @@ final class FlashLinkTouchGesture {
         } else {
             output.fingerContact(x, y, time, true);
             longPressAt = time + longPressMs;
-            timer.at(longPressAt, dragHint);
+            timer.at(longPressAt, hold);
         }
     }
 
@@ -112,59 +105,79 @@ final class FlashLinkTouchGesture {
             if (id != remainingId || leftTapArea(id, x, y)) cancel();
             return;
         }
-        if (state != State.TAP && state != State.MOVED && state != State.FINGER_SCROLL && state != State.DRAG) return;
+        if (state != State.TAP && state != State.MOVED && state != State.NATIVE_SLIDE && state != State.MOUSE_DRAG) return;
         if (firstId != id || (!trackpad && !view.contains(x, y))) {
             cancel();
             return;
         }
         if (!trackpad) output.fingerContact(x, y, time, false);
+        if (state == State.TAP && !trackpad && time >= longPressAt) {
+            longPress(); // The input event can arrive ahead of the timer callback.
+            return;
+        }
         float dx = x - startX, dy = y - startY;
         if (state == State.TAP && pastSlop(dx, dy)) {
-            confirmSingleTap();
-            if (!trackpad && time >= longPressAt) {
-                state = State.DRAG;
-                pressAt(startX, startY, false);
-            } else {
-                timer.remove(dragHint);
-                state = State.MOVED;
-            }
+            if (trackpad) state = State.MOVED;
+            else beginSlide();
         }
-        if (state == State.MOVED && !trackpad && Math.abs(dy) > slop && Math.abs(dy) >= Math.abs(dx)) {
-            state = State.FINGER_SCROLL;
-            startScroll(dy, slop);
-        }
-        if (state == State.FINGER_SCROLL) scrollTo(y);
-        if (state == State.DRAG) position(x, y, false);
+        if (state == State.NATIVE_SLIDE && !sendContact(Contact.MOVE, x, y)) cancel();
+        if (state == State.MOUSE_DRAG) position(x, y, false);
     }
 
     void up(int id, float x, float y, long time) {
-        timer.remove(dragHint);
+        timer.remove(hold);
         move(id, x, y, time);
         if (state == State.LAST_FINGER && time <= tapDeadline) {
             clickAt(startX, startY, true);
         } else if (!trackpad && state == State.TAP) {
-            if (time >= longPressAt) {
-                confirmSingleTap(); // A stationary hold has no action of its own.
-            } else if (pendingTap) {
-                pendingTap = false;
-                clickAt(tapX, tapY, true);
-            } else {
-                tapX = startX;
-                tapY = startY;
-                secondDownDeadline = time + doubleTapMs;
-                pendingTap = true;
-                timer.at(secondDownDeadline, singleTap);
-            }
-        } else if (state == State.DRAG) {
+            clickAt(startX, startY, false);
+        } else if (state == State.NATIVE_SLIDE) {
+            if (sendContact(Contact.UP, x, y)) activeContact = -1;
+            else endNativeSlide();
+        } else if (state == State.MOUSE_DRAG) {
             releaseButton();
         }
         state = State.IDLE;
     }
 
-    private void confirmSingleTap() {
-        if (!pendingTap) return;
-        pendingTap = false;
-        clickAt(tapX, tapY, false);
+    private void longPress() {
+        if (trackpad || state != State.TAP) return;
+        timer.remove(hold);
+        state = State.LONG_PRESS;
+        clickAt(startX, startY, true);
+        output.longPressFeedback();
+    }
+
+    private boolean sendContact(Contact phase, float x, float y) {
+        return output.touch(phase, firstId, view.normalizedX(x), view.normalizedY(y));
+    }
+
+    private void beginSlide() {
+        timer.remove(hold);
+        releaseButton();
+        cancelContact();
+        if (activeContact < 0 && sendContact(Contact.DOWN, startX, startY)) {
+            activeContact = firstId;
+            state = State.NATIVE_SLIDE;
+        } else {
+            state = State.MOUSE_DRAG;
+            pressAt(startX, startY, false);
+        }
+    }
+
+    // A full Moonlight send queue can reject a release. Retry cancellation briefly,
+    // and flush it before reusing a pointer ID if the queue stays full.
+    private void endNativeSlide() {
+        if (activeContact < 0) return;
+        retryUntil = timer.now() + 250;
+        cancelContact();
+    }
+
+    private void cancelContact() {
+        timer.remove(retryCancel);
+        if (activeContact < 0) return;
+        if (output.touch(Contact.CANCEL, activeContact, 0, 0)) activeContact = -1;
+        else if (timer.now() < retryUntil) timer.at(timer.now() + 16, retryCancel);
     }
 
     private void pressAt(float x, float y, boolean right) {
@@ -188,7 +201,8 @@ final class FlashLinkTouchGesture {
     }
 
     void secondDown(int otherId, float x1, float y1, float x2, float y2) {
-        if ((state != State.TAP && state != State.MOVED && state != State.FINGER_SCROLL && state != State.DRAG) ||
+        if ((state != State.TAP && state != State.MOVED && state != State.LONG_PRESS &&
+                state != State.NATIVE_SLIDE && state != State.MOUSE_DRAG) ||
                 otherId == firstId ||
                 (!trackpad && (!view.contains(x1, y1) || !view.contains(x2, y2)))) {
             cancel();
@@ -196,9 +210,9 @@ final class FlashLinkTouchGesture {
         }
         boolean firstFingerStill = state == State.TAP && !pastSlop(x1 - startX, y1 - startY);
         output.clearFeedback();
-        timer.remove(dragHint);
+        timer.remove(hold);
+        endNativeSlide();
         releaseButton();
-        confirmSingleTap();
         state = State.TWO_FINGERS;
         twoFingerTapPossible = trackpad && firstFingerStill;
         secondId = otherId;
@@ -248,6 +262,10 @@ final class FlashLinkTouchGesture {
         float centerX = (x1 + x2) * .5f, centerY = (y1 + y2) * .5f;
         float span = span(x1, y1, x2, y2);
         float spanChange = Math.abs(span - startSpan);
+        float dx = centerX - startX, dy = centerY - startY;
+        float travel = (float)Math.hypot(dx, dy);
+        float threshold = movementSlop();
+        boolean spreading = spanChange > threshold && spanChange >= travel;
         if (isTwoFingerPending()) {
             // Opposing fingertip jitter adds up in the span. Wait for one finger to leave
             // its tap area, and remember an excursion even if the fingers move back.
@@ -255,21 +273,35 @@ final class FlashLinkTouchGesture {
                 if (!leftTapArea(id1, x1, y1) && !leftTapArea(id2, x2, y2)) return;
                 twoFingerTapPossible = false;
             }
-            float dx = centerX - startX, dy = centerY - startY;
-            float threshold = movementSlop();
-            if (spanChange > threshold && (view.scale() > 1f || spanChange >= Math.abs(dy))) {
-                state = State.PINCH;
-            } else if (view.scale() > 1f && pastSlop(dx, dy)) {
-                state = State.PAN;
-            } else if (view.scale() == 1f && Math.abs(dy) > threshold && Math.abs(dy) >= Math.abs(dx)) {
+            // Comparing midpoint and span alone treats the first sample from a leading
+            // finger as a pinch when the other finger hasn't yet started to scroll.
+            float firstTravelY = (id1 == firstId ? y1 : y2) - (2 * startY - secondDownY);
+            float secondTravelY = (id1 == secondId ? y1 : y2) - secondDownY;
+            float smallerY = Math.min(Math.abs(firstTravelY), Math.abs(secondTravelY));
+            boolean parallelY = firstTravelY * secondTravelY > 0 && smallerY >= threshold * .5f;
+            boolean vertical = Math.abs(dy) >= Math.abs(dx);
+            boolean oneFingerLeads = vertical && Math.abs(dy) > threshold * .5f && smallerY < threshold * .5f;
+            if (view.scale() == 1f && vertical && parallelY && Math.abs(dy) > threshold && spanChange <= 1.25f * travel) {
                 state = State.SCROLL;
                 startScroll(dy, threshold);
+            } else if (spreading && (!oneFingerLeads || spanChange > 3 * threshold)) {
+                state = State.PINCH;
+            } else if (view.scale() > 1f && travel > threshold) {
+                state = State.PAN;
             } else {
                 return;
             }
         }
         if (isTransforming()) {
-            if (state == State.PAN && spanChange > movementSlop()) state = State.PINCH;
+            if (state == State.PAN) {
+                if (spreading && spanChange > threshold * 2) state = State.PINCH;
+                else if (travel > threshold * 2) {
+                    // Rebase after translating so a later deliberate pinch can start in place.
+                    startX = centerX;
+                    startY = centerY;
+                    previousSpan = startSpan = span;
+                }
+            }
             float factor = state == State.PINCH ? span / previousSpan : 1f;
             view.transform(previousX, previousY, centerX, centerY, factor);
             publishTransform();
@@ -304,9 +336,13 @@ final class FlashLinkTouchGesture {
     void cancel() {
         output.clearFeedback();
         state = State.IDLE;
-        pendingTap = false;
-        timer.remove(singleTap);
-        timer.remove(dragHint);
+        endNativeSlide();
+        timer.remove(hold);
         releaseButton();
+    }
+
+    void close() {
+        cancel();
+        timer.remove(retryCancel);
     }
 }

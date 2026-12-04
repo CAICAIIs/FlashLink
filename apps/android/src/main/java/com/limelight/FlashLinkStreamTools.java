@@ -154,6 +154,7 @@ final class FlashLinkStreamTools {
     }
 
     void release() {
+        layer.clearModeHint();
         trackingPointer = -1;
         if (drag) {
             game.mouseButtonEvent(EvdevListener.BUTTON_LEFT, false);
@@ -167,6 +168,7 @@ final class FlashLinkStreamTools {
         primary(first, "触控模式", game.isTouchscreenTrackpad() ? "触控板" : "直接触控", R.drawable.fl_touch, () -> {
             game.toggleTouchMode();
             collapse();
+            layer.showModeHint(game.isTouchscreenTrackpad());
         });
         FlashLinkQuality quality = game.currentQuality();
         if (quality != null) primary(first, "画面设置", quality.presetLabel(), R.drawable.fl_display, () -> {

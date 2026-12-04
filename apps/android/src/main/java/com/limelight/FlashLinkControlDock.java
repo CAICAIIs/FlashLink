@@ -18,6 +18,7 @@ import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ScrollView;
+import android.widget.TextView;
 
 /** A dock in the player's window. When closed, only the orb participates in hit testing. */
 final class FlashLinkControlDock extends FrameLayout {
@@ -25,6 +26,7 @@ final class FlashLinkControlDock extends FrameLayout {
     private final View outside;
     private final ImageButton orb;
     private final ScrollView sheet;
+    private final TextView modeHint;
     private final Rect safe = new Rect();
     private final int[] location = new int[2];
     private final int[] rootLocation = new int[2];
@@ -35,6 +37,7 @@ final class FlashLinkControlDock extends FrameLayout {
     private int initialLeft, initialTop;
     private boolean dragging;
     private final Runnable fade;
+    private final Runnable fadeModeHint = this::fadeModeHint;
 
     FlashLinkControlDock(Context context, FlashLinkDesign.Palette palette, ScrollView sheet, Runnable toggle, Runnable dismiss) {
         super(context);
@@ -52,6 +55,17 @@ final class FlashLinkControlDock extends FrameLayout {
         addView(outside, new LayoutParams(-1, -1));
         sheet.setVisibility(GONE);
         addView(sheet);
+
+        modeHint = new TextView(context);
+        modeHint.setTextSize(14);
+        modeHint.setTextColor(palette.ink);
+        modeHint.setGravity(Gravity.CENTER);
+        modeHint.setPadding(dp(12), dp(5), dp(12), dp(5));
+        modeHint.setBackground(FlashLinkDesign.shape(FlashLinkDesign.alpha(palette.surface, 0.92f),
+                FlashLinkDesign.RADIUS_MD, context));
+        modeHint.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        modeHint.setVisibility(GONE);
+        addView(modeHint, new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
 
         orb = new ImageButton(context);
         orb.setContentDescription("打开控制中心");
@@ -97,12 +111,37 @@ final class FlashLinkControlDock extends FrameLayout {
         orb.setAlpha(1f);
     }
 
+    void showModeHint(boolean trackpad) {
+        clearModeHint();
+        modeHint.setAlpha(1f);
+        modeHint.setText(trackpad ? "已切换至触控板模式" : "已切换至直接触控");
+        modeHint.setVisibility(VISIBLE);
+        modeHint.postDelayed(fadeModeHint, 1200);
+    }
+
+    private void fadeModeHint() {
+        if (FlashLinkDesign.reduced(getContext())) {
+            modeHint.setVisibility(GONE);
+        } else {
+            modeHint.animate().alpha(0f).setDuration(FlashLinkDesign.MEDIUM)
+                    .withEndAction(() -> modeHint.setVisibility(GONE)).start();
+        }
+    }
+
+    void clearModeHint() {
+        if (modeHint.getVisibility() != VISIBLE) return;
+        modeHint.removeCallbacks(fadeModeHint);
+        modeHint.animate().cancel();
+        modeHint.setVisibility(GONE);
+    }
+
     private void scheduleFade() {
         orb.removeCallbacks(fade);
         if (sheet.getVisibility() != VISIBLE) orb.postDelayed(fade, 1500);
     }
 
     @Override protected void onDetachedFromWindow() {
+        clearModeHint();
         orb.removeCallbacks(fade);
         orb.animate().cancel();
         super.onDetachedFromWindow();
@@ -147,6 +186,14 @@ final class FlashLinkControlDock extends FrameLayout {
         int y = safe.top + FlashLinkOrbLayout.offset(heightFraction, safe.height() - orb.getMeasuredHeight());
         // Keep the orb under the finger if a layout pass happens during a drag.
         placeOrb(dragging ? orb.getLeft() : x, dragging ? orb.getTop() : y);
+        if (modeHint.getVisibility() == VISIBLE) {
+            modeHint.measure(MeasureSpec.makeMeasureSpec(safe.width(), MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(safe.height(), MeasureSpec.AT_MOST));
+            int hintWidth = modeHint.getMeasuredWidth(), hintHeight = modeHint.getMeasuredHeight();
+            int left = safe.centerX() - hintWidth / 2;
+            int top = Math.max(safe.top, Math.min(safe.top + dp(8), safe.bottom - hintHeight));
+            modeHint.layout(left, top, left + hintWidth, top + hintHeight);
+        }
         if (sheet.getVisibility() == VISIBLE) {
             FlashLinkOrbLayout panel = new FlashLinkOrbLayout(safe.width(), safe.height(),
                     orb.getLeft() - safe.left, orb.getTop() - safe.top, orb.getWidth(), dp(4), dp(240), dp(302));

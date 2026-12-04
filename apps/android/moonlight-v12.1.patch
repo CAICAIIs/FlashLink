@@ -679,6 +679,10 @@ index 42bc0c7..d34c0d1 100644
 +                    waitForFingerDown = false;
 +                    threeFingerDownTime = -1;
 +                }
++                if (!waitForFingerDown && view != null && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
++                        handleStreamFingerTouch(view, streamView, event, conn)) {
++                    return true;
++                }
 +                if (threeFingerDownTime >= 0) {
 +                    if (action == MotionEvent.ACTION_CANCEL || event.getPointerCount() > 3 ||
 +                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -699,10 +703,6 @@ index 42bc0c7..d34c0d1 100644
 +                if (action == MotionEvent.ACTION_POINTER_DOWN && event.getPointerCount() == 3) {
 +                    cancelTouchscreenInput();
 +                    threeFingerDownTime = event.getEventTime();
-+                    return true;
-+                }
-+                if (view != null && event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
-+                        handleStreamFingerTouch(view, streamView, event, conn)) {
 +                    return true;
 +                }
 +

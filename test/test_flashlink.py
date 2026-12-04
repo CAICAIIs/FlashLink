@@ -147,6 +147,7 @@ def development():
     with tempfile.TemporaryDirectory() as java_classes:
         for check_name, name in (("android_recovery", "FlashLinkReconnect"),
                                  ("android_touch", "FlashLinkTouchGesture"),
+                                 ("android_three_finger", "FlashLinkThreeFingerGesture"),
                                  ("android_cursor", "FlashLinkCursor"),
                                  ("android_privacy", "FlashLinkPrivacyControl"),
                                  ("android_displays", "FlashLinkDisplayControl"),

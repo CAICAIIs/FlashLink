@@ -57,11 +57,12 @@ final class FlashLinkViewport {
     // Moonlight normalizes an absolute input packet against (referenceSize - 1).
     short referenceWidth() { return (short)Math.min(Short.MAX_VALUE, Math.round(width * scale)); }
     short referenceHeight() { return (short)Math.min(Short.MAX_VALUE, Math.round(height * scale)); }
-    short remoteX(float x) { return coordinate(x - left - translationX, width * scale, referenceWidth()); }
-    short remoteY(float y) { return coordinate(y - top - translationY, height * scale, referenceHeight()); }
+    short remoteX(float x) { return (short)Math.round(normalizedX(x) * (referenceWidth() - 1)); }
+    short remoteY(float y) { return (short)Math.round(normalizedY(y) * (referenceHeight() - 1)); }
+    float normalizedX(float x) { return normalized(x - left - translationX, width * scale); }
+    float normalizedY(float y) { return normalized(y - top - translationY, height * scale); }
 
-    private static short coordinate(float local, float extent, short reference) {
-        float normalized = Math.max(0f, Math.min(1f, local / (extent - 1f)));
-        return (short)Math.round(normalized * (reference - 1));
+    private static float normalized(float local, float extent) {
+        return Math.max(0f, Math.min(1f, local / (extent - 1f)));
     }
 }

@@ -707,6 +707,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void onDestroy() {
         closeLiveSettings();
         releaseControls();
+        if (streamTouch != null) streamTouch.close();
         closeLease(true);
         timer.removeCallbacksAndMessages(null);
         super.onDestroy();

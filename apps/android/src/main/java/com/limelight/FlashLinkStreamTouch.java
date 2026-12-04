@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -12,13 +11,17 @@ import android.view.ViewConfiguration;
 
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.MouseButtonPacket;
+import com.limelight.nvstream.jni.MoonBridge;
 
 /** Keeps the video transform and touch mapping in the coordinate system of the fixed input layer. */
-final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
+final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashLinkThreeFingerGesture.Output {
     private final FlashLinkGame game;
     private final View video, container;
     private final NvConnection connection;
     private final FlashLinkTouchGesture gesture;
+    private final FlashLinkThreeFingerGesture threeFinger;
+    private final int[] contactIds = new int[3];
+    private final float[] contactXs = new float[3], contactYs = new float[3];
     private FlashLinkTouchFeedback feedback;
     private boolean claimedTrackpadGesture;
 
@@ -31,14 +34,17 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
         video.setPivotY(0);
         Handler handler = new Handler(Looper.getMainLooper());
         ViewConfiguration config = ViewConfiguration.get(game);
+        threeFinger = new FlashLinkThreeFingerGesture(this, config.getScaledTouchSlop());
         gesture = new FlashLinkTouchGesture(this, new FlashLinkTouchGesture.Timer() {
             public long now() { return SystemClock.uptimeMillis(); }
             public void at(long time, Runnable task) { handler.postAtTime(task, time); }
             public void remove(Runnable task) { handler.removeCallbacks(task); }
         }, config.getScaledTouchSlop(), ViewConfiguration.getLongPressTimeout(),
-                config.getScaledDoubleTapSlop(), ViewConfiguration.getDoubleTapTimeout(),
                 video.getResources().getDisplayMetrics().density);
-        View.OnLayoutChangeListener layout = (v, l, t, r, b, oldL, oldT, oldR, oldB) -> updateViewport();
+        View.OnLayoutChangeListener layout = (v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (l != oldL || t != oldT || r != oldR || b != oldB) threeFinger.cancel();
+            updateViewport();
+        };
         video.addOnLayoutChangeListener(layout);
         container.addOnLayoutChangeListener(layout);
         updateViewport();
@@ -71,9 +77,21 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
         connection.sendMouseHighResScroll(amount);
     }
 
-    @Override public void dragReady() {
-        container.performHapticFeedback(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                ? HapticFeedbackConstants.DRAG_START : HapticFeedbackConstants.LONG_PRESS);
+    @Override public boolean touch(FlashLinkTouchGesture.Contact phase, int id, float x, float y) {
+        byte type;
+        switch (phase) {
+            case DOWN: type = MoonBridge.LI_TOUCH_EVENT_DOWN; break;
+            case MOVE: type = MoonBridge.LI_TOUCH_EVENT_MOVE; break;
+            case UP: type = MoonBridge.LI_TOUCH_EVENT_UP; break;
+            case CANCEL: type = MoonBridge.LI_TOUCH_EVENT_CANCEL; break;
+            default: throw new AssertionError(phase);
+        }
+        // This recognizer tracks position only. Moonlight uses zero for unknown pressure/area.
+        return connection.sendTouchEvent(type, id, x, y, 0f, 0f, 0f, MoonBridge.LI_ROT_UNKNOWN) == 0;
+    }
+
+    @Override public void longPressFeedback() {
+        container.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
     }
 
     @Override public void fingerContact(float x, float y, long time, boolean start) {
@@ -86,16 +104,69 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
         if (feedback != null) feedback.clear();
     }
 
-    void cancel() { gesture.cancel(); }
-    void reset() { gesture.resetViewport(); }
+    @Override public void relativeMove(int dx, int dy) { game.mouseMove(dx, dy); }
+    @Override public void toggleKeyboard() { game.toggleKeyboard(); }
+
+    void cancel() {
+        threeFinger.cancel();
+        gesture.cancel();
+    }
+
+    void reset() {
+        threeFinger.cancel();
+        gesture.resetViewport();
+    }
+
+    private void readContacts(MotionEvent event, int historyIndex) {
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            contactIds[i] = event.getPointerId(i);
+            contactXs[i] = historyIndex < 0 ? event.getX(i) : event.getHistoricalX(i, historyIndex);
+            contactYs[i] = historyIndex < 0 ? event.getY(i) : event.getHistoricalY(i, historyIndex);
+        }
+    }
+
+    private void handleThreeFingers(MotionEvent event, boolean trackpadMode) {
+        int action = event.getActionMasked(), count = event.getPointerCount();
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            boolean eligible = count == 3 && !threeFinger.active() && gesture.isTwoFingerPending();
+            cancel();
+            if (eligible) {
+                readContacts(event, -1);
+                threeFinger.begin(contactIds, contactXs, contactYs, event.getDownTime(), trackpadMode);
+            }
+            return;
+        }
+        if (!threeFinger.active()) return;
+        for (int i = 0; i < event.getHistorySize(); i++) {
+            readContacts(event, i);
+            threeFinger.sample(count, contactIds, contactXs, contactYs);
+        }
+        readContacts(event, -1);
+        threeFinger.sample(count, contactIds, contactXs, contactYs);
+        if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_UP) {
+            threeFinger.lift(action == MotionEvent.ACTION_UP, event.getEventTime());
+        }
+    }
+
+    void close() {
+        threeFinger.cancel();
+        gesture.close();
+    }
 
     boolean onTouch(View source, MotionEvent event, boolean trackpadMode) {
         int action = event.getActionMasked();
         int count = event.getPointerCount();
-        if (action == MotionEvent.ACTION_DOWN) claimedTrackpadGesture = false;
-        if (action == MotionEvent.ACTION_CANCEL || (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0 || count > 2) {
+        if (action == MotionEvent.ACTION_DOWN) {
+            threeFinger.cancel();
+            claimedTrackpadGesture = false;
+        }
+        if (action == MotionEvent.ACTION_CANCEL || (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0 || count > 3) {
             cancel();
             return !trackpadMode || claimedTrackpadGesture;
+        }
+        if (count == 3 || threeFinger.active()) {
+            handleThreeFingers(event, trackpadMode);
+            return true;
         }
 
         // Moonlight dispatches fingers to the stationary background sibling of the video.
