@@ -26,7 +26,7 @@ import android.widget.TextView;
 
 import com.limelight.binding.input.evdev.EvdevListener;
 
-/** In-session controls, opened from a single docked button. */
+/** In-session controls opened from the floating button. */
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
     private final FlashLinkDesign.Palette palette;

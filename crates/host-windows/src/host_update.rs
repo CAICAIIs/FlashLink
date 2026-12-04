@@ -21,6 +21,7 @@ use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 const NO_WINDOW: u32 = 0x08000000;
 const INSTALL_SCRIPT: &str = include_str!("../assets/install-update.ps1");
+const FETCH_SCRIPT: &str = include_str!("../assets/fetch-update.ps1");
 
 fn system_dir() -> io::Result<PathBuf> {
     Ok(PathBuf::from(
@@ -51,33 +52,19 @@ fn check_due() -> bool {
 }
 
 fn fetch(url: &str, max: u64, output: &mut impl Write) -> io::Result<u64> {
-    let mut child = Command::new(system_dir()?.join("curl.exe"))
-        .args([
-            "--disable",
-            "--silent",
-            "--fail",
-            "--location",
-            "--max-redirs",
-            "6",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "10",
-            "--max-time",
+    let mut child = powershell(FETCH_SCRIPT)?
+        .env("FLASHLINK_FETCH_URL", url)
+        .env(
+            "FLASHLINK_FETCH_TIMEOUT_MS",
             if max <= MAX_FEED_BYTES as u64 {
-                "25"
+                "25000"
             } else {
-                "900"
+                "900000"
             },
-            "--",
-            url,
-        ])
+        )
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .creation_flags(NO_WINDOW)
         .spawn()?;
     let mut reader = child.stdout.take().unwrap().take(max + 1);
     let transferred = io::copy(&mut reader, output);
@@ -91,7 +78,7 @@ fn fetch(url: &str, max: u64, output: &mut impl Write) -> io::Result<u64> {
     }
     if !child.wait()?.success() {
         return Err(io::Error::other(
-            "连接 GitHub Releases 失败，请检查网络后重试。",
+            "连接 GitHub Releases 失败，请检查网络或 Windows 代理设置后重试。",
         ));
     }
     transferred
@@ -430,18 +417,13 @@ impl Client {
     }
 }
 
-fn installer(target: &Path) -> io::Result<Command> {
+fn powershell(script: &str) -> io::Result<Command> {
     let encoded = STANDARD.encode(
-        INSTALL_SCRIPT
+        script
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    let args = env::args_os()
-        .skip(1)
-        .map(|a| quote_arg(&a.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(" ");
     let mut command = Command::new(system_dir()?.join("WindowsPowerShell/v1.0/powershell.exe"));
     command
         .args([
@@ -453,11 +435,22 @@ fn installer(target: &Path) -> io::Result<Command> {
             &encoded,
         ])
         .env_remove("PSModulePath")
+        .creation_flags(NO_WINDOW);
+    Ok(command)
+}
+
+fn installer(target: &Path) -> io::Result<Command> {
+    let args = env::args_os()
+        .skip(1)
+        .map(|a| quote_arg(&a.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut command = powershell(INSTALL_SCRIPT)?;
+    command
         .env_remove("FLASHLINK_UPDATE_BOOT")
         .env("FLASHLINK_UPDATE_PARENT", std::process::id().to_string())
         .env("FLASHLINK_UPDATE_ARGS", args)
-        .env("FLASHLINK_UPDATE_TARGET", target)
-        .creation_flags(NO_WINDOW);
+        .env("FLASHLINK_UPDATE_TARGET", target);
     Ok(command)
 }
 
@@ -526,6 +519,46 @@ pub fn acknowledge_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    #[test]
+    fn updater_tunnels_https_through_the_configured_proxy() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let script = format!(
+            "& {{\n{FETCH_SCRIPT}\n}} -proxy ([Net.WebProxy]::new('http://{}'))",
+            listener.local_addr().unwrap()
+        );
+        let mut child = powershell(&script)
+            .unwrap()
+            .env("FLASHLINK_FETCH_URL", "https://update.example.invalid/feed")
+            .env("FLASHLINK_FETCH_TIMEOUT_MS", "5000")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut first_line = String::new();
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            if let Ok((mut socket, _)) = listener.accept() {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                BufReader::new(&socket).read_line(&mut first_line).unwrap();
+                socket.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(
+            first_line.trim(),
+            "CONNECT update.example.invalid:443 HTTP/1.1"
+        );
+    }
+
     #[test]
     fn restart_preserves_windows_quoting_and_helper_fits_process_command_line() {
         assert_eq!(quote_arg(r"C:\state folder\"), "\"C:\\state folder\\\\\"");

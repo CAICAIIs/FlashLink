@@ -22,20 +22,25 @@ public final class FlashLinkCursorTest {
         host.cursor.update(false, false, false);
         int hideId = host.id;
         assert host.request == 2 && !host.cursor.shown();
+        assert !host.cursor.hiddenForDirectTouch(); // Wait until the host confirms the new cursor.
         host.cursor.update(false, false, true); // Virtual mouse opens before "hide" was acknowledged.
         host.ack(2);
         assert host.request == 1 && host.cursor.shown();
+        assert !host.cursor.hiddenForDirectTouch();
         host.cursor.response(hideId, 0, 2); // A late reply must not overwrite the current mode.
         host.ack(1);
         host.cursor.update(false, false, false);
         assert host.request == 2;
         host.ack(2);
+        assert host.cursor.hiddenForDirectTouch();
         host.cursor.update(false, true, false);
+        assert !host.cursor.hiddenForDirectTouch();
         assert host.request == 1;
         host.ack(1);
         host.cursor.update(false, false, false);
         host.cursor.response(host.id, 3, 1); // e.g. shared capture with another viewer.
         assert host.failed && host.cursor.shown();
+        assert !host.cursor.hiddenForDirectTouch();
         host.cursor.update(false, false, false); // Retry the same preference once alone.
         assert host.request == 2;
         host.ack(2);
@@ -44,6 +49,7 @@ public final class FlashLinkCursorTest {
         assert host.request == 0;
         host.ack(1); // Another viewer joined after hide succeeded.
         assert host.request == 0 && host.cursor.shown();
+        assert !host.cursor.hiddenForDirectTouch();
         host.cursor.userSelected();
         host.cursor.update(false, false, false);
         assert host.request == 2;

@@ -8,6 +8,8 @@ final class FlashLinkTouchGesture {
         void button(boolean right, boolean down);
         void scroll(short amount);
         void dragReady();
+        void fingerContact(float x, float y, long time, boolean start);
+        void clearFeedback();
         void transform(float scale, float translationX, float translationY);
     }
 
@@ -99,6 +101,7 @@ final class FlashLinkTouchGesture {
             releaseButton();
             tapDeadline = time + TWO_FINGER_TAP_MS;
         } else {
+            output.fingerContact(x, y, time, true);
             longPressAt = time + longPressMs;
             timer.at(longPressAt, dragHint);
         }
@@ -114,6 +117,7 @@ final class FlashLinkTouchGesture {
             cancel();
             return;
         }
+        if (!trackpad) output.fingerContact(x, y, time, false);
         float dx = x - startX, dy = y - startY;
         if (state == State.TAP && pastSlop(dx, dy)) {
             confirmSingleTap();
@@ -191,6 +195,7 @@ final class FlashLinkTouchGesture {
             return;
         }
         boolean firstFingerStill = state == State.TAP && !pastSlop(x1 - startX, y1 - startY);
+        output.clearFeedback();
         timer.remove(dragHint);
         releaseButton();
         confirmSingleTap();
@@ -297,6 +302,7 @@ final class FlashLinkTouchGesture {
     }
 
     void cancel() {
+        output.clearFeedback();
         state = State.IDLE;
         pendingTap = false;
         timer.remove(singleTap);

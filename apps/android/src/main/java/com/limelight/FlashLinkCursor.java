@@ -77,6 +77,7 @@ final class FlashLinkCursor implements FlashLinkLiveSetting.Listener {
     }
 
     boolean supported() { return supported; }
+    boolean hiddenForDirectTouch() { return supported && !shown && desired == HIDDEN; }
     boolean shown() { return setting.waiting() && supported && !inspecting ? desired == VISIBLE : shown; }
     boolean checking() { return setting.state() == FlashLinkLiveSetting.State.PROBING; }
     void response(int id, int status, int value) { setting.response(id, status, value); }

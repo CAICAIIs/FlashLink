@@ -29,8 +29,7 @@ final class FlashLinkControlDock extends FrameLayout {
     private final int[] location = new int[2];
     private final int[] rootLocation = new int[2];
     private final int slop;
-    private boolean onRight;
-    private float heightFraction;
+    private float widthFraction, heightFraction;
     private int pointer = -1;
     private float downX, downY;
     private int initialLeft, initialTop;
@@ -42,7 +41,8 @@ final class FlashLinkControlDock extends FrameLayout {
         this.sheet = sheet;
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
         preferences = context.getSharedPreferences("flashlink_control_dock", Context.MODE_PRIVATE);
-        onRight = preferences.getBoolean("right", true);
+        // Earlier versions saved just the nearest edge along the horizontal axis.
+        widthFraction = preferences.getFloat("width_fraction", preferences.getBoolean("right", true) ? 1f : 0f);
         heightFraction = preferences.getFloat("height_fraction", 0.35f);
 
         outside = new View(context);
@@ -140,28 +140,21 @@ final class FlashLinkControlDock extends FrameLayout {
         if (safe.width() > dp(60) && safe.height() > dp(60)) safe.inset(dp(4), dp(4));
     }
 
-    @Override protected void onMeasure(int widthSpec, int heightSpec) {
-        super.onMeasure(widthSpec, heightSpec);
-        if (sheet.getVisibility() != VISIBLE) return;
-        updateSafeArea(getMeasuredWidth(), getMeasuredHeight());
-        int width = Math.max(1, Math.min(dp(302), safe.width() - orb.getMeasuredWidth() - dp(4)));
-        sheet.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(safe.height(), MeasureSpec.AT_MOST));
-    }
-
     @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        // Keep the orb under the finger if a layout pass happens during a drag.
-        int oldLeft = orb.getLeft(), oldTop = orb.getTop();
-        super.onLayout(changed, l, t, r, b);
+        if (outside.getVisibility() == VISIBLE) outside.layout(0, 0, r - l, b - t);
         updateSafeArea(r - l, b - t);
-        int right = safe.right - orb.getMeasuredWidth(), bottom = safe.bottom - orb.getMeasuredHeight();
-        int dockTop = safe.top + Math.round(Math.max(0, bottom - safe.top) * heightFraction);
-        placeOrb(dragging ? oldLeft : (onRight ? right : safe.left), dragging ? oldTop : dockTop);
+        int x = safe.left + FlashLinkOrbLayout.offset(widthFraction, safe.width() - orb.getMeasuredWidth());
+        int y = safe.top + FlashLinkOrbLayout.offset(heightFraction, safe.height() - orb.getMeasuredHeight());
+        // Keep the orb under the finger if a layout pass happens during a drag.
+        placeOrb(dragging ? orb.getLeft() : x, dragging ? orb.getTop() : y);
         if (sheet.getVisibility() == VISIBLE) {
-            int w = sheet.getMeasuredWidth(), h = sheet.getMeasuredHeight();
-            int x = onRight ? orb.getLeft() - dp(4) - w : orb.getRight() + dp(4);
-            int y = clamp(orb.getTop() + (orb.getHeight() - h) / 2, safe.top, safe.bottom - h);
-            sheet.layout(x, y, x + w, y + h);
+            FlashLinkOrbLayout panel = new FlashLinkOrbLayout(safe.width(), safe.height(),
+                    orb.getLeft() - safe.left, orb.getTop() - safe.top, orb.getWidth(), dp(4), dp(240), dp(302));
+            sheet.measure(MeasureSpec.makeMeasureSpec(panel.width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(panel.maxHeight, MeasureSpec.AT_MOST));
+            int left = safe.left + panel.left;
+            int top = safe.top + panel.top(sheet.getMeasuredHeight());
+            sheet.layout(left, top, left + panel.width, top + sheet.getMeasuredHeight());
         }
     }
 
@@ -176,6 +169,7 @@ final class FlashLinkControlDock extends FrameLayout {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 pointer = event.getPointerId(0);
+                dragging = false;
                 downX = event.getRawX();
                 downY = event.getRawY();
                 initialLeft = orb.getLeft();
@@ -184,8 +178,15 @@ final class FlashLinkControlDock extends FrameLayout {
                 orb.setPressed(true);
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (pointer < 0 || event.getPointerId(0) != pointer) break;
-                float dx = event.getRawX() - downX, dy = event.getRawY() - downY;
+            case MotionEvent.ACTION_POINTER_UP:
+            case MotionEvent.ACTION_UP:
+                if (pointer < 0 || (event.getActionMasked() == MotionEvent.ACTION_POINTER_UP &&
+                        event.getPointerId(event.getActionIndex()) != pointer)) break;
+                int index = event.findPointerIndex(pointer);
+                if (index < 0) break;
+                // Indexed raw coordinates only exist from API 29; the orb has no scale or rotation.
+                float dx = event.getRawX() - downX + (event.getX(index) - event.getX());
+                float dy = event.getRawY() - downY + (event.getY(index) - event.getY());
                 if (!dragging && Math.hypot(dx, dy) > slop) {
                     dragging = true;
                     // Moving an open dock also dismisses its menu and releases held buttons.
@@ -194,19 +195,18 @@ final class FlashLinkControlDock extends FrameLayout {
                     orb.setPressed(false);
                 }
                 if (dragging) placeOrb(initialLeft + Math.round(dx), initialTop + Math.round(dy));
-                break;
-            case MotionEvent.ACTION_POINTER_UP:
-            case MotionEvent.ACTION_UP:
-                if (event.getPointerId(event.getActionIndex()) != pointer) break;
+                if (event.getActionMasked() == MotionEvent.ACTION_MOVE) break;
                 if (dragging) {
-                    onRight = orb.getLeft() + orb.getWidth() / 2 >= safe.centerX();
-                    int range = safe.height() - orb.getHeight();
-                    if (range > 0) heightFraction = (orb.getTop() - safe.top) / (float)range;
-                    preferences.edit().putBoolean("right", onRight).putFloat("height_fraction", heightFraction).apply();
+                    widthFraction = FlashLinkOrbLayout.fraction(orb.getLeft() - safe.left,
+                            safe.width() - orb.getWidth(), widthFraction);
+                    heightFraction = FlashLinkOrbLayout.fraction(orb.getTop() - safe.top,
+                            safe.height() - orb.getHeight(), heightFraction);
+                    preferences.edit().putFloat("width_fraction", widthFraction)
+                            .putFloat("height_fraction", heightFraction).apply();
                 } else {
                     orb.performClick();
                 }
-                // fall through to clear the gesture and snap to the saved edge
+                // fall through to clear the gesture; a cancel restores the last saved position.
             case MotionEvent.ACTION_CANCEL:
                 pointer = -1;
                 dragging = false;

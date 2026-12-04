@@ -19,6 +19,7 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
     private final View video, container;
     private final NvConnection connection;
     private final FlashLinkTouchGesture gesture;
+    private FlashLinkTouchFeedback feedback;
     private boolean claimedTrackpadGesture;
 
     FlashLinkStreamTouch(FlashLinkGame game, View video, NvConnection connection) {
@@ -73,6 +74,16 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output {
     @Override public void dragReady() {
         container.performHapticFeedback(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                 ? HapticFeedbackConstants.DRAG_START : HapticFeedbackConstants.LONG_PRESS);
+    }
+
+    @Override public void fingerContact(float x, float y, long time, boolean start) {
+        if (!game.cursor().hiddenForDirectTouch()) return;
+        if (start && feedback == null) feedback = new FlashLinkTouchFeedback(video);
+        if (feedback != null) feedback.contact(x, y, time, start);
+    }
+
+    @Override public void clearFeedback() {
+        if (feedback != null) feedback.clear();
     }
 
     void cancel() { gesture.cancel(); }

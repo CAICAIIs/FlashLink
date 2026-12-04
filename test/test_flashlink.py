@@ -155,7 +155,8 @@ def development():
                                  ("android_frame_rate", "FlashLinkFrameRate"),
                                  ("android_resolution", "FlashLinkResolution"),
                                  ("android_quality", "FlashLinkQuality"),
-                                 ("android_settings_layout", "FlashLinkSettingsLayout")):
+                                 ("android_settings_layout", "FlashLinkSettingsLayout"),
+                                 ("android_control_orb", "FlashLinkOrbLayout")):
             compile_check = check_name + "_compile"
             check(compile_check, [jdk_tool("javac"), "-encoding", "UTF-8", "-sourcepath", android / "main/java", "-d", java_classes,
                   main_java / (name + ".java"), test_java / (name + "Test.java")])

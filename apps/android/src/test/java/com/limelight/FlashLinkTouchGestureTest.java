@@ -10,6 +10,7 @@ import java.util.Map;
 public final class FlashLinkTouchGestureTest {
     private static final class Fixture implements FlashLinkTouchGesture.Output, FlashLinkTouchGesture.Timer {
         final List<String> events = new ArrayList<>();
+        final List<String> feedback = new ArrayList<>();
         final Map<Runnable, Long> pending = new LinkedHashMap<>();
         final FlashLinkTouchGesture touch;
         long clock;
@@ -33,6 +34,10 @@ public final class FlashLinkTouchGestureTest {
         }
         public void scroll(short amount) { events.add("wheel " + amount); }
         public void dragReady() { events.add("drag ready"); }
+        public void fingerContact(float x, float y, long time, boolean start) {
+            feedback.add((start ? "down " : "move ") + x + " " + y + " " + time);
+        }
+        public void clearFeedback() { feedback.clear(); }
         public long now() { return clock; }
         public void at(long time, Runnable task) { pending.put(task, time); }
         public void remove(Runnable task) { pending.remove(task); }
@@ -116,6 +121,27 @@ public final class FlashLinkTouchGestureTest {
         f.touch.up(1, 550, 400, 30);
         f.advance(600);
         f.expect();
+    }
+
+    private static void localFingerFeedback() {
+        Fixture f = new Fixture();
+        f.touch.down(3, 150, 220, 10, false);
+        f.touch.move(3, 152, 190, 25);
+        f.touch.up(3, 153, 171, 35);
+        assert f.feedback.equals(Arrays.asList("down 150.0 220.0 10", "move 152.0 190.0 25",
+                "move 153.0 171.0 35"));
+        f.touch.cancel();
+        assert f.feedback.isEmpty();
+        f.touch.down(4, 10, 150, 40, false); // Starts in the black bars.
+        f.touch.move(4, 200, 150, 50);
+        assert f.feedback.isEmpty();
+        f.touch.down(5, 200, 150, 60, true); // Native trackpad.
+        f.touch.move(5, 220, 150, 65);
+        assert f.feedback.isEmpty();
+        f.touch.down(6, 200, 160, 70, false);
+        f.touch.secondDown(7, 200, 160, 300, 160);
+        f.touch.twoMove(6, 180, 160, 7, 320, 160);
+        assert f.feedback.isEmpty();
     }
 
     private static void doubleTap() {
@@ -457,6 +483,7 @@ public final class FlashLinkTouchGestureTest {
     }
 
     public static void main(String[] args) {
+        localFingerFeedback();
         coordinatesAndBars();
         doubleTap();
         independentTaps();

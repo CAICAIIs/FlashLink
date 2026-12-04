@@ -95,7 +95,7 @@ public final class FlashLinkGame extends Game {
         }
 
         @Override public void changed(boolean failed) {
-            if (tools != null) tools.refreshCursorSwitch();
+            refreshCursorUi();
             if (failed) notifySetting("电脑未确认鼠标指针设置。");
         }
     });
@@ -394,7 +394,12 @@ public final class FlashLinkGame extends Game {
         if (tools == null) return;
         boolean directVisible = PreferenceManager.getDefaultSharedPreferences(this).getBoolean(DIRECT_CURSOR, true);
         cursor.update(directVisible, isTouchscreenTrackpad(), tools.mousePanelOpen());
-        tools.refreshCursorSwitch();
+        refreshCursorUi();
+    }
+
+    private void refreshCursorUi() {
+        if (tools != null) tools.refreshCursorSwitch();
+        if (streamTouch != null && !cursor.hiddenForDirectTouch()) streamTouch.clearFeedback();
     }
 
     boolean isStatusOverlayEnabled() {
