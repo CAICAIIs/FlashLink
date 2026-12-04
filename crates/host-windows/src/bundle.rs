@@ -20,6 +20,18 @@ const EXE_HASH: &str = match option_env!("FLASHLINK_ENGINE_EXE_SHA256") {
     Some(value) => value,
     None => "a8ddf74e93297529ca5aa9c59234a7043b94587e8d11ea24c521fa69d6f59fd3",
 };
+const PATCHED_ENGINE: bool = option_env!("FLASHLINK_ENGINE_EXE_SHA256").is_some();
+pub const ENGINE_MEMBER: &str = if PATCHED_ENGINE {
+    "Sunshine/FlashLinkStream.exe"
+} else {
+    // The --exe developer packaging mode pairs this host with the pinned upstream archive.
+    "Sunshine/sunshine.exe"
+};
+
+pub struct Engine {
+    pub path: PathBuf,
+    pub isolated: bool,
+}
 
 struct Bundle {
     file: fs::File,
@@ -309,7 +321,41 @@ pub fn single_file() -> io::Result<bool> {
     Ok(Bundle::open(&env::current_exe()?)?.is_some())
 }
 
-pub fn prepare() -> io::Result<Option<PathBuf>> {
+pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
+    if let Some(path) = explicit {
+        let path = std::path::absolute(path)?;
+        if !path.is_file() {
+            return Err(io::Error::other(format!(
+                "找不到指定的串流引擎 {}",
+                path.display()
+            )));
+        }
+        let isolated = PATCHED_ENGINE && hash_file(&path)? == EXE_HASH;
+        return Ok(Engine { path, isolated });
+    }
+    if let Some(path) = unpack_engine()? {
+        return Ok(Engine {
+            path,
+            isolated: PATCHED_ENGINE,
+        });
+    }
+    let current = env::current_exe()?;
+    let dir = current
+        .parent()
+        .ok_or_else(|| io::Error::other("无法定位主机目录"))?;
+    let path = dir.join(ENGINE_MEMBER);
+    if !path.is_file() || hash_file(&path)? != EXE_HASH {
+        return Err(io::Error::other(
+            "内置串流引擎缺失或与主机版本不匹配，请重新完整解压 FlashLink 便携包。",
+        ));
+    }
+    Ok(Engine {
+        path,
+        isolated: PATCHED_ENGINE,
+    })
+}
+
+fn unpack_engine() -> io::Result<Option<PathBuf>> {
     let Some(mut bundle) = Bundle::open(&env::current_exe()?)? else {
         return Ok(None);
     };
@@ -322,8 +368,8 @@ pub fn prepare() -> io::Result<Option<PathBuf>> {
         .truncate(false)
         .open(root.join("unpack.lock"))?;
     lock.lock()?;
-    let installed = root.join(format!("Sunshine-{ZIP_HASH}"));
-    let exe = installed.join("Sunshine").join("sunshine.exe");
+    let installed = root.join(format!("FlashLinkStream-{ZIP_HASH}"));
+    let exe = installed.join(ENGINE_MEMBER);
     let notices = appdata()?.join("Application").join("OpenSourceNotices.txt");
     bundle
         .file
@@ -351,7 +397,7 @@ pub fn prepare() -> io::Result<Option<PathBuf>> {
         drop(out);
         if len != bundle.zip_len || hash_file(&archive)? != ZIP_HASH {
             return Err(io::Error::other(
-                "内置 Sunshine 的 SHA-256 校验失败，请重新下载 FlashLink。",
+                "FlashLink 串流引擎校验失败，请重新下载 FlashLink。",
             ));
         }
         let unpack = stage.join("runtime");
@@ -365,8 +411,8 @@ pub fn prepare() -> io::Result<Option<PathBuf>> {
             .arg(&unpack)
             .creation_flags(0x08000000)
             .status()?;
-        if !status.success() || hash_file(&unpack.join("Sunshine/sunshine.exe"))? != EXE_HASH {
-            return Err(io::Error::other("无法解压或验证内置 Sunshine。"));
+        if !status.success() || hash_file(&unpack.join(ENGINE_MEMBER))? != EXE_HASH {
+            return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
         }
         if installed.try_exists()? {
             let previous = root.join(format!("previous-runtime-{token}"));

@@ -120,7 +120,7 @@ def windows_identity(exe, archive, version, build):
         names = package.namelist()
         if (sum(item.file_size for item in package.infolist()) > 2 << 30
                 or len(set(name.casefold() for name in names)) != len(names)
-                or not {"FlashLink.exe", "Sunshine/sunshine.exe", "package-files.json"}.issubset(names)
+                or not {"FlashLink.exe", "Sunshine/FlashLinkStream.exe", "Sunshine/sunshine.exe", "package-files.json"}.issubset(names)
                 or package.testzip() is not None):
             raise ValueError("Incomplete Windows portable archive")
         inventory = json.loads(package.read("package-files.json"))
@@ -146,9 +146,9 @@ def windows_identity(exe, archive, version, build):
                          "data/flutter_assets/AssetManifest.bin"):
                 if not runtime.getinfo(name).file_size:
                     raise ValueError(f"Empty Flutter runtime file: {name}")
-        with package.open("Sunshine/sunshine.exe") as engine:
+        with package.open("Sunshine/FlashLinkStream.exe") as engine:
             if file_digest(engine).encode() not in host:
-                raise ValueError("Portable Sunshine differs from the host's pinned digest")
+                raise ValueError("Portable FlashLink Stream Engine differs from the host's pinned digest")
         application.seek(-32, os.SEEK_END)
         engine_size, notices_size, magic = struct.unpack("<QQ16s", application.read(32))
         if (magic != b"FLASHLINK-PACK-1" or len(host) + engine_size + notices_size + 32 != application.tell()

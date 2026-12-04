@@ -115,7 +115,7 @@ fn check() -> Result<Option<Offer>, String> {
     if !single
         && !env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|dir| dir.join("Sunshine/sunshine.exe")))
+            .and_then(|p| p.parent().map(|dir| dir.join(crate::bundle::ENGINE_MEMBER)))
             .is_some_and(|p| p.is_file())
     {
         return Err("当前程序来自开发目录，请从官方发行页下载 Windows 正式包。".into());

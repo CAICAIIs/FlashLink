@@ -1,7 +1,7 @@
 #[path = "service_privacy.rs"]
 mod service_privacy;
 use super::{
-    check_ports, check_recovery_files, default_executable,
+    check_legacy_recovery, check_ports,
     lan::Nearby,
     management::{Api, Credentials},
     privacy_driver::Readiness,
@@ -114,7 +114,7 @@ impl PrivacySetup {
         let (control, message) = match self {
             Self::New | Self::Checking(..) => (
                 Busy,
-                "正在准备内置防窥功能。首次配置时，请在电脑上确认 Windows 管理员授权。".into(),
+                "正在检查防窥虚拟屏。若 Windows 请求 FlashLink 的管理员授权，请确认以配置显示驱动和服务。".into(),
             ),
             Self::Checked(Ok(Readiness::Ready)) => (
                 Enable,
@@ -161,7 +161,7 @@ pub fn reserve_failed_host(options: &Options) -> Result<(fs::File, UdpSocket), S
         .map_err(|_| "另一台主机进程仍在运行，请在它的主机菜单中检查更新。")?;
     let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, super::lan::DISCOVERY_PORT))
         .map_err(|_| "附近发现端口正在使用，请关闭其他主机实例后重新检查更新。")?;
-    super::check_ports(options.port.unwrap_or(47989))?;
+    super::select_port(options.port, check_ports)?;
     Ok((lock, socket))
 }
 
@@ -170,20 +170,9 @@ pub fn serve(
     ui: &Sender<Event>,
     commands: &Receiver<Action>,
 ) -> Result<(), String> {
-    let engine = if let Some(path) = &options.sunshine {
-        path.clone()
-    } else {
-        let _ = ui.send(Event::Status("正在准备内置串流引擎…".into()));
-        super::bundle::prepare()
-            .map_err(|e| format!("准备离线引擎失败：{e}"))?
-            .or_else(default_executable)
-            .ok_or("未找到 Sunshine。请使用完整的 FlashLink Windows 应用或解压完整便携包。")?
-    };
-
-    let engine = std::path::absolute(engine).map_err(|e| e.to_string())?;
-    if !engine.is_file() {
-        return Err(format!("找不到串流引擎 {}", engine.display()));
-    }
+    let _ = ui.send(Event::Status("正在准备 FlashLink 串流引擎…".into()));
+    let engine = super::bundle::prepare_engine(options.sunshine.as_deref())
+        .map_err(|e| format!("准备串流引擎失败：{e}"))?;
     let dir = std::path::absolute(profile_dir(options)?).map_err(|e| e.to_string())?;
     let mut setup = PrivacySetup::New;
     loop {
@@ -256,25 +245,18 @@ fn pause_engine(child: &mut Child) -> Result<Exit, String> {
 
 fn run_engine(
     options: &Options,
-    engine: &Path,
+    engine: &super::bundle::Engine,
     dir: &Path,
     ui: &Sender<Event>,
     commands: &Receiver<Action>,
     setup: &mut PrivacySetup,
 ) -> Result<Exit, String> {
-    let preferred = options.port.unwrap_or(47989);
-    let base = if options.port.is_some() {
-        check_ports(preferred)?;
-        preferred
-    } else {
-        [47989, 49000, 49100, 49200]
-            .into_iter()
-            .find(|p| check_ports(*p).is_ok())
-            .ok_or("本机多个串流端口均已占用；请关闭重复启动的 FlashLink 或指定可用端口。")?
-    };
-    let engine_dir = engine.parent().ok_or("引擎目录无效")?;
-    let program_data = env::var_os("ProgramData").map(PathBuf::from);
-    check_recovery_files(engine_dir, program_data.as_deref())?;
+    let base = super::select_port(options.port, check_ports)?;
+    let engine_dir = engine.path.parent().ok_or("引擎目录无效")?;
+    if !engine.isolated {
+        let program_data = env::var_os("ProgramData").map(PathBuf::from);
+        check_legacy_recovery(engine_dir, program_data.as_deref())?;
+    }
     let profile = Profile::prepare(dir, base)
         .map_err(|e| format!("无法打开主机配置。请确认 FlashLink 只运行了一次。\r\n{e}"))?;
     if matches!(setup, PrivacySetup::New) {
@@ -290,8 +272,9 @@ fn run_engine(
         .unwrap_or_else(|| "FlashLink PC".into());
     let job = KillOnClose::new().map_err(|e| format!("创建进程管理器失败：{e}"))?;
     profile.remember_stream_log();
-    let mut child = Command::new(engine)
+    let mut child = Command::new(&engine.path)
         .current_dir(engine_dir)
+        .env("FLASHLINK_ENGINE_STATE_DIR", dir)
         .arg(&profile.config)
         .args(&profile.overrides)
         .stdin(Stdio::null())
@@ -299,7 +282,7 @@ fn run_engine(
         .stderr(Stdio::null())
         .creation_flags(0x08000000)
         .spawn()
-        .map_err(|e| format!("启动 Sunshine 失败：{e}"))?;
+        .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
     if let Err(e) = job.attach(&child) {
         let _ = child.kill();
         let _ = child.wait();
@@ -312,7 +295,7 @@ fn run_engine(
         }
         if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
             return Err(format!(
-                "Sunshine 提前退出（{exit}）。\r\n{}",
+                "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
                 log_note(&profile.log)
             ));
         }
@@ -336,7 +319,7 @@ fn run_engine(
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "60 秒内未能连接本机 Sunshine。\r\n{}",
+                "等待串流引擎在端口 {base} 就绪超时。\r\n{}",
                 log_note(&profile.log)
             ));
         }
@@ -346,7 +329,7 @@ fn run_engine(
     })?;
     let _ = ui.send(Event::Online {
         base,
-        exe: engine.to_owned(),
+        exe: engine.path.clone(),
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
     setup.show(ui);

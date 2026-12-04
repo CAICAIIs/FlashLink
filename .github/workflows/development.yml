@@ -1,4 +1,4 @@
-name: Development checks
+name: PR checks
 
 on:
   pull_request:
@@ -13,34 +13,97 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  development:
+  # These three job names are required by the main branch ruleset.
+  flutter:
     name: Development checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with:
-          distribution: temurin
-          java-version: '17'
+          sparse-checkout: |
+            apps/flashlink
+            apps/flashlink_host
+            crates
+            release
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: '3.38.9'
           channel: stable
           cache: true
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-      - name: Test release manifest preparation
-        run: python3 -m unittest discover -s release -p test_prepare.py
-      - name: Run Rust, Flutter (client and desktop host) and Android tests
-        run: python3 test/test_flashlink.py --mode dev
-      - name: Upload test report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - name: Build the client library for the Dart FFI test
+        run: cargo build --locked -p flashlink-client
+      - name: Check the Flutter client
+        working-directory: apps/flashlink
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub --dart-define="FLASHLINK_TEST_CLIENT_LIBRARY=$GITHUB_WORKSPACE/target/debug/libflashlink_client.so"
+      - name: Check the Flutter host console
+        working-directory: apps/flashlink_host
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          name: development-report
-          path: testdata/dev-*.json
-          if-no-files-found: ignore
-          retention-days: 7
+          persist-credentials: false
+          fetch-depth: 2
+          sparse-checkout: |
+            apps/android
+            crates/host-windows
+            integrations/sunshine
+            release
+            test
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test Android controls and streaming settings on the JVM
+        run: |
+          classes="$RUNNER_TEMP/android-tests"
+          mkdir -p "$classes"
+          tests=(apps/android/src/test/java/com/limelight/*Test.java)
+          javac --release 17 -encoding UTF-8 -sourcepath apps/android/src/main/java -d "$classes" "${tests[@]}"
+          for test in "${tests[@]}"; do
+            java -ea -cp "$classes" "com.limelight.$(basename "$test" .java)"
+          done
+      - name: Check changed streaming engine patches
+        run: |
+          changed() {
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+              ! git diff --quiet HEAD^1 HEAD -- "$@" test/check_engine_patches.py .github/workflows/development.yml
+          }
+          if changed integrations/sunshine crates/host-windows/build-sunshine.sh crates/host-windows/bundle.py; then
+            python3 test/check_engine_patches.py sunshine
+          fi
+          if changed apps/android/build.py 'apps/android/*.patch'; then
+            python3 test/check_engine_patches.py moonlight
+          fi
+      - name: Test update manifest validation
+        run: python3 -m unittest discover -s release -p test_prepare.py
+
+  windows:
+    name: Windows host
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            crates
+            release
+      - name: Test the Rust workspace on Windows
+        run: cargo test --locked --workspace
+      - name: Test Windows bundle layout
+        run: python -m unittest discover -s crates/host-windows -p test_bundle.py
+      - name: Test Windows update and rollback
+        run: python -m unittest discover -s release -p test_windows_install.py

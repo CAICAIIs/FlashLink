@@ -23,6 +23,8 @@ UI_REQUIRED = ("flashlink_host.exe", "flutter_windows.dll", "data/app.so", "data
 DIGEST = "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b"
 ENGINE_COMMIT = "63d35f702ee9e362e43263742981836ec0710384"
 ENGINE_PATCH = ROOT / "integrations/sunshine/live-settings.patch"
+ENGINE_MEMBER = "Sunshine/FlashLinkStream.exe"
+LEGACY_MEMBER = "Sunshine/sunshine.exe"
 VDD_DIGESTS = {
     "MttVDD.inf": "550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d",
     "MttVDD.dll": "c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05",
@@ -83,12 +85,13 @@ def build_patched_host(original, engine_dir, target, ui_digest):
         raise ValueError("Sunshine build does not match the current FlashLink patch. Rebuild the engine.")
     output = io.BytesIO()
     with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
-        exe_path = "Sunshine/sunshine.exe"
-        base.getinfo(exe_path)
+        original_exe = base.getinfo(LEGACY_MEMBER)
         for item in base.infolist():
-            data = binary if item.filename == exe_path else base.read(item)
-            engine.writestr(item, data)
-        info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", base.getinfo(exe_path).date_time)
+            if item.filename == LEGACY_MEMBER:
+                engine.writestr(zipfile.ZipInfo(ENGINE_MEMBER, item.date_time), binary, item.compress_type)
+            else:
+                engine.writestr(item, base.read(item))
+        info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", original_exe.date_time)
         engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
     archive = output.getvalue()
     zip_hash = hashlib.sha256(archive).hexdigest()
@@ -97,14 +100,15 @@ def build_patched_host(original, engine_dir, target, ui_digest):
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
          "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
+    executables = {}
     for line in build.splitlines():
         message = json.loads(line)
-        if message.get("executable") and message["target"]["name"] == "flashlink-host":
-            host = pathlib.Path(message["executable"]).read_bytes()
-            if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest)):
-                raise ValueError("Host does not contain the expected runtime digests")
-            return archive, host
-    raise ValueError("Cargo did not report the Windows host executable")
+        if message.get("executable"):
+            executables[message["target"]["name"]] = pathlib.Path(message["executable"])
+    host = executables["flashlink-host"].read_bytes()
+    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest)):
+        raise ValueError("Host does not contain the expected runtime digests")
+    return archive, host, executables["portable-launcher"].read_bytes()
 
 
 def main():
@@ -136,8 +140,9 @@ def main():
     original = args.sunshine_zip.read_bytes()
     if hashlib.sha256(original).hexdigest() != DIGEST:
         parser.error("Sunshine ZIP digest differs from the pinned upstream release")
+    legacy_launcher = None
     if args.engine_dir:
-        original, host = build_patched_host(original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest())
+        original, host, legacy_launcher = build_patched_host(original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest())
     else:
         host = args.exe.read_bytes()
         if DIGEST.encode() not in host:
@@ -177,6 +182,8 @@ def main():
                 for item in engine.infolist():
                     if not item.is_dir():
                         out.writestr(item.filename, engine.read(item))
+            if legacy_launcher is not None:
+                out.writestr(LEGACY_MEMBER, legacy_launcher)
             for license_ in sorted((rust/"licenses").glob("*.txt")):
                 out.write(license_, f"licenses/rust/{license_.name}")
             if (rust/"COPYRIGHT-library.html").exists():

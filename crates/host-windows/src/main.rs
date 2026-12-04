@@ -57,7 +57,7 @@ use std::{
 const HELP: &str = "FlashLink.exe [--sunshine PATH] [--state-dir DIR] [--port PORT]
 
 打开 Windows 主机窗口，允许同一局域网内的手机或平板连接这台电脑。
---sunshine PATH  指定 sunshine.exe
+--sunshine PATH  手动指定兼容的串流引擎（开发调试）
 --state-dir DIR  指定 FlashLink 配对和日志目录
 --port PORT      首选串流端口（默认 47989）";
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -102,16 +102,40 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
 }
 
 #[cfg(windows)]
+const AUTOMATIC_PORTS: &[u16] = &[47989, 49000, 49100, 49200];
+
+#[cfg(windows)]
+fn select_port(
+    requested: Option<u16>,
+    check: impl Fn(u16) -> Result<(), String>,
+) -> Result<u16, String> {
+    if let Some(port) = requested {
+        check(port)?;
+        return Ok(port);
+    }
+    let mut conflicts = Vec::new();
+    for &base in AUTOMATIC_PORTS {
+        match check(base) {
+            Ok(()) => return Ok(base),
+            Err(error) => conflicts.push(error),
+        }
+    }
+    Err(format!(
+        "找不到可用的串流端口组。\r\n{}",
+        conflicts.join("\r\n")
+    ))
+}
+
+#[cfg(windows)]
 fn check_ports(base: u16) -> Result<(), String> {
-    let message = |protocol: &str, port, e: io::Error| {
-        format!(
-            "cannot bind {protocol} port {port}: {e}. An existing Sunshine service may already be running. Use that existing host directly, or select a free base port."
-        )
-    };
+    let message = |protocol: &str, port, e: io::Error| format!("无法绑定 {protocol} {port}：{e}");
     for port in [base - 8, base - 5, base, base + 1, base + 21] {
         TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| message("TCP", port, e))?;
     }
     for port in [base + 9, base + 10, base + 11] {
+        if port == lan::DISCOVERY_PORT {
+            return Err(format!("UDP {port} 已预留给 FlashLink 设备发现。"));
+        }
         UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| message("UDP", port, e))?;
     }
     Ok(())
@@ -140,27 +164,9 @@ fn ready(base: u16) -> io::Result<bool> {
     )
 }
 
-#[cfg(windows)]
-fn default_executable() -> Option<PathBuf> {
-    let bundled = env::current_exe()
-        .ok()?
-        .parent()?
-        .join("Sunshine")
-        .join("sunshine.exe");
-    if bundled.is_file() {
-        return Some(bundled);
-    }
-    ["ProgramW6432", "ProgramFiles"]
-        .iter()
-        .filter_map(env::var_os)
-        .map(|p| PathBuf::from(p).join("Sunshine").join("sunshine.exe"))
-        .find(|p| p.is_file())
-}
-
 #[cfg(any(windows, test))]
-fn check_recovery_files(engine_dir: &Path, program_data: Option<&Path>) -> Result<(), String> {
-    // Sunshine calls its recovery code on startup even when display changes and NVIDIA's
-    // global OpenGL setting are disabled. These paths do not honor the profile overrides.
+fn check_legacy_recovery(engine_dir: &Path, program_data: Option<&Path>) -> Result<(), String> {
+    // An unpatched developer-supplied engine may restore another instance's display/NVIDIA state.
     let display = engine_dir.join("config").join("display_device.state");
     let gpu = program_data.map(|dir| dir.join("Sunshine").join("nvprefs_undo.json"));
     for path in std::iter::once(display).chain(gpu) {
@@ -169,7 +175,7 @@ fn check_recovery_files(engine_dir: &Path, program_data: Option<&Path>) -> Resul
             .map_err(|e| format!("cannot check {}: {e}", path.display()))?
         {
             return Err(format!(
-                "Sunshine already has recovery data at {}. Use that Sunshine instance to finish its session or restore its settings before starting FlashLink.",
+                "手动指定的串流引擎可能会使用已有的 Sunshine 恢复文件 {}。请使用 FlashLink 随包提供的引擎。",
                 path.display()
             ));
         }
@@ -274,15 +280,37 @@ mod tests {
         let root = std::env::temp_dir().join(format!("flashlink-recovery-{}", std::process::id()));
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::create_dir_all(root.join("Sunshine")).unwrap();
-        assert!(check_recovery_files(&root, Some(&root)).is_ok());
+        assert!(check_legacy_recovery(&root, Some(&root)).is_ok());
         for file in ["config/display_device.state", "Sunshine/nvprefs_undo.json"] {
             let path = root.join(file);
             std::fs::write(&path, b"original settings").unwrap();
-            assert!(check_recovery_files(&root, Some(&root)).is_err());
+            assert!(check_legacy_recovery(&root, Some(&root)).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), b"original settings");
             std::fs::remove_file(path).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn occupied_ports_fall_back_only_when_the_port_was_automatic() {
+        let occupied = |base| Err(format!("TCP {base}"));
+        let free_at_49000 = |base| {
+            if base == 49000 {
+                Ok(())
+            } else {
+                occupied(base)
+            }
+        };
+        assert_eq!(select_port(None, free_at_49000), Ok(49000));
+        assert_eq!(
+            select_port(Some(47989), free_at_49000),
+            Err("TCP 47989".into())
+        );
+        let message = select_port(None, occupied).unwrap_err();
+        for port in AUTOMATIC_PORTS {
+            assert!(message.contains(&format!("TCP {port}")));
+        }
     }
 
     #[test]

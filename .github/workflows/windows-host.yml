@@ -1,8 +1,6 @@
-name: Windows host
+name: Package Windows host
 
 on:
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +12,7 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows host
+    name: Build Windows packages
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -84,9 +82,13 @@ jobs:
           Expand-Archive dist/FlashLink-Windows-x64.zip target/package-check
           Set-Location target/package-check/Sunshine
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-          $version = .\sunshine.exe --version | Out-String
+          $identity = (Get-Item .\FlashLinkStream.exe).VersionInfo
+          if ($identity.OriginalFilename -ne 'FlashLinkStream.exe' -or $identity.FileDescription -ne 'FlashLink 串流引擎') {
+            throw "The packaged engine is missing its FlashLink identity."
+          }
+          $version = .\FlashLinkStream.exe --version | Out-String
           if ($LASTEXITCODE -or $version -notmatch '63d35f702ee9e362e43263742981836ec0710384') {
-            throw "Packaged Sunshine did not start or reported an unexpected version. $version"
+            throw "The FlashLink streaming engine did not start or reported an unexpected version. $version"
           }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

@@ -481,6 +481,62 @@ pub fn notice(s: &str) {
         );
     }
 }
+
+const FIRST_LAUNCH_TITLE: &str = "FlashLink · 首次启动";
+const FIRST_LAUNCH_MESSAGE: &str = concat!(
+    "FlashLink 串流引擎已随应用提供。点击“确定”后，FlashLink 会校验引擎并准备局域网连接。\r\n\r\n",
+    "如果 Windows 防火墙询问是否允许 FlashLink 或 FlashLink 串流引擎（FlashLinkStream.exe）访问网络，",
+    "请允许专用网络，以便手机和平板发现这台电脑。\r\n\r\n",
+    "首次准备防窥虚拟屏时，Windows 可能会请求 FlashLink 的管理员权限，",
+    "用于配置显示驱动和服务。取消该授权仍可普通串流。"
+);
+
+fn confirm_first_launch(
+    directory: &Path,
+    update_trial: bool,
+    confirm: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    use std::fs;
+    use std::io::Write;
+
+    // The old host may have failed before creating a profile. Its updater is waiting
+    // for Online/Paused and will roll back a trial blocked on an interactive notice.
+    if update_trial || directory.join("flashlink-demo.conf").try_exists()? {
+        return Ok(true);
+    }
+    fs::create_dir_all(directory)?;
+    let mut marker = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("first-launch.notice"))?;
+    marker.lock()?;
+    if marker.metadata()?.len() > 0 {
+        return Ok(true);
+    }
+    if !confirm()? {
+        return Ok(false);
+    }
+    marker.write_all(b"acknowledged\n")?;
+    Ok(true)
+}
+
+fn explain_first_launch() -> io::Result<bool> {
+    let choice = unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            wide(FIRST_LAUNCH_MESSAGE).as_ptr(),
+            wide(FIRST_LAUNCH_TITLE).as_ptr(),
+            MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND,
+        )
+    };
+    match choice {
+        0 => Err(io::Error::last_os_error()),
+        IDOK => Ok(true),
+        _ => Ok(false),
+    }
+}
 fn window_handle(title: &str, parent: HWND, width: i32, height: i32) -> HWND {
     let style = if parent.is_null() {
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
@@ -609,6 +665,9 @@ pub(crate) fn start(
     let (tx, rx) = mpsc::channel();
     let worker = thread::spawn(move || {
         if let Err(error) = service::serve(&options, &events, &rx) {
+            if let Ok(dir) = service::profile_dir(&options) {
+                let _ = crate::profile::Profile::record_host_error(&dir, &error);
+            }
             let _ = events.send(Event::Failed(error));
         }
     });
@@ -616,6 +675,18 @@ pub(crate) fn start(
 }
 
 pub fn window(options: Options) -> Result<(), String> {
+    // Both download formats enter here. Explain Windows prompts before the UI bridge binds
+    // a socket or the worker starts the engine and requests driver elevation.
+    if options.sunshine.is_none()
+        && !confirm_first_launch(
+            &service::profile_dir(&options)?,
+            std::env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
+            explain_first_launch,
+        )
+        .map_err(|e| format!("无法准备首次启动：{e}"))?
+    {
+        return Ok(());
+    }
     // Windows scales this logical layout per display; leave bitmap scaling to the OS on high DPI.
     let name = wide("FlashLinkHostWindow");
     let wc = WNDCLASSW {
@@ -733,7 +804,7 @@ pub fn window(options: Options) -> Result<(), String> {
     let details = child(
         main,
         "STATIC",
-        "请保持桌面解锁，并让手机或平板连接同一局域网。",
+        "正在检查本机端口和连接身份，请保持桌面解锁。",
         PANEL_TEXT as _,
         (217, 158, 485, 74),
         &normal,
@@ -1158,7 +1229,7 @@ pub fn window(options: Options) -> Result<(), String> {
                         if log.is_file() {
                             let _ = std::process::Command::new("notepad.exe").arg(log).spawn();
                         } else {
-                            notice("本次启动尚未生成 Sunshine 日志。请查看窗口内的错误信息。");
+                            notice(ui_bridge::NO_LOG);
                         }
                     }
                 }
@@ -1351,10 +1422,24 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
     // Pass paths as quoted PowerShell literals (apostrophes doubled). Only the firewall
     // helper elevates. The GUI and desktop streaming engine retain the user's token.
     let literal = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    // One approval also covers later launches when the independent host starts first
+    // and FlashLink automatically chooses another port family.
+    let bases = if crate::AUTOMATIC_PORTS.contains(&base) {
+        crate::AUTOMATIC_PORTS
+    } else {
+        std::slice::from_ref(&base)
+    };
     let script = include_str!("../assets/firewall.ps1")
         .replace("__GUI__", &literal(&gui))
         .replace("__ENGINE__", &literal(engine))
-        .replace("__BASE__", &base.to_string());
+        .replace(
+            "__BASES__",
+            &bases
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
     let encoded = STANDARD.encode(
         script
             .encode_utf16()
@@ -1385,6 +1470,27 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn first_launch_is_acknowledged_once_and_skips_existing_profiles() {
+        let root = std::env::temp_dir().join(format!("flashlink-intro-{}", std::process::id()));
+        let fresh = root.join("new");
+        assert!(confirm_first_launch(&fresh, true, || panic!("blocking update trial")).unwrap());
+        assert!(!fresh.exists());
+        assert!(!confirm_first_launch(&fresh, false, || Ok(false)).unwrap());
+        assert!(
+            confirm_first_launch(&fresh, false, || Err(io::Error::other("dialog failed"))).is_err()
+        );
+        assert!(confirm_first_launch(&fresh, false, || Ok(true)).unwrap());
+        assert!(confirm_first_launch(&fresh, false, || panic!("already acknowledged")).unwrap());
+
+        let existing = root.join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("flashlink-demo.conf"), b"# managed profile\n").unwrap();
+        assert!(confirm_first_launch(&existing, false, || panic!("existing profile")).unwrap());
+        assert!(!existing.join("first-launch.notice").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn exported_report_serializes_display_log_as_plain_strings_without_ps_metadata() {

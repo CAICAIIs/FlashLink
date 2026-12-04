@@ -249,7 +249,7 @@ impl State {
             engine: engine_info(
                 EngineState::Starting,
                 "正在启动串流引擎…",
-                "请保持桌面解锁，并让手机或平板连接同一局域网。",
+                "正在检查本机端口和连接身份，请保持桌面解锁。",
             ),
             address: None,
             port: None,
@@ -671,7 +671,7 @@ impl Bridge {
 }
 
 const LOG_NAME: &str = "flashlink-sunshine.log";
-const NO_LOG: &str = "本次启动尚未生成 Sunshine 日志。请查看窗口内的错误信息。";
+pub(crate) const NO_LOG: &str = "本次启动尚未生成串流引擎日志。请查看主控台中的错误信息。";
 const LICENSE_FALLBACK: &str = "FlashLink 采用 GNU GPL 第 3 版（GPL-3.0-only）。第三方组件的许可证和源码地址见发行包内的开源声明。";
 
 /// Last `max` bytes of a text file, cut after a newline so no partial line leads.

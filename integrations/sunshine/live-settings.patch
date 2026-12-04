@@ -10,6 +10,131 @@ index 94fbb14..6c366ef 100644
          target_include_directories(${target_name} BEFORE PRIVATE "${sdk_include_dir}")
          target_compile_definitions(${target_name} PRIVATE
                  NVENC_FACTORY_SUFFIX=${sdk_version}
+diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
+index a7c18bd..e97a177 100644
+--- a/cmake/compile_definitions/windows.cmake
++++ b/cmake/compile_definitions/windows.cmake
+@@ -37,12 +37,7 @@ add_definitions(-DMINIUPNP_STATICLIB)
+ # extra tools/binaries for audio/display devices
+ add_subdirectory(tools)  # todo - this is temporary, only tools for Windows are needed, for now
+ 
+-# nvidia
+-include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nvapi")
+-file(GLOB NVPREFS_FILES CONFIGURE_DEPENDS
+-        "${CMAKE_SOURCE_DIR}/third-party/nvapi/*.h"
+-        "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.cpp"
+-        "${CMAKE_SOURCE_DIR}/src/platform/windows/nvprefs/*.h")
++# FlashLink leaves machine-wide NVIDIA driver profiles to their owner.
+ 
+ # vigem
+ include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include")
+@@ -79,8 +74,7 @@ set(PLATFORM_TARGET_FILES
+         "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Client.h"
+         "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Common.h"
+         "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Util.h"
+-        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/km/BusShared.h"
+-        ${NVPREFS_FILES})
++        "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/km/BusShared.h")
+ 
+ set(OPENSSL_LIBRARIES
+         libssl.a
+diff --git a/src/config.cpp b/src/config.cpp
+index e0e8647..62bd224 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -1956,10 +1956,6 @@ namespace config {
+    */
+   int parse(int argc, char *argv[]) {
+     std::unordered_map<std::string, std::string> cmd_vars;
+-#ifdef _WIN32
+-    bool shortcut_launch = false;
+-    bool service_admin_launch = false;
+-#endif
+ 
+     for (auto x = 1; x < argc; ++x) {
+       auto line = argv[x];
+@@ -1967,15 +1963,7 @@ namespace config {
+       if (line == "--help"sv) {
+         logging::print_help(*argv);
+         return 1;
+-      }
+-#ifdef _WIN32
+-      else if (line == "--shortcut"sv) {
+-        shortcut_launch = true;
+-      } else if (line == "--shortcut-admin"sv) {
+-        service_admin_launch = true;
+-      }
+-#endif
+-      else if (*line == '-') {
++      } else if (*line == '-') {
+         if (*(line + 1) == '-') {
+           sunshine.cmd.name = line + 2;
+           sunshine.cmd.argc = argc - x - 1;
+@@ -2040,64 +2028,10 @@ namespace config {
+       BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
+     }
+ 
+-#ifdef _WIN32
+-    // UCRT64 raises an access denied exception if launching from the shortcut
+-    // as non-admin and the config folder is not yet present; we can defer
+-    // so that service instance will do the work instead.
+-
+-    if (!config_loaded && !shortcut_launch) {
+-      BOOST_LOG(fatal) << "To relaunch Sunshine successfully, use the shortcut in the Start Menu. Do not run Sunshine.exe manually."sv;
+-      std::this_thread::sleep_for(10s);
+-#else
+     if (!config_loaded) {
+-#endif
+       return -1;
+     }
+ 
+-#ifdef _WIN32
+-    // We have to wait until the config is loaded to handle these launches,
+-    // because we need to have the correct base port loaded in our config.
+-    // Exception: UCRT64 shortcut_launch instances may have no config loaded due to
+-    // insufficient permissions to create folder; port defaults will be acceptable.
+-    if (service_admin_launch) {
+-      // This is a relaunch as admin to start the service
+-      service_ctrl::start_service();
+-
+-      // Always return 1 to ensure Sunshine doesn't start normally
+-      return 1;
+-    }
+-    if (shortcut_launch) {
+-      if (!service_ctrl::is_service_running()) {
+-        // If the service isn't running, relaunch ourselves as admin to start it
+-        WCHAR executable[MAX_PATH];
+-        GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable));
+-
+-        SHELLEXECUTEINFOW shell_exec_info {};
+-        shell_exec_info.cbSize = sizeof(shell_exec_info);
+-        shell_exec_info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NO_CONSOLE | SEE_MASK_NOCLOSEPROCESS;
+-        shell_exec_info.lpVerb = L"runas";
+-        shell_exec_info.lpFile = executable;
+-        shell_exec_info.lpParameters = L"--shortcut-admin";
+-        shell_exec_info.nShow = SW_NORMAL;
+-        if (!ShellExecuteExW(&shell_exec_info)) {
+-          auto winerr = GetLastError();
+-          BOOST_LOG(error) << "Failed executing shell command: " << winerr << std::endl;
+-          return 1;
+-        }
+-
+-        // Wait for the elevated process to finish starting the service
+-        WaitForSingleObject(shell_exec_info.hProcess, INFINITE);
+-        CloseHandle(shell_exec_info.hProcess);
+-
+-        // Wait for the UI to be ready for connections
+-        service_ctrl::wait_for_ui_ready();
+-      }
+-
+-      // Always return 1 to ensure Sunshine doesn't start normally
+-      return 1;
+-    }
+-#endif
+-
+     return 0;
+   }
+ }  // namespace config
 diff --git a/src/confighttp.cpp b/src/confighttp.cpp
 index 1b47397..33eeb9c 100644
 --- a/src/confighttp.cpp
@@ -297,21 +422,276 @@ index 0000000..d651713
 +  display_selection_t display_selection();
 +  bool request_display(const std::string &name, const std::string &device_id, uint32_t session_id);
 +} // namespace video
+diff --git a/src/entry_handler.cpp b/src/entry_handler.cpp
+index c2249af..3d26aeb 100644
+--- a/src/entry_handler.cpp
++++ b/src/entry_handler.cpp
+@@ -59,15 +59,6 @@ namespace args {
+     return 0;
+   }
+ 
+-#ifdef _WIN32
+-  int restore_nvprefs_undo() {
+-    if (nvprefs_instance.load()) {
+-      nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
+-      nvprefs_instance.unload();
+-    }
+-    return 0;
+-  }
+-#endif
+ }  // namespace args
+ 
+ namespace lifetime {
+@@ -124,169 +115,5 @@ bool is_gamestream_enabled() {
+          enabled != 0;
+ }
+ 
+-namespace service_ctrl {
+-  /**
+-   * @brief Owns Windows service-manager handles for the Sunshine service.
+-   */
+-  class service_controller {
+-  public:
+-    /**
+-     * @brief Open the Windows service manager and Sunshine service handle.
+-     *
+-     * @param service_desired_access SERVICE_* desired access flags.
+-     */
+-    service_controller(DWORD service_desired_access) {
+-      scm_handle = OpenSCManagerA(nullptr, nullptr, SC_MANAGER_CONNECT);
+-      if (!scm_handle) {
+-        auto winerr = GetLastError();
+-        BOOST_LOG(error) << "OpenSCManager() failed: "sv << winerr;
+-        return;
+-      }
+-
+-      service_handle = OpenServiceA(scm_handle, "SunshineService", service_desired_access);
+-      if (!service_handle) {
+-        auto winerr = GetLastError();
+-        BOOST_LOG(error) << "OpenService() failed: "sv << winerr;
+-        return;
+-      }
+-    }
+-
+-    ~service_controller() {
+-      if (service_handle) {
+-        CloseServiceHandle(service_handle);
+-      }
+-
+-      if (scm_handle) {
+-        CloseServiceHandle(scm_handle);
+-      }
+-    }
+-
+-    /**
+-     * @brief Asynchronously starts the Sunshine service.
+-     *
+-     * @return True when the Windows service API call succeeds.
+-     */
+-    bool start_service() {
+-      if (!service_handle) {
+-        return false;
+-      }
+-
+-      if (!StartServiceA(service_handle, 0, nullptr)) {
+-        auto winerr = GetLastError();
+-        if (winerr != ERROR_SERVICE_ALREADY_RUNNING) {
+-          BOOST_LOG(error) << "StartService() failed: "sv << winerr;
+-          return false;
+-        }
+-      }
+-
+-      return true;
+-    }
+-
+-    /**
+-     * @brief Query the service status.
+-     * @param status The SERVICE_STATUS struct to populate.
+-     *
+-     * @return True when the Windows service API call succeeds.
+-     */
+-    bool query_service_status(SERVICE_STATUS &status) {
+-      if (!service_handle) {
+-        return false;
+-      }
+-
+-      if (!QueryServiceStatus(service_handle, &status)) {
+-        auto winerr = GetLastError();
+-        BOOST_LOG(error) << "QueryServiceStatus() failed: "sv << winerr;
+-        return false;
+-      }
+-
+-      return true;
+-    }
+-
+-  private:
+-    SC_HANDLE scm_handle = nullptr;
+-    SC_HANDLE service_handle = nullptr;
+-  };
+-
+-  bool is_service_running() {
+-    service_controller sc {SERVICE_QUERY_STATUS};
+-
+-    SERVICE_STATUS status;
+-    if (!sc.query_service_status(status)) {
+-      return false;
+-    }
+ 
+-    return status.dwCurrentState == SERVICE_RUNNING;
+-  }
+-
+-  bool start_service() {
+-    service_controller sc {SERVICE_QUERY_STATUS | SERVICE_START};
+-
+-    std::cout << "Starting Sunshine..."sv;
+-
+-    // This operation is asynchronous, so we must wait for it to complete
+-    if (!sc.start_service()) {
+-      return false;
+-    }
+-
+-    SERVICE_STATUS status;
+-    do {
+-      Sleep(1000);
+-      std::cout << '.';
+-    } while (sc.query_service_status(status) && status.dwCurrentState == SERVICE_START_PENDING);
+-
+-    if (status.dwCurrentState != SERVICE_RUNNING) {
+-      BOOST_LOG(error) << std::format("{} failed to start: {}"sv, platf::SERVICE_NAME, status.dwWin32ExitCode);
+-      return false;
+-    }
+-
+-    std::cout << std::endl;
+-    return true;
+-  }
+-
+-  bool wait_for_ui_ready() {
+-    std::cout << "Waiting for Web UI to be ready...";
+-
+-    // Wait up to 30 seconds for the web UI to start
+-    for (int i = 0; i < 30; i++) {
+-      PMIB_TCPTABLE tcp_table = nullptr;
+-      ULONG table_size = 0;
+-      ULONG err;
+-
+-      auto fg = util::fail_guard([&tcp_table]() {
+-        free(tcp_table);
+-      });
+-
+-      do {
+-        // Query all open TCP sockets to look for our web UI port
+-        err = GetTcpTable(tcp_table, &table_size, false);
+-        if (err == ERROR_INSUFFICIENT_BUFFER) {
+-          free(tcp_table);
+-          tcp_table = (PMIB_TCPTABLE) malloc(table_size);
+-        }
+-      } while (err == ERROR_INSUFFICIENT_BUFFER);
+-
+-      if (err != NO_ERROR) {
+-        BOOST_LOG(error) << "Failed to query TCP table: "sv << err;
+-        return false;
+-      }
+-
+-      uint16_t port_nbo = htons(net::map_port(confighttp::PORT_HTTPS));
+-      for (DWORD i = 0; i < tcp_table->dwNumEntries; i++) {
+-        auto &entry = tcp_table->table[i];
+-
+-        // Look for our port in the listening state
+-        if (entry.dwLocalPort == port_nbo && entry.dwState == MIB_TCP_STATE_LISTEN) {
+-          std::cout << std::endl;
+-          return true;
+-        }
+-      }
+-
+-      Sleep(1000);
+-      std::cout << '.';
+-    }
+-
+-    std::cout << "timed out"sv << std::endl;
+-    return false;
+-  }
+-}  // namespace service_ctrl
+ #endif
+diff --git a/src/entry_handler.h b/src/entry_handler.h
+index 886c76c..8edbfe2 100644
+--- a/src/entry_handler.h
++++ b/src/entry_handler.h
+@@ -69,20 +69,6 @@ namespace args {
+    */
+   int version();
+ 
+-#ifdef _WIN32
+-  /**
+-   * @brief Restore global NVIDIA control panel settings.
+-   * If Sunshine was improperly terminated, this function restores
+-   * the global NVIDIA control panel settings to the undo file left
+-   * by Sunshine. This function is typically called by the uninstaller.
+-   * @examples
+-   * restore_nvprefs_undo();
+-   * @examples_end
+-   *
+-   * @return Process exit code from restoring NVIDIA profile preferences.
+-   */
+-  int restore_nvprefs_undo();
+-#endif
+ }  // namespace args
+ 
+ /**
+@@ -124,38 +110,5 @@ void log_publisher_data();
+  */
+ bool is_gamestream_enabled();
+ 
+-/**
+- * @brief Namespace for controlling the Sunshine service model on Windows.
+- */
+-namespace service_ctrl {
+-  /**
+-   * @brief Check if the service is running.
+-   * @examples
+-   * is_service_running();
+-   * @examples_end
+-   *
+-   * @return True when the requested service or UI readiness condition is satisfied.
+-   */
+-  bool is_service_running();
+-
+-  /**
+-   * @brief Start the service and wait for startup to complete.
+-   * @examples
+-   * start_service();
+-   * @examples_end
+-   *
+-   * @return True when the requested service or UI readiness condition is satisfied.
+-   */
+-  bool start_service();
+ 
+-  /**
+-   * @brief Wait for the UI to be ready after Sunshine startup.
+-   * @examples
+-   * wait_for_ui_ready();
+-   * @examples_end
+-   *
+-   * @return True when the requested service or UI readiness condition is satisfied.
+-   */
+-  bool wait_for_ui_ready();
+-}  // namespace service_ctrl
+ #endif
 diff --git a/src/globals.cpp b/src/globals.cpp
-index 60daf39..9b79712 100644
+index 60daf39..c6096eb 100644
 --- a/src/globals.cpp
 +++ b/src/globals.cpp
-@@ -7,7 +7,7 @@
+@@ -7,8 +7,4 @@
  
  safe::mail_t mail::man;
  thread_pool_util::ThreadPool task_pool;
 -bool display_cursor = true;
+-
+-#ifdef _WIN32
+-nvprefs::nvprefs_interface nvprefs_instance;
+-#endif
 +std::atomic_bool display_cursor {true};
- 
- #ifdef _WIN32
- nvprefs::nvprefs_interface nvprefs_instance;
 diff --git a/src/globals.h b/src/globals.h
-index 2c7ee9b..14674f1 100644
+index 2c7ee9b..c7f2559 100644
 --- a/src/globals.h
 +++ b/src/globals.h
 @@ -4,6 +4,8 @@
@@ -323,16 +703,26 @@ index 2c7ee9b..14674f1 100644
  // local includes
  #include "entry_handler.h"
  #include "thread_pool.h"
-@@ -16,7 +18,7 @@ extern thread_pool_util::ThreadPool task_pool;
+@@ -16,17 +18,7 @@ extern thread_pool_util::ThreadPool task_pool;
  /**
   * @brief A boolean flag to indicate whether the cursor should be displayed.
   */
 -extern bool display_cursor;
+-
+-#ifdef _WIN32
+-  // Declare global singleton used for NVIDIA control panel modifications
+-  #include "platform/windows/nvprefs/nvprefs_interface.h"
+-
+-/**
+- * @brief A global singleton used for NVIDIA control panel modifications.
+- */
+-extern nvprefs::nvprefs_interface nvprefs_instance;
+-#endif
 +extern std::atomic_bool display_cursor;
  
- #ifdef _WIN32
-   // Declare global singleton used for NVIDIA control panel modifications
-@@ -58,6 +60,14 @@ namespace mail {
+ /**
+  * @brief Handles process-wide communication.
+@@ -58,6 +50,14 @@ namespace mail {
    MAIL(idr);  ///< IDR.
    MAIL(invalidate_ref_frames);  ///< Invalidate ref frames.
    MAIL(gamepad_feedback);  ///< Gamepad feedback.
@@ -597,6 +987,106 @@ index a12514d..0228d3c 100644
      task_pool.cancel(key_press_repeat_id);
      task_pool.cancel(input->mouse_left_button_timeout);
  
+diff --git a/src/main.cpp b/src/main.cpp
+index f349a23..8cc4466 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -88,11 +88,6 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
+   {"version"sv, [](const char *name, int argc, char **argv) {
+      return args::version();
+    }},
+-#ifdef _WIN32
+-  {"restore-nvprefs-undo"sv, [](const char *name, int argc, char **argv) {
+-     return args::restore_nvprefs_undo();
+-   }},
+-#endif
+ };
+ 
+ #ifdef _WIN32
+@@ -262,7 +257,7 @@ int main(int argc, char *argv[]) {
+   // logging can begin at this point
+   // if anything is logged prior to this point, it will appear in stdout, but not in the log viewer in the UI
+   // the version should be printed to the log before anything else
+-  BOOST_LOG(info) << PROJECT_NAME << " version: " << PROJECT_VERSION << " commit: " << PROJECT_VERSION_COMMIT;
++  BOOST_LOG(info) << "FlashLink Stream Engine (Sunshine " << PROJECT_VERSION << ") commit: " << PROJECT_VERSION_COMMIT;
+ 
+   // Log publisher metadata
+   log_publisher_data();
+@@ -300,18 +295,6 @@ int main(int argc, char *argv[]) {
+   }
+ 
+ #ifdef _WIN32
+-  // Modify relevant NVIDIA control panel settings if the system has corresponding gpu
+-  if (nvprefs_instance.load()) {
+-    // Restore global settings to the undo file left by improper termination of sunshine.exe
+-    nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
+-    // Modify application settings for sunshine.exe
+-    nvprefs_instance.modify_application_profile();
+-    // Modify global settings, undo file is produced in the process to restore after improper termination
+-    nvprefs_instance.modify_global_profile();
+-    // Unload dynamic library to survive driver re-installation
+-    nvprefs_instance.unload();
+-  }
+-
+   // Wait as long as possible to terminate Sunshine.exe during logoff/shutdown
+   SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
+ 
+@@ -326,7 +309,7 @@ int main(int argc, char *argv[]) {
+     session_monitor_join_thread_promise.set_value_at_thread_exit();
+ 
+     WNDCLASSA wnd_class {};
+-    wnd_class.lpszClassName = "SunshineSessionMonitorClass";
++    wnd_class.lpszClassName = "FlashLinkStreamSessionMonitorClass";
+     wnd_class.lpfnWndProc = SessionMonitorWindowProc;
+     if (!RegisterClassA(&wnd_class)) {
+       session_monitor_hwnd_promise.set_value(nullptr);
+@@ -337,7 +320,7 @@ int main(int argc, char *argv[]) {
+     auto wnd = CreateWindowExA(
+       0,
+       wnd_class.lpszClassName,
+-      "Sunshine Session Monitor Window",
++      "FlashLink Stream Session Monitor",
+       0,
+       CW_USEDEFAULT,
+       CW_USEDEFAULT,
+@@ -444,6 +427,12 @@ int main(int argc, char *argv[]) {
+   auto platf_deinit_guard = platf::init();
+   if (!platf_deinit_guard) {
+     BOOST_LOG(error) << "Platform failed to initialize"sv;
++#ifdef _WIN32
++    // DXGI initialization owns the shaders required by every Windows encoder probe.
++    task_pool.stop();
++    task_pool.join();
++    return -1;
++#endif
+   }
+ 
+   auto proc_deinit_guard = proc::init();
+@@ -465,10 +454,6 @@ int main(int argc, char *argv[]) {
+   if (http::init()) {
+     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
+ 
+-#ifdef _WIN32
+-    BOOST_LOG(fatal) << "To relaunch Sunshine successfully, use the shortcut in the Start Menu. Do not run Sunshine.exe manually."sv;
+-    std::this_thread::sleep_for(10s);
+-#endif
+ 
+     return -1;
+   }
+@@ -525,13 +510,5 @@ int main(int argc, char *argv[]) {
+   task_pool.stop();
+   task_pool.join();
+ 
+-#ifdef _WIN32
+-  // Restore global NVIDIA control panel settings
+-  if (nvprefs_instance.owning_undo_file() && nvprefs_instance.load()) {
+-    nvprefs_instance.restore_global_profile();
+-    nvprefs_instance.unload();
+-  }
+-#endif
+-
+   return lifetime::desired_exit_code;
+ }
 diff --git a/src/nvenc/nvenc_base.cpp b/src/nvenc/nvenc_base.cpp
 index d20ca83..bdc9d91 100644
 --- a/src/nvenc/nvenc_base.cpp
@@ -1034,10 +1524,82 @@ index 9a4553b..2edc329 100644
  
      if (frame_info.PointerShapeBufferSize > 0) {
 diff --git a/src/platform/windows/display_vram.cpp b/src/platform/windows/display_vram.cpp
-index 558c3bf..79b92f8 100644
+index 558c3bf..7937544 100644
 --- a/src/platform/windows/display_vram.cpp
 +++ b/src/platform/windows/display_vram.cpp
-@@ -1354,16 +1354,24 @@ namespace platf::dxgi {
+@@ -411,6 +411,53 @@ namespace platf::dxgi {
+     return cursor_img;
+   }
+ 
++  /**
++   * @brief Convert a shader filename to a fully qualified, long-path-capable Win32 name.
++   */
++  static std::filesystem::path shader_path(const std::filesystem::path &file) {
++    auto absolute = std::filesystem::absolute(file).lexically_normal().make_preferred().native();
++    if (absolute.starts_with(LR"(\\?\)")) {
++      return absolute;
++    }
++    if (absolute.starts_with(LR"(\\)")) {
++      return LR"(\\?\UNC\)" + absolute.substr(2);
++    }
++    return LR"(\\?\)" + absolute;
++  }
++
++  /**
++   * @brief Resolve packaged HLSL includes against the top-level shader's directory.
++   * The compiler's default file reader truncates long paths, including nested includes.
++   */
++  class shader_includes_t final: public ID3DInclude {
++  public:
++    explicit shader_includes_t(std::filesystem::path root):
++        root(std::move(root)) {}
++
++    HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE, LPCSTR filename, LPCVOID, LPCVOID *data, UINT *size) override {
++      ID3DBlob *blob = nullptr;
++      auto path = (root / utf_utils::from_utf8(filename)).make_preferred();
++      auto hr = D3DReadFileToBlob(path.c_str(), &blob);
++      if (FAILED(hr)) {
++        return hr;
++      }
++      blob_t owner {blob};
++      *data = blob->GetBufferPointer();
++      *size = static_cast<UINT>(blob->GetBufferSize());
++      buffers.emplace_back(std::move(owner));
++      return S_OK;
++    }
++
++    HRESULT STDMETHODCALLTYPE Close(LPCVOID) override {
++      // Keep this shader's include buffers alive until its synchronous compile completes.
++      return S_OK;
++    }
++
++  private:
++    std::filesystem::path root;
++    std::vector<blob_t> buffers;
++  };
++
+   /**
+    * @brief Compile an HLSL shader from source text.
+    *
+@@ -429,8 +476,15 @@ namespace platf::dxgi {
+     flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+ #endif
+ 
+-    auto wFile = utf_utils::from_utf8(file);
+-    auto status = D3DCompileFromFile(wFile.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
++    const auto path = shader_path(utf_utils::from_utf8(file));
++    ID3DBlob *source_p = nullptr;
++    auto status = D3DReadFileToBlob(path.c_str(), &source_p);
++    if (SUCCEEDED(status)) {
++      blob_t source {source_p};
++      shader_includes_t includes {path.parent_path()};
++      status = D3DCompile(source->GetBufferPointer(), source->GetBufferSize(), file, nullptr, &includes,
++                          entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
++    }
+ 
+     if (msg_p) {
+       BOOST_LOG(warning) << std::string_view {(const char *) msg_p->GetBufferPointer(), msg_p->GetBufferSize() - 1};
+@@ -1354,16 +1408,24 @@ namespace platf::dxgi {
      DXGI_OUTDUPL_FRAME_INFO frame_info;
  
      resource_t::pointer res_p {};
@@ -1064,7 +1626,7 @@ index 558c3bf..79b92f8 100644
  
      if (!update_flag) {
        return capture_e::timeout;
-@@ -1373,6 +1381,8 @@ namespace platf::dxgi {
+@@ -1373,6 +1435,8 @@ namespace platf::dxgi {
      if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
        // Translate QueryPerformanceCounter() value to steady_clock time point
        frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
@@ -1085,6 +1647,116 @@ index b85dbd2..932aef6 100644
        frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
      } catch (winrt::hresult_error &e) {
        BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to create capture session: [0x"sv << util::hex(e.code()).to_string_view() << ']';
+diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
+index a03f56d..9a29fc2 100644
+--- a/src/platform/windows/misc.cpp
++++ b/src/platform/windows/misc.cpp
+@@ -4,6 +4,7 @@
+  */
+ // standard includes
+ #include <csignal>
++#include <cstdlib>
+ #include <filesystem>
+ #include <iomanip>
+ #include <iterator>
+@@ -44,7 +45,6 @@
+ 
+ // local includes
+ #include "misc.h"
+-#include "nvprefs/nvprefs_interface.h"
+ #include "src/entry_handler.h"
+ #include "src/globals.h"
+ #include "src/logging.h"
+@@ -145,9 +145,13 @@ namespace platf {
+   decltype(WlanSetInterface) *fn_WlanSetInterface = nullptr;  ///< Fn wlan set interface.
+ 
+   std::filesystem::path appdata() {
++    // Supplied by the host before config defaults and display recovery are initialized.
++    if (const wchar_t *profile = _wgetenv(L"FLASHLINK_ENGINE_STATE_DIR"); profile && std::filesystem::path(profile).is_absolute()) {
++      return profile;
++    }
+     WCHAR sunshine_path[MAX_PATH];
+     GetModuleFileNameW(nullptr, sunshine_path, _countof(sunshine_path));
+-    return std::filesystem::path {sunshine_path}.remove_filename() / L"config"sv;
++    return std::filesystem::path {sunshine_path}.remove_filename() / L"flashlink-config"sv;
+   }
+ 
+   std::string from_sockaddr(const sockaddr *const socket_address) {
+@@ -1183,16 +1187,6 @@ namespace platf {
+     // Promote ourselves to high priority class
+     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+ 
+-    // Modify NVIDIA control panel settings again, in case they have been changed externally since sunshine launch
+-    if (nvprefs_instance.load()) {
+-      if (!nvprefs_instance.owning_undo_file()) {
+-        nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
+-      }
+-      nvprefs_instance.modify_application_profile();
+-      nvprefs_instance.modify_global_profile();
+-      nvprefs_instance.unload();
+-    }
+-
+     // Enable low latency mode on all connected WLAN NICs if wlanapi.dll is available
+     if (fn_WlanOpenHandle) {
+       DWORD negotiated_version;
+diff --git a/src/platform/windows/publish.cpp b/src/platform/windows/publish.cpp
+index f4a954d..ea7dc62 100644
+--- a/src/platform/windows/publish.cpp
++++ b/src/platform/windows/publish.cpp
+@@ -154,7 +154,7 @@ namespace platf::publish {
+     std::wstring domain = utf_utils::from_utf8(SERVICE_TYPE_DOMAIN);
+ 
+     auto hostname = platf::get_host_name();
+-    auto name = utf_utils::from_utf8(net::mdns_instance_name(hostname) + '.') + domain;
++    auto name = utf_utils::from_utf8(net::mdns_instance_name("FlashLink-" + hostname) + '.') + domain;
+     auto host = utf_utils::from_utf8(hostname + ".local");
+ 
+     DNS_SERVICE_INSTANCE instance {};
+@@ -222,21 +222,21 @@ namespace platf::publish {
+     mdns_registration_t():
+         existing_instance(nullptr) {
+       if (service(true, existing_instance)) {
+-        BOOST_LOG(error) << "Unable to register Sunshine mDNS service"sv;
++        BOOST_LOG(error) << "Unable to register FlashLink mDNS service"sv;
+         return;
+       }
+ 
+-      BOOST_LOG(info) << "Registered Sunshine mDNS service"sv;
++      BOOST_LOG(info) << "Registered FlashLink mDNS service"sv;
+     }
+ 
+     ~mdns_registration_t() override {
+       if (existing_instance) {
+         if (service(false, existing_instance)) {
+-          BOOST_LOG(error) << "Unable to unregister Sunshine mDNS service"sv;
++          BOOST_LOG(error) << "Unable to unregister FlashLink mDNS service"sv;
+           return;
+         }
+ 
+-        BOOST_LOG(info) << "Unregistered Sunshine mDNS service"sv;
++        BOOST_LOG(info) << "Unregistered FlashLink mDNS service"sv;
+       }
+     }
+ 
+diff --git a/src/platform/windows/windows.rc b/src/platform/windows/windows.rc
+index 417fcf0..0eb8b3f 100644
+--- a/src/platform/windows/windows.rc
++++ b/src/platform/windows/windows.rc
+@@ -19,10 +19,11 @@ BEGIN
+         BLOCK "040904E4"
+         BEGIN
+             VALUE "CompanyName",      TOSTRING(PROJECT_VENDOR)
+-            VALUE "FileDescription",  TOSTRING(PROJECT_NAME)
++            VALUE "FileDescription",  L"FlashLink \x4e32\x6d41\x5f15\x64ce"
+             VALUE "FileVersion",      TOSTRING(PROJECT_VERSION)
+-            VALUE "InternalName",     TOSTRING(PROJECT_NAME)
+-            VALUE "ProductName",      TOSTRING(PROJECT_NAME)
++            VALUE "InternalName",     "FlashLinkStream"
++            VALUE "OriginalFilename", "FlashLinkStream.exe"
++            VALUE "ProductName",      "FlashLink"
+             VALUE "ProductVersion",   TOSTRING(PROJECT_VERSION)
+             VALUE "LegalCopyright",   "https://raw.githubusercontent.com/LizardByte/Sunshine/master/LICENSE"
+         END
 diff --git a/src/rtsp.cpp b/src/rtsp.cpp
 index c7135dd..05edfd7 100644
 --- a/src/rtsp.cpp

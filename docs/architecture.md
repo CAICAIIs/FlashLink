@@ -1,6 +1,6 @@
 # FlashLink 当前架构
 
-FlashLink 在同一 IPv4 局域网内，把已登录、已解锁的 Windows 10/11 x64 桌面串流到 Android arm64 手机或平板。Windows 应用管理 Sunshine 的生命周期和首次授权，Android 应用发现主机并启动内嵌的 Moonlight 播放器。两端保存配对身份，后续连接可以直接进入桌面。
+FlashLink 在同一 IPv4 局域网内，把已登录、已解锁的 Windows 10/11 x64 桌面串流到 Android arm64 手机或平板。Windows 主机管理基于 Sunshine 定制的 FlashLink 串流引擎和首次授权，Android 应用发现主机并启动内嵌的 Moonlight 播放器。两端保存配对身份，后续连接可以直接进入桌面。
 
 ## 运行时与代码入口
 
@@ -17,7 +17,7 @@ flowchart LR
   end
   subgraph Windows["Windows · 当前用户会话"]
     Host["Rust 主机窗口与授权"]
-    Sun["Sunshine 子进程"]
+    Sun["FlashLinkStream.exe"]
     Host -->|启动、监督、本机管理 API| Sun
   end
   Native <-->|局域网发现与首次授权| Host
@@ -29,7 +29,7 @@ flowchart LR
 
 | 模块 | 当前职责 | 源码入口 |
 | --- | --- | --- |
-| Windows 主机 | Rust 通过本机回环 NDJSON 桥接 Flutter 控制面板，并保留 Win32 主窗口作为界面缺失时的回退。就绪检查涵盖引擎子进程、GameStream 服务和仅本机可用的 HTTPS 管理接口。Job Object 随主机退出清理 Sunshine。 | [主机编排](../crates/host-windows/src/service.rs)、[界面桥接](../crates/host-windows/src/ui_bridge.rs)、[本机管理](../crates/host-windows/src/management.rs) |
+| Windows 主机 | Rust 通过本机回环 NDJSON 桥接 Flutter 控制面板，并保留 Win32 主窗口作为界面缺失时的回退。就绪检查涵盖引擎子进程、GameStream 服务和仅本机可用的 HTTPS 管理接口。Job Object 随主机退出清理本次启动的引擎子进程。 | [主机编排](../crates/host-windows/src/service.rs)、[界面桥接](../crates/host-windows/src/ui_bridge.rs)、[本机管理](../crates/host-windows/src/management.rs) |
 | Windows 媒体引擎 | Sunshine 采集 Windows 桌面及系统声音，选择可用编码器，发送加密串流并执行回传输入。专用配置只发布名为 `Desktop` 的桌面入口。 | [引擎配置](../crates/host-windows/src/profile.rs) |
 | Android 界面与状态 | Flutter 展示附近设备、处理刷新和播放设置。Dart 调用 Rust 的 C ABI 校验目标并分配连接编号；同时只允许一个活动的播放器打开请求，重复点击和旧回调按编号处理。 | [Flutter 控制器](../apps/flashlink/lib/connection.dart)、[Rust C ABI](../crates/client/include/flashlink_client.h) |
 | Android 原生串流 | Java 适配器通过平台通道接收设备选择，负责发现、初次确认、查找已配对主机及启动桌面。Moonlight 完成协议握手、原生视频解码、声音播放和输入回传。媒体帧直接进入原生管线。 | [Android 宿主](../apps/android/src/main/java/com/limelight/FlashLinkActivity.java)、[会话入口](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java)、[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch) |

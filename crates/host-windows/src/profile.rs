@@ -14,6 +14,30 @@ pub struct Profile {
 }
 
 impl Profile {
+    fn lock(directory: &Path) -> io::Result<File> {
+        fs::create_dir_all(directory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("flashlink-demo.lock"))?;
+        lock.try_lock().map_err(|e| {
+            io::Error::other(format!("无法锁定主机配置目录 {}：{e}", directory.display()))
+        })?;
+        Ok(lock)
+    }
+
+    // Port selection or package verification can fail before the engine opens its log.
+    pub fn record_host_error(directory: &Path, error: &str) -> io::Result<()> {
+        let _lock = Self::lock(directory)?;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("flashlink-sunshine.log"))?;
+        writeln!(log, "[FlashLink] Error: {error}")
+    }
+
     /// Sunshine opens its output with truncation. Keep the most recent log that actually
     /// contained a stream, including across Win+L and automatic engine restart. Moving the file
     /// leaves only one copy and preserves its timestamp for the local diagnostics collector.
@@ -44,19 +68,7 @@ impl Profile {
         if root.contains(['#', '=', '\r', '\n']) {
             return Err(invalid_path(&directory));
         }
-        fs::create_dir_all(&directory)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join("flashlink-demo.lock"))?;
-        lock.try_lock().map_err(|e| {
-            io::Error::other(format!(
-                "cannot lock the FlashLink profile {}: {e}",
-                directory.display()
-            ))
-        })?;
+        let lock = Self::lock(&directory)?;
         // Keep the profile filenames shared with earlier versions and the same instance lock.
         let config = directory.join("flashlink-demo.conf");
         let auth = directory.join("flashlink-gui-auth.json");
@@ -170,8 +182,13 @@ mod tests {
             root.join("flashlink-state.json").display()
         )));
         assert!(Profile::prepare(&root, 49000).is_err());
+        assert!(Profile::record_host_error(&root, "other instance").is_err());
         fs::write(root.join("flashlink-state.json"), b"paired-device").unwrap();
         drop(profile);
+        Profile::record_host_error(&root, "TCP 49000").unwrap();
+        assert!(fs::read_to_string(root.join("flashlink-sunshine.log"))
+            .unwrap()
+            .contains("TCP 49000"));
         drop(Profile::prepare(&root, 47989).unwrap());
         assert_eq!(
             fs::read(root.join("flashlink-state.json")).unwrap(),

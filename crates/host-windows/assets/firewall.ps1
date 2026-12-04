@@ -2,12 +2,12 @@ $ErrorActionPreference = 'Stop'
 try {
     $gui = __GUI__
     $engine = __ENGINE__
-    $base = __BASE__
+    $bases = @(__BASES__)
     $rules = @(
         @{ Name='FlashLink.Nearby.UDP'; Program=$gui; Protocol='UDP'; LocalPort=@(47980) },
-        @{ Name='FlashLink.Approval.TCP'; Program=$gui; Protocol='TCP'; LocalPort=@($base-8) },
-        @{ Name='FlashLink.Stream.TCP'; Program=$engine; Protocol='TCP'; LocalPort=@(($base-5),$base,($base+21)) },
-        @{ Name='FlashLink.Stream.UDP'; Program=$engine; Protocol='UDP'; LocalPort=@(($base+9),($base+10),($base+11)) }
+        @{ Name='FlashLink.Approval.TCP'; Program=$gui; Protocol='TCP'; LocalPort=@($bases | ForEach-Object { $_ - 8 }) },
+        @{ Name='FlashLink.Stream.TCP'; Program=$engine; Protocol='TCP'; LocalPort=@($bases | ForEach-Object { ($_-5),$_,($_+21) }) },
+        @{ Name='FlashLink.Stream.UDP'; Program=$engine; Protocol='UDP'; LocalPort=@($bases | ForEach-Object { ($_+9),($_+10),($_+11) }) }
     )
     foreach ($rule in $rules) {
         $old = Get-NetFirewallRule -Name $rule.Name -ErrorAction SilentlyContinue

@@ -47,6 +47,7 @@ cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DSUNSHINE_ENABLE_TRAY=OFF -DSUNSHINE_USE_STATIC_QT=OFF \
     -DDOTNET_EXECUTABLE:FILEPATH=OFF -DOPENSSL_USE_STATIC_LIBS=TRUE \
     -DSUNSHINE_ASSETS_DIR=assets -DSUNSHINE_PUBLISHER_NAME=FlashLink \
+    -DSUNSHINE_ICON_PATH="$(cygpath -m "$root/apps/flashlink_host/windows/runner/resources/app_icon.ico")" \
     -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/RicardoMin/FlashLink/issues
 cmake --build "$build" --target sunshine --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 strip "$build/sunshine.exe"

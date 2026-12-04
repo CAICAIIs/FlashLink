@@ -9,7 +9,9 @@
 | 被控电脑 | Windows 10/11 x64，已登录且桌面解锁 | [Windows 单文件 EXE](../install/FlashLink-Windows-x64.exe?raw=true) 或 [便携 ZIP](../install/FlashLink-Windows-x64.zip?raw=true) |
 | 手机或平板 | Android 7.0 及以上，arm64 | [Android 正式签名 APK](../install/FlashLink-Android-arm64.apk?raw=true) |
 
-将 EXE 和 APK 分别复制到对应设备。Windows 单文件 EXE 和便携 ZIP 均内含 Sunshine 和防窥显示驱动，安卓应用内含 Moonlight。若使用便携 ZIP，请先完整解压，再双击其中的 `FlashLink.exe`。从 Git 克隆项目的开发者可以按下方步骤生成安装包。
+将 EXE 和 APK 分别复制到对应设备。Windows 单文件 EXE 和便携 ZIP 均内含基于 Sunshine 二次开发的 **FlashLink 串流引擎**（`FlashLinkStream.exe`）和防窥显示驱动，安卓应用内含 Moonlight。若使用便携 ZIP，请先完整解压，再双击其中的 `FlashLink.exe`。从 Git 克隆项目的开发者可以按下方步骤生成安装包。
+
+电脑上已有 Sunshine 时，可以让它继续运行。FlashLink 使用自己的配对记录和显示恢复目录，启动时会选择可用端口。手机和平板在 FlashLink 的「我的设备」中选择电脑即可。
 
 ## 检查更新
 
@@ -108,6 +110,8 @@ python3 test/test_flashlink.py --mode field --android
 要补记首句声音、触控和每块显示器实际表现，在 Python 命令中添加 `--mode field --observe`；直接回车会保留「未测试」。`dev` 返回 0 代表自动检查通过；`field` 返回 0 代表取得数据或观察，实体屏验收以观察字段为准。返回 1 表示记录到了失败，2 表示此次未采集到所请求的数据或缺少开发工具。[测试入口](../test/test_flashlink.py)
 
 ## 从源码构建
+
+提交到 `main` 的 PR 会并行检查 Windows 主机、Flutter 界面和 Android 客户端。需要测试安装包时，在 GitHub 的 **Actions** 中选择 **Package Windows host** 或 **Package Android APK**，点击 **Run workflow** 并选择分支。构建完成后可在该次运行的 **Artifacts** 下载 Windows 单文件和便携包，或 Android arm64 调试包。
 
 下载测试包后，可在 GitHub 打开该文件所在的提交，取得同一提交中的 FlashLink 源码、补丁和构建脚本。重新分发安装包时，请随包保留许可证与版权声明，并在下载处一并提供与该构建匹配的完整对应源码，或指明其可免费下载的位置。修改版应包含实际使用的上游版本、改动和构建脚本。
 

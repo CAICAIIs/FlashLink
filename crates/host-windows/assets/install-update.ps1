@@ -153,7 +153,7 @@ try {
             try { $stream = $entry.Open(); try { $stream.CopyTo($file) } finally { $stream.Dispose() } }
             finally { $file.Dispose() }
         }
-        foreach ($required in @('FlashLink.exe','Sunshine/sunshine.exe','package-files.json')) {
+        foreach ($required in @('FlashLink.exe','Sunshine/FlashLinkStream.exe','package-files.json')) {
             if (!$files.Contains($required)) { throw "便携包缺少 $required" }
         }
     }

@@ -14,6 +14,30 @@ try {
     foreach ($kind in 'portable','single') {
         $env:LOCALAPPDATA = Join-Path $sandbox "profile-$kind"
         $exe = if ($kind -eq 'single') { Join-Path $packages 'FlashLink-Windows-x64.exe' } else { Join-Path $portable 'FlashLink.exe' }
+        # First open the real packaged entry point. Closing the explanation must cancel startup
+        # before any driver provisioning, engine process or firewall prompt.
+        $expectedHost = if ($kind -eq 'single') { Join-Path $env:LOCALAPPDATA 'FlashLink\Application\FlashLink.exe' } else { $exe }
+        $null = Start-Process -FilePath $exe -WorkingDirectory $packages -WindowStyle Hidden -PassThru
+        $intro = $null
+        $until = [DateTime]::UtcNow.AddSeconds(45)
+        do {
+            Start-Sleep -Milliseconds 200
+            $intro = Get-Process -Name FlashLink -ErrorAction SilentlyContinue | Where-Object {
+                $_.Path -eq $expectedHost -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq 'FlashLink · 首次启动'
+            } | Select-Object -First 1
+        } until ($intro -or [DateTime]::UtcNow -ge $until)
+        if (!$intro) { throw "$kind package did not show the FlashLink first-launch notice" }
+        # Pin the process handle before it exits so Get-Process retains its exit code.
+        $null = $intro.Handle
+        if (!$intro.CloseMainWindow() -or !$intro.WaitForExit(5000) -or $intro.ExitCode -ne 0) {
+            throw "$kind package did not cancel startup after the notice was closed"
+        }
+        $profile = Join-Path $env:LOCALAPPDATA 'FlashLink\DemoHost'
+        if ((Get-Item -LiteralPath (Join-Path $profile 'first-launch.notice')).Length -ne 0 -or
+            (Test-Path -LiteralPath (Join-Path $profile 'flashlink-demo.conf'))) {
+            throw "$kind package provisioned the host after cancelling the notice"
+        }
+        Write-Output "$kind package displayed the first-launch notice from $($intro.ProcessName); cancelling left the host unconfigured."
         # Exercise the normal launcher, cache extraction, first frame and loopback
         # handshake without starting Sunshine, configuring displays, or requesting UAC.
         $probe = Join-Path $sandbox 'missing-engine.exe'

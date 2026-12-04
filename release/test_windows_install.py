@@ -67,7 +67,8 @@ class WindowsInstall(unittest.TestCase):
         shutil.copyfile(self.base / "old.exe", self.exe)
         self.payload = self.sandbox / "download"
         self.archive = {"FlashLink.exe": (self.base / "new.exe").read_bytes(),
-                        "Sunshine/sunshine.exe": b"new engine", "Sunshine/new.dll": b"new file",
+                        "Sunshine/FlashLinkStream.exe": b"new engine", "Sunshine/sunshine.exe": b"compatibility launcher",
+                        "Sunshine/new.dll": b"new file",
                         "ui/flashlink_host.exe": b"new ui", "ui/flutter_windows.dll": b"new flutter",
                         "ui/data/icudtl.dat": b"new icu",
                         "ui/data/flutter_assets/kernel_blob.bin": b"new kernel"}
@@ -138,7 +139,8 @@ class WindowsInstall(unittest.TestCase):
         self.portable()
         self.run_helper(single=False)
         self.observed("new|trial|with space|two")
-        self.assertEqual((self.install / "Sunshine/sunshine.exe").read_bytes(), b"new engine")
+        self.assertEqual((self.install / "Sunshine/FlashLinkStream.exe").read_bytes(), b"new engine")
+        self.assertEqual((self.install / "Sunshine/sunshine.exe").read_bytes(), b"compatibility launcher")
         self.assertFalse((self.install / "Sunshine/old.dll").exists())
         self.assertTrue((self.install / "Sunshine/new.dll").exists())
         self.assertEqual((self.install / "Sunshine/config/private.conf").read_bytes(), b"paired host")
