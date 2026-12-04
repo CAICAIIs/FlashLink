@@ -11,6 +11,8 @@ import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
@@ -23,6 +25,8 @@ import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -699,11 +703,113 @@ public final class FlashLinkGame extends Game {
         if (privacyLease != null) privacyLease.refresh();
     }
 
-    private void sendVirtualKey(int vk, boolean down, byte modifiers) {
+    /** Receives the outcome of a custom-shortcut recording session. */
+    interface KeyRecordingListener {
+        void recorded(int vk, byte modifiers);
+
+        /** The input method only produced text, which has no key code to record. */
+        void unsupported();
+    }
+
+    private final FlashLinkCustomKeys.Recorder keyRecorder = new FlashLinkCustomKeys.Recorder();
+    private KeyRecordingListener keyRecording;
+    private final Map<Long, KeyEvent> streamKeyPresses = new HashMap<>();
+
+    final FlashLinkCustomKeys.Sender shortcutSender = new FlashLinkCustomKeys.Sender() {
+        @Override public void key(int vk, boolean down, byte modifiers) {
+            sendVirtualKey(vk, down, modifiers);
+        }
+
+        @Override public boolean held(int vk) {
+            if (virtualKeyboard != null && virtualKeyboard.holdsVirtualKey(vk)) return true;
+            for (KeyEvent press : streamKeyPresses.values()) {
+                if (FlashLinkKeyCodes.vk(press.getKeyCode()) == vk) return true;
+            }
+            return false;
+        }
+    };
+
+    void sendVirtualKey(int vk, boolean down, byte modifiers) {
         if (startedAt == 0 || isDestroyed()) return;
         short keyMap = (short) (0x8000 | (vk & 0xFF));
         byte action = down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP;
         sendStreamKey(keyMap, action, modifiers);
+    }
+
+    /** Captures the next key press for a custom shortcut instead of sending it to the host. */
+    void startKeyRecording(KeyRecordingListener listener) {
+        keyRecorder.reset();
+        keyRecording = listener;
+        if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
+    }
+
+    void stopKeyRecording() {
+        keyRecording = null;
+        keyRecorder.reset();
+    }
+
+    private static long pressId(KeyEvent event) {
+        return ((long) event.getDeviceId() << 32) | (event.getKeyCode() & 0xffffffffL);
+    }
+
+    private boolean recordKeyDown(KeyEvent event) {
+        KeyRecordingListener listener = keyRecording;
+        boolean repeat = event.getRepeatCount() != 0;
+        if (!keyRecorder.consumeDown(pressId(event), listener != null, repeat)) return false;
+        if (listener != null && !repeat
+                && keyRecorder.keyDown(FlashLinkKeyCodes.vk(event.getKeyCode()), FlashLinkKeyCodes.modifiers(event))) {
+            listener.recorded(keyRecorder.vk(), keyRecorder.modifiers());
+        }
+        return true;
+    }
+
+    private boolean recordKeyUp(KeyEvent event) {
+        if (!keyRecorder.consumeUp(pressId(event))) return false;
+        keyRecorder.keyUp(FlashLinkKeyCodes.vk(event.getKeyCode()));
+        return true;
+    }
+
+    // An editor or IME can gain focus between a key's down and up events.
+    boolean routeRecordingKey(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (recordKeyDown(event)) return true;
+            if (event.getRepeatCount() != 0 && streamKeyPresses.containsKey(pressId(event))) {
+                return super.handleKeyDown(event);
+            }
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            if (recordKeyUp(event)) return true;
+            if (streamKeyPresses.containsKey(pressId(event))) return handleKeyUp(event);
+        }
+        return false;
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        return routeRecordingKey(event) || super.dispatchKeyEvent(event);
+    }
+
+    // Moonlight also receives keys directly from StreamView.onKeyPreIme().
+    @Override public boolean handleKeyDown(KeyEvent event) {
+        if (recordKeyDown(event)) return true;
+        boolean handled = super.handleKeyDown(event);
+        if (handled && event.getRepeatCount() == 0 && event.isFromSource(InputDevice.SOURCE_KEYBOARD)) {
+            streamKeyPresses.put(pressId(event), new KeyEvent(event));
+        }
+        return handled;
+    }
+
+    @Override public boolean handleKeyUp(KeyEvent event) {
+        if (recordKeyUp(event)) return true;
+        streamKeyPresses.remove(pressId(event));
+        return super.handleKeyUp(event);
+    }
+
+    @Override public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
+        if (keyRecording != null) {
+            keyRecording.unsupported();
+            return true;
+        }
+        return super.onKeyMultiple(keyCode, repeatCount, event);
     }
 
     @Override public void toggleKeyboard() {
@@ -718,8 +824,19 @@ public final class FlashLinkGame extends Game {
 
     private void releaseControls() {
         cancelTouchscreenInput();
+        stopKeyRecording();
+        if (tools != null) tools.cancelKeyRecording();
         if (tools != null) tools.clearModeHint();
         if (virtualKeyboard != null) virtualKeyboard.releaseAll();
+    }
+
+    private void releasePhysicalKeys() {
+        // A matching physical UP may go to another window after focus loss.
+        for (KeyEvent press : streamKeyPresses.values()) {
+            super.handleKeyUp(KeyEvent.changeAction(press, KeyEvent.ACTION_UP));
+            keyRecorder.suppressUntilUp(pressId(press));
+        }
+        streamKeyPresses.clear();
     }
 
     void leaveStream() {
@@ -736,6 +853,7 @@ public final class FlashLinkGame extends Game {
 
     @Override public void onBackPressed() {
         if (tools != null && tools.collapse()) return;
+        if (tools != null && tools.handleCustomKeysBack()) return;
         if (virtualKeyboard != null && virtualKeyboard.handleBackPressed()) return;
         leaveStream();
     }
@@ -748,13 +866,17 @@ public final class FlashLinkGame extends Game {
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (!focus) releaseControls();
+        if (!focus) {
+            releasePhysicalKeys();
+            releaseControls();
+        }
     }
     @Override protected void onPause() {
         foreground = false;
         controlMenuChanged();
         refreshStatusOverlay();
         if (pendingSurface != null) closeLease(false);
+        releasePhysicalKeys();
         releaseControls();
         super.onPause();
     }

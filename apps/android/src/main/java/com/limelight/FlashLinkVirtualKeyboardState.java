@@ -215,6 +215,14 @@ final class FlashLinkVirtualKeyboardState {
         return false;
     }
 
+    boolean holdsVirtualKey(int vk) {
+        if (pressedKeys.containsKey(vk)) return true;
+        for (Modifier modifier : modifiers.values()) {
+            if (modifier.hostDown && modifier.key.vk == vk) return true;
+        }
+        return false;
+    }
+
     LatchState modifierLatch(int keyIndex) {
         Modifier modifier = modifiers.get(keyIndex);
         return modifier != null ? modifier.latch : LatchState.OFF;

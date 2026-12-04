@@ -112,6 +112,28 @@ public final class FlashLinkVirtualKeyboardTest {
         }
     }
 
+    private static void shortcutWithLockedModifier() {
+        Fixture f = new Fixture();
+        int ctrl = findKey("Ctrl");
+        f.state.toggleModifierLock(ctrl);
+        FlashLinkCustomKeys.Sender sender = new FlashLinkCustomKeys.Sender() {
+            @Override public void key(int vk, boolean down, byte modifiers) {
+                f.keyEvent(vk, down, modifiers);
+            }
+            @Override public boolean held(int vk) {
+                return f.state.holdsVirtualKey(vk);
+            }
+        };
+        FlashLinkCustomKeys.send('C', FlashLinkVirtualKeyboardLayout.MOD_CTRL, sender);
+        f.expect("0xA2 down m=2", "0x43 down m=2", "0x43 up m=2");
+        assert f.state.modifierLatch(ctrl) == LatchState.LOCKED;
+        f.state.pointerDown(2, findKey("C"));
+        FlashLinkCustomKeys.send('C', FlashLinkVirtualKeyboardLayout.MOD_SHIFT, sender);
+        f.state.pointerUp(2, findKey("C"));
+        f.state.toggleModifierLock(ctrl);
+        f.expect("0x43 down m=2", "0x43 up m=2", "0xA2 up m=0");
+    }
+
     private static void stickyCombos() {
         Fixture f = new Fixture();
         int ctrl = findKey("Ctrl");
@@ -435,6 +457,7 @@ public final class FlashLinkVirtualKeyboardTest {
 
     public static void main(String[] args) {
         verifyLayout();
+        shortcutWithLockedModifier();
         stickyCombos();
         doubleTapLock();
         twoHandedChordingAndDualShift();

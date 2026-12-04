@@ -38,6 +38,10 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
     private enum Mode { HIDDEN, EXPANDED, DOCKED }
 
+    boolean holdsVirtualKey(int vk) {
+        return state.holdsVirtualKey(vk);
+    }
+
     interface KeySink {
         void sendVirtualKey(int vk, boolean down, byte modifiers);
     }

@@ -2,6 +2,7 @@
 package com.limelight;
 
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -13,6 +14,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
@@ -20,17 +22,28 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.List;
 
 /** In-session controls opened from the floating button. */
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
     private final FlashLinkDesign.Palette palette;
-    private enum Page { HOME, KEYS, DISPLAYS }
+    private enum Page { HOME, KEYS, CUSTOM, DISPLAYS }
     private final FlashLinkGame game;
     private final FlashLinkControlDock layer;
+    private final FlashLinkCustomKeysStore customKeys;
+    private final FlashLinkCustomKeysOverlay customOverlay;
     private final LinearLayout panel;
     private final ScrollView sheet;
     private TextView resetButton;
+    private boolean recording;
+    private int draftVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
+    private byte draftModifiers;
+    private TextView[] draftToggles;
+    private TextView draftPreview, draftHint, draftSave, recordButton;
+    private EditText recordField;
     private Page page;
     private Switch cursorSwitch;
     private Switch privacySwitch;
@@ -56,9 +69,13 @@ final class FlashLinkStreamTools {
         layer = new FlashLinkControlDock(game, palette, sheet, () -> {
             if (!collapse()) open(Page.HOME);
         }, this::collapse);
+        customKeys = new FlashLinkCustomKeysStore(game);
+        customOverlay = new FlashLinkCustomKeysOverlay(game, customKeys, game.shortcutSender);
     }
 
     void attach() {
+        // The pinned keys stay under the dock so the panel and its orb keep working above them.
+        game.addContentView(customOverlay, new FrameLayout.LayoutParams(MATCH, MATCH));
         game.addContentView(layer, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
 
@@ -72,6 +89,9 @@ final class FlashLinkStreamTools {
 
     private void open(Page page) {
         game.cancelTouchscreenInput();
+        stopRecording();
+        customOverlay.setEditing(false);
+        clearDraftViews();
         layer.clearModeHint();
         this.page = page;
         panel.removeAllViews();
@@ -86,7 +106,7 @@ final class FlashLinkStreamTools {
             back.setContentDescription("返回控制中心");
             header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        TextView title = label(page == Page.KEYS ? "快捷键" :
+        TextView title = label(page == Page.KEYS ? "快捷键" : page == Page.CUSTOM ? "自定义按键" :
                 page == Page.DISPLAYS ? "切换显示器" : "控制中心", 18, palette.ink);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setPadding(dp(6), 0, 0, 0);
@@ -97,6 +117,7 @@ final class FlashLinkStreamTools {
             displayChoices.setOrientation(LinearLayout.VERTICAL);
             panel.addView(displayChoices);
         }
+        else if (page == Page.CUSTOM) customPanel();
         else keyPanel();
         boolean fresh = sheet.getVisibility() != View.VISIBLE;
         layer.setPanelOpen(true);
@@ -128,6 +149,7 @@ final class FlashLinkStreamTools {
 
     boolean collapse() {
         if (sheet.getVisibility() != View.VISIBLE) return false;
+        stopRecording();
         layer.clearModeHint();
         page = null;
         cursorSwitch = null;
@@ -139,8 +161,12 @@ final class FlashLinkStreamTools {
     }
 
     void setVisible(boolean visible) {
-        if (!visible) collapse();
+        if (!visible) {
+            collapse();
+            stopRecording();
+        }
         layer.setVisibility(visible ? View.VISIBLE : View.GONE);
+        customOverlay.setLayerVisible(visible);
     }
 
     void clearModeHint() {
@@ -334,6 +360,275 @@ final class FlashLinkStreamTools {
         row = row();
         item(row, "上一页", () -> key(KeyEvent.KEYCODE_PAGE_UP));
         item(row, "下一页", () -> key(KeyEvent.KEYCODE_PAGE_DOWN));
+
+        sectionLabel("自定义");
+        List<FlashLinkCustomKeys.Entry> entries = customKeys.entries();
+        if (entries.isEmpty()) {
+            TextView empty = label("还没有自定义按键。添加后可以固定到串流画面。", 13, palette.muted);
+            empty.setPadding(dp(6), dp(2), dp(6), dp(6));
+            panel.addView(empty);
+        }
+        Switch shown = new Switch(game);
+        shown.setText("在画面上显示自定义按键");
+        styleSwitch(shown);
+        shown.setChecked(customKeys.shown());
+        shown.setOnCheckedChangeListener((v, checked) -> customKeys.setShown(checked));
+
+        TextView arrange = button("调整位置", () -> {
+            if (!customKeys.hasPinned()) return;
+            collapse();
+            customOverlay.setEditing(true);
+        });
+        Runnable refreshPinControls = () -> {
+            boolean hasPinned = customKeys.hasPinned();
+            shown.setEnabled(hasPinned);
+            arrange.setEnabled(hasPinned);
+            arrange.setAlpha(hasPinned ? 1f : 0.45f);
+        };
+        refreshPinControls.run();
+        for (FlashLinkCustomKeys.Entry entry : entries) {
+            customRow(entry, refreshPinControls);
+        }
+
+        TextView add = button("＋ 添加自定义按键", () -> open(Page.CUSTOM));
+        add.setEnabled(!customKeys.full());
+        add.setAlpha(customKeys.full() ? 0.45f : 1f);
+        panel.addView(add, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        panel.addView(shown, new LinearLayout.LayoutParams(MATCH, dp(48)));
+        panel.addView(arrange, new LinearLayout.LayoutParams(MATCH, dp(48)));
+
+        TextView hint = label("长按画面上的按键也能进入调整位置。最多保存 "
+                + FlashLinkCustomKeys.MAX_ENTRIES + " 个，最多固定 "
+                + FlashLinkCustomKeys.MAX_PINNED + " 个。", 12, palette.muted);
+        hint.setPadding(dp(6), dp(2), dp(6), dp(6));
+        panel.addView(hint);
+    }
+
+    private void customRow(FlashLinkCustomKeys.Entry entry, Runnable refreshPinControls) {
+        LinearLayout line = row();
+        TextView send = button(entry.label,
+                () -> FlashLinkCustomKeys.send(entry.vk, entry.modifiers, game.shortcutSender));
+        send.setSingleLine(true);
+        send.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        sendParams.setMargins(dp(2), dp(2), dp(2), dp(2));
+        line.addView(send, sendParams);
+
+        CheckBox pin = new CheckBox(game);
+        pin.setText("固定");
+        pin.setTextSize(13);
+        pin.setTextColor(palette.muted);
+        pin.setButtonTintList(controlTint());
+        pin.setMinHeight(dp(48));
+        pin.setChecked(entry.pinned);
+        pin.setOnCheckedChangeListener((v, checked) -> {
+            if (customKeys.setPinned(entry.id, checked)) {
+                refreshPinControls.run();
+            } else {
+                pin.setChecked(!checked);
+                toast("最多固定 " + FlashLinkCustomKeys.MAX_PINNED + " 个按键");
+            }
+        });
+        line.addView(pin, new LinearLayout.LayoutParams(WRAP, dp(48)));
+
+        TextView remove = button("✕", () -> {
+            customKeys.remove(entry.id);
+            open(Page.KEYS);
+        });
+        remove.setContentDescription("删除 " + entry.label);
+        line.addView(remove, new LinearLayout.LayoutParams(dp(44), dp(48)));
+    }
+
+    private void customPanel() {
+        draftVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
+        draftModifiers = 0;
+        int[] bits = modifierBits();
+        String[] names = {"Ctrl", "Alt", "Shift", "Win"};
+        LinearLayout mods = row();
+        draftToggles = new TextView[bits.length];
+        for (int i = 0; i < bits.length; i++) {
+            final int bit = bits[i];
+            TextView toggle = button(names[i], () -> {
+                draftModifiers ^= bit;
+                refreshDraft();
+            });
+            draftToggles[i] = toggle;
+            addCell(mods, toggle, 44);
+        }
+
+        draftPreview = label("", 16, palette.accent);
+        draftPreview.setPadding(dp(6), dp(6), dp(6), dp(2));
+        panel.addView(draftPreview);
+
+        recordButton = button("录制按键", this::toggleRecording);
+        panel.addView(recordButton, new LinearLayout.LayoutParams(MATCH, dp(48)));
+
+        recordField = new EditText(game) {
+            @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+                return game.routeRecordingKey(event) || super.onKeyPreIme(keyCode, event);
+            }
+        };
+        recordField.setHint("录制时点此调出系统键盘，按下要录制的按键或组合键");
+        recordField.setTextColor(palette.ink);
+        recordField.setHintTextColor(palette.muted);
+        recordField.setSingleLine(true);
+        recordField.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                if (s.length() == 0) return;
+                s.clear();
+                if (recording) {
+                    draftMessage("输入法只发送了文本，无法录出键位。请改用物理键盘、蓝牙键盘或下方预设按键。");
+                }
+            }
+        });
+        panel.addView(recordField, new LinearLayout.LayoutParams(MATCH, dp(48)));
+
+        draftHint = label("可选下方预设按键，再用 Ctrl / Alt / Shift / Win 组合；也可以直接录制。", 12, palette.muted);
+        draftHint.setPadding(dp(6), dp(2), dp(6), dp(6));
+        panel.addView(draftHint);
+
+        LinearLayout grid = row();
+        int count = 0;
+        for (FlashLinkCustomKeys.Choice choice : FlashLinkCustomKeys.catalog()) {
+            TextView key = button(choice.label, () -> {
+                draftVk = choice.vk;
+                refreshDraft();
+            });
+            key.setTextSize(13);
+            key.setSingleLine(true);
+            addCell(grid, key, 44);
+            if (++count % 3 == 0) grid = row();
+        }
+
+        LinearLayout actions = row();
+        addCell(actions, button("取消", () -> open(Page.KEYS)), 48);
+        draftSave = button("保存", this::saveDraft);
+        addCell(actions, draftSave, 48);
+        refreshDraft();
+        refreshRecording();
+    }
+
+    private static int[] modifierBits() {
+        return new int[]{FlashLinkVirtualKeyboardLayout.MOD_CTRL, FlashLinkVirtualKeyboardLayout.MOD_ALT,
+                FlashLinkVirtualKeyboardLayout.MOD_SHIFT, FlashLinkVirtualKeyboardLayout.MOD_META};
+    }
+
+    private void refreshDraft() {
+        if (draftToggles != null) {
+            int[] bits = modifierBits();
+            for (int i = 0; i < draftToggles.length; i++) {
+                boolean on = (draftModifiers & bits[i]) != 0;
+                draftToggles[i].setSelected(on);
+                draftToggles[i].setTextColor(on ? palette.accent : palette.ink);
+            }
+        }
+        if (draftPreview != null) {
+            draftPreview.setText(FlashLinkCustomKeys.supported(draftVk)
+                    ? FlashLinkCustomKeys.label(draftVk, draftModifiers) : "请选择按键");
+        }
+        if (draftSave != null) {
+            boolean ready = FlashLinkCustomKeys.supported(draftVk);
+            draftSave.setEnabled(ready);
+            draftSave.setAlpha(ready ? 1f : 0.45f);
+        }
+    }
+
+    private void draftMessage(String message) {
+        if (draftHint != null) draftHint.setText(message);
+    }
+
+    private void saveDraft() {
+        if (!FlashLinkCustomKeys.supported(draftVk)) return;
+        if (customKeys.add(draftVk, draftModifiers)) {
+            open(Page.KEYS);
+            return;
+        }
+        draftMessage(customKeys.full()
+                ? "已达到 " + FlashLinkCustomKeys.MAX_ENTRIES + " 个上限，请先删除不用的按键。"
+                : "这个按键已经在列表里了。");
+    }
+
+    private void toggleRecording() {
+        if (recording) {
+            stopRecording();
+            return;
+        }
+        recording = true;
+        game.startKeyRecording(new FlashLinkGame.KeyRecordingListener() {
+            @Override public void recorded(int vk, byte modifiers) {
+                draftVk = vk;
+                draftModifiers = modifiers;
+                stopRecording();
+                refreshDraft();
+            }
+
+            @Override public void unsupported() {
+                draftMessage("输入法只发送了文本，无法录出键位。请改用物理键盘、蓝牙键盘或下方预设按键。");
+            }
+        });
+        if (recordField != null) {
+            recordField.requestFocus();
+            InputMethodManager input = (InputMethodManager) game.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (input != null) input.showSoftInput(recordField, InputMethodManager.SHOW_IMPLICIT);
+        }
+        refreshRecording();
+    }
+
+    private void stopRecording() {
+        if (!recording) return;
+        recording = false;
+        game.stopKeyRecording();
+        hideKeyboard();
+        refreshRecording();
+    }
+
+    /** The game already stopped recording (focus loss, pause); drop the editor state only. */
+    void cancelKeyRecording() {
+        if (!recording) return;
+        recording = false;
+        hideKeyboard();
+        refreshRecording();
+    }
+
+    private void hideKeyboard() {
+        if (recordField == null) return;
+        InputMethodManager input = (InputMethodManager) game.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (input != null) input.hideSoftInputFromWindow(recordField.getWindowToken(), 0);
+        recordField.clearFocus();
+    }
+
+    private void refreshRecording() {
+        if (recordButton != null) recordButton.setText(recording ? "停止录制" : "录制按键");
+    }
+
+    private void clearDraftViews() {
+        draftToggles = null;
+        draftPreview = null;
+        draftHint = null;
+        draftSave = null;
+        recordButton = null;
+        recordField = null;
+    }
+
+    /** Back key: stops recording first, then leaves the position-editing mode. */
+    boolean handleCustomKeysBack() {
+        if (recording) {
+            stopRecording();
+            return true;
+        }
+        return customOverlay.exitEditing();
+    }
+
+    private void sectionLabel(String text) {
+        TextView view = label(text, 12, palette.muted);
+        view.setPadding(dp(6), dp(10), dp(6), dp(2));
+        panel.addView(view);
+    }
+
+    private void toast(String message) {
+        Toast.makeText(game, message, Toast.LENGTH_SHORT).show();
     }
 
     private void key(int code) {
