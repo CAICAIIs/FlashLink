@@ -11,7 +11,7 @@ index 94fbb14..6c366ef 100644
          target_compile_definitions(${target_name} PRIVATE
                  NVENC_FACTORY_SUFFIX=${sdk_version}
 diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
-index a7c18bd..e97a177 100644
+index a7c18bd..042a73e 100644
 --- a/cmake/compile_definitions/windows.cmake
 +++ b/cmake/compile_definitions/windows.cmake
 @@ -37,12 +37,7 @@ add_definitions(-DMINIUPNP_STATICLIB)
@@ -38,6 +38,14 @@ index a7c18bd..e97a177 100644
  
  set(OPENSSL_LIBRARIES
          libssl.a
+@@ -89,6 +83,7 @@ set(OPENSSL_LIBRARIES
+ list(PREPEND PLATFORM_LIBRARIES
+         ${CURL_STATIC_LIBRARIES}
+         avrt
++        mmdevapi
+         d3d11
+         D3DCompiler
+         dwmapi
 diff --git a/src/config.cpp b/src/config.cpp
 index e0e8647..62bd224 100644
 --- a/src/config.cpp
@@ -135,6 +143,37 @@ index e0e8647..62bd224 100644
      return 0;
    }
  }  // namespace config
+diff --git a/src/audio.cpp b/src/audio.cpp
+index 28a3d81..6de8bd9 100644
+--- a/src/audio.cpp
++++ b/src/audio.cpp
+@@ -17,6 +17,12 @@
+ #include "thread_safe.h"
+ #include "utility.h"
+ 
++#ifdef _WIN32
++namespace platf::audio {
++  bool controller_capture_active();
++}
++#endif
++
+ namespace audio {
+   using namespace std::literals;
+   /**
+@@ -212,6 +218,13 @@ namespace audio {
+     if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
+       // If the selected sink is different than the current one, change sinks.
+       ref->restore_sink = ref->sink.host != *sink;
++#ifdef _WIN32
++      // Desktop capture is independent of the configured/virtual sink. Leave
++      // all render destinations in place, including an app's headphone route.
++      if (config.flags[config_t::HOST_AUDIO] && platf::audio::controller_capture_active()) {
++        ref->restore_sink = false;
++      }
++#endif
+       if (ref->restore_sink) {
+         if (control->set_sink(*sink)) {
+           return;
 diff --git a/src/confighttp.cpp b/src/confighttp.cpp
 index 1b47397..a98a589 100644
 --- a/src/confighttp.cpp
@@ -1447,6 +1486,695 @@ index 325f913..3acd5d6 100644
      /**
       * @brief Capture a frame.
       * @param push_captured_image_cb The callback that is called with captured image,
+diff --git a/src/platform/windows/audio.cpp b/src/platform/windows/audio.cpp
+index 9ace2a6..18ee9fd 100644
+--- a/src/platform/windows/audio.cpp
++++ b/src/platform/windows/audio.cpp
+@@ -5,7 +5,11 @@
+ #define INITGUID
+ 
+ // standard includes
++#include <atomic>
++#include <chrono>
++#include <cmath>
+ #include <format>
++#include <thread>
+ #include <utility>
+ 
+ // platform includes
+@@ -17,6 +21,7 @@
+ #include <synchapi.h>
+ 
+ // local includes
++#include "flashlink_loopback_timeline.h"
+ #include "src/config.h"
+ #include "src/logging.h"
+ #include "src/platform/common.h"
+@@ -344,6 +349,87 @@ namespace platf::audio {
+     },
+   };
+ 
++  // The MinGW SDK does not yet ship audioclientactivationparams.h. This is the
++  // AUDIOCLIENT_ACTIVATION_PARAMS blob for EXCLUDE_TARGET_PROCESS_TREE.
++  struct process_loopback_params {
++    DWORD activation_type = 1;
++    DWORD process_id = GetCurrentProcessId();
++    DWORD loopback_mode = 1;
++  };
++
++  class activation_handler_t final: public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
++  public:
++    handle_t completed {CreateEventW(nullptr, FALSE, FALSE, nullptr)};
++
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
++      if (!out) {
++        return E_POINTER;
++      }
++      if (iid == IID_IUnknown || iid == IID_IActivateAudioInterfaceCompletionHandler) {
++        *out = static_cast<IActivateAudioInterfaceCompletionHandler *>(this);
++      } else if (iid == IID_IAgileObject) {
++        *out = static_cast<IAgileObject *>(this);
++      } else {
++        *out = nullptr;
++        return E_NOINTERFACE;
++      }
++      AddRef();
++      return S_OK;
++    }
++
++    ULONG STDMETHODCALLTYPE AddRef() override {
++      return ++refs;
++    }
++
++    ULONG STDMETHODCALLTYPE Release() override {
++      auto remaining = --refs;
++      if (!remaining) {
++        delete this;
++      }
++      return remaining;
++    }
++
++    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation *) override {
++      SetEvent(completed.get());
++      return S_OK;
++    }
++
++  private:
++    std::atomic<ULONG> refs {1};
++  };
++
++  HRESULT activate_process_loopback(audio_client_t &client) {
++    util::safe_ptr<activation_handler_t, Release<activation_handler_t>> handler {new activation_handler_t()};
++    if (!handler->completed) {
++      return HRESULT_FROM_WIN32(GetLastError());
++    }
++
++    process_loopback_params params;
++    PROPVARIANT blob {};
++    blob.vt = VT_BLOB;
++    blob.blob.cbSize = sizeof(params);
++    blob.blob.pBlobData = reinterpret_cast<BYTE *>(&params);
++    using activation_t = IActivateAudioInterfaceAsyncOperation;
++    util::safe_ptr<activation_t, Release<activation_t>> operation;
++    auto hr = ActivateAudioInterfaceAsync(L"VAD\\Process_Loopback", IID_IAudioClient, &blob, handler.get(), &operation);
++    if (FAILED(hr)) {
++      return hr;
++    }
++    // The audio engine owns its reference to the callback until completion,
++    // including if activation runs past our fallback deadline.
++    auto wait = WaitForSingleObject(handler->completed.get(), 3000);
++    if (wait != WAIT_OBJECT_0) {
++      return HRESULT_FROM_WIN32(wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
++    }
++    HRESULT activation;
++    util::safe_ptr<IUnknown, Release<IUnknown>> result;
++    hr = operation->GetActivateResult(&activation, &result);
++    if (FAILED(hr) || FAILED(activation)) {
++      return FAILED(hr) ? hr : activation;
++    }
++    return result->QueryInterface(IID_IAudioClient, reinterpret_cast<void **>(&client));
++  }
++
+   /**
+    * @brief Create audio client.
+    *
+@@ -351,14 +437,10 @@ namespace platf::audio {
+    * @param format Pixel, audio, or protocol format being converted.
+    * @return Constructed audio client object.
+    */
+-  audio_client_t make_audio_client(device_t &device, const format_t &format) {
++  audio_client_t make_audio_client(device_t &device, const format_t &format, bool event_driven = true) {
+     audio_client_t audio_client;
+-    auto status = device->Activate(
+-      IID_IAudioClient,
+-      CLSCTX_ALL,
+-      nullptr,
+-      (void **) &audio_client
+-    );
++    auto status = device ? device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void **) &audio_client)
++                         : activate_process_loopback(audio_client);
+ 
+     if (FAILED(status)) {
+       BOOST_LOG(error) << "Couldn't activate Device: [0x"sv << util::hex(status).to_string_view() << ']';
+@@ -369,7 +451,7 @@ namespace platf::audio {
+     WAVEFORMATEXTENSIBLE capture_waveformat =
+       create_waveformat(sample_format_e::f32, format.channel_count, format.capture_waveformat_channel_mask);
+ 
+-    {
++    if (device) {
+       wave_format_t mixer_waveformat;
+       status = audio_client->GetMixFormat(&mixer_waveformat);
+       if (FAILED(status)) {
+@@ -390,7 +472,7 @@ namespace platf::audio {
+ 
+     status = audio_client->Initialize(
+       AUDCLNT_SHAREMODE_SHARED,
+-      AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
++      AUDCLNT_STREAMFLAGS_LOOPBACK | (event_driven ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0) |
+         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,  // Enable automatic resampling to 48 KHz
+       0,
+       0,
+@@ -569,17 +651,23 @@ namespace platf::audio {
+      * @return Capture status reported to the streaming pipeline.
+      */
+     capture_e sample(std::vector<float> &sample_out) override {
++      if (controller_route && controller_only() != requested_controller_route) {
++        return capture_e::reinit;
++      }
+       auto sample_size = sample_out.size();
+ 
+       // Refill the sample buffer if needed
+       while (sample_buf_pos - std::begin(sample_buf) < sample_size) {
+         auto capture_result = _fill_buffer();
+         if (capture_result == capture_e::timeout && continuous_audio) {
++          waiting_for_render = true;
+           // Write silence to sample_buf
+           std::fill_n(sample_buf_pos, sample_size, 0.0f);
+           sample_buf_pos += sample_size;
+         } else if (capture_result != capture_e::ok) {
+           return capture_result;
++        } else {
++          waiting_for_render = false;
+         }
+       }
+ 
+@@ -603,7 +691,7 @@ namespace platf::audio {
+      * @param capture_device Endpoint device to capture from; the default render device is used when empty.
+      * @return 0 on success; nonzero or negative platform status on failure.
+      */
+-    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device) {
++    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device, bool process_loopback = false) {
+       audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
+       if (!audio_event) {
+         BOOST_LOG(error) << "Couldn't create Event handle"sv;
+@@ -613,30 +701,7 @@ namespace platf::audio {
+ 
+       HRESULT status;
+ 
+-      status = CoCreateInstance(
+-        CLSID_MMDeviceEnumerator,
+-        nullptr,
+-        CLSCTX_ALL,
+-        IID_IMMDeviceEnumerator,
+-        (void **) &device_enum
+-      );
+-
+-      if (FAILED(status)) {
+-        BOOST_LOG(error) << "Couldn't create Device Enumerator [0x"sv << util::hex(status).to_string_view() << ']';
+-
+-        return -1;
+-      }
+-
+-      status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
+-      if (FAILED(status)) {
+-        BOOST_LOG(error) << "Couldn't register endpoint notification [0x"sv << util::hex(status).to_string_view() << ']';
+-
+-        return -1;
+-      }
+-
+-      select_capture_device(std::move(capture_device));
+-
+-      if (!device) {
++      if (!process_loopback && open_endpoint(std::move(capture_device))) {
+         return -1;
+       }
+ 
+@@ -662,9 +727,11 @@ namespace platf::audio {
+         return -1;
+       }
+ 
+-      REFERENCE_TIME default_latency;
+-      audio_client->GetDevicePeriod(&default_latency, nullptr);
+-      default_latency_ms = default_latency / 1000;
++      // The process-loopback client has no device period. Keep polling bounded
++      // so route changes and shutdown are observed even without render packets.
++      REFERENCE_TIME default_latency {};
++      default_latency_ms = !process_loopback && SUCCEEDED(audio_client->GetDevicePeriod(&default_latency, nullptr))
++                             ? default_latency / 1000 : 100;
+       continuous_audio = continuous;
+ 
+       std::uint32_t frames;
+@@ -675,6 +742,13 @@ namespace platf::audio {
+         return -1;
+       }
+ 
++      if (process_loopback && continuous) {
++        // Let an active render packet arrive before synthesizing silence.
++        // Once idle, emit one silent codec frame at its negotiated cadence.
++        silent_frame_ms = (frame_size * 1000 + sample_rate - 1) / sample_rate;
++        default_latency_ms = std::max(silent_frame_ms, (2 * frames * 1000 + sample_rate - 1) / sample_rate);
++      }
++
+       // *2 --> needs to fit double
+       sample_buf = util::buffer_t<float> {std::max(frames, frame_size) * 2 * channels_out};
+       sample_buf_pos = std::begin(sample_buf);
+@@ -711,6 +785,37 @@ namespace platf::audio {
+       return 0;
+     }
+ 
++    int open_endpoint(device_t capture_device) {
++      auto status = CoCreateInstance(
++        CLSID_MMDeviceEnumerator,
++        nullptr,
++        CLSCTX_ALL,
++        IID_IMMDeviceEnumerator,
++        (void **) &device_enum
++      );
++
++      if (FAILED(status)) {
++        BOOST_LOG(error) << "Couldn't create Device Enumerator [0x"sv << util::hex(status).to_string_view() << ']';
++
++        return -1;
++      }
++
++      status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
++      if (FAILED(status)) {
++        BOOST_LOG(error) << "Couldn't register endpoint notification [0x"sv << util::hex(status).to_string_view() << ']';
++
++        return -1;
++      }
++
++      select_capture_device(std::move(capture_device));
++
++      return device ? 0 : -1;
++    }
++
++    bool controller_only() {
++      return controller_route && WaitForSingleObject(controller_route.get(), 0) == WAIT_OBJECT_0;
++    }
++
+     /**
+      * @brief Select the endpoint used by this capture stream.
+      *
+@@ -768,7 +873,8 @@ namespace platf::audio {
+         }
+       }
+ 
+-      status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
++      auto timeout = waiting_for_render && silent_frame_ms ? silent_frame_ms : default_latency_ms;
++      status = WaitForSingleObjectEx(audio_event.get(), timeout, FALSE);
+       switch (status) {
+         case WAIT_OBJECT_0:
+           break;
+@@ -853,11 +959,27 @@ namespace platf::audio {
+     float *sample_buf_pos;  ///< Current write position in `sample_buf`.
+     int channels;  ///< Number of channels in the capture format.
+     bool continuous_audio;  ///< Whether audio packets continue during silence.
+-    bool follows_default_device;  ///< Whether capture follows the default render device rather than an explicit sink.
++    std::uint32_t silent_frame_ms = 0;
++    bool waiting_for_render = false;
++    handle_t controller_route;
++    bool requested_controller_route = false;
++    bool follows_default_device = false;  ///< Whether capture follows the default render device rather than an explicit sink.
+ 
+     HANDLE mmcss_task_handle = nullptr;  ///< MMCSS task handle for the audio capture thread.
+   };
+ 
++#include "flashlink_endpoint_mix.h"
++
++  handle_t open_controller_route() {
++    auto name = std::format(L"Local\\FlashLinkController-{}", GetCurrentProcessId());
++    return handle_t {OpenEventW(SYNCHRONIZE, FALSE, name.c_str())};
++  }
++
++  bool controller_capture_active() {
++    auto route = open_controller_route();
++    return route && WaitForSingleObject(route.get(), 0) == WAIT_OBJECT_0;
++  }
++
+   /**
+    * @brief Platform audio controller that manages sinks and microphone capture.
+    */
+@@ -875,6 +997,9 @@ namespace platf::audio {
+       {
+         auto device = default_device(device_enum);
+         if (!device) {
++          if (controller_capture_active()) {
++            return sink;
++          }
+           return std::nullopt;
+         }
+ 
+@@ -984,9 +1109,29 @@ namespace platf::audio {
+      * @param host_audio_enabled Whether host playback should remain enabled during capture.
+      * @return Microphone capture object for the requested audio layout.
+      */
+-    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, [[maybe_unused]] bool host_audio_enabled) override {
++    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, bool host_audio_enabled) override {
+       auto mic = std::make_unique<mic_wasapi_t>();
+ 
++      // Managed clients request host playback so FlashLink can mute the physical
++      // outputs itself. A paired client selects desktop capture over the host
++      // control channel, even when the normal stream has a configured sink.
++      handle_t route;
++      if (host_audio_enabled) {
++        route = open_controller_route();
++      }
++      if (route && WaitForSingleObject(route.get(), 0) == WAIT_OBJECT_0) {
++        if (mic->init(sample_rate, frame_size, channels, continuous_audio, nullptr, true) == 0) {
++          mic->controller_route = std::move(route);
++          mic->requested_controller_route = true;
++          BOOST_LOG(info) << "Controller audio: capturing the desktop mix with WASAPI process loopback";
++          return mic;
++        }
++        mic.reset();
++        BOOST_LOG(warning) << "Process loopback unavailable; mixing active render endpoints";
++        return make_endpoint_mix(sample_rate, frame_size, channels, continuous_audio, std::move(route));
++      }
++      mic->controller_route = std::move(route);
++
+       // Prefer the sink that was assigned to this capture session since it accounts
+       // for the priority between virtual and configured sinks.
+       const auto &requested_sink = assigned_sink.empty() ? config::audio.sink : assigned_sink;
+@@ -1484,6 +1629,18 @@ namespace platf::audio {
+       return microphone.follows_default_device;
+     }
+ 
++    capture_e sample_after_route_update(bool opened_controller_route, bool current_controller_route) {
++      mic_wasapi_t mic;
++      mic.controller_route.reset(CreateEventW(nullptr, TRUE, current_controller_route, nullptr));
++      mic.requested_controller_route = opened_controller_route;
++      // Queue one sample so an unchanged route can be tested without hardware.
++      mic.sample_buf = util::buffer_t<float> {2};
++      mic.sample_buf[0] = 0.0f;
++      mic.sample_buf_pos = std::begin(mic.sample_buf) + 1;
++      std::vector<float> sample(1);
++      return mic.sample(sample);
++    }
++
+     /**
+      * @brief Exercise the production default-device-change path without live audio hardware.
+      *
+diff --git a/src/platform/windows/flashlink_endpoint_mix.h b/src/platform/windows/flashlink_endpoint_mix.h
+new file mode 100644
+index 0000000..6fb0b26
+--- /dev/null
++++ b/src/platform/windows/flashlink_endpoint_mix.h
+@@ -0,0 +1,173 @@
++// Included by Windows audio.cpp inside platf::audio. Older Windows versions
++// expose one loopback client per render endpoint. Align their packets using the
++// shared QPC clock so an idle or slower device cannot hold up another output.
++class endpoint_mix_t final: public mic_t {
++  struct input_t {
++    std::wstring id;
++    audio_client_t client;
++    audio_capture_t capture;
++    loopback_packet_clock_t clock {SAMPLE_RATE};
++    std::uint32_t native_rate = 0;
++    std::optional<UINT64> next_position;
++    bool present = true;
++
++    HRESULT drain(loopback_timeline_t &timeline, std::int64_t cursor, std::int64_t now) {
++      for (;;) {
++        BYTE *data = nullptr;
++        UINT32 frames = 0;
++        DWORD flags = 0;
++        UINT64 position = 0, qpc = 0;
++        auto hr = capture->GetBuffer(&data, &frames, &flags, &position, &qpc);
++        if (hr == AUDCLNT_S_BUFFER_EMPTY || FAILED(hr)) {
++          return hr;
++        }
++        // GetBuffer reports the first frame using the same 100 ns QPC units
++        // on every endpoint. Device positions instead have separate origins.
++        auto start = static_cast<std::int64_t>(std::llround(static_cast<double>(qpc) * SAMPLE_RATE / 10000000.0));
++        // Position is in native device frames, while GetBuffer returns frames
++        // at the negotiated 48 kHz. Allow for rounding during resampling.
++        bool contiguous = next_position && position + 2 >= *next_position && position <= *next_position + 2;
++        if (native_rate) {
++          next_position = position + (static_cast<UINT64>(native_rate) * frames + SAMPLE_RATE / 2) / SAMPLE_RATE;
++        }
++        auto span = clock.place(start, frames, cursor, now, !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR),
++                                flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, contiguous);
++        timeline.add(span.mix_from, span.start, frames,
++                     flags & AUDCLNT_BUFFERFLAGS_SILENT ? nullptr : reinterpret_cast<const float *>(data), span.duration);
++        hr = capture->ReleaseBuffer(frames);
++        if (FAILED(hr)) {
++          return hr;
++        }
++      }
++    }
++  };
++  device_enum_t devices;
++  std::vector<std::unique_ptr<input_t>> inputs;
++  handle_t route;
++  const format_t &format;
++  loopback_timeline_t timeline;
++  const std::int64_t frame_size;
++  const bool continuous;
++  LARGE_INTEGER frequency {};
++  std::int64_t cursor = 0;
++  std::int64_t latency_frames = SAMPLE_RATE / 25;
++  std::chrono::steady_clock::time_point refresh_at {};
++
++  std::int64_t now_frame() const {
++    LARGE_INTEGER counter;
++    QueryPerformanceCounter(&counter);
++    return static_cast<std::int64_t>(static_cast<double>(counter.QuadPart) * SAMPLE_RATE / frequency.QuadPart);
++  }
++
++  HRESULT refresh() {
++    collection_t active;
++    auto hr = devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &active);
++    UINT count = 0;
++    if (FAILED(hr) || FAILED(hr = active->GetCount(&count))) {
++      return hr;
++    }
++    for (auto &input : inputs) {
++      input->present = false;
++    }
++    for (UINT index = 0; index < count; ++index) {
++      device_t device;
++      wstring_t id;
++      if (FAILED(active->Item(index, &device)) || FAILED(device->GetId(&id))) {
++        continue;  // Hot-unplugged between enumeration and lookup.
++      }
++      auto existing = std::find_if(inputs.begin(), inputs.end(), [&](const auto &input) { return input->id == id.get(); });
++      if (existing != inputs.end()) {
++        (*existing)->present = true;
++        continue;
++      }
++
++      auto input = std::make_unique<input_t>();
++      input->id = id.get();
++      input->client = make_audio_client(device, format, false);
++      if (!input->client) {
++        continue;
++      }
++      wave_format_t native_format;
++      if (SUCCEEDED(input->client->GetMixFormat(&native_format))) {
++        input->native_rate = native_format->nSamplesPerSec;
++      }
++      hr = input->client->GetService(IID_IAudioCaptureClient, reinterpret_cast<void **>(&input->capture));
++      if (SUCCEEDED(hr)) {
++        hr = input->client->Start();
++      }
++      if (FAILED(hr)) {
++        BOOST_LOG(warning) << "Couldn't start loopback on " << utf_utils::to_utf8(input->id) << ": 0x" << util::hex(hr).to_string_view();
++        continue;
++      }
++      UINT32 buffer_frames = 0;
++      if (SUCCEEDED(input->client->GetBufferSize(&buffer_frames))) {
++        latency_frames = std::max(latency_frames, buffer_frames + frame_size);
++      }
++      inputs.push_back(std::move(input));
++    }
++    std::erase_if(inputs, [](const auto &input) { return !input->present; });
++    timeline.reserve(latency_frames + frame_size + SAMPLE_RATE / 10);
++    return S_OK;
++  }
++
++public:
++  endpoint_mix_t(handle_t route, const format_t &format, std::uint32_t frame_size, bool continuous):
++      route(std::move(route)), format(format), timeline(format.channel_count), frame_size(frame_size), continuous(continuous) {}
++
++  bool init() {
++    if (!QueryPerformanceFrequency(&frequency) ||
++        FAILED(CoCreateInstance(CLSID_MMDeviceEnumerator, nullptr, CLSCTX_ALL, IID_IMMDeviceEnumerator,
++                                reinterpret_cast<void **>(&devices))) || FAILED(refresh())) {
++      return false;
++    }
++    refresh_at = std::chrono::steady_clock::now() + 500ms;
++    cursor = now_frame() - latency_frames;
++    return true;
++  }
++
++  capture_e sample(std::vector<float> &out) override {
++    if (WaitForSingleObject(route.get(), 0) != WAIT_OBJECT_0) {
++      return capture_e::reinit;
++    }
++    if (std::chrono::steady_clock::now() >= refresh_at) {
++      if (FAILED(refresh())) {
++        return capture_e::reinit;
++      }
++      refresh_at = std::chrono::steady_clock::now() + 500ms;
++    }
++    auto now = now_frame();
++    // Drop stale audio after suspend or a long scheduling pause.
++    if (now - latency_frames - cursor > SAMPLE_RATE / 10) {
++      cursor = now - latency_frames;
++    }
++    auto limit = cursor + frame_size;
++    auto wait = limit + latency_frames - now;
++    if (wait > 0) {
++      std::this_thread::sleep_for(std::chrono::duration<double>(static_cast<double>(wait) / SAMPLE_RATE));
++    }
++    now = now_frame();
++    std::erase_if(inputs, [&](const auto &input) {
++      auto hr = input->drain(timeline, cursor, now);
++      if (FAILED(hr)) {
++        BOOST_LOG(warning) << "Loopback interrupted on " << utf_utils::to_utf8(input->id) << ": 0x" << util::hex(hr).to_string_view();
++      }
++      return FAILED(hr);
++    });
++    bool received = timeline.read(cursor, out);
++    cursor = limit;
++    if (WaitForSingleObject(route.get(), 0) != WAIT_OBJECT_0) {
++      return capture_e::reinit;
++    }
++    return received || continuous ? capture_e::ok : capture_e::timeout;
++  }
++};
++
++std::unique_ptr<mic_t> make_endpoint_mix(std::uint32_t sample_rate, std::uint32_t frame_size,
++                                         int channels, bool continuous_audio, handle_t route) {
++  auto format = std::find_if(formats.begin(), formats.end(), [&](const auto &f) { return f.channel_count == channels; });
++  if (sample_rate != SAMPLE_RATE || format == formats.end() || frame_size == 0) {
++    return nullptr;
++  }
++  auto mix = std::make_unique<endpoint_mix_t>(std::move(route), *format, frame_size, continuous_audio);
++  return mix->init() ? std::move(mix) : nullptr;
++}
+diff --git a/src/platform/windows/flashlink_loopback_timeline.h b/src/platform/windows/flashlink_loopback_timeline.h
+new file mode 100644
+index 0000000..3e0d38b
+--- /dev/null
++++ b/src/platform/windows/flashlink_loopback_timeline.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++
++namespace platf::audio {
++  class loopback_packet_clock_t {
++    int rate;
++    std::int64_t previous_end = 0;
++    double clock_error = 0.0;
++
++  public:
++    struct span_t {
++      std::int64_t start;
++      std::int64_t mix_from;
++      std::uint32_t duration;
++    };
++
++    explicit loopback_packet_clock_t(int rate): rate(rate) {}
++
++    span_t place(std::int64_t start, std::uint32_t frames, std::int64_t cursor, std::int64_t now,
++                 bool timestamp_valid, bool discontinuity, bool position_contiguous) {
++      // Resampled virtual endpoints can report stale QPC without flagging it.
++      timestamp_valid = timestamp_valid && start >= cursor && start <= now + rate / 200;
++      if (!timestamp_valid) {
++        start = now - frames;
++      }
++      auto delta = start - previous_end;
++      auto duration = frames;
++      if (previous_end >= cursor && previous_end <= now + rate / 100 &&
++          !discontinuity && (position_contiguous || !timestamp_valid || std::abs(delta) <= rate / 500)) {
++        // Stitch consecutive packets through timestamp jitter. Follow sustained
++        // clock drift by gently resampling one extra or one fewer frame.
++        start = previous_end;
++        if (timestamp_valid && frames > 1) {
++          clock_error += (static_cast<double>(delta) - clock_error) / 64.0;
++          if (clock_error > rate / 2000) {
++            ++duration;
++          } else if (clock_error < -rate / 2000) {
++            --duration;
++          }
++        }
++      } else {
++        clock_error = 0.0;
++      }
++      // A backwards correction must not mix this endpoint with itself.
++      auto mix_from = std::max(cursor, previous_end);
++      previous_end = std::max(previous_end, start + duration);
++      return {start, mix_from, duration};
++    }
++  };
++
++  // Each slot carries its absolute 48 kHz frame number. The capture thread drains
++  // WASAPI immediately, then emits each Opus frame after the alignment delay.
++  class loopback_timeline_t {
++    struct slot_t {
++      std::int64_t frame = -1;
++      std::array<float, 8> values {};
++    };
++    std::vector<slot_t> slots;
++    int channels;
++
++  public:
++    explicit loopback_timeline_t(int channels): channels(channels) {}
++
++    void reserve(std::size_t frames) {
++      if (frames <= slots.size()) {
++        return;
++      }
++      std::vector<slot_t> enlarged(frames);
++      for (auto &slot : slots) {
++        if (slot.frame >= 0 && enlarged[slot.frame % frames].frame < slot.frame) {
++          enlarged[slot.frame % frames] = slot;
++        }
++      }
++      slots.swap(enlarged);
++    }
++
++    void add(std::int64_t cursor, std::int64_t start, std::uint32_t frames, const float *data, std::uint32_t duration) {
++      auto first = std::max(cursor, start);
++      auto limit = std::min(cursor + static_cast<std::int64_t>(slots.size()), start + duration);
++      for (auto frame = first; frame < limit; ++frame) {
++        auto &slot = slots[frame % slots.size()];
++        if (slot.frame != frame) {
++          slot = {frame, {}};
++        }
++        if (data) {
++          if (duration != frames) {
++            auto position = static_cast<double>(frame - start) * (frames - 1) / std::max(1u, duration - 1);
++            auto left = static_cast<std::uint32_t>(position);
++            auto right = std::min(left + 1, frames - 1);
++            auto fraction = static_cast<float>(position - left);
++            for (int channel = 0; channel < channels; ++channel) {
++              auto a = data[left * channels + channel];
++              auto b = data[right * channels + channel];
++              slot.values[channel] += a + fraction * (b - a);
++            }
++            continue;
++          }
++          auto src = data + (frame - start) * channels;
++          for (int channel = 0; channel < channels; ++channel) {
++            slot.values[channel] += src[channel];
++          }
++        }
++      }
++    }
++
++    bool read(std::int64_t begin, std::vector<float> &out) const {
++      bool received = false;
++      for (std::size_t index = 0; index < out.size(); index += channels) {
++        const auto &slot = slots[begin % slots.size()];
++        bool present = slot.frame == begin;
++        ++begin;
++        received |= present;
++        for (int channel = 0; channel < channels; ++channel) {
++          out[index + channel] = present ? std::clamp(slot.values[channel], -1.0f, 1.0f) : 0.0f;
++        }
++      }
++      return received;
++    }
++  };
++}  // namespace platf::audio
 diff --git a/src/platform/windows/display.h b/src/platform/windows/display.h
 index 514cb31..6aecba2 100644
 --- a/src/platform/windows/display.h
@@ -3501,6 +4229,93 @@ index 63f3cf5..1fe65d3 100644
 +
    // encoders
    extern encoder_t software;
+ 
+diff --git a/tests/unit/platform/windows/test_audio.cpp b/tests/unit/platform/windows/test_audio.cpp
+index 27cba09..8a095c4 100644
+--- a/tests/unit/platform/windows/test_audio.cpp
++++ b/tests/unit/platform/windows/test_audio.cpp
+@@ -16,11 +16,13 @@
+ 
+   // local includes
+   #include "src/platform/common.h"
++  #include "src/platform/windows/flashlink_loopback_timeline.h"
+ 
+ namespace platf::audio::tests {
+   bool sink_device_available(const std::string &sink, IMMDeviceEnumerator *device_enum);
+   bool microphone_available(const std::string &assigned_sink, const std::string &configured_sink, IMMDeviceEnumerator *device_enum);
+   bool capture_follows_default_device(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device);
++  capture_e sample_after_route_update(bool opened_controller_route, bool current_controller_route);
+   capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count);
+ }  // namespace platf::audio::tests
+ 
+@@ -328,6 +330,68 @@ TEST(WindowsAudioTest, RejectsUnavailableResolvedEndpoints) {
+   EXPECT_FALSE(platf::audio::tests::sink_device_available("virtual-Stereoendpoint-id", &inactive_enumerator));
+ }
+ 
++TEST(WindowsAudioTest, ManagedRouteChangeReopensCaptureBeforeDeliveringBufferedAudio) {
++  using platf::audio::tests::sample_after_route_update;
++  EXPECT_EQ(sample_after_route_update(false, true), platf::capture_e::reinit);
++  EXPECT_EQ(sample_after_route_update(true, false), platf::capture_e::reinit);
++  // Even a controller route on fallback retains its requested route, so it stays open.
++  EXPECT_EQ(sample_after_route_update(true, true), platf::capture_e::ok);
++  EXPECT_EQ(sample_after_route_update(false, false), platf::capture_e::ok);
++}
++
++TEST(WindowsAudioTest, MixesTimestampedPacketsAcrossEndpointClocksAndCodecFrames) {
++  platf::audio::loopback_timeline_t timeline(2);
++  timeline.reserve(8);
++  std::vector<float> output(6);
++  const float a[] = {0.25f, 0.5f, 0.5f, 0.25f, 0.75f, -0.75f};
++  const float b[] = {0.75f, -0.5f, 0.5f, -0.5f};
++  timeline.add(10, 11, 3, a, 3);
++  timeline.add(10, 12, 2, b, 2);
++  EXPECT_TRUE(timeline.read(10, output));
++  EXPECT_EQ(output, (std::vector<float>{0, 0, 0.25f, 0.5f, 1.0f, -0.25f}));
++  timeline.reserve(16);
++  EXPECT_TRUE(timeline.read(13, output));
++  EXPECT_EQ(output, (std::vector<float>{1.0f, -1.0f, 0, 0, 0, 0}));
++  EXPECT_FALSE(timeline.read(16, output));
++}
++
++TEST(WindowsAudioTest, StaleDriverTimestampsDoNotDropOrDoubleCountAResampledEndpoint) {
++  platf::audio::loopback_packet_clock_t clock(48000);
++  auto first = clock.place(50, 480, 1000, 2920, true, false, false);
++  EXPECT_EQ(first.start, 2440);
++  auto stale = clock.place(100, 480, 1480, 3400, true, false, true);
++  EXPECT_EQ(stale.start, 2920);
++  auto backwards = clock.place(3210, 480, 1960, 3880, true, false, false);
++  EXPECT_EQ(backwards.start, 3210);
++  EXPECT_EQ(backwards.mix_from, 3400);
++  EXPECT_EQ(backwards.duration, 480u);
++  auto contiguous = clock.place(4000, 480, 2440, 4360, true, false, true);
++  EXPECT_EQ(contiguous.start, 3690);
++}
++
++TEST(WindowsAudioTest, CorrectsClockDriftWithoutGapsOrDoubleCountingChannels) {
++  platf::audio::loopback_timeline_t timeline(2);
++  timeline.reserve(8);
++  const float packet[] = {0.0f, 0.5f, 1.0f, -0.5f};
++  timeline.add(0, 0, 2, packet, 3);
++  std::vector<float> output(6);
++  EXPECT_TRUE(timeline.read(0, output));
++  EXPECT_EQ(output, (std::vector<float>{0.0f, 0.5f, 0.5f, 0.0f, 1.0f, -0.5f}));
++}
++
++TEST(WindowsAudioTest, SilentPacketsPreserveOtherAudioAndLatePacketsDoNotReplay) {
++  platf::audio::loopback_timeline_t timeline(1);
++  timeline.reserve(4);
++  std::vector<float> output(4);
++  const float samples[] = {0.75f, 0.5f, 0.25f, 0.125f};
++  timeline.add(19, 17, 4, samples, 4);
++  timeline.add(19, 19, 4, nullptr, 4);
++  EXPECT_TRUE(timeline.read(19, output));
++  EXPECT_EQ(output, (std::vector<float>{0.25f, 0.125f, 0, 0}));
++  EXPECT_FALSE(timeline.read(23, output));
++  EXPECT_EQ(output, std::vector<float>(4, 0));
++}
++
+ TEST(WindowsAudioTest, DefaultFollowingCaptureReinitializesAfterRenderEndpointChange) {
+   int callback_count = 0;
  
 diff --git a/tests/unit/platform/windows/test_pointer_viewport.cpp b/tests/unit/platform/windows/test_pointer_viewport.cpp
 new file mode 100644

@@ -288,6 +288,10 @@ fn run_engine(
         let _ = child.wait();
         return Err(format!("无法管理串流进程：{e}"));
     }
+    // A paired client can reconnect as soon as the engine starts listening.
+    // Give its first capture object the route event before waiting for readiness.
+    let capture_event = crate::audio::capture_event(child.id())
+        .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let api = loop {
         if super::privacy::locked() != Some(false) {
@@ -327,6 +331,8 @@ fn run_engine(
     let nearby = Nearby::start(base, &name, &cert, &key).map_err(|e| {
         format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
     })?;
+    let mut audio =
+        crate::audio::Playback::new(&nearby, &api, ui, child.id(), base, dir, capture_event);
     let _ = ui.send(Event::Online {
         base,
         exe: engine.path.clone(),
@@ -334,8 +340,8 @@ fn run_engine(
     });
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;
-    let mut audio = crate::audio::Playback::new(&nearby, &api, ui, child.id(), base);
     let mut next_poll = Instant::now();
+    let mut next_audio_poll = next_poll;
     let mut next_deferred = Instant::now();
     let mut failures = 0;
     let mut privacy = PrivacySession::new(dir, &nearby, &api, ui, child.id());
@@ -424,7 +430,10 @@ fn run_engine(
                 log_note(&profile.log)
             ));
         }
-        let command = commands.recv_timeout(Duration::from_millis(150));
+        let wait = next_audio_poll
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(150));
+        let command = commands.recv_timeout(wait);
         let stopping_for_update = matches!(&command, Ok(Action::StopForUpdate));
         let check_update = stopping_for_update || matches!(&command, Ok(Action::CheckUpdateIdle));
         match command {
@@ -464,11 +473,14 @@ fn run_engine(
             _ => {}
         }
         privacy.remote(setup, active.is_some());
+        if Instant::now() >= next_audio_poll || check_update {
+            audio.poll();
+            next_audio_poll = Instant::now() + audio.poll_interval();
+        }
         if !check_update && Instant::now() < next_poll {
             continue;
         }
         next_poll = Instant::now() + Duration::from_millis(650);
-        audio.poll();
         if super::privacy::locked() != Some(false) {
             if let Some(g) = privacy.guard.as_mut() {
                 g.finish(dir, "guard_desktop_unavailable");

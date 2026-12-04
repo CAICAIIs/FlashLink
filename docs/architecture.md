@@ -67,11 +67,15 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 ## 串流声音与 Windows 主音量
 
-两个安卓入口读写同一组播放位置和断开偏好。播放器启动前会用已配对证书探测主机能力。支持声音控制时，Moonlight 请求 Sunshine 保留默认播放设备，Windows 继续采集该设备的 WASAPI 回环音频。安卓单独调整串流 `AudioTrack` 的增益，所以「仅电脑播放」也能读到用户真实的媒体音量。老主机沿用 Moonlight 的播放协商。[安卓设置](../apps/android/src/main/java/com/limelight/FlashLinkAudio.java) · [播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)
+两个安卓入口读写同一组播放位置和断开偏好。播放器启动前会用已配对证书探测主机能力。支持声音控制时，Moonlight 请求 Sunshine 保留 Windows 默认播放设备。安卓单独调整串流 `AudioTrack` 的增益，所以「仅电脑播放」也能读到用户真实的媒体音量。老主机沿用 Moonlight 的播放协商。[安卓设置](../apps/android/src/main/java/com/limelight/FlashLinkAudio.java) · [播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)
 
-两端都支持开流前静音时，选择「仅手机或平板播放」会先向 Windows 发送准备请求。Windows 成功静音默认输出后才应答，安卓收到确认才启动媒体。若启动取消或准备心跳过期，主机会撤销这次临时静音。串流建立后，安卓通过双向 TLS 心跳更新播放位置、断开策略、媒体音量百分比和静音状态。Windows 按客户端身份、会话编号和包序号接收更新。主动退出附带最终音量。在同一会话内调整画质期间，现有声音心跳持续运行。[安卓会话通道](../apps/android/src/main/java/com/limelight/FlashLinkPrivacyLease.java) · [Windows 消息处理](../crates/host-windows/src/audio_wire.rs)
+两端都支持开流前静音时，选择「仅手机或平板播放」会先向 Windows 发送准备请求。Windows 枚举当前已启用的播放设备，逐个确认静音后才应答，安卓收到确认才启动媒体。若启动取消或准备心跳过期，主机会撤销这次临时静音。串流建立后，安卓通过双向 TLS 心跳更新播放位置、断开策略、媒体音量百分比和静音状态。Windows 按客户端身份、会话编号和包序号接收更新。主动退出附带最终音量。在同一会话内调整画质期间，现有声音心跳持续运行。[安卓会话通道](../apps/android/src/main/java/com/limelight/FlashLinkPrivacyLease.java) · [Windows 消息处理](../crates/host-windows/src/audio_wire.rs)
 
-声音控制心跳超出重连宽限期时，Windows 检查当前 Sunshine 进程是否仍持有媒体音频端口。媒体仍在线时保留串流路由，会话结束后用最后收到的样本执行断开策略。「跟随」写入音量和静音状态，「保持电脑静音」只设静音，保留 Windows 滑块位置。如果默认设备暂时不可用，运行中的主机会在设备恢复后重试。串流切回本机播放时，主机只撤销 FlashLink 施加的临时静音。[声音策略](../crates/host-windows/src/audio.rs) · [媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
+「仅手机或平板播放」覆盖整个串流桌面。即使游戏走默认音箱、播放器单独走 USB 耳机，控制端也能听到两者。Windows 主机对就绪的播放端点施加临时静音，同时保留各端点的音量滑块，并在串流中检查新接入的设备。主机会记录自己施加的静音，以便切换播放位置或重启后恢复。原先由用户静音的设备保留原状态。[声音策略](../crates/host-windows/src/audio.rs) · [设备恢复记录](../crates/host-windows/src/audio_recovery.rs)
+
+串流引擎优先使用 Windows 进程回环采集引擎进程树以外的系统播放流。这条路径独立于物理输出，防窥模式使 HDMI 端点下线时可以继续采集。无法打开进程回环时，引擎分别打开可用播放端点的 WASAPI 回环，将音频转换为 48 kHz，按数据包的时间戳对齐并混音。此时各端点的实际采集电平仍取决于其驱动。切回「两端同时播放」或「仅电脑播放」后，引擎恢复原有的端点采集。[引擎补丁](../integrations/sunshine/live-settings.patch) · [微软进程回环说明](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)
+
+声音心跳超出宽限期时，主机检查 Sunshine 是否仍持有媒体音频端口。媒体仍在线时保留当前路由。会话结束时，「跟随」把控制端最后上报的音量和静音状态应用到 Windows 默认输出，其余设备撤销本次临时静音。「保持电脑静音」使仅手机播放时在用的输出继续静音，并保留各端点音量。[媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
 
 ## 构建
 

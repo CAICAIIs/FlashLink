@@ -1,4 +1,6 @@
 use crate::lan::audio_wire::{AudioOutput, AudioSession, DisconnectPolicy};
+#[path = "audio_recovery.rs"]
+mod recovery;
 use std::{
     io,
     time::{Duration, Instant},
@@ -9,8 +11,9 @@ const QUALITY_HANDOFF_GRACE: Duration = Duration::from_secs(35);
 const DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 trait Mixer {
-    type Endpoint: Eq;
+    type Endpoint: Eq + Clone + serde::Serialize + serde::de::DeserializeOwned;
     fn default_endpoint(&self) -> io::Result<Self::Endpoint>;
+    fn active_endpoints(&self) -> io::Result<Vec<Self::Endpoint>>;
     fn muted(&self, endpoint: &Self::Endpoint) -> io::Result<bool>;
     fn set(&mut self, endpoint: &Self::Endpoint, volume: Option<u8>, muted: bool)
         -> io::Result<()>;
@@ -20,19 +23,28 @@ type SampleKey = ([u8; 32], u64, Instant);
 
 struct PlaybackPolicy<M: Mixer> {
     mixer: M,
+    // The effective route after applying preparation, handoff and disconnect policy.
+    controller_capture: bool,
     // Remember only endpoints that were audible when this client requested silence.
     silenced: Vec<(M::Endpoint, Option<Instant>)>,
+    recovery: Option<recovery::PendingUnmutes<M::Endpoint>>,
     finished: Option<SampleKey>,
     finish_retry: Option<(SampleKey, Instant)>,
+    // A disconnected viewer gets one final decision per active speaker. If one
+    // fails, retry it without overriding later local changes on completed devices.
+    pending_final_mutes: Option<(SampleKey, Vec<M::Endpoint>)>,
 }
 
 impl<M: Mixer> PlaybackPolicy<M> {
     fn new(mixer: M) -> Self {
         Self {
             mixer,
+            controller_capture: false,
             silenced: Vec::new(),
+            recovery: None,
             finished: None,
             finish_retry: None,
+            pending_final_mutes: None,
         }
     }
 
@@ -53,16 +65,20 @@ impl<M: Mixer> PlaybackPolicy<M> {
         stopping: bool,
         media_active: impl FnOnce() -> bool,
     ) -> io::Result<()> {
+        self.controller_capture = false;
         if stopping {
             // The host is exiting. Try pending device operations one last time.
             self.finish_retry = None;
             for (_, retry_at) in &mut self.silenced {
-                *retry_at = None;
+                if retry_at.is_some() {
+                    *retry_at = Some(now);
+                }
             }
         }
         let Some(session) = session else {
             self.finish_retry = None;
-            return self.release_except(None, now);
+            self.pending_final_mutes = None;
+            return self.release_all(now);
         };
         let key = (session.owner, session.id, session.last_seen);
         let grace = if session.handoff {
@@ -71,7 +87,7 @@ impl<M: Mixer> PlaybackPolicy<M> {
             RECONNECT_GRACE
         };
         if self.finished == Some(key) {
-            return self.release_except(None, now);
+            return self.release_all(now);
         }
         if stopping
             || session.ended
@@ -86,66 +102,168 @@ impl<M: Mixer> PlaybackPolicy<M> {
             {
                 return Ok(());
             }
-            if let Err(error) = self.finish(session) {
+            if let Err(error) = self.finish(session, key) {
                 self.finish_retry = Some((key, now + DEVICE_RETRY_INTERVAL));
                 return Err(error);
             }
             self.finished = Some(key);
             self.finish_retry = None;
-            return self.release_except(None, now);
+            return self.release_all(now);
         }
 
         self.finished = None;
         self.finish_retry = None;
+        self.pending_final_mutes = None;
         if session.sample.output != AudioOutput::Controller {
-            return self.release_except(None, now);
+            return self.release_all(now);
         }
-        self.silence_default(now)
+        self.silence_outputs(false)
     }
 
-    fn silence_default(&mut self, now: Instant) -> io::Result<()> {
-        let current = self.mixer.default_endpoint()?;
-        let was_muted = self.mixer.muted(&current)?;
-        if !was_muted {
-            self.mixer.set(&current, None, true)?;
+    fn save_owned(&mut self, except: &[M::Endpoint]) -> io::Result<()> {
+        if let Some(journal) = &mut self.recovery {
+            journal.save(&self.silenced, except)?;
         }
-        let cleanup = self.release_except(Some(&current), now);
-        if !was_muted && !self.silenced.iter().any(|(id, _)| *id == current) {
-            self.silenced.push((current, None));
-        }
-        cleanup
+        Ok(())
     }
 
-    fn confirm_silence(&mut self, now: Instant) -> io::Result<()> {
-        self.silence_default(now)?;
-        let current = self.mixer.default_endpoint()?;
-        if self.mixer.muted(&current)? {
-            Ok(())
+    fn load_owned(
+        &mut self,
+        dir: &std::path::Path,
+        valid: impl Fn(&M::Endpoint) -> bool,
+    ) -> io::Result<()> {
+        let mut journal = recovery::PendingUnmutes::new(dir);
+        let result = journal.restore(self, valid);
+        self.recovery = Some(journal);
+        result
+    }
+
+    fn mute_endpoint(&mut self, id: &M::Endpoint) -> io::Result<()> {
+        let owned = self.silenced.iter_mut().find(|(owned, _)| owned == id);
+        let already_owned = owned.is_some();
+        if let Some((_, retry_at)) = owned {
+            *retry_at = None;
+        }
+        if self.mixer.muted(id)? {
+            return Ok(());
+        }
+        if already_owned {
+            return self.mixer.set(id, None, true);
+        }
+        // Persist ownership before touching a previously audible endpoint. A process
+        // exit between muting two speakers must still let the next host release them.
+        self.silenced.push((id.clone(), None));
+        let result = self
+            .save_owned(&[])
+            .and_then(|()| self.mixer.set(id, None, true));
+        if result.is_err() {
+            self.silenced.pop();
+            self.save_owned(&[])?;
+        }
+        result
+    }
+
+    fn silence_outputs(&mut self, confirm: bool) -> io::Result<()> {
+        // A live session already owns the controller route. Retrying a local
+        // mute must not move its capture back to the physical default device.
+        self.controller_capture = !confirm;
+        let active = self.mixer.active_endpoints()?;
+        let mut result = Ok(());
+        for id in &active {
+            if let Err(e) = self.mute_endpoint(id) {
+                result = Err(e);
+            }
+        }
+        // Keep our mute on unplugged endpoints until this route ends. Reconnecting a
+        // device during controller-only playback must not cause an intermediate unmute.
+        if confirm {
+            // Re-enumerate before acknowledging preparation. An unplugged endpoint's
+            // pending cleanup must not prevent a stream on the remaining muted devices.
+            for id in self.mixer.active_endpoints()? {
+                match self.mixer.muted(&id) {
+                    Ok(true) => (),
+                    outcome => {
+                        if self.mixer.active_endpoints()?.contains(&id) {
+                            return Err(outcome.err().unwrap_or_else(|| {
+                                io::Error::other("playback endpoint is not muted")
+                            }));
+                        }
+                    }
+                }
+            }
         } else {
-            Err(io::Error::other("default playback endpoint is not muted"))
+            result?;
         }
+        self.controller_capture = true;
+        Ok(())
     }
 
-    fn finish(&mut self, session: AudioSession) -> io::Result<()> {
-        let current = self.mixer.default_endpoint()?;
+    fn confirm_silence(&mut self) -> io::Result<()> {
+        self.silence_outputs(true)
+    }
+
+    fn disown(&mut self, id: &M::Endpoint) -> io::Result<()> {
+        self.save_owned(std::slice::from_ref(id))?;
+        self.silenced.retain(|(owned, _)| owned != id);
+        Ok(())
+    }
+
+    fn finish_controller_mutes(&mut self, key: SampleKey) -> io::Result<()> {
+        let active = self.mixer.active_endpoints()?;
+        let targets = match self.pending_final_mutes.take() {
+            Some((old, remaining)) if old == key => remaining,
+            _ => active.clone(),
+        };
+        let mut remaining = Vec::new();
+        let mut result = Ok(());
+        for id in targets {
+            if !active.contains(&id) {
+                continue;
+            }
+            let commit = self.mixer.muted(&id).and_then(|already_muted| {
+                // Verify reachability before retiring temporary ownership. If this
+                // device went offline its mute must still be recoverable on return.
+                self.disown(&id)?;
+                if !already_muted {
+                    self.mixer.set(&id, None, true)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = commit {
+                remaining.push(id);
+                result = Err(e);
+            }
+        }
+        if !remaining.is_empty() {
+            self.pending_final_mutes = Some((key, remaining));
+        }
+        result
+    }
+
+    fn finish(&mut self, session: AudioSession, key: SampleKey) -> io::Result<()> {
         let sample = session.sample;
+        if sample.disconnect == DisconnectPolicy::Mute && sample.output == AudioOutput::Controller {
+            return self.finish_controller_mutes(key);
+        }
+        self.pending_final_mutes = None;
+        let current = self.mixer.default_endpoint()?;
         let (level, muted) = match sample.disconnect {
             DisconnectPolicy::Mute => (None, true),
             DisconnectPolicy::Sync => (Some(sample.volume), sample.muted || sample.volume == 0),
         };
+        if muted {
+            // The final policy now owns these mutes. Retire their recovery records
+            // before applying it so a restart cannot undo an intentional mute.
+            self.disown(&current)?;
+        }
         self.mixer.set(&current, level, muted)?;
-        // The end policy replaces our temporary mute on this endpoint in one operation.
-        self.silenced.retain(|(id, _)| *id != current);
+        self.silenced.retain(|(owned, _)| *owned != current);
         Ok(())
     }
 
-    fn release_except(&mut self, keep: Option<&M::Endpoint>, now: Instant) -> io::Result<()> {
+    fn release_all(&mut self, now: Instant) -> io::Result<()> {
         let mut failure = None;
         self.silenced.retain_mut(|(id, retry_at)| {
-            if Some(&*id) == keep {
-                *retry_at = None;
-                return true;
-            }
             if retry_at.is_some_and(|deadline| now < deadline) {
                 return true;
             }
@@ -158,6 +276,7 @@ impl<M: Mixer> PlaybackPolicy<M> {
                 }
             }
         });
+        self.save_owned(&[])?;
         failure.map_or(Ok(()), Err)
     }
 }
@@ -166,10 +285,16 @@ impl<M: Mixer> PlaybackPolicy<M> {
 mod windows {
     use super::*;
     use crate::{lan::Nearby, service::Event};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::{ffi::c_void, ptr, slice, sync::mpsc::Sender};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
     extern "C" {
         fn flashlink_audio_default(id: *mut *mut u16, length: *mut usize) -> i32;
+        fn flashlink_audio_active(
+            context: *mut c_void,
+            visit: unsafe extern "C" fn(*mut c_void, *const u16, usize),
+        ) -> i32;
         fn flashlink_audio_get_mute(id: *const u16, muted: *mut i32) -> i32;
         fn flashlink_audio_set(id: *const u16, percent: i32, muted: i32) -> i32;
         fn flashlink_media_active(engine_pid: u32, audio_port: u16) -> i32;
@@ -190,6 +315,21 @@ mod windows {
     struct CoreAudio;
     impl Mixer for CoreAudio {
         type Endpoint = Vec<u16>;
+        fn active_endpoints(&self) -> io::Result<Vec<Self::Endpoint>> {
+            unsafe extern "C" fn collect(context: *mut c_void, id: *const u16, len: usize) {
+                // Called synchronously. The ID includes its terminating NUL.
+                unsafe {
+                    let endpoints = &mut *context.cast::<Vec<Vec<u16>>>();
+                    endpoints.push(slice::from_raw_parts(id, len).to_vec());
+                }
+            }
+            let mut endpoints = Vec::new();
+            checked(unsafe {
+                flashlink_audio_active(ptr::from_mut(&mut endpoints).cast(), collect)
+            })?;
+            Ok(endpoints)
+        }
+
         fn default_endpoint(&self) -> io::Result<Self::Endpoint> {
             let mut id = ptr::null_mut();
             let mut len = 0;
@@ -228,7 +368,20 @@ mod windows {
         audio_port: u16,
         ui: &'a Sender<Event>,
         policy: PlaybackPolicy<CoreAudio>,
+        capture_event: OwnedHandle,
         error_reported: bool,
+    }
+
+    // Sunshine samples this manual-reset event when choosing its WASAPI source.
+    pub(crate) fn capture_event(engine_pid: u32) -> io::Result<OwnedHandle> {
+        let name: Vec<u16> = format!("Local\\FlashLinkController-{engine_pid}\0")
+            .encode_utf16()
+            .collect();
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, name.as_ptr()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(event) })
     }
 
     impl<'a> Playback<'a> {
@@ -238,14 +391,24 @@ mod windows {
             ui: &'a Sender<Event>,
             engine_pid: u32,
             base: u16,
+            profile_dir: &std::path::Path,
+            capture_event: OwnedHandle,
         ) -> Self {
+            let mut policy = PlaybackPolicy::new(CoreAudio);
+            // Core Audio takes a NUL-terminated wide string, including for recovered IDs.
+            if let Err(e) = policy.load_owned(profile_dir, |id| {
+                matches!(id.split_last(), Some((&0, name)) if !name.is_empty() && !name.contains(&0))
+            }) {
+                let _ = ui.send(Event::Status(format!("无法读取待恢复的播放设备：{e}")));
+            }
             Self {
                 nearby,
                 api,
                 engine_pid,
                 audio_port: base + 11,
                 ui,
-                policy: PlaybackPolicy::new(CoreAudio),
+                policy,
+                capture_event,
                 error_reported: false,
             }
         }
@@ -270,14 +433,29 @@ mod windows {
                             .collect()
                     })
                 },
-                |target| match target {
-                    PlaybackTarget::Prepare => self.policy.confirm_silence(now),
-                    PlaybackTarget::Session(session) => {
-                        self.policy
-                            .update_with_media(session, now, stopping, media_active)
+                |target| {
+                    let route = match target {
+                        PlaybackTarget::Prepare => self.policy.confirm_silence(),
+                        PlaybackTarget::Session(session) => {
+                            self.policy
+                                .update_with_media(session, now, stopping, media_active)
+                        }
+                    };
+                    let event = self.capture_event.as_raw_handle();
+                    let signaled = unsafe {
+                        if self.policy.controller_capture {
+                            SetEvent(event)
+                        } else {
+                            ResetEvent(event)
+                        }
+                    };
+                    if signaled == 0 {
+                        return Err(io::Error::last_os_error());
                     }
+                    route
                 },
             );
+            let result = self.policy.save_owned(&[]).and(result);
             if let Err(e) = &result {
                 if !self.error_reported {
                     let _ = self.ui.send(Event::Status(format!(
@@ -299,6 +477,16 @@ mod windows {
             self.update(false);
         }
 
+        pub fn poll_interval(&self) -> Duration {
+            // Recheck all active render devices on each supervisor tick while
+            // silent, including new devices or an external unmute.
+            Duration::from_millis(if self.policy.controller_capture {
+                150
+            } else {
+                650
+            })
+        }
+
         pub fn media_idle(&self) -> bool {
             unsafe { flashlink_media_idle(self.engine_pid, self.audio_port) != 0 }
         }
@@ -308,6 +496,19 @@ mod windows {
         fn drop(&mut self) {
             self.update(true);
         }
+    }
+
+    #[test]
+    fn desktop_capture_starts_disabled_until_a_controller_route_is_selected() {
+        use windows_sys::Win32::{
+            Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject,
+        };
+        let pid = std::process::id();
+        let event = capture_event(pid).unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(event.as_raw_handle(), 0) },
+            WAIT_TIMEOUT
+        );
     }
 
     #[test]
@@ -325,7 +526,7 @@ mod windows {
 }
 
 #[cfg(windows)]
-pub use windows::Playback;
+pub(crate) use windows::{capture_event, Playback};
 
 #[cfg(test)]
 mod tests {
@@ -338,6 +539,8 @@ mod tests {
         writes: Vec<(usize, Option<u8>, bool)>,
         unavailable: bool,
         missing_endpoint: Option<usize>,
+        also_active: Option<usize>,
+        mute_failure: Option<usize>,
     }
 
     impl Mixer for Speakers {
@@ -349,6 +552,15 @@ mod tests {
                 Ok(self.default)
             }
         }
+        fn active_endpoints(&self) -> io::Result<Vec<usize>> {
+            let default = self.default_endpoint()?;
+            Ok((0..self.outputs.len())
+                .filter(|&id| {
+                    (id == default || Some(id) == self.also_active)
+                        && self.missing_endpoint != Some(id)
+                })
+                .collect())
+        }
         fn muted(&self, id: &usize) -> io::Result<bool> {
             Ok(self.outputs[*id].1)
         }
@@ -356,6 +568,9 @@ mod tests {
             self.writes.push((*id, level, muted));
             if self.missing_endpoint == Some(*id) {
                 return Err(io::Error::other("endpoint unplugged"));
+            }
+            if muted && self.mute_failure == Some(*id) {
+                return Err(io::Error::other("endpoint refused mute"));
             }
             if let Some(level) = level {
                 self.outputs[*id].0 = level;
@@ -372,6 +587,8 @@ mod tests {
             writes: vec![],
             unavailable: false,
             missing_endpoint: None,
+            also_active: None,
+            mute_failure: None,
         };
         let session = AudioSession {
             owner: [1; 32],
@@ -390,6 +607,152 @@ mod tests {
     }
 
     #[test]
+    fn controller_only_keeps_the_host_level_when_someone_unmutes_the_speaker() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.mixer.outputs[0] = (12, false);
+
+        policy.confirm_silence().unwrap();
+        assert!(policy.controller_capture);
+        assert_eq!(policy.mixer.outputs[0], (12, true));
+        policy.mixer.outputs[0] = (8, false);
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs[0], (8, true));
+
+        session.sample.output = AudioOutput::Both;
+        policy.update(Some(session), now, false).unwrap();
+        assert!(!policy.controller_capture);
+        assert_eq!(policy.mixer.outputs[0], (8, false));
+        assert!(policy
+            .mixer
+            .writes
+            .iter()
+            .all(|(_, level, _)| level.is_none()));
+    }
+
+    #[test]
+    fn prepare_requires_every_active_output_even_if_one_refuses_to_mute() {
+        let now = Instant::now();
+        let (mut policy, _) = setup(now);
+        policy.mixer.also_active = Some(1);
+        policy.mixer.mute_failure = Some(0);
+        assert!(policy.confirm_silence().is_err());
+        assert!(!policy.controller_capture);
+        assert_eq!(policy.mixer.outputs, [(75, false), (42, true)]);
+        assert_eq!(policy.silenced.len(), 1);
+
+        policy.mixer.default = 1;
+        policy.mixer.missing_endpoint = Some(0);
+        policy.confirm_silence().unwrap();
+        assert!(policy.controller_capture);
+        policy.update(None, now, false).unwrap();
+        assert_eq!(policy.mixer.outputs, [(75, false), (42, false)]);
+    }
+
+    #[test]
+    fn a_live_controller_keeps_capturing_while_a_new_output_retries_its_mute() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.confirm_silence().unwrap();
+        policy.mixer.also_active = Some(1);
+        policy.mixer.mute_failure = Some(1);
+        assert!(policy.update(Some(session), now, false).is_err());
+        assert!(policy.controller_capture);
+        assert_eq!(policy.mixer.outputs, [(75, true), (42, false)]);
+        policy.mixer.mute_failure = None;
+        policy.update(Some(session), now, false).unwrap();
+        assert!(policy.controller_capture);
+        assert_eq!(policy.mixer.outputs, [(75, true), (42, true)]);
+        session.sample.output = AudioOutput::Both;
+        policy.update(Some(session), now, false).unwrap();
+        assert!(!policy.controller_capture);
+    }
+
+    #[test]
+    fn controller_reroute_preserves_a_secondary_devices_user_mute_and_volume() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.mixer.also_active = Some(1);
+        policy.mixer.outputs[1].1 = true;
+        policy.confirm_silence().unwrap();
+        session.sample.output = AudioOutput::Host;
+        policy.update(Some(session), now, false).unwrap();
+        assert_eq!(policy.mixer.outputs, [(75, false), (42, true)]);
+        assert_eq!(policy.mixer.writes, [(0, None, true), (0, None, false)]);
+    }
+
+    #[test]
+    fn disconnect_mutes_active_controller_outputs_but_syncs_only_the_default() {
+        for (route, disconnect, expected) in [
+            (
+                AudioOutput::Controller,
+                DisconnectPolicy::Mute,
+                [(75, true), (42, true)],
+            ),
+            (
+                AudioOutput::Controller,
+                DisconnectPolicy::Sync,
+                [(33, false), (42, false)],
+            ),
+            (
+                AudioOutput::Both,
+                DisconnectPolicy::Mute,
+                [(75, true), (42, false)],
+            ),
+        ] {
+            let now = Instant::now();
+            let (mut policy, mut session) = setup(now);
+            policy.mixer.also_active = Some(1);
+            session.sample.output = route;
+            session.sample.disconnect = disconnect;
+            policy.update(Some(session), now, false).unwrap();
+            session.ended = true;
+            policy.update(Some(session), now, false).unwrap();
+            assert_eq!(policy.mixer.outputs, expected);
+            assert!(policy.silenced.is_empty());
+        }
+    }
+
+    #[test]
+    fn retrying_a_partial_keep_muted_disconnect_leaves_completed_outputs_alone() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.mixer.also_active = Some(1);
+        policy.confirm_silence().unwrap();
+        policy.mixer.outputs[1].1 = false;
+        policy.mixer.mute_failure = Some(1);
+        session.sample.disconnect = DisconnectPolicy::Mute;
+        session.ended = true;
+        assert!(policy.update(Some(session), now, false).is_err());
+        // The first device's final mute succeeded, then the user resumed it locally.
+        policy.mixer.outputs[0].1 = false;
+        policy.mixer.mute_failure = None;
+        policy
+            .update(Some(session), now + DEVICE_RETRY_INTERVAL, false)
+            .unwrap();
+        assert_eq!(policy.mixer.outputs, [(75, false), (42, true)]);
+    }
+
+    #[test]
+    fn restarting_after_a_crash_releases_only_the_mutes_recorded_before_capture() {
+        let dir =
+            std::env::temp_dir().join(format!("flashlink-audio-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Instant::now();
+        let (mut policy, _) = setup(now);
+        policy.mixer.also_active = Some(1);
+        policy.mixer.outputs[1].1 = true;
+        policy.load_owned(&dir, |id| *id < 2).unwrap();
+        policy.confirm_silence().unwrap();
+        // No disconnect, graceful finalization, or post-prepare journal write.
+        let mut restarted = PlaybackPolicy::new(policy.mixer);
+        restarted.load_owned(&dir, |id| *id < 2).unwrap();
+        restarted.update(None, Instant::now(), false).unwrap();
+        assert_eq!(restarted.mixer.outputs, [(75, false), (42, true)]);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn route_changes_release_only_mutes_created_by_flashlink() {
         let now = Instant::now();
         let (mut policy, mut session) = setup(now);
@@ -397,7 +760,7 @@ mod tests {
         assert_eq!(policy.mixer.outputs[0], (75, true));
         policy.mixer.default = 1;
         policy.update(Some(session), now, false).unwrap();
-        assert_eq!(policy.mixer.outputs, [(75, false), (42, true)]);
+        assert_eq!(policy.mixer.outputs, [(75, true), (42, true)]);
         session.sample.output = AudioOutput::Both;
         policy.update(Some(session), now, false).unwrap();
         assert_eq!(policy.mixer.outputs[1], (42, false));
@@ -428,7 +791,14 @@ mod tests {
             session.ended = true;
             policy.update(Some(session), now, false).unwrap();
             assert_eq!(policy.mixer.outputs[0], output);
-            assert_eq!(policy.mixer.writes.len(), 2);
+            assert_eq!(
+                policy.mixer.writes.len(),
+                if disconnect == DisconnectPolicy::Mute {
+                    1
+                } else {
+                    2
+                }
+            );
             // A repeat or normal application shutdown must not override manual changes.
             policy.mixer.outputs[0] = (80, false);
             policy.update(Some(session), now, true).unwrap();
@@ -449,6 +819,7 @@ mod tests {
             assert_eq!(policy.mixer.writes.len(), 1);
             policy.update(Some(session), now + grace, false).unwrap();
             assert_eq!(policy.mixer.outputs[0], (33, false));
+            assert!(!policy.controller_capture);
             session.id += 1;
             session.last_seen = now + grace;
             session.handoff = false;
@@ -472,6 +843,7 @@ mod tests {
             .unwrap();
         assert_eq!(policy.mixer.outputs[0], (75, true));
         assert_eq!(policy.mixer.writes.len(), 1);
+        assert!(policy.controller_capture);
         policy
             .update_with_media(Some(session), later, false, || false)
             .unwrap();
@@ -489,9 +861,10 @@ mod tests {
         session.ended = true;
         policy.update(Some(session), now, false).unwrap();
         policy.mixer.outputs[0] = (60, false);
-        policy.silence_default(now).unwrap();
+        policy.confirm_silence().unwrap();
         assert_eq!(policy.mixer.outputs[0], (60, true));
         policy.update(None, now, false).unwrap();
+        assert!(!policy.controller_capture);
         policy.update(Some(session), now, false).unwrap();
         assert_eq!(policy.mixer.outputs[0], (60, false));
     }
@@ -507,15 +880,16 @@ mod tests {
             session.sample.disconnect = choice;
             session.ended = true;
             policy.mixer.default = 1;
-            policy.mixer.missing_endpoint = Some(1);
+            policy.mixer.unavailable = true;
             assert!(policy.update(Some(session), start, false).is_err());
             let later = start + Duration::from_secs(30);
             assert!(policy.update(Some(session), later, false).is_err());
-            policy.mixer.missing_endpoint = None;
+            let writes_during_outage = policy.mixer.writes.len();
+            policy.mixer.unavailable = false;
             policy
                 .update(Some(session), later + Duration::from_millis(650), false)
                 .unwrap();
-            assert_eq!(policy.mixer.writes.len(), 2);
+            assert_eq!(policy.mixer.writes.len(), writes_during_outage);
             policy
                 .update(Some(session), later + DEVICE_RETRY_INTERVAL, false)
                 .unwrap();
@@ -526,6 +900,27 @@ mod tests {
                 .unwrap();
             assert_eq!(policy.mixer.outputs[1], (90, false));
         }
+    }
+
+    #[test]
+    fn a_keep_muted_disconnect_with_no_active_devices_releases_the_offline_device_on_return() {
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.confirm_silence().unwrap();
+        policy.mixer.missing_endpoint = Some(0);
+        session.sample.disconnect = DisconnectPolicy::Mute;
+        session.ended = true;
+        // Enumeration succeeded with an empty snapshot. Only the offline
+        // device's earlier temporary mute still needs a retry.
+        assert!(policy.update(Some(session), now, false).is_err());
+        assert!(policy.finished.is_some());
+        assert!(policy.finish_retry.is_none());
+        policy.mixer.missing_endpoint = None;
+        policy
+            .update(Some(session), now + DEVICE_RETRY_INTERVAL, false)
+            .unwrap();
+        assert_eq!(policy.mixer.outputs[0], (75, false));
+        assert!(policy.silenced.is_empty());
     }
 
     #[test]
@@ -556,7 +951,7 @@ mod tests {
         policy.update(Some(session), start, false).unwrap();
         policy.mixer.default = 1;
         policy.mixer.missing_endpoint = Some(0);
-        assert!(policy.update(Some(session), start, false).is_err());
+        policy.update(Some(session), start, false).unwrap();
         session.ended = true;
         session.sample.disconnect = DisconnectPolicy::Mute;
         let later = start + Duration::from_secs(30);
@@ -571,6 +966,74 @@ mod tests {
             .update(Some(session), later + DEVICE_RETRY_INTERVAL, false)
             .unwrap();
         assert_eq!(policy.mixer.outputs, [(75, false), (42, true)]);
+        assert!(policy
+            .mixer
+            .writes
+            .iter()
+            .all(|(_, level, _)| level.is_none()));
+    }
+
+    #[test]
+    fn engine_restart_only_unmutes_the_offline_speaker_that_was_owed_a_release() {
+        let dir =
+            std::env::temp_dir().join(format!("flashlink-audio-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.load_owned(&dir, |id| *id < 2).unwrap();
+        policy.update(Some(session), now, false).unwrap();
+        policy.mixer.default = 1;
+        policy.mixer.missing_endpoint = Some(0);
+        policy.update(Some(session), now, false).unwrap();
+        session.sample.disconnect = DisconnectPolicy::Mute;
+        assert!(policy.update(Some(session), now, true).is_err());
+        assert_eq!(policy.mixer.outputs, [(75, true), (42, true)]);
+
+        let mut restarted = PlaybackPolicy::new(policy.mixer);
+        restarted.load_owned(&dir, |id| *id < 2).unwrap();
+        restarted.mixer.missing_endpoint = None;
+        restarted.update(None, Instant::now(), false).unwrap();
+        assert_eq!(restarted.mixer.outputs, [(75, false), (42, true)]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_final_policy_keeps_release_debt_until_the_same_device_is_owned_again() {
+        let dir =
+            std::env::temp_dir().join(format!("flashlink-audio-reclaim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Instant::now();
+        let (mut policy, mut session) = setup(now);
+        policy.load_owned(&dir, |id| *id < 2).unwrap();
+        policy.update(Some(session), now, false).unwrap();
+        policy.mixer.default = 1;
+        policy.mixer.missing_endpoint = Some(0);
+        policy.update(Some(session), now, false).unwrap();
+        policy.mixer.unavailable = true;
+        assert!(policy.update(Some(session), now, true).is_err());
+
+        let mut restarted = PlaybackPolicy::new(policy.mixer);
+        restarted.load_owned(&dir, |id| *id < 2).unwrap();
+        assert_eq!(restarted.silenced.len(), 2);
+        assert_eq!(restarted.silenced[0].0, 0);
+        restarted.mixer.default = 0;
+        restarted.mixer.missing_endpoint = None;
+        restarted.mixer.unavailable = false;
+        restarted.mixer.writes.clear();
+        restarted
+            .update(Some(session), Instant::now(), false)
+            .unwrap();
+        assert!(restarted.mixer.writes.is_empty());
+        assert_eq!(restarted.silenced.len(), 2);
+
+        session.sample.disconnect = DisconnectPolicy::Mute;
+        restarted
+            .update(Some(session), Instant::now(), true)
+            .unwrap();
+        assert_eq!(restarted.mixer.outputs[0], (75, true));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

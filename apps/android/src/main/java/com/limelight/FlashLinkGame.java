@@ -659,7 +659,7 @@ public final class FlashLinkGame extends Game {
                 closeLease(false);
                 String reason = reply == FlashLinkAudioControl.Reply.AUDIO_ROUTE_IN_USE
                         ? "其他设备正在串流，电脑无法保证静音。如接受电脑外放，可选择「两端同时播放」后重连。"
-                        : "电脑未确认扬声器已静音。请检查电脑的播放设备和局域网后重新连接。";
+                        : "电脑未确认播放设备已静音。请检查电脑的音频输出和局域网后重新连接。";
                 showConnectionFailure("电脑声音控制暂时不可用", reason);
                 return;
             }
@@ -684,7 +684,7 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected boolean playAudioOnHost() {
-        // The upgraded host captures its ordinary output and controls the physical speaker itself.
+        // The managed host chooses the capture source and handles local playback itself.
         return managedAudio() || !FlashLinkAudio.CONTROLLER.equals(FlashLinkAudio.route(this));
     }
 

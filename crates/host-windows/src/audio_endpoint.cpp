@@ -44,6 +44,33 @@ extern "C" HRESULT flashlink_audio_default(wchar_t** id, size_t* length) {
     return hr;
 }
 
+// Endpoint IDs remain owned by COM. The synchronous visitor copies each ID
+// before it is freed; enumeration errors invalidate the entire snapshot.
+extern "C" HRESULT flashlink_audio_active(void* context,
+        void (*visit)(void*, const wchar_t*, size_t)) {
+    AudioApartment apartment;
+    ComPtr<IMMDeviceEnumerator> devices;
+    HRESULT hr = apartment.devices(devices);
+    if (FAILED(hr)) return hr;
+    ComPtr<IMMDeviceCollection> active;
+    hr = devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, active.GetAddressOf());
+    if (FAILED(hr)) return hr;
+    UINT count = 0;
+    hr = active->GetCount(&count);
+    if (FAILED(hr)) return hr;
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> device;
+        hr = active->Item(i, device.GetAddressOf());
+        if (FAILED(hr)) return hr;
+        wchar_t* id = nullptr;
+        hr = device->GetId(&id);
+        if (FAILED(hr)) return hr;
+        visit(context, id, std::wcslen(id) + 1);
+        CoTaskMemFree(id);
+    }
+    return S_OK;
+}
+
 extern "C" HRESULT flashlink_audio_get_mute(const wchar_t* id, BOOL* muted) {
     AudioApartment apartment;
     ComPtr<IAudioEndpointVolume> volume;
