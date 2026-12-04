@@ -589,28 +589,32 @@ fn accept_ui(listener: &TcpListener, frontend: &mut Frontend) -> Result<TcpStrea
 }
 
 impl Bridge {
-    /// Bind a loopback port, launch the UI and complete the handshake, or fail so the caller can fall back.
-    pub fn start(exe: &Path, welcome: Snapshot) -> Result<(Self, Frontend), String> {
+    /// Complete the `hello` handshake on an accepted loopback stream and start the reader thread.
+    fn from_stream(
+        stream: TcpStream,
+        token: &str,
+        welcome: Snapshot,
+        handshake: Duration,
+    ) -> Result<Self, String> {
         let text = |e: std::io::Error| e.to_string();
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(text)?;
-        listener.set_nonblocking(true).map_err(text)?;
-        let port = listener.local_addr().map_err(text)?.port();
-        let token = new_token()?;
-        let mut frontend = Frontend::spawn(exe, port, &token)?;
-        let stream = accept_ui(&listener, &mut frontend)?;
-        drop(listener);
         // Windows accepted sockets inherit the listener's non-blocking mode.
         stream.set_nonblocking(false).map_err(text)?;
         stream.set_nodelay(true).map_err(text)?;
-        stream.set_read_timeout(Some(HANDSHAKE)).map_err(text)?;
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .map_err(text)?;
+        // Set and clear the handshake read timeout on the cloned reader socket itself: on Windows
+        // `try_clone()` duplicates the Winsock handle with its own SO_RCVTIMEO, so clearing the
+        // timeout on `stream` would leave `reader` timing out every 10 seconds when the UI is idle.
         let mut reader = BufReader::new(stream.try_clone().map_err(text)?);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(handshake))
+            .map_err(text)?;
         let mut line = String::new();
         next_line(&mut reader, &mut line).ok_or("界面未完成握手")?;
-        check_hello(&token, &line)?;
-        stream.set_read_timeout(None).map_err(text)?;
+        check_hello(token, &line)?;
+        reader.get_ref().set_read_timeout(None).map_err(text)?;
         let (tx, inbox) = mpsc::channel();
         let closed = Arc::new(AtomicBool::new(false));
         let flag = closed.clone();
@@ -640,6 +644,20 @@ impl Bridge {
         if !bridge.send(&hello) {
             return Err("无法向界面发送初始状态".into());
         }
+        Ok(bridge)
+    }
+
+    /// Bind a loopback port, launch the UI and complete the handshake, or fail so the caller can fall back.
+    pub fn start(exe: &Path, welcome: Snapshot) -> Result<(Self, Frontend), String> {
+        let text = |e: std::io::Error| e.to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(text)?;
+        listener.set_nonblocking(true).map_err(text)?;
+        let port = listener.local_addr().map_err(text)?.port();
+        let token = new_token()?;
+        let mut frontend = Frontend::spawn(exe, port, &token)?;
+        let stream = accept_ui(&listener, &mut frontend)?;
+        drop(listener);
+        let bridge = Self::from_stream(stream, &token, welcome, HANDSHAKE)?;
         Ok((bridge, frontend))
     }
 
@@ -834,8 +852,12 @@ impl Session {
         }
     }
 
-    fn ui_attached(&self) -> bool {
+    pub fn ui_attached(&self) -> bool {
         self.bridge.as_ref().is_some_and(|b| !b.closed())
+    }
+
+    pub fn pending_consent_id(&self) -> Option<&str> {
+        self.state.consent_id()
     }
 
     pub fn needs_launcher(&self, tray_available: bool) -> bool {
@@ -1234,6 +1256,47 @@ mod tests {
 
     fn hello(token: &str, protocol: u32) -> String {
         serde_json::json!({"type": "hello", "token": token, "protocol": protocol}).to_string()
+    }
+
+    #[test]
+    fn bridge_stays_open_when_idle_longer_than_handshake_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = new_token().unwrap();
+        let token_copy = token.clone();
+        let client_handle = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let line = format!("{}\n", hello(&token_copy, PROTOCOL));
+            client.write_all(line.as_bytes()).unwrap();
+            client.flush().unwrap();
+            // Read the Welcome frame, then remain completely idle longer than the handshake timeout.
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            let mut welcome = String::new();
+            reader.read_line(&mut welcome).unwrap();
+            assert!(welcome.contains("\"welcome\""));
+            thread::sleep(Duration::from_millis(350));
+            client
+                .write_all(b"{\"type\":\"request_snapshot\"}\n")
+                .unwrap();
+            client.flush().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            client
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut bridge = Bridge::from_stream(
+            stream,
+            &token,
+            State::new("PC".into()).snapshot(),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+        let _client = client_handle.join().unwrap();
+        assert!(
+            !bridge.closed(),
+            "bridge reader must not time out after handshake completes"
+        );
+        assert_eq!(bridge.recv(), vec![ClientMsg::RequestSnapshot]);
+        bridge.shutdown();
     }
 
     #[test]

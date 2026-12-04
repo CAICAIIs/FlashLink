@@ -78,7 +78,6 @@ public final class FlashLinkSessionActivity extends Activity {
     @Override protected void onCreate(Bundle state) {
         FlashLinkDesign.applyAccent(this);
         super.onCreate(state);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         buildInterface();
         setContentView(root);
         applyChrome();
@@ -653,6 +652,8 @@ public final class FlashLinkSessionActivity extends Activity {
             String message = e instanceof UserVisibleError ? e.getMessage()
                     : e instanceof javax.net.ssl.SSLException || e instanceof CertificateException
                     ? "无法核实电脑身份，请重新搜索并核对电脑。"
+                    : ("读取电脑串流信息".equals(stage) || "验证已配对的电脑".equals(stage))
+                    ? stage + "失败。请在电脑端「设置 → 防火墙规则」放行串流端口，并确认当前 Wi-Fi/热点为“专用网络”。"
                     : stage + "失败。请确认电脑仍在运行 FlashLink，并检查电脑上的授权提示。";
             runOnUiThread(() -> fail(message));
         } finally {

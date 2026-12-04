@@ -368,8 +368,12 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
         .truncate(false)
         .open(root.join("unpack.lock"))?;
     lock.lock()?;
-    let installed = root.join(format!("FlashLinkStream-{ZIP_HASH}"));
+    // Keep a stable path across upgrades (matching Application/FlashLink.exe) so existing
+    // Windows Firewall rules for the streaming engine survive updates instead of being
+    // invalidated by a new hash-named directory.
+    let installed = root.join("Current");
     let exe = installed.join(ENGINE_MEMBER);
+    let marker = installed.join(".zip-sha256");
     let notices = appdata()?.join("Application").join("OpenSourceNotices.txt");
     bundle
         .file
@@ -380,6 +384,7 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
         .read_to_end(&mut text)?;
     fs::write(notices, text)?;
     if exe.is_file()
+        && fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
         && hash_file(&exe)? == EXE_HASH
         && installed.join("Sunshine/assets/web/index.html").is_file()
     {
@@ -414,6 +419,7 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
         if !status.success() || hash_file(&unpack.join(ENGINE_MEMBER))? != EXE_HASH {
             return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
         }
+        fs::write(unpack.join(".zip-sha256"), ZIP_HASH)?;
         if installed.try_exists()? {
             let previous = root.join(format!("previous-runtime-{token}"));
             fs::rename(&installed, &previous)?;
@@ -426,6 +432,7 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
                 })?;
                 return Err(error);
             }
+            let _ = fs::remove_dir_all(&previous);
         } else {
             fs::rename(unpack, &installed)?;
         }

@@ -1293,6 +1293,7 @@ fn bridge_loop(
         &font,
     );
     let mut launcher_needed = Some(false);
+    let mut reopened_consent: Option<String> = None;
     unsafe {
         SetWindowPos(
             main,
@@ -1313,6 +1314,14 @@ fn bridge_loop(
         }
         if session.tick() {
             break;
+        }
+        if let Some(id) = session.pending_consent_id().map(str::to_owned) {
+            if !session.ui_attached() && reopened_consent.as_deref() != Some(id.as_str()) {
+                reopened_consent = Some(id);
+                let _ = session.open_ui(frontend_exe);
+            }
+        } else {
+            reopened_consent = None;
         }
         let inputs = INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for input in inputs {
