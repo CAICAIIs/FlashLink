@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -10,6 +12,7 @@ final class ConnectionController extends ChangeNotifier {
   final SessionCore Function() _loadCore;
   final Player _player;
   final _known = <String, NearbyDevice>{};
+  final _paired = <String, PairedDeviceCover>{};
   Set<String> _visible = {};
   SessionCore? _core;
   Future<void>? _discovery;
@@ -19,19 +22,73 @@ final class ConnectionController extends ChangeNotifier {
   bool get scanning => _discovery != null;
   bool scanned = false;
   bool _disposed = false;
+  bool _loadingCovers = false;
+  bool _devicesPageActive = true;
+
+  bool get canPlayCover => _devicesPageActive && phase == SessionPhase.idle;
+  PairedDeviceCover? coverFor(String id) => _paired[id];
+
+  void setDevicesPageActive(bool active) {
+    if (_devicesPageActive == active) return;
+    _devicesPageActive = active;
+    _refresh();
+  }
 
   List<NearbyDevice> get nearby =>
       _known.values.where((d) => _visible.contains(d.id)).toList();
-  List<NearbyDevice> get unavailable =>
-      _known.values.where((d) => !_visible.contains(d.id)).toList();
+  List<NearbyDevice> get unavailable => [
+        ..._known.values.where((d) => !_visible.contains(d.id)),
+        for (final entry in _paired.entries)
+          if (!_known.containsKey(entry.key)) entry.value.device
+      ];
 
   Future<void> discover() {
     if (_disposed) return Future.value();
     final pending = _discovery;
     if (pending != null) return pending;
     final request = _discovery = _scan();
+    unawaited(_syncCovers(request));
     _refresh();
     return request;
+  }
+
+  // Restore paired records immediately, even while discovery is still waiting
+  // for a LAN response. A cover request never holds up the list or a launch.
+  Future<void> _syncCovers(Future<void> discovery) async {
+    if (_loadingCovers || !canPlayCover || _disposed) return;
+    _loadingCovers = true;
+    try {
+      final records = await _player.loadPairedCovers();
+      if (_disposed) return;
+      _paired
+        ..clear()
+        ..addEntries(records.map((r) => MapEntry(r.device.id, r)));
+      _refresh();
+      await discovery;
+      if (_disposed || !canPlayCover) return;
+      await Future.wait(nearby
+          .where((device) => _paired.containsKey(device.id))
+          .map(_updateCover));
+    } catch (_) {
+      // Discovery and local display remain available with an older bridge.
+    } finally {
+      _loadingCovers = false;
+    }
+  }
+
+  Future<void> _updateCover(NearbyDevice device) async {
+    try {
+      final result = await _player.refreshDeviceCover(device);
+      if (_disposed) return;
+      if (result == null) {
+        _paired.remove(device.id);
+      } else if (result.device.id == device.id) {
+        _paired[device.id] = result;
+      }
+      _refresh();
+    } catch (_) {
+      // A transient error can occur after an online host leaves the LAN.
+    }
   }
 
   Future<void> _scan() async {
@@ -105,6 +162,8 @@ final class ConnectionController extends ChangeNotifier {
       phase = core.phase;
       activeDevice = null;
       _refresh();
+      // Pairing may have been completed in the activity that just returned.
+      unawaited(_syncCovers(_discovery ?? Future<void>.value()));
     }
     return null;
   }

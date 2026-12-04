@@ -16,6 +16,8 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Collections;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** Flutter owns discovery and selection; the native session pairs and opens the advertised PC. */
 public final class FlashLinkActivity extends FlutterActivity {
@@ -30,6 +32,8 @@ public final class FlashLinkActivity extends FlutterActivity {
     private MethodChannel.Result pendingLaunch;
     private long attemptId;
     private FlashLinkUpdates updates;
+    private static final ExecutorService COVER_DOWNLOADS = Executors.newFixedThreadPool(2);
+    private volatile boolean coverForeground;
 
     private static native void releaseRecoveredAttempt(long id);
 
@@ -73,10 +77,12 @@ public final class FlashLinkActivity extends FlutterActivity {
 
     @Override public void onPostResume() {
         super.onPostResume();
+        coverForeground = true;
         updates.onResume();
     }
 
     @Override protected void onPause() {
+        coverForeground = false;
         updates.onPause();
         super.onPause();
     }
@@ -91,7 +97,25 @@ public final class FlashLinkActivity extends FlutterActivity {
         super.configureFlutterEngine(engine);
         MethodChannel channel = new MethodChannel(
                 engine.getDartExecutor().getBinaryMessenger(), "dev.flashlink/player");
+        FlashLinkWallpapers wallpapers = new FlashLinkWallpapers(this);
         channel.setMethodCallHandler((call, result) -> {
+            if (call.method.equals("loadPairedCovers") || call.method.equals("refreshDeviceCover")) {
+                boolean load = call.method.equals("loadPairedCovers");
+                String id = call.argument("id");
+                String host = call.argument("host");
+                String name = call.argument("name");
+                Runnable task = () -> {
+                    try {
+                        Object value = load ? wallpapers.load() : wallpapers.refresh(id, host, name, () -> coverForeground);
+                        runOnUiThread(() -> result.success(value));
+                    } catch (Exception e) {
+                        runOnUiThread(() -> result.error("cover_unavailable", "设备封面暂时不可用。", null));
+                    }
+                };
+                if (load) new Thread(task, "FlashLink paired devices").start();
+                else COVER_DOWNLOADS.execute(task);
+                return;
+            }
             if (call.method.equals("getAccent")) {
                 result.success(FlashLinkDesign.accentKey(this));
                 return;

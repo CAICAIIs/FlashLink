@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 #[path = "audio_wire.rs"]
 pub mod audio_wire;
 use audio_wire::{Phase, PlaybackTarget, Report, Streams};
+#[path = "wallpaper_wire.rs"]
+mod wallpaper_wire;
+use crate::wallpaper::WallpaperCache;
 
 pub const DISCOVERY_PORT: u16 = 47980;
 const LIFETIME: Duration = Duration::from_secs(90);
@@ -270,6 +273,7 @@ fn receive(
     host_code: &str,
     streams: &Mutex<Streams>,
     controls: &SyncSender<StreamRequest>,
+    wallpapers: &WallpaperCache,
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?.ip();
     let received_at = Instant::now();
@@ -283,6 +287,10 @@ fn receive(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|cert| <[u8; 32]>::from(Sha256::digest(cert.as_ref())));
+    if let Some(request) = wallpaper_wire::Request::parse(&line) {
+        request.respond(&mut encrypted, owner.is_some(), || wallpapers.get())?;
+        return encrypted.flush();
+    }
     if let Some(op) = StreamOp::parse(&line) {
         let reply = stream_response(owner, op, received_at, controls);
         encrypted.write_all(reply.as_bytes())?;
@@ -391,6 +399,7 @@ impl Nearby {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (queue, signal) = (inbox.clone(), stop.clone());
+        let wallpapers = WallpaperCache::new(cert_path.parent().unwrap_or(Path::new(".")).into());
         let worker = thread::Builder::new()
             .name("FlashLink nearby".into())
             .spawn(move || {
@@ -421,11 +430,19 @@ impl Nearby {
                         let host_code = host_code.clone();
                         let reports = active_streams.clone();
                         let controls = control_tx.clone();
+                        let wallpapers = wallpapers.clone();
                         if thread::Builder::new()
                             .name("FlashLink pairing".into())
                             .spawn(move || {
-                                let _ =
-                                    receive(stream, tls, &queue, &host_code, &reports, &controls);
+                                let _ = receive(
+                                    stream,
+                                    tls,
+                                    &queue,
+                                    &host_code,
+                                    &reports,
+                                    &controls,
+                                    &wallpapers,
+                                );
                                 count.fetch_sub(1, Ordering::AcqRel);
                             })
                             .is_err()

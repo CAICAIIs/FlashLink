@@ -647,6 +647,11 @@ impl Topology {
             .collect()
     }
 
+    pub fn primary_is_physical(&self) -> bool {
+        self.primary_path()
+            .is_some_and(|(path, _)| !is_mttvdd(path.targetInfo.adapterId))
+    }
+
     pub fn path_count(&self) -> usize {
         self.paths.len()
     }

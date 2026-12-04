@@ -23,8 +23,22 @@ final class NearbyDevice {
   }
 }
 
+/// Files in Android's private cache, owned by the native pairing record.
+final class PairedDeviceCover {
+  const PairedDeviceCover(this.device, {this.posterPath, this.motionPath});
+  final NearbyDevice device;
+  final String? posterPath, motionPath;
+
+  factory PairedDeviceCover.fromMap(Map<dynamic, dynamic> row) =>
+      PairedDeviceCover(NearbyDevice.fromMap(row),
+          posterPath: row['posterPath'] as String?,
+          motionPath: row['motionPath'] as String?);
+}
+
 abstract interface class Player {
   Future<List<NearbyDevice>> discover();
+  Future<List<PairedDeviceCover>> loadPairedCovers();
+  Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device);
   Future<void> launch(String host, String name, String deviceId, int attemptId,
       VoidCallback onOpened);
   Future<void> openSettings();
@@ -40,6 +54,21 @@ final class AndroidPlayer implements Player {
     final rows = await channel.invokeListMethod<Object?>('discover');
     if (rows == null) throw const FormatException('Missing discovery result');
     return [for (final row in rows) NearbyDevice.fromMap(row as Map)];
+  }
+
+  @override
+  Future<List<PairedDeviceCover>> loadPairedCovers() async {
+    final rows = await channel.invokeListMethod<Object?>('loadPairedCovers');
+    if (rows == null) throw const FormatException('Missing paired devices');
+    return [for (final row in rows) PairedDeviceCover.fromMap(row as Map)];
+  }
+
+  @override
+  Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device) async {
+    final row = await channel.invokeMapMethod<Object?, Object?>(
+        'refreshDeviceCover',
+        {'id': device.id, 'host': device.host, 'name': device.name});
+    return row == null ? null : PairedDeviceCover.fromMap(row);
   }
 
   @override

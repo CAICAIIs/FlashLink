@@ -603,6 +603,8 @@ public final class FlashLinkSessionActivity extends Activity {
             details.serverCert = trusted;
             details.activeAddress = address;
             details.manualAddress = address;
+            String displayName = getIntent().getStringExtra(FlashLinkActivity.NAME);
+            if (displayName != null && !displayName.trim().isEmpty()) details.name = displayName;
             if (stopped) return;
             if (!database.updateComputer(details)) throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
             runOnUiThread(() -> {

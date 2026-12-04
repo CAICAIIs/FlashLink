@@ -1,26 +1,53 @@
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
 import 'design/tokens.dart';
+import 'design/motion.dart';
+import 'player.dart';
 
-/// Original, static device artwork. A computer's desktop is private until paired.
 class DeviceCover extends StatelessWidget {
-  const DeviceCover({super.key, this.available = true});
+  const DeviceCover(
+      {super.key, this.available = true, this.cover, this.playMotion = false});
   final bool available;
+  final PairedDeviceCover? cover;
+  final bool playMotion;
+
+  Widget _file(String path, Widget fallback) => Image.file(
+        File(path),
+        key: ValueKey(path),
+        fit: BoxFit.cover,
+        frameBuilder: (context, child, frame, synchronous) =>
+            frame == null ? fallback : child,
+        errorBuilder: (context, error, stack) => fallback,
+      );
 
   @override
-  Widget build(BuildContext context) => ExcludeSemantics(
-        child: CustomPaint(
-          painter: _Landscape(available, FlPalette.of(context)),
-          size: Size.infinite,
-        ),
-      );
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    Widget art = CustomPaint(painter: _Landscape(palette), size: Size.infinite);
+    if (cover?.posterPath case final String path) art = _file(path, art);
+    if (available &&
+        playMotion &&
+        !FlMotion.reduced(context) &&
+        TickerMode.of(context) &&
+        (ModalRoute.isCurrentOf(context) ?? true)) {
+      if (cover?.motionPath case final String path) art = _file(path, art);
+    }
+    return ExcludeSemantics(
+        child: SizedBox.expand(
+            child: available
+                ? art
+                : Stack(fit: StackFit.expand, children: [
+                    art,
+                    ColoredBox(color: palette.paper.withValues(alpha: .62))
+                  ])));
+  }
 }
 
 class _Landscape extends CustomPainter {
-  const _Landscape(this.available, this.palette);
-  final bool available;
+  const _Landscape(this.palette);
   final FlPalette palette;
 
   @override
@@ -155,13 +182,8 @@ class _Landscape extends CustomPainter {
                 .createShader(path.getBounds()));
     }
     canvas.restore();
-    if (!available) {
-      canvas.drawRect(
-          rect, Paint()..color = palette.paper.withValues(alpha: .62));
-    }
   }
 
   @override
-  bool shouldRepaint(_Landscape oldDelegate) =>
-      available != oldDelegate.available || palette != oldDelegate.palette;
+  bool shouldRepaint(_Landscape oldDelegate) => palette != oldDelegate.palette;
 }

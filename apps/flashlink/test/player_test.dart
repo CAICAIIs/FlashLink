@@ -10,6 +10,30 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
+  test('reads paired devices and requests covers by pinned ID and endpoint',
+      () async {
+    const row = {
+      'id': 'abc',
+      'name': 'PC',
+      'host': '192.168.1.2:47989',
+      'posterPath': '/private/poster.jpg',
+      'motionPath': '/private/preview.gif'
+    };
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'loadPairedCovers') return [row];
+      expect(call.method, 'refreshDeviceCover');
+      expect(call.arguments,
+          {'id': row['id'], 'host': row['host'], 'name': row['name']});
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final player = AndroidPlayer(channel);
+    final paired = (await player.loadPairedCovers()).single;
+    expect(paired.posterPath, row['posterPath']);
+    expect(paired.motionPath, row['motionPath']);
+    expect(await player.refreshDeviceCover(paired.device), isNull);
+  });
+
   test('decodes discovered device identities and opens native settings',
       () async {
     final calls = <String>[];

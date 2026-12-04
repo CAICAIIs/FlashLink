@@ -73,10 +73,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   void _updateDiscovery() {
     _poll?.cancel();
     final state = WidgetsBinding.instance.lifecycleState;
-    if (_tab != _Tab.devices ||
-        (state != null && state != AppLifecycleState.resumed)) {
-      return;
-    }
+    final active = _tab == _Tab.devices &&
+        (state == null || state == AppLifecycleState.resumed);
+    controller.setDevicesPageActive(active);
+    if (!active) return;
     unawaited(controller.discover());
     _poll = Timer.periodic(
         const Duration(seconds: 10), (_) => controller.discover());
@@ -153,7 +153,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           AspectRatio(
               aspectRatio: 16 / 9,
               child: Stack(fit: StackFit.expand, children: [
-                DeviceCover(available: online != null),
+                DeviceCover(
+                    available: online != null,
+                    cover: controller.coverFor(device.id),
+                    playMotion: controller.canPlayCover),
                 DecoratedBox(
                     decoration: BoxDecoration(
                         gradient: LinearGradient(
@@ -401,6 +404,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             child: _DeviceRow(
                 device: device,
                 online: true,
+                cover: controller.coverFor(device.id),
+                playMotion:
+                    controller.canPlayCover && !wide && filtered.length == 1,
                 selected: wide && selected?.id == device.id,
                 opening: controller.activeDevice == device.id,
                 onConnect: controller.phase == SessionPhase.idle
@@ -424,6 +430,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               child: _DeviceRow(
                   device: device,
                   online: false,
+                  cover: controller.coverFor(device.id),
                   selected: wide && selected?.id == device.id,
                   uncertain: controller.discoveryError != null,
                   onDetails: () => _openDetail(device, wide)),
@@ -573,11 +580,15 @@ class _DeviceRow extends StatelessWidget {
       {required this.device,
       required this.online,
       required this.onDetails,
+      this.cover,
+      this.playMotion = false,
       this.selected = false,
       this.opening = false,
       this.uncertain = false,
       this.onConnect});
   final NearbyDevice device;
+  final PairedDeviceCover? cover;
+  final bool playMotion;
   final bool online, opening, uncertain, selected;
   final VoidCallback? onConnect;
   final VoidCallback onDetails;
@@ -618,7 +629,10 @@ class _DeviceRow extends StatelessWidget {
                                     : 116,
                                 height: 76,
                                 child: Stack(fit: StackFit.expand, children: [
-                                  DeviceCover(available: online),
+                                  DeviceCover(
+                                      available: online,
+                                      cover: cover,
+                                      playMotion: playMotion),
                                   Positioned(
                                       left: 5,
                                       top: 5,

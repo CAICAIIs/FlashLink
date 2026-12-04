@@ -8,6 +8,12 @@ import 'package:flutter_test/flutter_test.dart';
 
 class _Player implements Player {
   @override
+  Future<List<PairedDeviceCover>> loadPairedCovers() async => [];
+  @override
+  Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device) async =>
+      null;
+
+  @override
   Future<List<NearbyDevice>> discover() async => const [
         NearbyDevice(id: 'a', name: '书房电脑', host: '192.168.1.67:47989')
       ];

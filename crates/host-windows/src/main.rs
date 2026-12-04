@@ -42,6 +42,9 @@ mod privacy_vdd_service;
 mod service;
 #[cfg(windows)]
 mod ui_bridge;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wallpaper;
 use std::ffi::OsString;
 #[cfg(any(test, windows))]
 use std::path::Path;

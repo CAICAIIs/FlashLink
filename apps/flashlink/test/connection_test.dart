@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flashlink/connection.dart';
+import 'package:flashlink/device_cover.dart';
 import 'package:flashlink/main.dart';
 import 'package:flashlink/player.dart';
 import 'package:flashlink/session.dart';
@@ -48,6 +49,19 @@ class FakePlayer implements Player {
   Object? fail;
   Completer<List<NearbyDevice>>? pendingScan;
   List<NearbyDevice> devices = [device];
+  List<PairedDeviceCover> paired = [];
+  final coverRequests = <NearbyDevice>[];
+  Completer<PairedDeviceCover?>? pendingCover;
+  @override
+  Future<List<PairedDeviceCover>> loadPairedCovers() async => paired;
+
+  @override
+  Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device) async {
+    coverRequests.add(device);
+    if (pendingCover case final pending?) return pending.future;
+    return paired.where((r) => r.device.id == device.id).firstOrNull;
+  }
+
   @override
   Future<void> openSettings() async => settingsCount++;
 
@@ -69,6 +83,113 @@ class FakePlayer implements Player {
 }
 
 void main() {
+  test('cold start restores a paired offline device before LAN scan finishes',
+      () async {
+    const cached = PairedDeviceCover(device, posterPath: '/cache/poster.jpg');
+    final scan = Completer<List<NearbyDevice>>();
+    final player = FakePlayer()
+      ..paired = [cached]
+      ..pendingScan = scan;
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+
+    final request = controller.discover();
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.scanning, isTrue);
+    expect(controller.nearby, isEmpty);
+    expect(controller.unavailable, [device]);
+    expect(controller.coverFor(device.id), same(cached));
+    scan.complete([]);
+    await request;
+    expect(player.coverRequests, isEmpty);
+  });
+
+  test('cover requests use paired identity, run independently, handle removal',
+      () async {
+    const saved = PairedDeviceCover(device, posterPath: '/cache/poster.jpg');
+    final other =
+        NearbyDevice(id: 'other', name: device.name, host: device.host);
+    final update = Completer<PairedDeviceCover?>();
+    final player = FakePlayer()
+      ..devices = [other, device]
+      ..paired = [saved]
+      ..pendingCover = update;
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+
+    await controller.discover();
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.scanning, isFalse);
+    expect(controller.coverFor(other.id), isNull);
+    expect(controller.unavailable, isEmpty);
+    expect(player.coverRequests, [device]);
+    update.complete(null);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.coverFor(device.id), isNull);
+    expect(controller.nearby, [other, device]);
+  });
+
+  testWidgets('picks only the focused device cover for animation',
+      (tester) async {
+    tester.view.physicalSize = const Size(380, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final player = FakePlayer()..paired = [const PairedDeviceCover(device)];
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    Iterable<DeviceCover> covers() =>
+        tester.widgetList<DeviceCover>(find.byType(DeviceCover));
+    expect(covers().single.playMotion, isTrue);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    // Paused apps stop producing frames; the next build must use the poster.
+    expect(controller.canPlayCover, isFalse);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    player.devices = [
+      device,
+      const NearbyDevice(id: '2', name: '电脑2', host: 'pc2')
+    ];
+    await tester.pumpAndSettle();
+    await controller.discover();
+    await tester.pumpAndSettle();
+    expect(covers().where((c) => c.playMotion), isEmpty);
+    tester.view.physicalSize = const Size(1140, 800);
+    await tester.pumpAndSettle();
+    expect(
+        covers().where((c) => c.playMotion).single.cover?.device.id, device.id);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('reduced motion and offline covers always select the poster',
+      (tester) async {
+    const cover = PairedDeviceCover(device,
+        posterPath: '/covers/poster.jpg', motionPath: '/covers/motion.gif');
+    Future<void> show({required bool online, required bool reduce}) =>
+        tester.pumpWidget(Directionality(
+            textDirection: TextDirection.ltr,
+            child: MediaQuery(
+                data: MediaQueryData(disableAnimations: reduce),
+                child: DeviceCover(
+                    cover: cover, available: online, playMotion: true))));
+    final motion = find.byKey(ValueKey(cover.motionPath!));
+    final poster = find.byKey(ValueKey(cover.posterPath!));
+
+    await show(online: true, reduce: false);
+    expect(motion, findsOneWidget);
+    final preview = tester.widget<Image>(motion);
+    final fallback = preview.errorBuilder!(
+        tester.element(motion), StateError('invalid GIF'), null);
+    expect(fallback.key, ValueKey(cover.posterPath!));
+    await show(online: true, reduce: true);
+    expect(motion, findsNothing);
+    expect(poster, findsOneWidget);
+    await show(online: false, reduce: false);
+    expect(motion, findsNothing);
+    expect(poster, findsOneWidget);
+  });
+
   test('overlapping refreshes wait for the same discovery result', () async {
     final scan = Completer<List<NearbyDevice>>();
     final player = FakePlayer()..pendingScan = scan;
