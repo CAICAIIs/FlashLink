@@ -243,8 +243,8 @@ final class FlashLinkStreamTools {
             displayChoices.addView(message);
         }
         if (reply != null && reply.status == FlashLinkDisplayControl.Status.OK) {
-            for (String id : reply.names.keySet()) {
-                String name = reply.label(id);
+            for (String id : control.visibleIds()) {
+                String name = control.label(id);
                 boolean selected = id.equals(reply.current);
                 TextView choice = button(name, () -> control.select(id));
                 choice.setSingleLine();

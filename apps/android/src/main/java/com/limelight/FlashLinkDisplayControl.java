@@ -6,8 +6,11 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /** Display choices belong to one open menu and come from the paired, streaming host. */
 final class FlashLinkDisplayControl {
@@ -22,18 +25,6 @@ final class FlashLinkDisplayControl {
             this.status = status;
             this.current = current;
         }
-
-        String label(String id) {
-            String name = names.get(id);
-            int count = 0, ordinal = 0;
-            for (Map.Entry<String, String> entry : names.entrySet()) {
-                if (entry.getValue().equals(name)) {
-                    count++;
-                    if (entry.getKey().equals(id)) ordinal = count;
-                }
-            }
-            return count > 1 ? name + " (" + ordinal + ")" : name;
-        }
     }
 
     interface Listener {
@@ -43,10 +34,12 @@ final class FlashLinkDisplayControl {
     }
 
     private final Listener listener;
+    private final Map<String, Integer> displayNumbers = new LinkedHashMap<>();
     private boolean open;
     private long token;
     private String selecting;
     private boolean pending;
+    private boolean polling;
     private Reply reply;
     private String notice = "";
 
@@ -56,11 +49,22 @@ final class FlashLinkDisplayControl {
     String notice() { return notice; }
     boolean pending() { return pending; }
 
+    String label(String id) { return "显示屏" + displayNumbers.get(id); }
+
+    List<String> visibleIds() {
+        List<String> visible = new ArrayList<>();
+        for (String id : displayNumbers.keySet()) {
+            if (reply != null && reply.names.containsKey(id)) visible.add(id);
+        }
+        return visible;
+    }
+
     void menu(boolean visible) {
         if (open == visible) return;
         open = visible;
         token++;
         pending = false;
+        polling = false;
         selecting = null;
         reply = null;
         notice = "";
@@ -71,6 +75,13 @@ final class FlashLinkDisplayControl {
         if (open && !pending) request(null);
     }
 
+    void poll() {
+        if (!open || pending || polling || (reply != null && reply.status == Status.LEGACY)) return;
+        // Keep the list interactive while checking for a change from another viewer.
+        polling = true;
+        listener.request(++token, null);
+    }
+
     void select(String id) {
         if (open && !pending && reply != null && reply.names.containsKey(id) && !id.equals(reply.current)) {
             request(id);
@@ -79,6 +90,7 @@ final class FlashLinkDisplayControl {
 
     private void request(String id) {
         pending = true;
+        polling = false;
         selecting = id;
         reply = null;
         notice = id == null ? "正在读取显示器…" : "正在切换显示器…";
@@ -86,10 +98,20 @@ final class FlashLinkDisplayControl {
         listener.request(++token, id);
     }
 
-    void complete(long requestToken, Reply result) {
-        if (!open || !pending || token != requestToken) return;
+    boolean complete(long requestToken, Reply result) {
+        if (!open || (!pending && !polling) || token != requestToken) return false;
+        boolean background = polling;
+        polling = false;
         pending = false;
+        boolean sameList = reply == result || (reply != null && result != null && reply.status == result.status
+                && Objects.equals(reply.current, result.current) && reply.names.keySet().equals(result.names.keySet()));
+        String previousNotice = notice;
         reply = result;
+        if (result != null) {
+            for (String id : result.names.keySet()) {
+                if (!displayNumbers.containsKey(id)) displayNumbers.put(id, displayNumbers.size() + 1);
+            }
+        }
         String target = selecting;
         selecting = null;
         if (result == null) {
@@ -102,13 +124,14 @@ final class FlashLinkDisplayControl {
             notice = "电脑暂时无法确认显示器，请刷新重试。";
         } else if (target != null && target.equals(result.current)) {
             notice = "";
-            listener.selected(result.label(target));
+            listener.selected(label(target));
         } else if (target != null) {
             notice = "电脑尚未切换到所选显示器，请刷新查看。";
         } else {
             notice = result.current == null ? "正在确认当前显示器。" : "";
         }
-        listener.changed();
+        if (!background || !sameList || !previousNotice.equals(notice)) listener.changed();
+        return open && (reply == null || reply.status != Status.LEGACY);
     }
 
     private static boolean validId(String id) {

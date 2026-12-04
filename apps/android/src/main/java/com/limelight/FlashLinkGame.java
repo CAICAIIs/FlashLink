@@ -47,6 +47,7 @@ public final class FlashLinkGame extends Game {
     private final Runnable privacyPoll = () -> privacy().poll();
     private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
     private Future<?> displayTask;
+    private final Runnable displayPoll = () -> displays().poll();
     private final FlashLinkDisplayControl displays = new FlashLinkDisplayControl(new FlashLinkDisplayControl.Listener() {
         @Override public void request(long token, String id) { requestDisplays(token, id); }
         @Override public void changed() { if (tools != null) tools.refreshDisplays(); }
@@ -237,6 +238,7 @@ public final class FlashLinkGame extends Game {
 
     private void closeLiveSettings() {
         displays.menu(false);
+        timer.removeCallbacks(displayPoll);
         displaySender.shutdownNow();
         privacy.close();
         privacySender.shutdownNow();
@@ -323,23 +325,33 @@ public final class FlashLinkGame extends Game {
 
     void controlMenuChanged() {
         privacy.menu(foreground && tools != null && tools.homeOpen());
-        displays.menu(foreground && tools != null && tools.displaysOpen() && !displaySender.isShutdown());
+        boolean visible = foreground && tools != null && tools.displaysOpen() && !displaySender.isShutdown();
+        if (!visible) timer.removeCallbacks(displayPoll);
+        displays.menu(visible);
     }
 
     private void requestDisplays(long token, String id) {
         FlashLinkPrivacyLease lease = privacyLease;
+        timer.removeCallbacks(displayPoll);
         if (displayTask != null) displayTask.cancel(false);
         displayTask = displaySender.submit(() -> {
+            Runnable timeout = () -> completeDisplayRequest(token, null);
+            timer.postDelayed(timeout, 9000);
             FlashLinkDisplayControl.Reply reply = null;
             try {
                 if (lease != null) reply = lease.displays(id);
             } catch (Exception error) {
                 Log.d(LOG, "Display request unavailable: " + error.getClass().getSimpleName());
+            } finally {
+                timer.removeCallbacks(timeout);
             }
             FlashLinkDisplayControl.Reply result = reply;
-            timer.post(() -> displays.complete(token, result));
+            timer.post(() -> completeDisplayRequest(token, result));
         });
-        timer.postDelayed(() -> displays.complete(token, null), 9000);
+    }
+
+    private void completeDisplayRequest(long token, FlashLinkDisplayControl.Reply reply) {
+        if (displays.complete(token, reply)) timer.postDelayed(displayPoll, 3000);
     }
 
     boolean lockOnPrivacyExit() {

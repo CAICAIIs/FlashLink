@@ -136,7 +136,7 @@ index e0e8647..62bd224 100644
    }
  }  // namespace config
 diff --git a/src/confighttp.cpp b/src/confighttp.cpp
-index 1b47397..33eeb9c 100644
+index 1b47397..a98a589 100644
 --- a/src/confighttp.cpp
 +++ b/src/confighttp.cpp
 @@ -53,6 +53,7 @@
@@ -147,7 +147,7 @@ index 1b47397..33eeb9c 100644
  
  using namespace std::literals;
  
-@@ -1270,10 +1271,74 @@ namespace confighttp {
+@@ -1270,10 +1271,75 @@ namespace confighttp {
  
      nlohmann::json output_tree;
      output_tree["named_certs"] = named_certs;
@@ -199,18 +199,19 @@ index 1b47397..33eeb9c 100644
 +        }
 +      }
 +
-+      const auto capture = video::display_selection();
-+      const auto devices = display_device::enumerate_devices();
-+      nlohmann::json result = {{"current", ""}, {"displays", nlohmann::json::array()}};
-+      for (const auto &name : capture.available) {
-+        const auto device = std::ranges::find_if(devices, [&name](const auto &d) {
-+          return d.m_info && !d.m_device_id.empty() && d.m_display_name == name;
-+        });
-+        if (device != devices.end()) {
-+          result["displays"].push_back({{"id", device->m_device_id}, {"name", device->m_friendly_name}});
-+          if (name == capture.current) {
-+            result["current"] = device->m_device_id;
++      const auto current = video::current_display();
++      nlohmann::json result = {{"current", current.device_id}, {"displays", nlohmann::json::array()}};
++      if (!current.name.empty()) {
++        // Enumerate the current desktop, including outputs attached during this stream.
++        // The capture thread checks backend support on selection, without probing GPUs on every poll.
++        std::vector<std::string> sources;
++        for (const auto &device : display_device::enumerate_devices()) {
++          if (!device.m_info || device.m_display_name.empty() || device.m_device_id.empty() ||
++              std::find(sources.begin(), sources.end(), device.m_display_name) != sources.end()) {
++            continue;
 +          }
++          sources.push_back(device.m_display_name);
++          result["displays"].push_back({{"id", device.m_device_id}, {"name", device.m_friendly_name}});
 +        }
 +      }
 +      send_response(response, result);
@@ -222,7 +223,7 @@ index 1b47397..33eeb9c 100644
    /**
     * @brief Enable or disable a client.
     * @param response The HTTP response object.
-@@ -2360,6 +2425,7 @@ namespace confighttp {
+@@ -2360,6 +2426,7 @@ namespace confighttp {
      server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
      server.resource["^/api/apps/close$"]["POST"] = closeApp;
      server.resource["^/api/clients/list$"]["GET"] = getClients;
@@ -232,10 +233,10 @@ index 1b47397..33eeb9c 100644
      server.resource["^/api/clients/update$"]["POST"] = updateClient;
 diff --git a/src/display_selection.h b/src/display_selection.h
 new file mode 100644
-index 0000000..d651713
+index 0000000..90a6798
 --- /dev/null
 +++ b/src/display_selection.h
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,195 @@
 +#pragma once
 +
 +#include <algorithm>
@@ -251,11 +252,6 @@ index 0000000..d651713
 +#include <vector>
 +
 +namespace video {
-+  struct display_selection_t {
-+    std::string current;
-+    std::vector<std::string> available;
-+  };
-+
 +  struct display_target_t {
 +    std::string name;
 +    std::string device_id;
@@ -272,18 +268,17 @@ index 0000000..d651713
 +    };
 +    using request_ptr = std::shared_ptr<request_t>;
 +
-+    display_selection_t snapshot() {
++    display_target_t current_target() {
 +      std::lock_guard lock {mutex};
-+      return state;
++      return current;
 +    }
 +
 +    bool request(display_target_t target, uint32_t session_id, std::chrono::milliseconds timeout) {
 +      std::unique_lock lock {mutex};
-+      if (pending || state.current.empty() ||
-+          std::find(state.available.begin(), state.available.end(), target.name) == state.available.end()) {
++      if (pending || current.name.empty() || target.device_id.empty()) {
 +        return false;
 +      }
-+      if (target.name == state.current) {
++      if (target.device_id == current.device_id && target.name == current.name) {
 +        return true;
 +      }
 +      auto command = std::make_shared<request_t>(request_t {std::move(target), session_id});
@@ -299,12 +294,21 @@ index 0000000..d651713
 +    // One atomic read per frame; display enumeration stays off the frame path.
 +    bool needs_refresh() const { return refresh.load(std::memory_order_relaxed); }
 +
++    // A manual switch only has three seconds for the requesting encoder to send its IDR.
++    // Other streams, automatic topology changes and a fallback backend retain the full startup budget.
++    std::chrono::milliseconds idr_budget(const void *display, uint32_t session_id, bool preferred_backend) {
++      std::lock_guard lock {mutex};
++      const bool requested = preferred_backend && source == display && candidate &&
++                             candidate == pending && candidate->session_id == session_id;
++      return requested ? std::chrono::milliseconds(1500) : std::chrono::seconds(5);
++    }
++
 +    request_ptr begin_refresh() {
 +      std::lock_guard lock {mutex};
 +      refresh = false;
 +      source = nullptr;
 +      candidate.reset();
-+      state.current.clear();
++      current = {};
 +      return pending;
 +    }
 +
@@ -318,11 +322,17 @@ index 0000000..d651713
 +      preferred = std::move(target);
 +    }
 +
-+    void attach(const void *display, std::string name, std::vector<std::string> available, const request_ptr &command) {
++    void attach(const void *display, display_target_t target, const request_ptr &command) {
 +      std::lock_guard lock {mutex};
++      if (command && (pending != command || command->target.device_id != target.device_id)) {
++        if (pending == command) {
++          finish(false);
++        }
++        refresh = true;
++        return;
++      }
 +      source = display;
-+      candidate_name = std::move(name);
-+      state.available = std::move(available);
++      candidate_target = std::move(target);
 +      candidate = command;
 +    }
 +
@@ -347,7 +357,7 @@ index 0000000..d651713
 +      if (candidate && candidate->session_id != session_id) {
 +        return true;
 +      }
-+      state.current = candidate_name;
++      current = candidate_target;
 +      failures.clear();
 +      first_failure.reset();
 +      if (candidate) {
@@ -360,12 +370,12 @@ index 0000000..d651713
 +
 +    void reject(const void *display, uint32_t session_id) {
 +      std::lock_guard lock {mutex};
-+      if (!source || source != display || !state.current.empty() || refresh ||
++      if (!source || source != display || !current.name.empty() || refresh ||
 +          (candidate && candidate->session_id != session_id)) {
 +        return;
 +      }
-+      if (std::find(failures.begin(), failures.end(), candidate_name) == failures.end()) {
-+        failures.push_back(candidate_name);
++      if (std::find(failures.begin(), failures.end(), candidate_target.name) == failures.end()) {
++        failures.push_back(candidate_target.name);
 +      }
 +      if (!first_failure) {
 +        first_failure = std::chrono::steady_clock::now();
@@ -390,7 +400,7 @@ index 0000000..d651713
 +      std::lock_guard lock {mutex};
 +      finish(false);
 +      refresh = false;
-+      state = {};
++      current = {};
 +      preferred = {};
 +      candidate.reset();
 +      failures.clear();
@@ -410,16 +420,16 @@ index 0000000..d651713
 +    std::mutex mutex;
 +    std::condition_variable changed;
 +    std::atomic<bool> refresh {};
-+    display_selection_t state;
++    display_target_t current;
 +    display_target_t preferred;
 +    request_ptr pending, candidate;
 +    const void *source {};
-+    std::string candidate_name;
++    display_target_t candidate_target;
 +    std::vector<std::string> failures;
 +    std::optional<std::chrono::steady_clock::time_point> first_failure;
 +  };
 +
-+  display_selection_t display_selection();
++  display_target_t current_display();
 +  bool request_display(const std::string &name, const std::string &device_id, uint32_t session_id);
 +} // namespace video
 diff --git a/src/entry_handler.cpp b/src/entry_handler.cpp
@@ -738,7 +748,7 @@ index 2c7ee9b..c7f2559 100644
  #undef MAIL
  
 diff --git a/src/input.cpp b/src/input.cpp
-index a12514d..0228d3c 100644
+index a12514d..aed897b 100644
 --- a/src/input.cpp
 +++ b/src/input.cpp
 @@ -10,6 +10,7 @@ extern "C" {
@@ -749,7 +759,17 @@ index a12514d..0228d3c 100644
  #include <bitset>
  #include <chrono>
  #include <cmath>
-@@ -164,7 +165,10 @@ namespace input {
+@@ -33,6 +34,9 @@ extern "C" {
+ #include "input.h"
+ #include "logging.h"
+ #include "platform/common.h"
++#ifdef _WIN32
++  #include "platform/windows/pointer_viewport.h"
++#endif
+ #include "platform/virtualhid_input.h"
+ #include "thread_pool.h"
+ #include "utility.h"
+@@ -164,7 +168,10 @@ namespace input {
  
    static task_pool_util::TaskPool::task_id_t key_press_repeat_id {};
    static std::unordered_map<key_press_id_t, bool> key_press {};
@@ -761,7 +781,7 @@ index a12514d..0228d3c 100644
  
    static platf::input_t platf_input;
  #ifdef SUNSHINE_TESTS
-@@ -298,10 +302,14 @@ namespace input {
+@@ -298,10 +305,14 @@ namespace input {
  
      std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
      std::mutex input_queue_lock;  ///< Input queue lock.
@@ -776,7 +796,7 @@ index a12514d..0228d3c 100644
  
      int32_t accumulated_vscroll_delta;  ///< Accumulated vscroll delta.
      int32_t accumulated_hscroll_delta;  ///< Accumulated hscroll delta.
-@@ -402,6 +410,10 @@ namespace input {
+@@ -402,6 +413,10 @@ namespace input {
     * @param mail Mailbox for the resumed stream connection.
     */
    void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
@@ -787,7 +807,7 @@ index a12514d..0228d3c 100644
      input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
      input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
  
-@@ -707,17 +719,20 @@ namespace input {
+@@ -707,17 +722,38 @@ namespace input {
      }
    }
  
@@ -805,9 +825,27 @@ index a12514d..0228d3c 100644
 +    return static_cast<bool>(input.touch_port);
 +  }
 +
++  // Relative moves, button downs and wheel events act at the shared OS cursor.
++  // A published touch port alone does not put that cursor on the streamed screen.
++  bool position_pointer(input_t &input) {
++    if (!has_pointer_viewport(input)) {
++      return false;
++    }
++#ifdef _WIN32
++    const auto &port = input.touch_port;
++    // Remove encoder letterboxing before converting back to desktop pixels.
++    const auto width = std::lround((port.width - 2 * port.client_offsetX) * port.scalar_inv);
++    const auto height = std::lround((port.height - 2 * port.client_offsetY) * port.scalar_inv);
++    const bool dragging = std::ranges::any_of(mouse_press, [](auto down) { return down != 0; });
++    return platf::position_mouse_in_viewport(port.offset_x, port.offset_y, width, height, dragging);
++#else
++    return true;
++#endif
++  }
++
    void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet) {
 -    if (!config::input.mouse) {
-+    if (!config::input.mouse || !has_pointer_viewport(*input)) {
++    if (!config::input.mouse || !position_pointer(*input)) {
        return;
      }
  
@@ -815,7 +853,7 @@ index a12514d..0228d3c 100644
      input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
      platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
    }
-@@ -730,12 +745,8 @@ namespace input {
+@@ -730,12 +766,8 @@ namespace input {
     * @return The host-relative coordinate pair if a touchport is available.
     */
    std::optional<std::pair<float, float>> client_to_touchport(std::shared_ptr<input_t> &input, const std::pair<float, float> &val, const std::pair<float, float> &size) {
@@ -829,7 +867,7 @@ index a12514d..0228d3c 100644
        BOOST_LOG(verbose) << "Ignoring early absolute input without a touch port"sv;
        return std::nullopt;
      }
-@@ -816,9 +827,9 @@ namespace input {
+@@ -816,9 +848,9 @@ namespace input {
     * @param input Platform input backend that receives the event.
     * @param packet Protocol packet being processed.
     */
@@ -841,7 +879,7 @@ index a12514d..0228d3c 100644
      }
  
      if (input->mouse_left_button_timeout == DISABLE_LEFT_BUTTON_DELAY) {
-@@ -833,15 +844,16 @@ namespace input {
+@@ -833,15 +865,16 @@ namespace input {
      if (!packet->width || !packet->height) {
        BOOST_LOG(warning) << "Moonlight passed invalid dimensions"sv;
  
@@ -860,7 +898,7 @@ index a12514d..0228d3c 100644
      }
  
      auto &touch_port = input->touch_port;
-@@ -866,6 +878,30 @@ namespace input {
+@@ -866,6 +899,30 @@ namespace input {
      };
  
      platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
@@ -891,7 +929,7 @@ index a12514d..0228d3c 100644
    }
  
    /**
-@@ -881,6 +917,13 @@ namespace input {
+@@ -881,6 +938,13 @@ namespace input {
  
      auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
      auto button = util::endian::big(packet->button);
@@ -899,31 +937,31 @@ index a12514d..0228d3c 100644
 +      input->client_mouse_buttons.set(button, !release);
 +    }
 +    // A button-up still has to release a drag started on the previous display.
-+    if (!release && (!has_pointer_viewport(*input) || input->absolute_move_dropped)) {
++    if (!release && (input->absolute_move_dropped || !position_pointer(*input))) {
 +      return;
 +    }
      if (button > 0 && button < mouse_press.size()) {
        if (mouse_press[button] != release) {
          // button state is already what we want
-@@ -1218,7 +1261,7 @@ namespace input {
+@@ -1218,7 +1282,7 @@ namespace input {
     * @param packet The scroll packet.
     */
    void passthrough(std::shared_ptr<input_t> &input, PNV_SCROLL_PACKET packet) {
 -    if (!config::input.mouse) {
-+    if (!config::input.mouse || !has_pointer_viewport(*input) || input->absolute_move_dropped) {
++    if (!config::input.mouse || input->absolute_move_dropped || !position_pointer(*input)) {
        return;
      }
  
-@@ -1241,7 +1284,7 @@ namespace input {
+@@ -1241,7 +1305,7 @@ namespace input {
     * @param packet The scroll packet.
     */
    void passthrough(std::shared_ptr<input_t> &input, PSS_HSCROLL_PACKET packet) {
 -    if (!config::input.mouse) {
-+    if (!config::input.mouse || !has_pointer_viewport(*input) || input->absolute_move_dropped) {
++    if (!config::input.mouse || input->absolute_move_dropped || !position_pointer(*input)) {
        return;
      }
  
-@@ -2027,6 +2070,7 @@ namespace input {
+@@ -2027,6 +2091,7 @@ namespace input {
      // 'entry' backs the 'payload' pointer, so they must remain in scope together
      std::vector<uint8_t> entry;
      PNV_INPUT_HEADER payload;
@@ -931,7 +969,7 @@ index a12514d..0228d3c 100644
  
      // Lock the input queue while batching, but release it before sending
      // the input to the OS. This avoids potentially lengthy lock contention
-@@ -2062,8 +2106,15 @@ namespace input {
+@@ -2062,8 +2127,15 @@ namespace input {
            i++;
          }
        }
@@ -947,7 +985,7 @@ index a12514d..0228d3c 100644
      // Print the final input packet
      input::print((void *) payload);
  
-@@ -2072,9 +2123,13 @@ namespace input {
+@@ -2072,9 +2144,13 @@ namespace input {
        case MOUSE_MOVE_REL_MAGIC_GEN5:
          passthrough(input, (PNV_REL_MOUSE_MOVE_PACKET) payload);
          break;
@@ -963,7 +1001,7 @@ index a12514d..0228d3c 100644
        case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
        case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
          passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload);
-@@ -2138,6 +2193,7 @@ namespace input {
+@@ -2138,6 +2214,7 @@ namespace input {
  
      {
        std::lock_guard<std::mutex> lg(input->input_queue_lock);
@@ -971,7 +1009,7 @@ index a12514d..0228d3c 100644
        input->input_queue.push_back(std::move(input_data));
      }
      task_pool.push(passthrough_next_message, input);
-@@ -2200,6 +2256,7 @@ namespace input {
+@@ -2200,6 +2277,7 @@ namespace input {
     * @param input Retained stream input state to reset.
     */
    void reset_input_state(const std::shared_ptr<input_t> &input) {
@@ -979,7 +1017,7 @@ index a12514d..0228d3c 100644
      reset_mouse_buttons();
      reset_keyboard_keys();
      reset_gamepads(input);
-@@ -2209,6 +2266,7 @@ namespace input {
+@@ -2209,6 +2287,7 @@ namespace input {
     * @brief Reset the object to its initial empty state.
     */
    void reset(std::shared_ptr<input_t> &input) {
@@ -1647,6 +1685,50 @@ index b85dbd2..932aef6 100644
        frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
      } catch (winrt::hresult_error &e) {
        BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to create capture session: [0x"sv << util::hex(e.code()).to_string_view() << ']';
+diff --git a/src/platform/windows/input.cpp b/src/platform/windows/input.cpp
+index 5eac499..a4653cc 100644
+--- a/src/platform/windows/input.cpp
++++ b/src/platform/windows/input.cpp
+@@ -27,6 +27,7 @@
+ 
+ // local includes
+ #include "misc.h"
++#include "pointer_viewport.h"
+ #include "src/config.h"
+ #include "src/globals.h"
+ #include "src/logging.h"
+@@ -623,6 +624,31 @@ namespace platf {
+     return input->virtualhid;
+   }
+ 
++  bool position_mouse_in_viewport(int offset_x, int offset_y, int width, int height, bool dragging) {
++    if (GetSystemMetrics(SM_CMONITORS) == 1) {
++      return true;  // All available cursor positions are on the same screen.
++    }
++    // DXGI capture offsets are relative to the virtual desktop's top-left;
++    // Win32 cursor positions and monitor rectangles can have negative origins.
++    POINT origin {GetSystemMetrics(SM_XVIRTUALSCREEN) + offset_x, GetSystemMetrics(SM_YVIRTUALSCREEN) + offset_y};
++    MONITORINFO monitor {sizeof(MONITORINFO)};
++    const auto display = MonitorFromPoint(origin, MONITOR_DEFAULTTONULL);
++    if (!display || !GetMonitorInfoW(display, &monitor) ||
++        monitor.rcMonitor.left != origin.x || monitor.rcMonitor.top != origin.y ||
++        monitor.rcMonitor.right - origin.x != width || monitor.rcMonitor.bottom - origin.y != height) {
++      return false;  // The Windows layout has changed since the last committed frame.
++    }
++
++    auto read = []() -> std::optional<POINT> {
++      POINT point;
++      if (GetPhysicalCursorPos(&point) || (syncThreadDesktop() && GetPhysicalCursorPos(&point))) {
++        return point;
++      }
++      return std::nullopt;
++    };
++    return ensure_pointer_in_rect(monitor.rcMonitor, dragging, read, SetPhysicalCursorPos);
++  }
++
+   std::optional<util::point_t> get_mouse_loc(input_t & /*input*/) {
+     POINT p;
+     if (!GetCursorPos(&p)) {
 diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
 index a03f56d..9a29fc2 100644
 --- a/src/platform/windows/misc.cpp
@@ -1699,6 +1781,41 @@ index a03f56d..9a29fc2 100644
      // Enable low latency mode on all connected WLAN NICs if wlanapi.dll is available
      if (fn_WlanOpenHandle) {
        DWORD negotiated_version;
+diff --git a/src/platform/windows/pointer_viewport.h b/src/platform/windows/pointer_viewport.h
+new file mode 100644
+index 0000000..53e144b
+--- /dev/null
++++ b/src/platform/windows/pointer_viewport.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++namespace platf {
++  // The cursor is shared by all clients and the local user. Read its real
++  // position at input time, not a cached position for this session.
++  template<class Rect, class ReadCursor, class MoveCursor>
++  bool ensure_pointer_in_rect(const Rect &rect, bool dragging, ReadCursor read, MoveCursor move) {
++    const auto contains = [&rect](const auto &p) {
++      return p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom;
++    };
++    const auto point = read();
++    if (!point) {
++      return false;
++    }
++    if (contains(*point)) {
++      return true;
++    }
++    if (dragging) {
++      return false;  // Let the original button-up finish on its original screen.
++    }
++    if (!move(rect.left + (rect.right - rect.left) / 2, rect.top + (rect.bottom - rect.top) / 2)) {
++      return false;
++    }
++    const auto actual = read();  // Windows may clip the requested position.
++    return actual && contains(*actual);
++  }
++
++  bool position_mouse_in_viewport(int offset_x, int offset_y, int width, int height, bool dragging);
++}  // namespace platf
 diff --git a/src/platform/windows/publish.cpp b/src/platform/windows/publish.cpp
 index f4a954d..ea7dc62 100644
 --- a/src/platform/windows/publish.cpp
@@ -2123,7 +2240,7 @@ index c0b0f96..0f0ee1c 100644
    }  // namespace session
  }  // namespace stream
 diff --git a/src/video.cpp b/src/video.cpp
-index 843a19a..ad0a54d 100644
+index 843a19a..20c90f3 100644
 --- a/src/video.cpp
 +++ b/src/video.cpp
 @@ -7,6 +7,7 @@
@@ -2134,7 +2251,15 @@ index 843a19a..ad0a54d 100644
  #include <list>
  #include <thread>
  #include <utility>
-@@ -473,9 +474,7 @@ namespace video {
+@@ -28,6 +29,7 @@ extern "C" {
+ #include "cbs.h"
+ #include "config.h"
+ #include "display_device.h"
++#include "display_encoder.h"
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
+@@ -473,9 +475,7 @@ namespace video {
      avcodec_encode_session_t &operator=(avcodec_encode_session_t &&other) {
        device = std::move(other.device);
        avcodec_ctx = std::move(other.avcodec_ctx);
@@ -2145,7 +2270,7 @@ index 843a19a..ad0a54d 100644
  
        inject = other.inject;
  
-@@ -531,10 +530,11 @@ namespace video {
+@@ -531,10 +531,11 @@ namespace video {
      avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
      std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
  
@@ -2161,7 +2286,7 @@ index 843a19a..ad0a54d 100644
  
      // inject sps/vps data into idr pictures
      int inject;  ///< Number of upcoming IDR frames that should receive rewritten parameter sets.
-@@ -613,15 +613,158 @@ namespace video {
+@@ -613,15 +614,158 @@ namespace video {
        return result;
      }
  
@@ -2320,7 +2445,7 @@ index 843a19a..ad0a54d 100644
      safe::signal_t *join_event;  ///< Signal raised when the capture and encode workers should join.
      safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Event raised when the stream should shut down.
      safe::mail_raw_t::queue_t<packet_t> packets;  ///< Queue receiving encoded video packets for the stream sender.
-@@ -651,12 +794,27 @@ namespace video {
+@@ -651,12 +795,27 @@ namespace video {
     */
    using encode_e = platf::capture_e;
  
@@ -2349,14 +2474,14 @@ index 843a19a..ad0a54d 100644
    };
  
    /**
-@@ -1468,6 +1626,30 @@ namespace video {
+@@ -1468,6 +1627,30 @@ namespace video {
    };
  
    static encoder_t *chosen_encoder;
 +  static display_switch_t display_switch;
 +
-+  display_selection_t display_selection() {
-+    return display_switch.snapshot();
++  display_target_t current_display() {
++    return display_switch.current_target();
 +  }
 +
 +  bool request_display(const std::string &name, const std::string &device_id, uint32_t session_id) {
@@ -2380,7 +2505,7 @@ index 843a19a..ad0a54d 100644
    int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
    int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
    bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
-@@ -1566,6 +1748,7 @@ namespace video {
+@@ -1566,6 +1749,7 @@ namespace video {
      std::vector<capture_ctx_t> capture_ctxs;
  
      auto fg = util::fail_guard([&]() {
@@ -2388,16 +2513,17 @@ index 843a19a..ad0a54d 100644
        capture_ctx_queue->stop();
  
        // Stop all sessions listening to this thread
-@@ -1595,6 +1778,8 @@ namespace video {
+@@ -1595,6 +1779,9 @@ namespace video {
      if (!disp) {
        return;
      }
-+    display_switch.prefer(remember_output(display_names[display_p]));
-+    display_switch.attach(disp.get(), display_names[display_p], display_names, {});
++    const auto initial_target = remember_output(display_names[display_p]);
++    display_switch.prefer(initial_target);
++    display_switch.attach(disp.get(), initial_target, {});
      display_wp = disp;
  
      constexpr auto capture_buffer_size = 12;
-@@ -1652,7 +1837,7 @@ namespace video {
+@@ -1652,7 +1839,7 @@ namespace video {
  
      auto pull_free_image_callback = [&](std::shared_ptr<platf::img_t> &img_out) -> bool {
        img_out.reset();
@@ -2406,7 +2532,7 @@ index 843a19a..ad0a54d 100644
          // pick first allocated but unused
          for (auto it = imgs.begin(); it != imgs.end(); it++) {
            if (*it && it->use_count() == 1) {
-@@ -1701,7 +1886,41 @@ namespace video {
+@@ -1701,7 +1888,41 @@ namespace video {
      while (capture_ctx_queue->running()) {
        bool artificial_reinit = false;
  
@@ -2448,7 +2574,7 @@ index 843a19a..ad0a54d 100644
          KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
            if (!capture_ctx->images->running()) {
              capture_ctx = capture_ctxs.erase(capture_ctx);
-@@ -1709,7 +1928,12 @@ namespace video {
+@@ -1709,7 +1930,12 @@ namespace video {
              continue;
            }
  
@@ -2462,7 +2588,7 @@ index 843a19a..ad0a54d 100644
              capture_ctx->images->raise(img);
            }
  
-@@ -1723,8 +1947,9 @@ namespace video {
+@@ -1723,8 +1949,9 @@ namespace video {
          while (capture_ctx_queue->peek()) {
            capture_ctxs.emplace_back(std::move(*capture_ctx_queue->pop()));
          }
@@ -2473,7 +2599,7 @@ index 843a19a..ad0a54d 100644
            artificial_reinit = true;
            return false;
          }
-@@ -1732,9 +1957,9 @@ namespace video {
+@@ -1732,9 +1959,9 @@ namespace video {
          return true;
        };
  
@@ -2485,7 +2611,7 @@ index 843a19a..ad0a54d 100644
          status = platf::capture_e::reinit;
  
          artificial_reinit = false;
-@@ -1744,6 +1969,7 @@ namespace video {
+@@ -1744,6 +1971,7 @@ namespace video {
          case platf::capture_e::reinit:
            {
              reinit_event.raise(true);
@@ -2493,7 +2619,7 @@ index 843a19a..ad0a54d 100644
  
              // Some classes of images contain references to the display --> display won't delete unless img is deleted
              for (auto &img : imgs) {
-@@ -1773,22 +1999,65 @@ namespace video {
+@@ -1773,22 +2001,65 @@ namespace video {
                std::this_thread::sleep_for(20ms);
              }
  
@@ -2558,11 +2684,11 @@ index 843a19a..ad0a54d 100644
 +              }
                reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
                if (disp) {
-+                display_switch.attach(disp.get(), display_names[display_p], display_names, command);
++                display_switch.attach(disp.get(), remember_output(display_names[display_p]), command);
                  break;
                }
              }
-@@ -1829,8 +2098,9 @@ namespace video {
+@@ -1829,8 +2100,9 @@ namespace video {
  
      auto &ctx = session.avcodec_ctx;
  
@@ -2574,7 +2700,7 @@ index 843a19a..ad0a54d 100644
  
      // send the frame to the encoder
      auto ret = avcodec_send_frame(ctx.get(), frame);
-@@ -1842,7 +2112,7 @@ namespace video {
+@@ -1842,7 +2114,7 @@ namespace video {
      }
  
      while (ret >= 0) {
@@ -2583,7 +2709,7 @@ index 843a19a..ad0a54d 100644
        auto av_packet = packet.get()->av_packet;
  
        ret = avcodec_receive_packet(ctx.get(), av_packet);
-@@ -1861,6 +2131,8 @@ namespace video {
+@@ -1861,6 +2133,8 @@ namespace video {
        }
  
        if (session.inject) {
@@ -2592,7 +2718,7 @@ index 843a19a..ad0a54d 100644
          if (session.inject == 1) {
            auto h264 = cbs::make_sps_h264(ctx.get(), av_packet);
  
-@@ -1871,7 +2143,7 @@ namespace video {
+@@ -1871,7 +2145,7 @@ namespace video {
            sps = std::move(hevc.sps);
            vps = std::move(hevc.vps);
  
@@ -2601,7 +2727,7 @@ index 843a19a..ad0a54d 100644
              std::string_view(reinterpret_cast<const char *>(std::begin(vps.old)), vps.old.size()),
              std::string_view(reinterpret_cast<const char *>(std::begin(vps._new)), vps._new.size())
            );
-@@ -1879,7 +2151,7 @@ namespace video {
+@@ -1879,7 +2153,7 @@ namespace video {
  
          session.inject = 0;
  
@@ -2610,7 +2736,7 @@ index 843a19a..ad0a54d 100644
            std::string_view(reinterpret_cast<const char *>(std::begin(sps.old)), sps.old.size()),
            std::string_view(reinterpret_cast<const char *>(std::begin(sps._new)), sps._new.size())
          );
-@@ -1889,7 +2161,10 @@ namespace video {
+@@ -1889,7 +2163,10 @@ namespace video {
          packet->frame_timestamp = frame_timestamp;
        }
  
@@ -2622,7 +2748,7 @@ index 843a19a..ad0a54d 100644
        packet->channel_data = channel_data;
        packets->raise(std::move(packet));
      }
-@@ -1897,6 +2172,15 @@ namespace video {
+@@ -1897,6 +2174,15 @@ namespace video {
      return 0;
    }
  
@@ -2638,7 +2764,7 @@ index 843a19a..ad0a54d 100644
    /**
     * @brief Encode one frame through NVENC and queue the resulting packet.
     *
-@@ -1918,11 +2202,7 @@ namespace video {
+@@ -1918,11 +2204,7 @@ namespace video {
        BOOST_LOG(error) << "NvENC frame index mismatch " << frame_nr << " " << encoded_frame.frame_index;
      }
  
@@ -2651,7 +2777,7 @@ index 843a19a..ad0a54d 100644
  
      return 0;
    }
-@@ -1964,7 +2244,8 @@ namespace video {
+@@ -1964,7 +2246,8 @@ namespace video {
      const config_t &config,
      int width,
      int height,
@@ -2661,7 +2787,7 @@ index 843a19a..ad0a54d 100644
    ) {
      auto platform_formats = dynamic_cast<const encoder_platform_formats_avcodec *>(encoder.platform_formats.get());
      if (!platform_formats) {
-@@ -1974,12 +2255,12 @@ namespace video {
+@@ -1974,12 +2257,12 @@ namespace video {
      bool hardware = platform_formats->avcodec_base_dev_type != AV_HWDEVICE_TYPE_NONE;
  
      auto &video_format = encoder.codec_from_config(config);
@@ -2676,7 +2802,7 @@ index 843a19a..ad0a54d 100644
        if (!video_format[encoder_t::YUV444]) {
          BOOST_LOG(error) << video_format.name << ": YUV 4:4:4 not supported"sv;
          return nullptr;
-@@ -1990,7 +2271,7 @@ namespace video {
+@@ -1990,7 +2273,7 @@ namespace video {
          return nullptr;
        }
  
@@ -2685,7 +2811,7 @@ index 843a19a..ad0a54d 100644
        if (config.dynamicRange && !video_format[encoder_t::DYNAMIC_RANGE]) {
          BOOST_LOG(error) << video_format.name << ": dynamic range not supported"sv;
          return nullptr;
-@@ -2066,7 +2347,7 @@ namespace video {
+@@ -2066,7 +2349,7 @@ namespace video {
  
        // Some client decoders have limits on the number of reference frames
        if (config.numRefFrames) {
@@ -2694,7 +2820,7 @@ index 843a19a..ad0a54d 100644
            ctx->refs = config.numRefFrames;
          } else {
            BOOST_LOG(warning) << "Client requested reference frame limit, but encoder doesn't support it!"sv;
-@@ -2340,7 +2621,7 @@ namespace video {
+@@ -2340,7 +2623,7 @@ namespace video {
        std::move(encode_device_final),
  
        // 0 ==> don't inject, 1 ==> inject for h264, 2 ==> inject for hevc
@@ -2703,7 +2829,7 @@ index 843a19a..ad0a54d 100644
      );
  
      return session;
-@@ -2372,10 +2653,10 @@ namespace video {
+@@ -2372,10 +2655,10 @@ namespace video {
     * @param encode_device Encode device.
     * @return Constructed encode session object.
     */
@@ -2716,7 +2842,7 @@ index 843a19a..ad0a54d 100644
      } else if (dynamic_cast<platf::nvenc_encode_device_t *>(encode_device.get())) {
        auto nvenc_encode_device = boost::dynamic_pointer_cast<platf::nvenc_encode_device_t>(std::move(encode_device));
        return make_nvenc_encode_session(config, std::move(nvenc_encode_device));
-@@ -2384,6 +2665,115 @@ namespace video {
+@@ -2384,6 +2667,115 @@ namespace video {
      return nullptr;
    }
  
@@ -2832,12 +2958,12 @@ index 843a19a..ad0a54d 100644
    /**
     * @brief Run one encode loop for a display capture stream.
     *
-@@ -2397,62 +2787,90 @@ namespace video {
+@@ -2397,62 +2789,96 @@ namespace video {
     * @param encoder Selected encoder.
     * @param channel_data Opaque channel data passed to packets.
     */
 -  void encode_run(
-+  bool encode_run(
++  display_encode_result_e encode_run(
      int &frame_nr,  // Store progress of the frame number
      safe::mail_t mail,
      img_event_t images,
@@ -2848,6 +2974,8 @@ index 843a19a..ad0a54d 100644
 -    std::unique_ptr<platf::encode_device_t> encode_device,
 +    std::unique_ptr<encode_session_t> session,
 +    hdr_info_t hdr_info,
++    std::shared_ptr<platf::img_t> &startup_image,
++    std::chrono::milliseconds idr_budget,
      safe::signal_t &reinit_event,
      const encoder_t &encoder,
      void *channel_data
@@ -2911,7 +3039,7 @@ index 843a19a..ad0a54d 100644
 +    // without sending a blank frame or waiting for the mouse to move.
 +    auto last_image = disp->alloc_img();
 +    if (!last_image || disp->dummy_img(last_image.get()) || session->convert(*last_image)) {
-+      return false;
++      return display_encode_result_e::retry_encoder;
      }
 -
 +    // The native NVENC session uses independent D3D devices for each scaler.
@@ -2934,6 +3062,10 @@ index 843a19a..ad0a54d 100644
 +      auto remaining = idle_interval();
 +      const wait_time control_interval {100ms};
 +      if (first_packets) {
++        // A static desktop may not produce another texture for the next backend.
++        if (!have_capture && startup_image) {
++          return startup_image;
++        }
 +        return images->pop(std::min(remaining, control_interval));
 +      }
 +      if (live_rate && remaining > control_interval) {
@@ -2960,7 +3092,7 @@ index 843a19a..ad0a54d 100644
  
        while (invalidate_ref_frames_events->peek()) {
          if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
-@@ -2472,12 +2890,16 @@ namespace video {
+@@ -2472,12 +2898,23 @@ namespace video {
        std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
  
        // Encode at a minimum FPS to avoid image quality issues with static content
@@ -2969,10 +3101,17 @@ index 843a19a..ad0a54d 100644
 +      if (!requested_idr_frame || images->peek() || first_packets) {
 +        if (auto img = wait_for_image()) {
            frame_timestamp = img->frame_timestamp;
++          if (first_packets) {
++            startup_image = img;
++            if (!have_capture) {
++              // Leave time for a second backend within a live display request.
++              first_deadline = std::min(first_deadline, std::chrono::steady_clock::now() + idr_budget);
++            }
++          }
            if (session->convert(*img)) {
              BOOST_LOG(error) << "Could not convert image"sv;
 -            return;
-+            return false;
++            return first_packets ? display_encode_result_e::retry_encoder : display_encode_result_e::failed;
 +          }
 +          have_capture = true;
 +          if (can_resize) {
@@ -2980,7 +3119,7 @@ index 843a19a..ad0a54d 100644
            }
          } else if (!images->running()) {
            break;
-@@ -2487,28 +2909,70 @@ namespace video {
+@@ -2487,28 +2924,71 @@ namespace video {
        // Break out of the encoding loop if any of the following are true:
        // a) The stream is ending
        // b) Sunshine is quitting
@@ -3001,13 +3140,13 @@ index 843a19a..ad0a54d 100644
 +      if (first_packets) {
 +        if (std::chrono::steady_clock::now() >= first_deadline) {
 +          BOOST_LOG(warning) << "No captured keyframe arrived from " << encoder.name;
-+          return false;
++          return have_capture ? display_encode_result_e::retry_encoder : display_encode_result_e::failed;
 +        }
 +        if (!have_capture) {
 +          continue;
 +        }
 +        if (encode(frame_nr++, *session, first_packets, channel_data, frame_timestamp)) {
-+          return false;
++          return display_encode_result_e::retry_encoder;
 +        }
 +        // Every input submitted so far belongs to this display and requested an IDR.
 +        while (auto packet = first_packets->pop(0ms)) {
@@ -3020,11 +3159,12 @@ index 843a19a..ad0a54d 100644
 +                  mail->event<hdr_info_t>(mail::hdr)->raise(std::move(hdr_info));
 +                  return true;
 +                })) {
-+              return false;
++              return display_encode_result_e::failed;
 +            }
 +            while (auto ready = first_packets->pop(0ms)) {
 +              packets->raise(std::move(ready));
 +            }
++            startup_image.reset();
 +            first_packets.reset();
 +            session->request_normal_frame();
 +            break;
@@ -3044,7 +3184,7 @@ index 843a19a..ad0a54d 100644
 +      if (!resized && encode(frame_nr, *session, packets, channel_data, frame_timestamp)) {
          BOOST_LOG(error) << "Could not encode video packet"sv;
 -        return;
-+        return false;
++        return display_encode_result_e::failed;
        }
  
 +      ++frame_nr;
@@ -3054,11 +3194,11 @@ index 843a19a..ad0a54d 100644
        // This is useful for KVM switch scenarios where mouse may disappear during streaming
        platf::enable_mouse_keys();
      }
-+    return true;
++    return display_encode_result_e::finished;
    }
  
    /**
-@@ -2738,6 +3202,10 @@ namespace video {
+@@ -2738,6 +3218,10 @@ namespace video {
        synced_sessions.emplace_back(std::move(*synced_session));
      }
  
@@ -3069,7 +3209,7 @@ index 843a19a..ad0a54d 100644
      auto ec = platf::capture_e::ok;
      while (encode_session_ctx_queue.running()) {
        auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
-@@ -2776,6 +3244,8 @@ namespace video {
+@@ -2776,6 +3260,8 @@ namespace video {
              continue;
            }
  
@@ -3078,7 +3218,7 @@ index 843a19a..ad0a54d 100644
            if (ctx->idr_events->peek()) {
              pos->session->request_idr_frame();
              ctx->idr_events->pop();
-@@ -2810,6 +3280,8 @@ namespace video {
+@@ -2810,6 +3296,8 @@ namespace video {
            return false;
          }
  
@@ -3087,7 +3227,7 @@ index 843a19a..ad0a54d 100644
          return true;
        };
  
-@@ -2819,7 +3291,7 @@ namespace video {
+@@ -2819,7 +3307,7 @@ namespace video {
          return true;
        };
  
@@ -3096,7 +3236,7 @@ index 843a19a..ad0a54d 100644
        switch (status) {
          case platf::capture_e::reinit:
          case platf::capture_e::error:
-@@ -2890,7 +3362,8 @@ namespace video {
+@@ -2890,7 +3378,8 @@ namespace video {
        return;
      }
  
@@ -3106,7 +3246,7 @@ index 843a19a..ad0a54d 100644
  
      if (!ref->capture_ctx_queue->running()) {
        return;
-@@ -2898,9 +3371,6 @@ namespace video {
+@@ -2898,9 +3387,6 @@ namespace video {
  
      int frame_nr = 1;
  
@@ -3116,7 +3256,7 @@ index 843a19a..ad0a54d 100644
      // Encoding takes place on this thread
      platf::adjust_thread_priority(platf::thread_priority_e::high);
  
-@@ -2914,45 +3384,67 @@ namespace video {
+@@ -2914,45 +3400,69 @@ namespace video {
        std::shared_ptr<platf::display_t> display;
        {
          auto lg = ref->display_wp.lock();
@@ -3140,21 +3280,25 @@ index 843a19a..ad0a54d 100644
 -      // absolute mouse coordinates require that the dimensions of the screen are known
 -      touch_port_event->raise(make_port(display.get(), config));
 +      const auto &preferred = *ref->encoder_p;
-+      auto run_on_display = [&](const encoder_t &backend) -> std::optional<bool> {
++      std::shared_ptr<platf::img_t> startup_image;
++      auto run_on_display = [&](const encoder_t &backend) {
++        if (shutdown_event->peek() || !images->running() || ref->reinit_event.peek() || display_switch.needs_refresh()) {
++          return display_encode_result_e::finished;
++        }
 +        const auto &codec = backend.codec_from_config(config);
 +        if (!display->is_codec_supported(codec.name, config)) {
-+          return std::nullopt;
++          return display_encode_result_e::retry_encoder;
 +        }
 +        auto device = make_encode_device(*display, backend, config);
 +        if (!device) {
-+          return std::nullopt;
++          return display_encode_result_e::retry_encoder;
 +        }
 +        const bool hdr = colorspace_is_hdr(device->colorspace);
 +        // Startup probes describe the original adapter. Open exactly the negotiated
 +        // codec, chroma, bit depth and dimensions against the new adapter instead.
 +        auto session = make_encode_session(display.get(), backend, config, display->width, display->height, std::move(device), &backend != &preferred);
 +        if (!session) {
-+          return std::nullopt;
++          return display_encode_result_e::retry_encoder;
 +        }
  
 -      // Update client with our current HDR display state
@@ -3171,7 +3315,9 @@ index 843a19a..ad0a54d 100644
 -      }
 -      hdr_event->raise(std::move(hdr_info));
 +        BOOST_LOG(info) << "Encoding captured display with " << codec.name;
-+        return encode_run(frame_nr, mail, images, *capture_rate, config, display, std::move(session), std::move(hdr_info), ref->reinit_event, backend, channel_data);
++        const auto budget = display_switch.idr_budget(display.get(), config.session_id, &backend == &preferred);
++        return encode_run(frame_nr, mail, images, *capture_rate, config, display, std::move(session), std::move(hdr_info),
++                          startup_image, budget, ref->reinit_event, backend, channel_data);
 +      };
  
 -      encode_run(
@@ -3185,22 +3331,18 @@ index 843a19a..ad0a54d 100644
 -        *ref->encoder_p,
 -        channel_data
 -      );
-+      auto result = run_on_display(preferred);
++      auto compatible = [&](const encoder_t &backend) {
 +#ifdef _WIN32
-+      if (!result.has_value() && preferred.platform_formats->dev_type == platf::mem_type_e::dxgi) {
-+        // Desktop Duplication and the hardware encoder must use the output adapter.
-+        // Select the matching backend locally, keeping other viewers' configuration.
-+        for (const auto *backend : encoders) {
-+          if (backend != &preferred && (backend->flags & PARALLEL_ENCODING) && backend->platform_formats->dev_type == platf::mem_type_e::dxgi) {
-+            result = run_on_display(*backend);
-+            if (result.has_value()) {
-+              break;
-+            }
-+          }
-+        }
-+      }
++        return preferred.platform_formats->dev_type == platf::mem_type_e::dxgi &&
++               backend.platform_formats->dev_type == platf::mem_type_e::dxgi && (backend.flags & PARALLEL_ENCODING);
++#else
++        return false;
 +#endif
-+      if (!result.value_or(false) && !ref->reinit_event.peek()) {
++      };
++      const auto result = try_display_encoders(preferred, encoders, compatible, run_on_display);
++      // Captured textures can retain the display. Drop this reference before waiting for its replacement.
++      startup_image.reset();
++      if (result != display_encode_result_e::finished && !ref->reinit_event.peek()) {
 +        reject_capture_display(display.get(), config.session_id);
 +        std::weak_ptr<platf::display_t> failed = display;
 +        display.reset();
@@ -3216,7 +3358,7 @@ index 843a19a..ad0a54d 100644
      }
    }
  
-@@ -2979,6 +3471,8 @@ namespace video {
+@@ -2979,6 +3489,8 @@ namespace video {
        safe::signal_t join_event;
        auto ref = capture_thread_sync.ref();
        ref->encode_session_ctx_queue.raise(sync_session_ctx_t {
@@ -3342,12 +3484,55 @@ index 63f3cf5..1fe65d3 100644
    // encoders
    extern encoder_t software;
  
+diff --git a/tests/unit/platform/windows/test_pointer_viewport.cpp b/tests/unit/platform/windows/test_pointer_viewport.cpp
+new file mode 100644
+index 0000000..78cd116
+--- /dev/null
++++ b/tests/unit/platform/windows/test_pointer_viewport.cpp
+@@ -0,0 +1,37 @@
++#ifdef _WIN32
++#include <gtest/gtest.h>
++#include <Windows.h>
++#include <optional>
++#include <src/platform/windows/pointer_viewport.h>
++
++TEST(PointerViewportTest, MovesOnceWhenTheSystemCursorIsOnAnotherMonitor) {
++  RECT screen {-1920, -540, 0, 540};
++  POINT cursor {50, 20};
++  unsigned moves = 0;
++  auto read = [&] { return std::optional<POINT> {cursor}; };
++  auto move = [&](LONG x, LONG y) { ++moves; cursor = {x, y}; return true; };
++  EXPECT_TRUE(platf::ensure_pointer_in_rect(screen, false, read, move));
++  EXPECT_EQ(cursor.x, -960);
++  EXPECT_EQ(cursor.y, 0);
++  cursor = {-10, 530};
++  EXPECT_TRUE(platf::ensure_pointer_in_rect(screen, true, read, move));
++  EXPECT_EQ(moves, 1u);
++  // Another viewer or the local user moved the one shared Windows cursor.
++  cursor.x = 0;
++  EXPECT_FALSE(platf::ensure_pointer_in_rect(screen, true, read, move));
++  EXPECT_EQ(moves, 1u);
++  EXPECT_TRUE(platf::ensure_pointer_in_rect(screen, false, read, move));
++  EXPECT_EQ(moves, 2u);
++}
++
++TEST(PointerViewportTest, SuppressesActionsIfTheTargetCannotBeReached) {
++  RECT screen {0, 1080, 1920, 2160};
++  auto outside = [] { return std::optional<POINT> {POINT {50, 30}}; };
++  auto unavailable = [] { return std::optional<POINT> {}; };
++  auto clipped = [](LONG, LONG) { return true; };  // OS reports success but the cursor stayed outside.
++  auto denied = [](LONG, LONG) { return false; };
++  EXPECT_FALSE(platf::ensure_pointer_in_rect(screen, false, unavailable, clipped));
++  EXPECT_FALSE(platf::ensure_pointer_in_rect(screen, false, outside, denied));
++  EXPECT_FALSE(platf::ensure_pointer_in_rect(screen, false, outside, clipped));
++}
++#endif
 diff --git a/tests/unit/test_display_selection.cpp b/tests/unit/test_display_selection.cpp
 new file mode 100644
-index 0000000..2b6b3a7
+index 0000000..3bac5e4
 --- /dev/null
 +++ b/tests/unit/test_display_selection.cpp
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,124 @@
 +#include <gtest/gtest.h>
 +#include <src/display_selection.h>
 +
@@ -3360,11 +3545,11 @@ index 0000000..2b6b3a7
 +protected:
 +  video::display_switch_t control;
 +  int external, internal;
-+  const std::vector<std::string> names {"HDMI", "Panel"};
++  const video::display_target_t hdmi {"HDMI", "monitor-a"}, panel {"Panel", "monitor-b"};
 +
 +  void SetUp() override {
-+    control.prefer({"HDMI", "monitor-a"});
-+    control.attach(&external, "HDMI", names, {});
++    control.prefer(hdmi);
++    control.attach(&external, hdmi, {});
 +    ASSERT_TRUE(control.confirm(&external, 17, [] { return true; }));
 +  }
 +
@@ -3383,11 +3568,31 @@ index 0000000..2b6b3a7
 +  }
 +};
 +
++TEST_F(DisplaySwitchTest, OnlyThePreferredEncoderForAManualSwitchGetsAShorterIdrDeadline) {
++  EXPECT_EQ(control.idr_budget(&external, 17, true), 5s);
++  control.begin_refresh();
++  control.attach(&internal, panel, {});
++  EXPECT_EQ(control.idr_budget(&internal, 17, true), 5s);
++  ASSERT_TRUE(control.confirm(&internal, 17, [] { return true; }));
++
++  auto request = std::async(std::launch::async, [&] { return control.request(hdmi, 17, 2s); });
++  await_request();
++  const auto command = control.begin_refresh();
++  control.attach(&external, hdmi, command);
++  EXPECT_EQ(control.idr_budget(&external, 17, true), 1500ms);
++  EXPECT_EQ(control.idr_budget(&external, 17, false), 5s);
++  EXPECT_EQ(control.idr_budget(&external, 18, true), 5s);
++  EXPECT_EQ(control.idr_budget(&internal, 17, true), 5s);
++  ASSERT_TRUE(control.confirm(&external, 17, [] { return true; }));
++  EXPECT_TRUE(request.get());
++  EXPECT_EQ(control.idr_budget(&external, 17, true), 5s);
++}
++
 +TEST_F(DisplaySwitchTest, TemporaryDisplayDoesNotReplaceTheUsersPreference) {
 +  control.begin_refresh();
-+  control.attach(&internal, "Panel", {"Panel"}, {});
++  control.attach(&internal, panel, {});
 +  ASSERT_TRUE(control.confirm(&internal, 17, [] { return true; }));
-+  EXPECT_EQ(control.snapshot().current, "Panel");
++  EXPECT_EQ(control.current_target().name, "Panel");
 +  EXPECT_EQ(control.preferred_target().device_id, "monitor-a");
 +}
 +
@@ -3396,22 +3601,34 @@ index 0000000..2b6b3a7
 +  await_request();
 +  auto command = control.begin_refresh();
 +  ASSERT_TRUE(command);
-+  control.attach(&internal, "Panel", names, command);
++  control.attach(&internal, panel, command);
 +  EXPECT_FALSE(control.confirm(&internal, 17, [] { return false; }));
 +  EXPECT_TRUE(control.confirm(&internal, 18, [] { return true; }));
-+  EXPECT_TRUE(control.snapshot().current.empty());
++  EXPECT_TRUE(control.current_target().name.empty());
 +  EXPECT_EQ(result.wait_for(0ms), std::future_status::timeout);
 +  ASSERT_TRUE(control.confirm(&internal, 17, [] { return true; }));
 +  EXPECT_TRUE(result.get());
-+  EXPECT_EQ(control.snapshot().current, "Panel");
++  EXPECT_EQ(control.current_target().name, "Panel");
 +  EXPECT_EQ(control.preferred_target().device_id, "monitor-b");
++}
++
++TEST_F(DisplaySwitchTest, HotplugCanReuseThePreviousWindowsOutputName) {
++  const video::display_target_t replacement {"HDMI", "new-monitor"};
++  auto result = std::async(std::launch::async, [&] { return control.request(replacement, 17, 2s); });
++  await_request();
++  auto command = control.begin_refresh();
++  ASSERT_TRUE(command);
++  control.attach(&internal, replacement, command);
++  ASSERT_TRUE(control.confirm(&internal, 17, [] { return true; }));
++  EXPECT_TRUE(result.get());
++  EXPECT_EQ(control.current_target().device_id, replacement.device_id);
 +}
 +
 +TEST_F(DisplaySwitchTest, LateKeyframeCannotPublishAfterTimeout) {
 +  auto result = select(200ms);
 +  await_request();
 +  auto command = control.begin_refresh();
-+  control.attach(&internal, "Panel", names, command);
++  control.attach(&internal, panel, command);
 +  EXPECT_FALSE(result.get());
 +  bool published = false;
 +  EXPECT_FALSE(control.confirm(&internal, 17, [&] { published = true; return true; }));
@@ -3424,21 +3641,21 @@ index 0000000..2b6b3a7
 +  auto result = select();
 +  await_request();
 +  auto command = control.begin_refresh();
-+  control.attach(&internal, "Panel", names, command);
++  control.attach(&internal, panel, command);
 +  control.reject(&internal, 18);
 +  EXPECT_FALSE(control.needs_refresh());
 +  control.reject(&internal, 17);
 +  EXPECT_FALSE(result.get());
 +  EXPECT_EQ(control.failed_outputs(), std::vector<std::string>{"Panel"});
 +  control.begin_refresh();
-+  control.attach(&external, "HDMI", names, {});
++  control.attach(&external, hdmi, {});
 +  ASSERT_TRUE(control.confirm(&external, 17, [] { return true; }));
 +  EXPECT_TRUE(control.failed_outputs().empty());
 +  auto next = select();
 +  await_request();
 +  control.stop();
 +  EXPECT_FALSE(next.get());
-+  EXPECT_TRUE(control.snapshot().available.empty());
++  EXPECT_TRUE(control.current_target().name.empty());
 +}
 diff --git a/tests/unit/test_video.cpp b/tests/unit/test_video.cpp
 index a7f0426..79aec66 100644
@@ -3584,3 +3801,68 @@ index a7f0426..79aec66 100644
  struct EncoderTest: PlatformTestSuite, testing::WithParamInterface<video::encoder_t *> {
    void SetUp() override {
      BaseTest::SetUp();
+diff --git a/src/display_encoder.h b/src/display_encoder.h
+new file mode 100644
+index 0000000..e560db8
+--- /dev/null
++++ b/src/display_encoder.h
+@@ -0,0 +1,21 @@
++#pragma once
++
++namespace video {
++  // Only a backend that failed before publishing video may be replaced in place.
++  enum class display_encode_result_e { finished, retry_encoder, failed };
++
++  template<class Encoder, class Encoders, class Compatible, class Run>
++  display_encode_result_e try_display_encoders(const Encoder &preferred, const Encoders &encoders,
++                                              Compatible compatible, Run run) {
++    auto result = run(preferred);
++    for (const auto *backend : encoders) {
++      if (result != display_encode_result_e::retry_encoder) {
++        break;
++      }
++      if (backend != &preferred && compatible(*backend)) {
++        result = run(*backend);
++      }
++    }
++    return result;
++  }
++} // namespace video
+diff --git a/tests/unit/test_display_encoder.cpp b/tests/unit/test_display_encoder.cpp
+new file mode 100644
+index 0000000..bfb2715
+--- /dev/null
++++ b/tests/unit/test_display_encoder.cpp
+@@ -0,0 +1,32 @@
++#include <gtest/gtest.h>
++
++#include <array>
++#include <vector>
++
++#include <src/display_encoder.h>
++
++TEST(DisplayEncoderTest, TriesAnotherCompatibleBackendWhenTheFirstPictureCannotBeEncoded) {
++  const int unavailable = 1, preferred = 2, fallback = 3;
++  const std::array backends {&unavailable, &preferred, &fallback};
++  std::vector<int> attempts;
++  const auto result = video::try_display_encoders(preferred, backends,
++    [&](int backend) { return backend != unavailable; },
++    [&](int backend) {
++      attempts.push_back(backend);
++      return backend == preferred ? video::display_encode_result_e::retry_encoder : video::display_encode_result_e::finished;
++    });
++  EXPECT_EQ(result, video::display_encode_result_e::finished);
++  EXPECT_EQ(attempts, (std::vector<int> {2, 3}));
++}
++
++TEST(DisplayEncoderTest, DoesNotSwitchBackendsAfterPublicationOrWhenTheCaptureEnds) {
++  const int preferred = 1, alternate = 2;
++  const std::array backends {&preferred, &alternate};
++  for (const auto outcome : {video::display_encode_result_e::failed, video::display_encode_result_e::finished}) {
++    int attempts = 0;
++    EXPECT_EQ(video::try_display_encoders(preferred, backends,
++      [](int) { return true; },
++      [&](int) { ++attempts; return outcome; }), outcome);
++    EXPECT_EQ(attempts, 1);
++  }
++}
