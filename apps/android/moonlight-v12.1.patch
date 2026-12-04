@@ -917,6 +917,17 @@ index 42bc0c7..fef1473 100644
                      decoderRenderer, Game.this);
          }
      }
+@@ -2638,6 +2747,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         conn.sendMouseHScroll(amount);
+     }
+
++    protected final void sendStreamKey(short keyMap, byte action, byte modifiers) {
++        conn.sendKeyboardInput(keyMap, action, modifiers, (byte) 0);
++    }
++
+     @Override
+     public void keyboardEvent(boolean buttonDown, short keyCode) {
+         short keyMap = keyboardTranslator.translate(keyCode, -1);
 diff --git a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java b/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
 index 7ed8f09..f365ee7 100644
 --- a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java

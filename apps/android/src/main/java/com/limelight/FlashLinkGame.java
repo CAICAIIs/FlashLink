@@ -10,13 +10,16 @@ import android.os.Handler;
 import android.os.SystemClock;
 import android.preference.PreferenceManager;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.View;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
 
@@ -44,6 +47,7 @@ public final class FlashLinkGame extends Game {
     private FlashLinkConnectionScreen connectingScreen;
     private String startupDiagnostic;
     private FlashLinkStreamTools tools;
+    private FlashLinkVirtualKeyboard virtualKeyboard;
     private volatile FlashLinkStreamStatus streamStatus;
     private boolean poorConnection;
     private FlashLinkStreamTouch streamTouch;
@@ -356,6 +360,10 @@ public final class FlashLinkGame extends Game {
         streamStatus = new FlashLinkStreamStatus(this);
         streamStatus.setPoorConnection(poorConnection);
         refreshStatusOverlay();
+        virtualKeyboard = new FlashLinkVirtualKeyboard(this, this::sendVirtualKey);
+        addContentView(virtualKeyboard, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
+        virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
         tools = new FlashLinkStreamTools(this);
         tools.attach();
         tools.setVisible(!isInPictureInPictureMode());
@@ -592,6 +600,9 @@ public final class FlashLinkGame extends Game {
     @Override protected boolean handleStreamFingerTouch(View source, View video, MotionEvent event,
                                                         NvConnection connection) {
         if (tools == null || !foreground || !hasWindowFocus() || isFinishing()) return true;
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && virtualKeyboard != null) {
+            virtualKeyboard.desktopPointerDown();
+        }
         if (streamTouch == null) streamTouch = new FlashLinkStreamTouch(this, video, connection);
         return streamTouch.onTouch(source, event, isTouchscreenTrackpad());
     }
@@ -688,13 +699,32 @@ public final class FlashLinkGame extends Game {
         if (privacyLease != null) privacyLease.refresh();
     }
 
+    private void sendVirtualKey(int vk, boolean down, byte modifiers) {
+        if (startedAt == 0 || isDestroyed()) return;
+        short keyMap = (short) (0x8000 | (vk & 0xFF));
+        byte action = down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP;
+        sendStreamKey(keyMap, action, modifiers);
+    }
+
+    @Override public void toggleKeyboard() {
+        if (virtualKeyboard == null || isInPictureInPictureMode()) return;
+        cancelTouchscreenInput();
+        virtualKeyboard.toggle();
+    }
+
+    void dockVirtualKeyboardForTextInput() {
+        if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
+    }
+
     private void releaseControls() {
         cancelTouchscreenInput();
         if (tools != null) tools.clearModeHint();
+        if (virtualKeyboard != null) virtualKeyboard.releaseAll();
     }
 
     void leaveStream() {
         if (privacy.leaving()) return;
+        releaseControls();
         Log.i(LOG, "MANUAL_EXIT");
         if (startedAt != 0 && privacyLease != null && !privacySender.isShutdown()) {
             privacy.leave(lockOnPrivacyExit());
@@ -706,6 +736,7 @@ public final class FlashLinkGame extends Game {
 
     @Override public void onBackPressed() {
         if (tools != null && tools.collapse()) return;
+        if (virtualKeyboard != null && virtualKeyboard.handleBackPressed()) return;
         leaveStream();
     }
     @Override protected void onResume() {
@@ -734,6 +765,7 @@ public final class FlashLinkGame extends Game {
     @Override public void onPictureInPictureModeChanged(boolean active, Configuration config) {
         super.onPictureInPictureModeChanged(active, config);
         if (active) releaseControls();
+        if (virtualKeyboard != null && Build.VERSION.SDK_INT >= 26) virtualKeyboard.setLayerVisible(!active);
         if (tools != null && Build.VERSION.SDK_INT >= 26) tools.setVisible(!active);
         refreshStatusOverlay();
     }

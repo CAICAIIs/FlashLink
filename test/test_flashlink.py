@@ -28,6 +28,7 @@ OBSERVATIONS = {
     "first_pair": "两端核对确认码并在 Windows 允许后，安卓能进入桌面吗？",
     "trusted_launch": "退出后再点同一设备，能直接连接吗？",
     "interaction": "实际操作时，翻页、右键、滚动、拖动、键盘都生效吗？",
+    "virtual_keyboard": "三指轻点打开虚拟键盘后，长按方向键能持续移动，按住 Ctrl 时用另一指能点选桌面文件，松开后能正常输入吗？",
     "direct_touch": "轻点能推进一句对白，原地长按能打开右键菜单，单指在网页正文上能滚动、在滑块上能拖动吗？",
     "stream_cursor": "在直接触控里隐藏系统指针后，切到触控板，再切回直接触控，画面里的箭头会先显示再隐藏吗？",
     "trackpad_sensitivity": "在触控板的控制中心调低或调高灵敏度后，单指慢移和三指拖动的速度是否立即改变？退出串流后，播放设置是否显示相同倍率？",
@@ -143,13 +144,13 @@ def development():
     check("flutter_tests", flutter_test, APP)
     check("host_flutter_tests", [flutter, "test", "--reporter", "expanded"], HOST_APP)
     android = ROOT / "apps/android/src"
-    main_java = android / "main/java/com/limelight"
     test_java = android / "test/java/com/limelight"
     with tempfile.TemporaryDirectory() as java_classes:
         for check_name, name in (("android_recovery", "FlashLinkReconnect"),
                                  ("android_touch", "FlashLinkTouchGesture"),
                                  ("android_three_finger", "FlashLinkThreeFingerGesture"),
                                  ("android_trackpad_motion", "FlashLinkTrackpadMotion"),
+                                 ("android_virtual_keyboard", "FlashLinkVirtualKeyboard"),
                                  ("android_cursor", "FlashLinkCursor"),
                                  ("android_privacy", "FlashLinkPrivacyControl"),
                                  ("android_displays", "FlashLinkDisplayControl"),
@@ -163,7 +164,7 @@ def development():
                                  ("android_control_orb", "FlashLinkOrbLayout")):
             compile_check = check_name + "_compile"
             check(compile_check, [jdk_tool("javac"), "-encoding", "UTF-8", "-sourcepath", android / "main/java", "-d", java_classes,
-                  main_java / (name + ".java"), test_java / (name + "Test.java")])
+                  test_java / (name + "Test.java")])
             if checks[compile_check]["status"] == "passed":
                 check(check_name + "_policy", [jdk_tool("java"), "-ea", "-cp", java_classes,
                       "com.limelight." + name + "Test"])

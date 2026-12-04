@@ -161,7 +161,7 @@ final class FlashLinkStreamTools {
         });
         LinearLayout actions = row();
         tool(actions, "快捷键", R.drawable.fl_keys, () -> open(Page.KEYS));
-        tool(actions, "系统键盘", R.drawable.fl_keyboard, () -> { collapse(); game.toggleKeyboard(); });
+        tool(actions, "虚拟键盘", R.drawable.fl_keyboard, () -> { collapse(); game.toggleKeyboard(); });
         tool(actions, "输入文字", R.drawable.fl_text, this::textDialog);
         actions = row();
         tool(actions, "声音", R.drawable.fl_sound, () -> { collapse(); FlashLinkAudio.show(game); });
@@ -343,6 +343,7 @@ final class FlashLinkStreamTools {
 
     private void textDialog() {
         collapse();
+        game.dockVirtualKeyboardForTextInput();
         AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(game, true);
         EditText entry = new EditText(builder.getContext());
         entry.setHint("发送到电脑");
