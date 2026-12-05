@@ -3,6 +3,7 @@ package com.limelight;
 
 import android.content.Context;
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
@@ -229,7 +230,10 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
                 setPressed(false);
             }
             if (moved && editing) {
-                dragging = true;
+                if (!dragging) {
+                    dragging = true;
+                    FlashLinkCustomKeysOverlay.this.requestLayout();
+                }
                 int width = getWidth();
                 int height = getHeight();
                 int l = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(left),
@@ -265,6 +269,22 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         requestLayout();
         return super.onApplyWindowInsets(insets);
+    }
+
+    @Override public boolean gatherTransparentRegion(Region region) {
+        boolean opaque = super.gatherTransparentRegion(region);
+        if (editing && region != null) {
+            for (ShortcutButton button : buttons) {
+                if (!button.dragging) continue;
+                // SurfaceView reuses this window-space hint between layout passes. Keep the
+                // button's travel area drawable until the last drag ends.
+                getLocationInWindow(location);
+                region.op(location[0] + safe.left, location[1] + safe.top,
+                        location[0] + safe.right, location[1] + safe.bottom, Region.Op.DIFFERENCE);
+                break;
+            }
+        }
+        return opaque;
     }
 
     private void updateSafeArea(int width, int height) {
