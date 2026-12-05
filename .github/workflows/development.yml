@@ -62,6 +62,7 @@ jobs:
             integrations/sunshine
             release
             test
+            tools/wan-probe
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
@@ -89,6 +90,12 @@ jobs:
           fi
       - name: Test update manifest validation
         run: python3 -m unittest discover -s release -p test_prepare.py
+      - name: Check the direct connection prototype
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- tools/wan-probe; then
+            python3 -m compileall -q tools/wan-probe
+            cargo test --locked --manifest-path tools/wan-probe/server/Cargo.toml
+          fi
 
   windows:
     name: Windows host

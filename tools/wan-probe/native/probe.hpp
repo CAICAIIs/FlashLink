@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+#include <rtc/rtc.hpp>
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <thread>
+
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+using Json = nlohmann::json;
+using Channel = std::shared_ptr<rtc::DataChannel>;
+namespace fs = std::filesystem;
+
+struct Options {
+    bool host;
+    fs::path directory;
+    std::string stun;
+    int mbps = 10;
+    int seconds = 10;
+};
+
+inline void check(bool condition, const char *message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+inline int64_t now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+}
+
+inline void emit(const Json &event) { std::cout << event.dump() << std::endl; }
+
+struct Channels {
+    Channel control, media;
+};
+
+void negotiate(rtc::PeerConnection &peer, const Options &options, Channels &channels);
+void measure(const Options &options, const Channels &channels);

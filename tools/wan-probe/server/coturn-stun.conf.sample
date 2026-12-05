@@ -1,0 +1,13 @@
+# Phase 1 uses only UDP Binding discovery. DTLS and TLS belong to the peers and HTTPS signaling service.
+# Run as an unprivileged account with: turnserver -c /absolute/path/to/coturn-stun.conf.sample
+# Add --listening-ip=<interface IP> to bind just the intended interface.
+listening-port=3478
+stun-only
+no-tcp
+no-tls
+no-dtls
+no-cli
+no-rfc5780
+no-software-attribute
+log-file=stdout
+simple-log

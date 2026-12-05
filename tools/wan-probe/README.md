@@ -1,0 +1,87 @@
+# FlashLink 跨网直连实验
+
+阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
+
+Rust 协调服务交换一次 offer 和一次 answer。独立的 coturn 进程通过 STUN Binding 返回映射地址。两端检查候选地址和实际选中的路径，拒绝中继。测试邀请相当于访问该实验服务的凭据，适合通过可信渠道分享给测试者。正式的设备配对、撤销授权和串流引擎集成属于下一阶段。
+
+## 启动协调服务
+
+需要 Rust 工具链、OpenSSL 和 [coturn](https://github.com/coturn/coturn)。以下 Linux 示例在当前目录创建独立的测试凭据。把示例地址换成客户端实际连接的 IP。使用域名时，将证书的 SAN 改为相应的 `DNS:主机名`。服务器需允许两端访问 HTTPS 和 STUN 的监听端口。
+
+```sh
+cargo test --locked --manifest-path tools/wan-probe/server/Cargo.toml
+cargo build --release --locked --manifest-path tools/wan-probe/server/Cargo.toml
+umask 077
+mkdir -p build/wan-private
+openssl rand -hex 32 > build/wan-private/token
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=FlashLink-probe -addext subjectAltName=IP:192.0.2.1 -keyout build/wan-private/key.pem -out build/wan-private/cert.pem
+tools/wan-probe/server/target/release/wan-coordinator --https 0.0.0.0:8443 --cert build/wan-private/cert.pem --key build/wan-private/key.pem --token-file build/wan-private/token
+```
+
+在同一台服务器的另一个终端从仓库根目录启动 coturn。配置文件只启用 UDP STUN 地址查询，不分配 TURN 中继地址。可用主机防火墙和云安全组分别允许 TCP 8443 与 UDP 3478。
+
+```sh
+turnserver -c "$PWD/tools/wan-probe/server/coturn-stun.conf.sample" --pidfile="$PWD/build/wan-private/coturn.pid" --userdb="$PWD/build/wan-private/coturn.sqlite"
+```
+
+将 `cert.pem` 和 `token` 通过可信渠道复制到测试电脑的 `build/wan-private/`。私钥保存在服务器。房间从提交 offer 起五分钟过期，服务最多同时保存 32 间。测试令牌在服务重启并更换令牌文件时轮换。
+
+## 构建测试端
+
+Windows 需要 Git、CMake 3.24+、Ninja 和 Visual Studio C++ 工具。以下命令在仓库根目录的 x64 开发者终端执行。首次配置会下载固定提交的 libdatachannel、Mbed TLS 和对应子模块。
+
+```sh
+cmake -S tools/wan-probe/native -B build/wan -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/wan --target wan_probe
+```
+
+Android 使用 JDK 17、Android SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。下例同时打包手机与模拟器 ABI，并使用单独的调试签名。
+
+```sh
+python tools/wan-probe/android/build.py --sdk <Android-SDK> --abi arm64-v8a --abi x86_64
+adb install -r build/android-probe/FlashLink-WAN-Probe.apk
+```
+
+## 运行一场测试
+
+1. 在 Windows 上准备邀请。下例目标为 10 Mbps，持续 10 秒。`--prepare-invite` 会校验服务器证书，生成包含服务器证书指纹和测试凭据的私有文件，并打印房间 ID。
+2. 将邀请文件传给测试设备。用下列第二个命令启动 Windows 发送端，把 `ROOM` 换成刚才的 ID，并沿用邀请中的码率和时长。
+3. 在 Android 测试 App 选择「导入邀请文件」，点击「开始直连测试」。若测试真实蜂窝网络，应在点开始前关闭手机 Wi-Fi。直连建立后，两端打印所选候选类型与测试指标。测试 40 Mbps 时，用新房间、新邀请重复以上步骤。
+
+```sh
+python tools/wan-probe/run.py --server https://192.0.2.1:8443 --ca-file build/wan-private/cert.pem --token-file build/wan-private/token --mbps 10 --seconds 10 --prepare-invite build/wan-private/invite-10.json
+python tools/wan-probe/run.py --role host --native build/wan/wan_probe.exe --server https://192.0.2.1:8443 --ca-file build/wan-private/cert.pem --token-file build/wan-private/token --room ROOM --mbps 10 --seconds 10
+```
+
+使用 ADB 自动化时，下面的命令把邀请写入测试 App 的私有目录、启动 App 并读取结果。协商与测量使用 Android 自身的网络。调试时也可以在第二台电脑运行 `run.py --role client`，使用相同的房间和参数。
+
+```sh
+python tools/wan-probe/android/run.py --device emulator-5554 --invite build/wan-private/invite-10.json
+```
+
+在同一台电脑验证模拟器时，可以让服务监听 Windows 局域网地址，并给证书设置相应的 IP SAN。若使用模拟器的主机别名 `10.0.2.2`，证书需同时覆盖主机连接地址和此别名；在发给模拟器的邀请中，将 `server` 主机和 `stun` 主机替换为 `10.0.2.2`，保留端口和指纹。测试自定义 STUN 端口时用 `--stun stun:地址:端口`。
+
+## 解读结果
+
+- `goodput_mbps` 按 Android 收到的唯一应用数据包字节数和 Windows 的发送时长计算。每包 1,000 字节。发送端跳过的时隙和已提交后接收端缺失的包分别计数，接收端在结束后保留一秒收尾。
+- `rtt` 是应用控制消息往返时长，报告样本数和 P50/P95。`jitter_ms` 估算相邻数据包发送与到达间隔差的平滑值。两端使用各自的单调时钟。游戏编码、解码、显示和触控硬件的耗时需要用实际播放器测量。
+- 在开流前后执行以下命令并对计数作差。`https_wire_out_bytes` 包含 Rust 协调进程的 TLS 握手、轮询和 SDP。coturn 独立运行，需另行统计其监听端口上的流量，例如在部署机器上用 `tcpdump -ni <网卡> 'udp port 3478'` 观察。数据通道的媒体字节由两端统计。
+
+```sh
+python tools/wan-probe/run.py --stats --server https://192.0.2.1:8443 --ca-file build/wan-private/cert.pem --token-file build/wan-private/token
+```
+
+## 阶段一实测
+
+Windows x64 向同一台电脑上的 Android x86_64 模拟器发送数据，每档 10 秒。HTTPS 协调程序运行于 Windows，官方 coturn 4.6.1 运行于 WSL。ICE 在这两次测试都选中了 IPv4 直连，Windows 侧为 host 候选，Android 侧为 peer-reflexive 候选。
+
+| 目标 | 实收 | 实收包数 | 已提交后丢失 | Android 控制 RTT P95 | 到达抖动 | 协调服务 TLS 出口 | coturn UDP 负载出口 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 Mbps | 9.998 Mbps | 12,500 | 0 | 4.63 ms | 0.098 ms | 9,678 B | 128 B |
+| 40 Mbps | 39.992 Mbps | 50,000 | 0 | 4.26 ms | 0.064 ms | 9,691 B | 128 B |
+
+两档发送端都没有跳过数据包。每场测试分别在 coturn 端口观察到两次 Binding 请求和两次回复。TLS 数值包含采样期间的统计查询、协商轮询及连接握手。
+
+同一 Windows 主机与模拟器的裸 UDP 参考试验使用相同包长、时长及目标速率，实收分别为 9.998 和 39.987 Mbps，两档均收齐。UDP echo P95 分别为 1.78 和 1.81 ms。裸 UDP echo 与可靠控制通道的消息调度不同。以上记录验证模拟器内的传输能力；真实运营商 NAT 成功率、游戏画面与触控到显示的延迟仍需单独验收。
+
+依赖版本固定在 [CMake 配置](native/CMakeLists.txt)。原生端使用 [libdatachannel](https://github.com/paullouisageneau/libdatachannel)、其 ICE/SCTP 后端和 [Mbed TLS](https://github.com/Mbed-TLS/mbedtls)。各自的许可证及声明随固定的依赖源码提供。
