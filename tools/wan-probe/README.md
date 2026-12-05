@@ -8,7 +8,7 @@ Rust 协调服务交换 offer 和 answer。阶段一探针使用带令牌的实�
 
 自建信令让手机在外网也能找到已配对的电脑。可以只自建信令、只配置个人中继，也可以将两项服务部署在同一台或两台 VPS 上。
 
-1. 在有公网 IP 或域名的 Debian / Ubuntu 服务器上准备安装包。GitHub Actions 的「Self-hosted server」作业提供 `FlashLink-Server-linux-x64` 产物，下载并解压后，再解开其中的 `FlashLink-Server-linux-x64.tar.gz`，进入 `install-signal.py` 所在目录。预编译程序适用于 Ubuntu 22.04、Debian 12 及更新的 x86-64 系统。其他架构或较旧系统可在对应 Linux 环境从源码构建。
+1. 在有公网 IP 或域名的 Linux 服务器上，从 [FlashLink Releases](https://github.com/RicardoMin/FlashLink/releases) 下载 `FlashLink-Server-linux-x64.tar.gz`，解压后进入 `install-signal.py` 所在目录。预编译程序适用于 Ubuntu 22.04、Debian 12 及更新的 x86-64 系统。其他架构或较旧系统可在对应 Linux 环境从源码构建。
 
    ```sh
    cargo build --locked --release --manifest-path tools/wan-probe/server/Cargo.toml

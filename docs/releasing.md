@@ -29,6 +29,8 @@ python release/prepare.py --tag v0.4.1 --android-notes dist/notes/android.txt
 
 ## 发布草稿
 
+如果本次提供 Linux 自建服务器包，从发布源码对应的 [Self-hosted server 工作流](../.github/workflows/self-hosted-server.yml) 下载通过安装测试的产物。解开 Actions 外层 ZIP，把里面的 `FlashLink-Server-linux-x64.tar.gz` 原样放入 `dist/releases/<标签>/`，与两端安装包一起上传。Windows 和 Android 的应用内更新清单只覆盖客户端附件。
+
 在仓库的 **Releases → Draft a new release** 中选择本次标签和正式包对应的源码提交，填写更新摘要，上传准备目录中的全部文件。确认草稿中包含 `flashlink-update.json` 和本次变更平台的安装包。将其设为最新稳定版，再点击 **Publish release**。保留旧标签和附件，已有清单可能仍在引用它们。
 
 也可以使用已登录的 GitHub CLI。下例从对应的源码提交创建草稿，`dist/notes/release.md` 是本次 Release 的介绍。

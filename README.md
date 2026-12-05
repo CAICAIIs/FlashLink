@@ -43,6 +43,7 @@
 | :--- | :--- | :--- |
 | **Windows 被控端** | Windows 10 / 11 x64（桌面已解锁） | `FlashLink-Windows-x64.exe`（单文件）或 `FlashLink-Windows-x64.zip`（便携解压） |
 | **Android 控制端** | Android 7.0+，arm64 | `FlashLink-Android-arm64.apk`（正式签名包） |
+| **自建服务器（可选）** | Linux x64，Ubuntu 22.04 / Debian 12 或更新版本 | `FlashLink-Server-linux-x64.tar.gz` · [部署信令或个人中继](tools/wan-probe/README.md#自建信令服务器) |
 
 > [!NOTE]
 > Windows 端内置基于 Sunshine 二次开发的串流引擎与按需启用的防窥驱动，Android 端内置 Moonlight 播放器；电脑已有 Sunshine 时可共存。
@@ -107,7 +108,7 @@
 * [x] 直接触控、全屏触控板（灵敏度可调）、75% 内置 PC 键盘与自定义快捷按键浮层
 * [x] 多显示器切换、全桌面音频路由、一键防窥黑屏、壁纸封面与应用内签名更新
 
-### V1.1 跨网连接
+### V1.2 跨网连接
 
 * [x] 局域网配对一次，之后从「我的设备」点电脑即可连接。默认使用官方信令协助直连，也可以让手机和电脑通过自己的 VPS 找到对方。个人 TURN 中继可独立启用，在直连不通时转发串流。[跨网连接使用说明](docs/usage.md#从外网连接已配对的电脑)
 
