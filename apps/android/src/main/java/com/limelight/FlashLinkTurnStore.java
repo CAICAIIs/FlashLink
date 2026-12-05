@@ -62,11 +62,17 @@ final class FlashLinkTurnStore {
         return decode(new JSONObject(new String(clear, StandardCharsets.UTF_8)));
     }
 
-    static boolean configured(Context context, String id) {
-        return prefs(context).contains(id);
+    static boolean enabled(Context context, String id) {
+        SharedPreferences p = prefs(context);
+        // An existing encrypted v1.1.0 record was active as soon as it was saved.
+        return p.contains(id) && p.getBoolean("enabled-" + id, true);
     }
 
-    static void save(Context context, String id, FlashLinkTurn turn) throws Exception {
+    static synchronized FlashLinkTurn active(Context context, String id) throws Exception {
+        return enabled(context, id) ? load(context, id) : null;
+    }
+
+    static synchronized void save(Context context, String id, FlashLinkTurn turn, boolean enabled) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
         cipher.updateAAD(id.getBytes(StandardCharsets.UTF_8));
@@ -75,10 +81,11 @@ final class FlashLinkTurnStore {
         if (iv.length != IV_BYTES) throw new java.security.GeneralSecurityException("Unexpected AES-GCM IV");
         byte[] bytes = Arrays.copyOf(iv, iv.length + ciphertext.length);
         System.arraycopy(ciphertext, 0, bytes, iv.length, ciphertext.length);
-        prefs(context).edit().putString(id, Base64.encodeToString(bytes, Base64.NO_WRAP)).apply();
+        prefs(context).edit().putString(id, Base64.encodeToString(bytes, Base64.NO_WRAP))
+                .putBoolean("enabled-" + id, enabled).apply();
     }
 
-    static void clear(Context context, String id) {
-        prefs(context).edit().remove(id).apply();
+    static synchronized void clear(Context context, String id) {
+        prefs(context).edit().remove(id).remove("enabled-" + id).apply();
     }
 }

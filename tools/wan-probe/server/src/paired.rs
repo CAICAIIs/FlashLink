@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::rooms::{lower_hex, valid_sdp};
-use crate::turn::Issuer;
 use bytes::Bytes;
 use flashlink_wan_signaling::Envelope;
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
-use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 const MAX_HOSTS: usize = 1024;
@@ -27,35 +25,9 @@ struct Host {
     last_seen: Instant,
 }
 
-#[derive(PartialEq, Eq)]
-enum RelayOffer {
-    Direct,
-    Automatic,
-    ClientProvided,
-}
-
-impl RelayOffer {
-    fn from_signed_sdp(sdp: &str) -> Self {
-        if sdp
-            .lines()
-            .any(|line| line == "a=x-flashlink-client-turn:1")
-        {
-            return Self::ClientProvided;
-        }
-        if sdp.lines().any(|line| {
-            line == "a=x-flashlink-relay:1"
-                || (line.starts_with("a=candidate:")
-                    && line.split_ascii_whitespace().nth(7) == Some("relay"))
-        }) {
-            return Self::Automatic;
-        }
-        Self::Direct
-    }
-}
-
 struct Session {
     offer: Envelope,
-    relay_offer: RelayOffer,
+    client_turn: bool,
     answer: Option<Envelope>,
     created: Instant,
     last_delivery: Option<Instant>,
@@ -65,7 +37,6 @@ struct Session {
 
 #[derive(Default)]
 pub struct Directory {
-    turn: Option<Issuer>,
     hosts: HashMap<String, Host>,
     sessions: HashMap<(String, String, String), Session>,
 }
@@ -103,35 +74,18 @@ fn trace_session(session: &str, unix: u64, event: &'static str) {
 }
 
 impl Directory {
-    pub fn new(turn: Option<Issuer>) -> Self {
-        Self {
-            turn,
-            ..Self::default()
-        }
-    }
     pub fn knows_host(&self, host: &str) -> bool {
         self.hosts.contains_key(host)
     }
 
     // Caller verifies the envelope signature and timestamp before taking the lock.
-    #[cfg(test)]
-    fn exchange(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
-        self.exchange_from(message, now, unix, IpAddr::from([192, 0, 2, 1]))
-    }
-
-    pub fn exchange_from(
-        &mut self,
-        message: Envelope,
-        now: Instant,
-        unix: u64,
-        peer: IpAddr,
-    ) -> Reply {
+    pub fn exchange(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
         self.hosts
             .retain(|_, host| now.duration_since(host.last_seen) < HISTORY);
         self.sessions
             .retain(|_, s| now.duration_since(s.created) < HISTORY);
         if matches!(message.op.as_str(), "poll" | "poll-turn") {
-            return self.poll(message, now, unix, peer);
+            return self.poll(message, now, unix);
         }
 
         let host = self
@@ -146,16 +100,6 @@ impl Directory {
             if host.relay_supported {
                 response["relaySupported"] = true.into();
                 response["clientTurnSupported"] = true.into();
-                if let Some(issuer) = self.turn.as_mut() {
-                    // The host can still obtain the official relay even when this
-                    // client has no allocation. Apply the hint after ICE selection.
-                    if let Some(rate) = issuer.start_kbps(&message.host) {
-                        response["turnStartKbps"] = rate.into();
-                    }
-                    if let Some(turn) = issuer.issue(peer, &message.host, "client", unix) {
-                        response["turn"] = turn;
-                    }
-                }
             }
             return json(&response);
         }
@@ -165,21 +109,19 @@ impl Directory {
             message.client.clone(),
             message.session.clone(),
         );
+        // The generic relay capability in a v1.1.0 offer is also sent for P2P.
+        // Only the signed client-TURN marker opts this session into a personal relay.
+        let client_turn = message.op == "offer"
+            && host.relay_supported
+            && flashlink_wan_signaling::uses_personal_turn(&message.data);
         if matches!(message.op.as_str(), "offer" | "answer")
-            && (message.data.len() > 32 * 1024
-                || !valid_sdp(message.data.as_bytes(), host.relay_supported))
+            && (message.data.len() > 32 * 1024 || !valid_sdp(message.data.as_bytes(), client_turn))
         {
             return Err(StatusCode::BAD_REQUEST);
         }
         if let Some(room) = self.sessions.get_mut(&id) {
             if room.revoked {
                 return Err(StatusCode::NOT_FOUND);
-            }
-            if message.op == "answer"
-                && room.relay_offer == RelayOffer::Direct
-                && !valid_sdp(message.data.as_bytes(), false)
-            {
-                return Err(StatusCode::BAD_REQUEST);
             }
             return match message.op.as_str() {
                 "offer" if message.data == room.offer.data => Ok(None),
@@ -228,12 +170,11 @@ impl Directory {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         trace_session(&message.session, unix, "offer_accepted");
-        let relay_offer = RelayOffer::from_signed_sdp(&message.data);
         self.sessions.insert(
             id,
             Session {
                 offer: message,
-                relay_offer,
+                client_turn,
                 answer: None,
                 created: now,
                 last_delivery: None,
@@ -244,7 +185,7 @@ impl Directory {
         Ok(None)
     }
 
-    fn poll(&mut self, message: Envelope, now: Instant, unix: u64, peer: IpAddr) -> Reply {
+    fn poll(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
         let (base, clients) = roster(&message.data)?;
         let relay_supported = message.op == "poll-turn";
         if let Some(host) = self.hosts.get_mut(&message.host) {
@@ -266,7 +207,7 @@ impl Directory {
                 {
                     if !clients.contains(&s.offer.client)
                         || host.base != base
-                        || (!relay_supported && s.relay_offer != RelayOffer::Direct)
+                        || (!relay_supported && s.client_turn)
                     {
                         s.revoked = true;
                     }
@@ -307,15 +248,7 @@ impl Directory {
             })
             .min_by_key(|s| (s.last_delivery, s.created));
         if let Some(s) = next {
-            let turn = self
-                .turn
-                .as_mut()
-                .filter(|_| s.relay_offer == RelayOffer::Automatic && relay_supported)
-                .and_then(|t| t.issue(peer, &message.host, "host", unix));
-            let reply = match turn {
-                Some(turn) => json(&serde_json::json!({"offer": s.offer, "turn": turn}))?,
-                None => json(&s.offer)?,
-            };
+            let reply = json(&s.offer)?;
             if s.last_delivery.is_none() {
                 trace_session(&s.offer.session, unix, "offer_in_poll_response");
             }
@@ -352,9 +285,9 @@ mod tests {
     }
 
     #[test]
-    fn paired_relay_requires_capabilities_and_roster_and_preserves_signed_offer() {
+    fn modern_and_legacy_clients_get_signaling_only_without_personal_turn() {
         let now = Instant::now();
-        let mut dir = Directory::new(Some(Issuer::for_test()));
+        let mut dir = Directory::default();
         let mut modern_poll = poll(100);
         modern_poll.op = "poll-turn".into();
         dir.exchange(modern_poll.clone(), now, 100).unwrap();
@@ -365,25 +298,29 @@ mod tests {
         locate.client = "f".repeat(64);
         assert_eq!(dir.exchange(locate, now, 101), Err(StatusCode::NOT_FOUND));
         let response = decode(dir.exchange(msg("locate", 101, ""), now, 101));
-        assert_eq!(response["relaySupported"], true);
-        assert_eq!(response["clientTurnSupported"], true);
-        assert_eq!(response["turnStartKbps"], 2000);
-        assert_eq!(response["turn"]["host"], "turn.example");
-
-        // If client TURN gathering failed, its signed capability still lets
-        // the host gather its own relay candidate and send it in the answer.
+        assert_eq!(
+            response,
+            serde_json::json!({
+                "base": 47989, "relaySupported": true, "clientTurnSupported": true
+            })
+        );
+        // v1.1.0 phones can advertise generic relay support even without a personal TURN.
+        let unmarked = msg("offer", 101, &SDP.replace("typ host", "typ relay"));
+        assert_eq!(
+            dir.exchange(unmarked, now, 101),
+            Err(StatusCode::BAD_REQUEST)
+        );
         let offer = msg("offer", 101, &format!("{SDP}a=x-flashlink-relay:1\r\n"));
         dir.exchange(offer.clone(), now, 101).unwrap();
         modern_poll.time = 102;
         let response = decode(dir.exchange(modern_poll, now, 102));
-        assert_eq!(response["offer"], serde_json::to_value(offer).unwrap());
-        assert_eq!(response["turn"]["host"], "turn.example");
-        dir.exchange(
-            msg("answer", 102, &SDP.replace("typ host", "typ relay")),
-            now,
-            102,
-        )
-        .unwrap();
+        assert_eq!(response, serde_json::to_value(offer).unwrap());
+        let unsolicited = msg("answer", 102, &SDP.replace("typ host", "typ relay"));
+        assert_eq!(
+            dir.exchange(unsolicited, now, 102),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        dir.exchange(msg("answer", 102, SDP), now, 102).unwrap();
         dir.exchange(msg("poll", 103, "47989"), now, 103).unwrap();
         assert_eq!(
             dir.exchange(msg("locate", 104, ""), now, 104),
@@ -395,9 +332,9 @@ mod tests {
     }
 
     #[test]
-    fn client_provided_turn_keeps_the_host_off_the_official_service() {
+    fn personal_turn_offer_and_direct_answer_are_delivered_without_credentials() {
         let now = Instant::now();
-        let mut dir = Directory::new(Some(Issuer::for_test()));
+        let mut dir = Directory::default();
         let mut host = poll(100);
         host.op = "poll-turn".into();
         dir.exchange(host.clone(), now, 100).unwrap();
@@ -410,8 +347,13 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(body, serde_json::to_value(offer).unwrap());
         assert!(body.get("turn").is_none());
-        // Remote relay candidates remain valid independently of who allocated them.
-        let answer = msg("answer", 103, &SDP.replace("typ host", "typ relay"));
+        // Only the phone allocates on its private TURN. The PC answers with its direct candidates.
+        let relay_answer = msg("answer", 103, &SDP.replace("typ host", "typ relay"));
+        assert_eq!(
+            dir.exchange(relay_answer, now, 103),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let answer = msg("answer", 103, SDP);
         assert_eq!(dir.exchange(answer.clone(), now, 103), Ok(None));
         let read = dir
             .exchange(msg("read", 104, ""), now, 104)
@@ -421,36 +363,6 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&read).unwrap(),
             serde_json::to_value(answer).unwrap()
         );
-    }
-
-    #[test]
-    fn starting_bitrate_reaches_client_for_host_only_allocation() {
-        let now = Instant::now();
-        let mobile = IpAddr::from([192, 0, 2, 1]);
-        let desktop = IpAddr::from([198, 51, 100, 1]);
-        let mut issuer = Issuer::for_test();
-        for n in 0..8 {
-            issuer
-                .issue(mobile, &format!("{n:064x}"), "client", 100)
-                .unwrap();
-        }
-        let mut dir = Directory::new(Some(issuer));
-        let mut host = poll(100);
-        host.op = "poll-turn".into();
-        dir.exchange_from(host.clone(), now, 100, desktop).unwrap();
-        let locate = dir
-            .exchange_from(msg("locate", 101, ""), now, 101, mobile)
-            .unwrap()
-            .unwrap();
-        let location: serde_json::Value = serde_json::from_slice(&locate).unwrap();
-        assert!(location.get("turn").is_none());
-        assert_eq!(location["turnStartKbps"], 2000);
-        let offer = msg("offer", 101, &format!("{SDP}a=x-flashlink-relay:1\r\n"));
-        dir.exchange_from(offer, now, 101, mobile).unwrap();
-        host.time = 102;
-        let delivery = dir.exchange_from(host, now, 102, desktop).unwrap().unwrap();
-        let delivery: serde_json::Value = serde_json::from_slice(&delivery).unwrap();
-        assert_eq!(delivery["turn"]["host"], "turn.example");
     }
 
     #[test]

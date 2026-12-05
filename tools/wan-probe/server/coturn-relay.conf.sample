@@ -1,6 +1,7 @@
-# Generate a private configuration with configure-turn.sh before running coturn.
+# Personal VPS only. Generate a private configuration with configure-turn.sh --personal.
 realm=flashlink
-use-auth-secret
+lt-cred-mech
+user=flashlink:@PASSWORD@
 fingerprint
 listening-port=@PORT@
 # configure-turn.sh requires an IPv4 address for both sockets. An IPv6 peer

@@ -3,14 +3,21 @@ package com.limelight;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.content.SharedPreferences;
 import android.text.InputType;
+import android.text.InputFilter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Toast;
 
@@ -55,21 +62,30 @@ final class FlashLinkWanSettings {
         int pad = FlashLinkDesign.dp(activity, 24);
         layout.setPadding(pad, 0, pad, 0);
         layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        Button signal = new Button(builder.getContext());
+        layout.addView(signal);
         Button relay = new Button(builder.getContext());
-        relay.setText("自建 TURN 中转");
-        relay.setOnClickListener(v -> showTurn(activity, id));
         layout.addView(relay);
+        Runnable refresh = () -> {
+            signal.setText("信令服务器 · " + (FlashLinkSignalStore.custom(activity, id) ? "自建" : "官方"));
+            relay.setText("自建 TURN 中继 · " + (FlashLinkTurnStore.enabled(activity, id) ? "已启用" : "未启用"));
+        };
+        refresh.run();
+        signal.setOnClickListener(v -> showSignal(activity, id, refresh));
+        relay.setOnClickListener(v -> showTurn(activity, id, refresh));
         if (!FlashLinkWanDiagnostics.latest(activity, id).isEmpty()) {
             Button copy = new Button(builder.getContext());
             copy.setText("复制最近跨网诊断");
             copy.setOnClickListener(v -> copyDiagnostic(activity, id));
             layout.addView(copy, new LinearLayout.LayoutParams(-1, -2));
         }
-        String help = "自动选择直连或可用的中转。若电脑有可访问的公网 IP 或域名，也可在下方填写。";
+        String help = "默认尝试 P2P 直连。信令服务器帮助双方找到彼此。若电脑有可访问的公网地址，可在下方填写。";
+        ScrollView scroll = new ScrollView(builder.getContext());
+        scroll.addView(layout);
         AlertDialog dialog = builder.setTitle("高级连接设置")
                 .setMessage(last == null ? help : "上次连接：" + last + "\n\n" + help)
-                .setView(layout).setNegativeButton("取消", null)
-                .setNeutralButton("恢复自动", (d, w) -> prefs.edit().remove(key).apply())
+                .setView(scroll).setNegativeButton("取消", null)
+                .setNeutralButton("清除指定地址", (d, w) -> prefs.edit().remove(key).apply())
                 .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String value = field.getText().toString().trim();
@@ -93,12 +109,77 @@ final class FlashLinkWanSettings {
         return field;
     }
 
-    private static void showTurn(Activity activity, String id) {
+    private static void showSignal(Activity activity, String id, Runnable refresh) {
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(activity, false);
+        Context context = builder.getContext();
+        LinearLayout fields = new LinearLayout(context);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        int pad = FlashLinkDesign.dp(activity, 24);
+        fields.setPadding(pad, 0, pad, 0);
+        String saved = FlashLinkSignalStore.saved(activity, id);
+        String label = "使用自建信令";
+        if (!saved.isEmpty()) {
+            try { label += " · " + FlashLinkSignalStore.parse(saved).origin.getAuthority(); }
+            catch (Exception invalid) { label += " · 请重新导入"; }
+        }
+        RadioGroup choices = new RadioGroup(context);
+        RadioButton official = new RadioButton(context), personal = new RadioButton(context);
+        official.setText("使用官方信令");
+        personal.setText(label);
+        choices.addView(official);
+        choices.addView(personal);
+        choices.check(FlashLinkSignalStore.custom(activity, id) ? personal.getId() : official.getId());
+        fields.addView(choices);
+        EditText profile = new EditText(context);
+        profile.setHint(saved.isEmpty() ? "粘贴服务器生成的公开配置 JSON" : "如需更换服务器，粘贴新的公开配置 JSON");
+        profile.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        profile.setMaxLines(3);
+        profile.setFilters(new InputFilter[]{new InputFilter.LengthFilter(FlashLinkSignalStore.MAX + 1)});
+        fields.addView(profile);
+        Button paste = new Button(context);
+        paste.setText("从剪贴板导入");
+        paste.setOnClickListener(v -> {
+            ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            CharSequence text = clip == null || clip.getItemCount() == 0 ? null : clip.getItemAt(0).getText();
+            if (text == null || text.length() > FlashLinkSignalStore.MAX) {
+                profile.setError("请先复制服务器生成的公开配置 JSON。");
+                return;
+            }
+            profile.setText(text);
+            choices.check(personal.getId());
+        });
+        fields.addView(paste);
+        ScrollView scroll = new ScrollView(context);
+        scroll.addView(fields);
+        AlertDialog dialog = builder.setTitle("信令服务器")
+                .setMessage("仅对此电脑生效。使用自建信令时，请在 Windows 端导入同一份公开配置。切换回官方信令会保留已保存的配置。")
+                .setView(scroll).setNegativeButton("取消", null).setPositiveButton("保存", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            boolean custom = personal.isChecked();
+            String input = profile.getText().toString().trim();
+            String selected = input.isEmpty() ? saved : input;
+            if (custom || !input.isEmpty()) {
+                try { FlashLinkSignalStore.parse(selected); }
+                catch (Exception invalid) {
+                    profile.setError("配置无效，请复制完整的公开配置并核对 HTTPS 地址、STUN 地址和证书指纹。");
+                    return;
+                }
+            }
+            FlashLinkSignalStore.save(activity, id, selected, custom);
+            dialog.dismiss();
+        }));
+        dialog.setOnDismissListener(d -> refresh.run());
+        dialog.show();
+    }
+
+    private static void showTurn(Activity activity, String id, Runnable refresh) {
         FlashLinkTurn existing = null;
         try {
             existing = FlashLinkTurnStore.load(activity, id);
         } catch (Exception unreadable) {
-            Toast.makeText(activity, "无法读取已保存的凭据，请重新填写或恢复默认。", Toast.LENGTH_LONG).show();
+            Toast.makeText(activity, "无法读取已保存的凭据，请重新填写或移除中继。", Toast.LENGTH_LONG).show();
         }
         final FlashLinkTurn previous = existing;
         AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(activity, false);
@@ -115,12 +196,34 @@ final class FlashLinkWanSettings {
             server.setText(previous.address());
             user.setText(previous.username);
         }
+        CheckBox enabled = new CheckBox(builder.getContext());
+        enabled.setText("启用个人中继");
+        enabled.setChecked(FlashLinkTurnStore.enabled(activity, id));
+        fields.addView(enabled);
+        CheckBox relayOnly = new CheckBox(builder.getContext());
+        relayOnly.setText("始终使用此中继（包括局域网）");
+        relayOnly.setChecked(previous != null && previous.relayOnly);
+        relayOnly.setEnabled(enabled.isChecked());
+        enabled.setOnCheckedChangeListener((button, checked) -> relayOnly.setEnabled(checked));
+        fields.addView(relayOnly);
+        Button guide = new Button(builder.getContext());
+        guide.setText("查看部署说明");
+        guide.setOnClickListener(v -> {
+            Uri uri = Uri.parse("https://github.com/RicardoMin/FlashLink/blob/main/tools/wan-probe/README.md")
+                    .buildUpon().fragment("自建个人中继").build();
+            try {
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            } catch (ActivityNotFoundException e) {
+                Toast.makeText(activity, "请使用浏览器打开 FlashLink 项目的自建个人中继说明。", Toast.LENGTH_LONG).show();
+            }
+        });
+        fields.addView(guide);
         ScrollView scroll = new ScrollView(builder.getContext());
         scroll.addView(fields);
-        AlertDialog dialog = builder.setTitle("自建 TURN 中转")
-                .setMessage("仅对此电脑生效。需要中转时使用你指定的 TURN/UDP 服务，恢复默认后使用服务端提供的中转。")
+        AlertDialog dialog = builder.setTitle("自建 TURN 中继")
+                .setMessage("仅对此电脑生效。关闭「启用个人中继」会保留凭据，只尝试直连。启用后默认优先直连，也可以指定每次都经过中继。")
                 .setView(scroll).setNegativeButton("取消", null)
-                .setNeutralButton("恢复默认", (d, w) -> FlashLinkTurnStore.clear(activity, id))
+                .setNeutralButton("移除中继", (d, w) -> FlashLinkTurnStore.clear(activity, id))
                 .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String address = server.getText().toString().trim();
@@ -131,8 +234,8 @@ final class FlashLinkWanSettings {
             if (username.isEmpty()) { user.setError("请输入 TURN 用户名"); return; }
             if (secret.isEmpty()) { password.setError("请输入 TURN 密码"); return; }
             try {
-                FlashLinkTurn turn = FlashLinkTurn.fromInput(address, username, secret);
-                FlashLinkTurnStore.save(activity, id, turn);
+                FlashLinkTurn turn = FlashLinkTurn.fromInput(address, username, secret, relayOnly.isChecked());
+                FlashLinkTurnStore.save(activity, id, turn, enabled.isChecked());
                 dialog.dismiss();
             } catch (IllegalArgumentException e) {
                 server.setError(e.getMessage());
@@ -140,6 +243,7 @@ final class FlashLinkWanSettings {
                 Toast.makeText(activity, "无法加密保存中转凭据，请重试。", Toast.LENGTH_LONG).show();
             }
         }));
+        dialog.setOnDismissListener(d -> refresh.run());
         dialog.show();
     }
 }

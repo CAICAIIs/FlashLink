@@ -10,8 +10,6 @@ license = "GPL-3.0-only"
 [dependencies]
 flashlink-wan-signaling = { path = "../../../crates/wan-signaling" }
 bytes = "1"
-base64 = "0.22"
-ring = "0.17"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

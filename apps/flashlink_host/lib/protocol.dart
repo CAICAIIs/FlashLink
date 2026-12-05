@@ -280,6 +280,17 @@ class WanInfo {
   final String mapping;
 }
 
+class SignalSettings {
+  SignalSettings.fromJson(Map<String, Object?> data)
+      : source = _string(data['source']),
+        url = _string(data['url']),
+        profile = _string(data['profile']);
+
+  final String source;
+  final String url;
+  final String profile;
+}
+
 /// The complete host state pushed by `welcome` and `snapshot` frames.
 class Snapshot {
   const Snapshot({
@@ -290,6 +301,7 @@ class Snapshot {
     required this.update,
     this.address,
     this.wan,
+    this.signaling,
     this.port,
     this.consent,
     this.devices,
@@ -306,6 +318,8 @@ class Snapshot {
         update: UpdateInfo.fromJson(_map(json['update'])),
         address: _string(json['address']).isEmpty ? null : _string(json['address']),
         wan: _map(json['wan']) == null ? null : WanInfo.fromJson(_map(json['wan'])!),
+        signaling: _map(json['signaling']) == null
+            ? null : SignalSettings.fromJson(_map(json['signaling'])!),
         port: _intOrNull(json['port']),
         consent: _map(json['consent']) == null
             ? null
@@ -326,6 +340,7 @@ class Snapshot {
   final UpdateInfo update;
   final String? address;
   final WanInfo? wan;
+  final SignalSettings? signaling;
   final int? port;
   final ConsentRequest? consent;
   final List<DeviceInfo>? devices;
@@ -567,6 +582,9 @@ class HostCommand {
   static const HostCommand restoreDisplay = HostCommand('restore_display');
   static const HostCommand configureFirewall =
       HostCommand('configure_firewall');
+  factory HostCommand.importSignaling(String profile, {required bool activate}) =>
+      HostCommand('import_signaling', <String, Object?>{'profile': profile, 'activate': activate});
+  static const HostCommand restoreSignaling = HostCommand('restore_signaling');
   static const HostCommand exportReport = HostCommand('export_report');
   static const HostCommand requestLogs = HostCommand('request_logs');
   static const HostCommand requestLicenses = HostCommand('request_licenses');

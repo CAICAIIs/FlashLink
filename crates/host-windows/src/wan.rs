@@ -8,7 +8,8 @@ use crate::wan_http::{Coordinator, OfferResponse};
 use crate::windows_job::KillOnClose;
 use diagnostics::Trace;
 use flashlink_wan_signaling::{
-    fingerprint, unix_time, Envelope, Identity, CLOCK_SKEW_SECS, MAX_DATA,
+    fingerprint, unix_time, uses_personal_turn, valid_sdp, Envelope, Identity, CLOCK_SKEW_SECS,
+    MAX_DATA,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -170,10 +171,9 @@ impl Session {
         base: u16,
         server: &Coordinator,
         controls: &SessionControls,
-        response: &OfferResponse,
+        offer: &Envelope,
         trace: Trace,
     ) -> io::Result<Self> {
-        let (offer, turn) = response.parts();
         let mut owner = [0; 32];
         for (index, byte) in owner.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&offer.client[index * 2..index * 2 + 2], 16)
@@ -185,9 +185,6 @@ impl Session {
         let path = dir.join(format!("wan-{:032x}", u128::from_ne_bytes(nonce)));
         fs::create_dir(&path)?;
         let signal = SignalDir(path);
-        if let Some(turn) = turn {
-            fs::write(signal.0.join("turn.json"), serde_json::to_vec(turn)?)?;
-        }
         fs::write(signal.0.join("remote.sdp"), &offer.data)?;
         let job = KillOnClose::new()?;
         let mut command = Command::new(exe);
@@ -321,7 +318,7 @@ fn supervise(
     ui: &mpsc::Sender<Event>,
 ) -> io::Result<()> {
     let bridge = crate::bundle::wan_bridge(engine)?;
-    let server = Arc::new(Coordinator::load()?);
+    let server = Arc::new(Coordinator::load(dir)?);
     let id = Identity::from_pem(
         &fs::read(dir.join("flashlink-cert.pem"))?,
         &fs::read(dir.join("flashlink-key.pem"))?,
@@ -423,7 +420,7 @@ fn supervise(
                 }
             };
             let Some(response) = response else { continue };
-            let (offer, _) = response.parts();
+            let offer = response.offer();
             if sessions.len() == MAX_SESSIONS
                 || seen.len() >= 256
                 || seen.contains_key(&offer.session)
@@ -442,15 +439,11 @@ fn supervise(
                 continue;
             };
             trace.record("offer_verified");
-            match Session::start(
-                dir,
-                &bridge,
-                base,
-                &server,
-                &controls,
-                &response,
-                trace.clone(),
-            ) {
+            if !valid_sdp(offer.data.as_bytes(), uses_personal_turn(&offer.data)) {
+                trace.record("offer_candidates_rejected");
+                continue;
+            }
+            match Session::start(dir, &bridge, base, &server, &controls, offer, trace.clone()) {
                 Ok(session) => {
                     sessions.insert(offer.session.clone(), session);
                 }

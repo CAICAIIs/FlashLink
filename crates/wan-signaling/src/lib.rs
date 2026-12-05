@@ -27,6 +27,45 @@ pub fn lower_hex(value: &str, size: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+/// The paired phone explicitly opted into its own TURN server for this offer.
+pub fn uses_personal_turn(sdp: &str) -> bool {
+    sdp.lines()
+        .any(|line| line == "a=x-flashlink-client-turn:1")
+}
+
+/// Validate a single data-channel SDP, permitting relay candidates only for a personal TURN offer.
+pub fn valid_sdp(bytes: &[u8], allow_relay: bool) -> bool {
+    let Ok(sdp) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = sdp.lines();
+    if lines.next() != Some("v=0") || sdp.contains('\0') {
+        return false;
+    }
+    let mut app = false;
+    for raw in lines {
+        let line = raw.trim().to_ascii_lowercase();
+        if line.starts_with("m=") {
+            if app || !line.starts_with("m=application ") {
+                return false;
+            }
+            app = true;
+        }
+        if line.starts_with("a=candidate:") {
+            let mut fields = line.split_ascii_whitespace().skip(6);
+            let marker = fields.next();
+            let kind = fields.next();
+            if marker != Some("typ")
+                || !(matches!(kind, Some("host" | "srflx" | "prflx"))
+                    || allow_relay && kind == Some("relay"))
+            {
+                return false;
+            }
+        }
+    }
+    app
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Envelope {
@@ -150,5 +189,29 @@ impl Identity {
                 .map_err(|e| e.to_string())?,
         );
         Ok(envelope)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_signed_personal_turn_offer_allows_relay_candidates() {
+        let host = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 UDP 1 192.0.2.1 12345 typ host\r\n";
+        let relay = "a=candidate:2 1 UDP 2 192.0.2.2 54321 typ relay\r\n";
+        let legacy = format!("{host}{relay}a=x-flashlink-relay:1\r\n");
+        let personal = format!("{legacy}a=x-flashlink-client-turn:1\r\n");
+        for (offer, allowed) in [
+            (host, true),
+            (legacy.as_str(), false),
+            (personal.as_str(), true),
+        ] {
+            assert_eq!(
+                valid_sdp(offer.as_bytes(), uses_personal_turn(offer)),
+                allowed
+            );
+        }
+        assert!(!valid_sdp(personal.as_bytes(), false));
     }
 }

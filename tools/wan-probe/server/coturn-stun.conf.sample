@@ -1,4 +1,4 @@
-# Phase 1 uses only UDP Binding discovery. DTLS and TLS belong to the peers and HTTPS signaling service.
+# Official service: UDP Binding discovery only. TURN allocations must stay disabled.
 # Run as an unprivileged account with: turnserver -c /absolute/path/to/coturn-stun.conf.sample
 # Add --listening-ip=<interface IP> to bind just the intended interface.
 listening-port=3478

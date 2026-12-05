@@ -79,6 +79,7 @@ Snapshot sampleSnapshot({
   String? address = '192.168.1.5',
   int? port = 47989,
   ConsentRequest? consent,
+  SignalSettings? signaling,
   List<DeviceInfo>? devices,
   UpdateInfo update =
       const UpdateInfo(state: UpdateState.idle, text: '尚未检查更新。'),
@@ -104,6 +105,7 @@ Snapshot sampleSnapshot({
       address: address,
       port: port,
       consent: consent,
+      signaling: signaling,
       devices: devices,
       firewallAvailable: firewallAvailable,
       firewallBusy: firewallBusy,

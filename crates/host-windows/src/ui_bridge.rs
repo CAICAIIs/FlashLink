@@ -47,6 +47,8 @@ pub enum ClientMsg {
     TogglePrivacy,
     RestoreDisplay,
     ConfigureFirewall,
+    ImportSignaling { profile: String, activate: bool },
+    RestoreSignaling,
     ExportReport,
     RequestLogs,
     RequestLicenses,
@@ -188,6 +190,8 @@ pub struct UpdateInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
+    pub signaling: Option<crate::wan_http::SignalSettings>,
+    #[serde(default)]
     pub wan: Option<crate::wan::Status>,
     pub host_name: String,
     pub host_version: String,
@@ -205,6 +209,7 @@ pub struct Snapshot {
 
 /// Backend view of the host, folded from service events and rendered as snapshots.
 pub struct State {
+    signaling: Option<crate::wan_http::SignalSettings>,
     wan: Option<crate::wan::Status>,
     host_name: String,
     engine: EngineInfo,
@@ -248,6 +253,7 @@ fn engine_info(state: EngineState, title: &str, details: &str) -> EngineInfo {
 impl State {
     pub fn new(host_name: String) -> Self {
         Self {
+            signaling: None,
             wan: None,
             host_name,
             engine: engine_info(
@@ -270,6 +276,7 @@ impl State {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            signaling: self.signaling.clone(),
             wan: self.wan,
             host_name: self.host_name.clone(),
             host_version: flashlink_update::WINDOWS_VERSION.to_string(),
@@ -844,13 +851,16 @@ impl Session {
 
     fn start_host(
         options: Options,
-        state: State,
+        mut state: State,
         start: impl FnOnce(
             Options,
             mpsc::Sender<Event>,
         ) -> (mpsc::Sender<Action>, thread::JoinHandle<()>),
     ) -> Self {
         let (event_tx, events) = mpsc::channel();
+        state.signaling = crate::service::profile_dir(&options)
+            .ok()
+            .map(|dir| crate::wan_http::SignalSettings::load(&dir));
         let (commands, worker) = start(options.clone(), event_tx.clone());
         let (fw_tx, fw_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
@@ -1099,6 +1109,10 @@ impl Session {
             ClientMsg::TogglePrivacy => self.toggle_privacy(),
             ClientMsg::RestoreDisplay => self.restore_display(),
             ClientMsg::ConfigureFirewall => self.configure_firewall(),
+            ClientMsg::ImportSignaling { profile, activate } => {
+                self.set_signaling(Some(&profile), activate)
+            }
+            ClientMsg::RestoreSignaling => self.set_signaling(None, false),
             ClientMsg::ExportReport => self.export_report(),
             ClientMsg::RequestLogs => match crate::service::profile_dir(&self.options) {
                 Ok(dir) => self.send(&logs_message(&dir)),
@@ -1129,6 +1143,30 @@ impl Session {
             let _ = self.commands.send(Action::ListDevices);
         } else {
             self.error("not_ready", NOT_READY);
+        }
+    }
+
+    fn set_signaling(&mut self, profile: Option<&str>, personal: bool) {
+        let result = crate::service::profile_dir(&self.options).and_then(|dir| {
+            crate::wan_http::SignalSettings::save(&dir, profile, personal)
+                .map_err(|e| e.to_string())?;
+            Ok(crate::wan_http::SignalSettings::load(&dir))
+        });
+        match result {
+            Ok(settings) => {
+                if self.state.signaling.as_ref() != Some(&settings) {
+                    let active_changed = self.state.signaling.as_ref().is_none_or(|old| {
+                        old.source != settings.source
+                            || settings.source == crate::wan_http::SignalSource::Personal
+                    });
+                    self.state.signaling = Some(settings);
+                    self.state.mark_dirty();
+                    if active_changed {
+                        let _ = self.commands.send(Action::ReloadSignaling);
+                    }
+                }
+            }
+            Err(message) => self.error("signaling", &format!("无法设置跨网信令服务器：{message}")),
         }
     }
 

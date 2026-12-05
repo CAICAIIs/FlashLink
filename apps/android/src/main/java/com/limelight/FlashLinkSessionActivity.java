@@ -31,7 +31,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.limelight.binding.PlatformBinding;
-import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.IdentityManager;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -536,7 +535,15 @@ public final class FlashLinkSessionActivity extends Activity {
             String host = getIntent().getStringExtra(FlashLinkActivity.HOST);
             int port = getIntent().getIntExtra(FlashLinkActivity.PORT, NvHTTP.DEFAULT_HTTP_PORT);
             setStage(stage);
-            if (recovery.attempts > 1) {
+            // Read credentials and route preference together before attempting any LAN or public address.
+            FlashLinkTurn turn;
+            try {
+                turn = FlashLinkTurnStore.active(this, digest);
+            } catch (Exception unreadable) {
+                throw new UserVisibleError("无法读取此电脑的自建中继设置。请在高级连接设置中重新保存凭据或移除中继。");
+            }
+            boolean tryKnownAddresses = FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
+            if (recovery.attempts > 1 && tryKnownAddresses) {
                 try {
                     for (java.util.Map<String, String> nearby : FlashLinkDiscovery.scan(this)) {
                         if (digest.equals(nearby.get("id"))) {
@@ -562,12 +569,14 @@ public final class FlashLinkSessionActivity extends Activity {
                     break;
                 }
             }
+            if (saved == null && turn != null && turn.relayOnly) {
+                throw new UserVisibleError("使用自建中继需要已配对的电脑。请检查本机配对记录。");
+            }
             NvHTTP http = null;
             ComputerDetails details = null;
             boolean bridged = false;
             boolean rememberAddress = true;
             String route = "局域网直连";
-            int relayStartKbps = 0;
             int verifiedCapability = -1;
             if (saved != null) {
                 stage = "验证已配对的电脑";
@@ -581,7 +590,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (manual != null) candidates.add(manual);
                 if (saved.ipv6Address != null) candidates.add(saved.ipv6Address);
                 if (saved.remoteAddress != null) candidates.add(saved.remoteAddress);
-                if (useIce) candidates.clear();
+                if (!tryKnownAddresses) candidates.clear();
                 boolean revoked = false;
                 for (ComputerDetails.AddressTuple candidate : candidates) {
                     boolean localLink = FlashLinkDiscovery.onLocalLink(this, candidate.address);
@@ -618,10 +627,9 @@ public final class FlashLinkSessionActivity extends Activity {
                     stage = "协商跨网连接";
                     setStage(stage);
                     FlashLinkWanRoute attempt = newWanRoute(trusted);
-                    address = attempt.open();
+                    address = attempt.open(turn);
                     bridged = true;
                     route = attempt.selectedRoute();
-                    relayStartKbps = attempt.relayStartKbps();
                     rememberAddress = false;
                     http = client(address, address.port - 5, uid, trusted);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
@@ -716,13 +724,6 @@ public final class FlashLinkSessionActivity extends Activity {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
             }
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
-            if (relayStartKbps > 0) {
-                PreferenceConfiguration prefs = PreferenceConfiguration.readPreferences(this);
-                if (prefs.bitrate > relayStartKbps) {
-                    FlashLinkQuality quality = new FlashLinkQuality(prefs.width, prefs.height, prefs.fps, relayStartKbps);
-                    game.putExtra(FlashLinkQuality.EXTRA, quality.toArray());
-                }
-            }
             game.putExtra(FlashLinkActivity.ID, digest);
             game.putExtra(FlashLinkWanSettings.ROUTE, route);
             game.putExtra(FlashLinkGame.PUBLIC_DIRECT, verifiedCapability >= 0);

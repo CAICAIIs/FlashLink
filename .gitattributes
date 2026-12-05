@@ -3,3 +3,4 @@
 *.der binary
 crates/host-windows/build-sunshine.sh text eol=lf
 tools/wan-probe/server/configure-turn.sh text eol=lf
+tools/wan-probe/server/install-personal-turn.sh text eol=lf

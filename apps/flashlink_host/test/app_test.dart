@@ -38,6 +38,42 @@ Future<(HostUiController, FakeHostBridge)> _pumpConnected(
 }
 
 void main() {
+  testWidgets('save a personal signaling profile and switch servers from Settings', (tester) async {
+    const profile = '{"url":"https://signal.example:8443"}';
+    Snapshot withSignal(String source, String url, [String? saved]) =>
+        sampleSnapshot(signaling: SignalSettings.fromJson({
+          'source': source, 'url': url, 'profile': saved,
+        }));
+    final (_, bridge) = await _pumpConnected(tester, withSignal('default', 'https://official.example'));
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('信令服务器'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导入自建配置'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), profile);
+    await tester.tap(find.text('仅保存'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.toJson(), HostCommand.importSignaling(profile, activate: false).toJson());
+    bridge.emit(SnapshotMessage(snapshot: withSignal('default', 'https://official.example', profile)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('使用已保存的自建配置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('切换'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.toJson(), HostCommand.importSignaling(profile, activate: true).toJson());
+    bridge.emit(SnapshotMessage(snapshot: withSignal('personal', 'https://signal.example:8443', profile)));
+    await tester.pumpAndSettle();
+    expect(find.text('自建信令 · https://signal.example:8443'), findsOneWidget);
+    expect(find.byTooltip('复制信令配置'), findsOneWidget);
+    await tester.tap(find.text('恢复官方'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('切换'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.type, 'restore_signaling');
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('console shows host, endpoint and privacy card without quick tools',
       (tester) async {
     final (_, bridge) = await _pumpConnected(tester, sampleSnapshot());

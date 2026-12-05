@@ -2,7 +2,6 @@
 mod paired;
 mod rooms;
 mod transport;
-mod turn;
 
 use std::{env, fs, io, path::PathBuf, sync::Arc};
 use tokio::net::TcpListener;
@@ -20,11 +19,10 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 async fn main() -> Result<(), Error> {
     let mut addr = String::from("0.0.0.0:8443");
     let (mut cert, mut key, mut token_file) = (None, None, None);
-    let mut turn = turn::Options::default();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
-            println!("wan-coordinator --https HOST:PORT --cert CERT.pem --key KEY.pem [--token-file FILE] [--turn-host HOST --turn-secret-file FILE [--turn-port PORT] [--turn-hosts-file FILE] [--turn-start-kbps 500..150000] [--turn-relay-only true|false]]");
+            println!("wan-coordinator --https HOST:PORT --cert CERT.pem --key KEY.pem [--token-file FILE]");
             return Ok(());
         }
         let value = args.next().ok_or("missing option value")?;
@@ -33,12 +31,6 @@ async fn main() -> Result<(), Error> {
             "-cert" | "--cert" => cert = Some(PathBuf::from(value)),
             "-key" | "--key" => key = Some(PathBuf::from(value)),
             "-token-file" | "--token-file" => token_file = Some(PathBuf::from(value)),
-            "--turn-host" => turn.host = Some(value),
-            "--turn-secret-file" => turn.secret_file = Some(value.into()),
-            "--turn-hosts-file" => turn.hosts_file = Some(value.into()),
-            "--turn-port" => turn.port = Some(value.parse()?),
-            "--turn-start-kbps" => turn.start_kbps = Some(turn::parse_start_kbps(&value)?),
-            "--turn-relay-only" => turn.relay_only = value.parse()?,
             _ => return Err(format!("unknown option {arg}").into()),
         }
     }
@@ -63,7 +55,7 @@ async fn main() -> Result<(), Error> {
     }
     let listener = TcpListener::bind(&addr).await?;
     eprintln!("HTTPS coordinator listening on {}", listener.local_addr()?);
-    let service = Arc::new(rooms::Coordinator::with_turn(token, turn.load()?));
+    let service = Arc::new(rooms::Coordinator::new(token));
     transport::serve(listener, TlsAcceptor::from(Arc::new(tls)), service)
         .await
         .map_err(io::Error::into)

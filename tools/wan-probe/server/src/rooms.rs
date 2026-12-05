@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use bytes::Bytes;
+pub(super) use flashlink_wan_signaling::valid_sdp;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
 use std::{
@@ -45,38 +46,6 @@ pub fn lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn valid_sdp(bytes: &[u8], allow_relay: bool) -> bool {
-    let Ok(sdp) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let mut lines = sdp.lines();
-    if lines.next() != Some("v=0") || sdp.contains('\0') {
-        return false;
-    }
-    let mut app = false;
-    for raw in lines {
-        let line = raw.trim().to_ascii_lowercase();
-        if line.starts_with("m=") {
-            if app || !line.starts_with("m=application ") {
-                return false;
-            }
-            app = true;
-        }
-        if line.starts_with("a=candidate:") {
-            let mut fields = line.split_ascii_whitespace().skip(6);
-            let marker = fields.next();
-            let kind = fields.next();
-            if marker != Some("typ")
-                || !(matches!(kind, Some("host" | "srflx" | "prflx"))
-                    || allow_relay && kind == Some("relay"))
-            {
-                return false;
-            }
-        }
-    }
-    app
-}
-
 fn reply(status: StatusCode, body: Bytes, content_type: &'static str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -91,16 +60,11 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
 }
 
 impl Coordinator {
-    #[cfg(test)]
     pub fn new(token: Option<&str>) -> Self {
-        Self::with_turn(token, None)
-    }
-
-    pub fn with_turn(token: Option<&str>, turn: Option<crate::turn::Issuer>) -> Self {
         Self {
             bearer: token.map(|t| format!("Bearer {t}").into_bytes()),
             rooms: Mutex::default(),
-            paired: Mutex::new(super::paired::Directory::new(turn)),
+            paired: Mutex::default(),
             budgets: Mutex::default(),
             traffic: Counters::default(),
         }
@@ -153,7 +117,10 @@ impl Coordinator {
     // Bound public signing requests before parsing JSON or checking a certificate.
     // Charge more to register a new host than to refresh an existing host.
     fn admit(&self, peer: IpAddr, now: Instant, cost: u16) -> bool {
-        let peer = crate::turn::source_network(peer);
+        let peer = match peer.to_canonical() {
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+            v4 => v4,
+        };
         let mut budgets = self.budgets.lock().unwrap();
         if !budgets.contains_key(&peer) && budgets.len() >= 4096 {
             budgets.retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
@@ -205,12 +172,12 @@ impl Coordinator {
             if message.verify(now).is_err() {
                 return empty(StatusCode::UNAUTHORIZED);
             }
-            return match self.paired.lock().unwrap().exchange_from(
-                message,
-                Instant::now(),
-                now,
-                peer,
-            ) {
+            return match self
+                .paired
+                .lock()
+                .unwrap()
+                .exchange(message, Instant::now(), now)
+            {
                 Ok(Some(body)) => reply(StatusCode::OK, body, "application/json"),
                 Ok(None) => empty(StatusCode::NO_CONTENT),
                 Err(status) => empty(status),

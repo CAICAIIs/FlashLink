@@ -4,19 +4,157 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+const PROFILE: &str = "wan-signaling.json";
+const MAX_PROFILE: usize = 16 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Config {
     url: String,
     stun: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stun_alternate: Option<String>,
     cert_sha256: String,
     ca_pem: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalSource {
+    Default,
+    Personal,
+    Environment,
+}
+
+/// Contains only the validated public fields intended for sharing with a phone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalSettings {
+    pub source: SignalSource,
+    pub url: Option<String>,
+    pub profile: Option<String>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Saved {
+    personal: bool,
+    profile: Option<Config>,
+}
+
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take((MAX_PROFILE + 257) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PROFILE + 256 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "信令配置过大"));
+    }
+    Ok(bytes)
+}
+
+fn read_saved(dir: &Path) -> io::Result<Saved> {
+    match read_file(&dir.join(PROFILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Saved::default()),
+        Err(e) => Err(e),
+    }
+}
+
+fn selected(dir: &Path) -> io::Result<(SignalSettings, Coordinator)> {
+    let (source, (active, server), profile) =
+        if let Some(path) = std::env::var_os("FLASHLINK_WAN_CONFIG") {
+            let cfg = Config::validated(&read_file(Path::new(&path))?)?;
+            let public = serde_json::to_string(&cfg.0)?;
+            (SignalSource::Environment, cfg, Some(public))
+        } else {
+            let saved = read_saved(dir)?;
+            let stored = saved
+                .profile
+                .map(|c| serde_json::to_string(&c))
+                .transpose()?;
+            if saved.personal {
+                let json = stored
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("缺少已选的自建信令配置"))?;
+                (
+                    SignalSource::Personal,
+                    Config::validated(json.as_bytes())?,
+                    stored,
+                )
+            } else {
+                // Export validated public fields only, also when the saved server is inactive.
+                let public = stored.filter(|s| Config::validated(s.as_bytes()).is_ok());
+                (
+                    SignalSource::Default,
+                    Config::validated(include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG")))?,
+                    public,
+                )
+            }
+        };
+    Ok((
+        SignalSettings {
+            source,
+            url: Some(active.url),
+            profile,
+        },
+        server,
+    ))
+}
+
+impl SignalSettings {
+    pub fn load(dir: &Path) -> Self {
+        selected(dir)
+            .map(|(settings, _)| settings)
+            .unwrap_or_else(|_| Self {
+                source: if std::env::var_os("FLASHLINK_WAN_CONFIG").is_some() {
+                    SignalSource::Environment
+                } else {
+                    SignalSource::Personal
+                },
+                url: None,
+                profile: None,
+            })
+    }
+
+    pub fn save(dir: &Path, input: Option<&str>, personal: bool) -> io::Result<()> {
+        if std::env::var_os("FLASHLINK_WAN_CONFIG").is_some() {
+            return Err(io::Error::other("信令配置由 FLASHLINK_WAN_CONFIG 指定"));
+        }
+        let profile = if let Some(input) = input {
+            Some(Config::validated(input.as_bytes())?.0)
+        } else {
+            // An explicit return to the default must also succeed after a damaged import.
+            match read_saved(dir) {
+                Ok(saved) => saved.profile,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let bytes = serde_json::to_vec(&Saved { personal, profile })?;
+        fs::create_dir_all(dir)?;
+        let temp = dir.join(format!("wan-signaling-{}.tmp", std::process::id()));
+        let mut file = fs::File::create(&temp)?;
+        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(err) = result.and_then(|_| fs::rename(&temp, dir.join(PROFILE))) {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 pub struct Coordinator {
@@ -28,32 +166,21 @@ pub struct Coordinator {
     pub stun_alternate: Option<String>,
 }
 
-// The outer response comes from the pinned coordinator. Only the inner envelope
-// is signed by the client, and it is always verified before starting a bridge.
+// Older coordinators may wrap the signed offer with TURN credentials. Accept
+// either response shape, but only deserialize the signed offer.
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum OfferResponse {
-    WithTurn { offer: Envelope, turn: TurnConfig },
+    Wrapped { offer: Envelope },
     Plain(Envelope),
 }
 
 impl OfferResponse {
-    pub fn parts(&self) -> (&Envelope, Option<&TurnConfig>) {
+    pub fn offer(&self) -> &Envelope {
         match self {
-            Self::WithTurn { offer, turn } => (offer, Some(turn)),
-            Self::Plain(offer) => (offer, None),
+            Self::Wrapped { offer } | Self::Plain(offer) => offer,
         }
     }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TurnConfig {
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-    relay_only: bool,
 }
 
 fn endpoint(authority: &str, default_port: u16) -> io::Result<(&str, u16)> {
@@ -88,39 +215,45 @@ fn endpoint(authority: &str, default_port: u16) -> io::Result<(&str, u16)> {
     Ok((host, port))
 }
 
-impl Coordinator {
-    pub fn load() -> io::Result<Self> {
-        let config = match std::env::var_os("FLASHLINK_WAN_CONFIG") {
-            Some(path) => std::fs::read(path)?,
-            None => include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG")).to_vec(),
-        };
-        Self::parse(&config)
-    }
-
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
-        let config: Config = serde_json::from_slice(bytes)?;
+impl Config {
+    fn validated(bytes: &[u8]) -> io::Result<(Self, Coordinator)> {
+        if bytes.len() > MAX_PROFILE {
+            return Err(io::Error::other("信令配置超过 16 KiB"));
+        }
+        let config: Self = serde_json::from_slice(bytes)?;
         let authority = config
             .url
             .strip_prefix("https://")
-            .ok_or_else(|| io::Error::other("HTTPS required"))?
-            .trim_end_matches('/');
+            .ok_or_else(|| io::Error::other("HTTPS required"))?;
+        let authority = authority.strip_suffix('/').unwrap_or(authority);
         let (host, port) = endpoint(authority, 443)?;
         let primary = config
             .stun
             .strip_prefix("stun:")
             .ok_or_else(|| io::Error::other("invalid STUN endpoint"))?;
-        let stun_alternate = config.stun_alternate.filter(|s| !s.is_empty());
+        let (primary_host, primary_port) = endpoint(primary, 3478)?;
+        let stun_alternate = config.stun_alternate.clone().filter(|s| !s.is_empty());
         if let Some(alt) = &stun_alternate {
             let (other_host, other_port) = endpoint(
                 alt.strip_prefix("stun:")
                     .ok_or_else(|| io::Error::other("invalid alternate STUN endpoint"))?,
                 3478,
             )?;
-            if let Ok((primary_host, primary_port)) = endpoint(primary, 3478) {
-                if primary_host.eq_ignore_ascii_case(other_host) && primary_port == other_port {
-                    return Err(io::Error::other("duplicate STUN endpoint"));
-                }
+            if primary_host.eq_ignore_ascii_case(other_host) && primary_port == other_port {
+                return Err(io::Error::other("duplicate STUN endpoint"));
             }
+        }
+        let pem_body = config
+            .ca_pem
+            .trim()
+            .strip_prefix("-----BEGIN CERTIFICATE-----")
+            .and_then(|pem| pem.strip_suffix("-----END CERTIFICATE-----"))
+            .ok_or_else(|| io::Error::other("需要单个 PEM 公共证书"))?;
+        if !pem_body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/= \r\n\t".contains(&b))
+        {
+            return Err(io::Error::other("需要单个 PEM 公共证书"));
         }
         let ca =
             CertificateDer::from_pem_slice(config.ca_pem.as_bytes()).map_err(io::Error::other)?;
@@ -132,14 +265,26 @@ impl Coordinator {
         let tls = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        Ok(Self {
+        let coordinator = Coordinator {
             host: host.into(),
             port,
             tls: Arc::new(tls),
-            pin: config.cert_sha256,
-            stun: config.stun,
+            pin: config.cert_sha256.clone(),
+            stun: config.stun.clone(),
             stun_alternate,
-        })
+        };
+        Ok((config, coordinator))
+    }
+}
+
+impl Coordinator {
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        selected(dir).map(|(_, coordinator)| coordinator)
+    }
+
+    #[cfg(test)]
+    fn parse(bytes: &[u8]) -> io::Result<Self> {
+        Config::validated(bytes).map(|(_, coordinator)| coordinator)
     }
 
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
@@ -265,7 +410,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn poll_reads_legacy_offer_or_coordinator_turn_credentials() {
+    fn personal_profile_persists_independently_of_server_selection() {
+        let dir = std::env::temp_dir().join(format!("flashlink-signaling-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let default = include_bytes!("../../../release/wan-service.json");
+        let mut config: serde_json::Value = serde_json::from_slice(default).unwrap();
+        config["url"] = "https://private.example:8543".into();
+        config["stun"] = "stun:private.example:3578".into();
+        let json = config.to_string();
+        assert_eq!(SignalSettings::load(&dir).source, SignalSource::Default);
+        SignalSettings::save(&dir, Some(&json), false).unwrap();
+        let dormant = SignalSettings::load(&dir);
+        assert_eq!(dormant.source, SignalSource::Default);
+        let exported = dormant.profile.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&exported).unwrap(),
+            config
+        );
+        SignalSettings::save(&dir, Some(&exported), true).unwrap();
+        let server = Coordinator::load(&dir).unwrap();
+        assert_eq!(
+            (server.host.as_str(), server.port),
+            ("private.example", 8543)
+        );
+        assert_eq!(server.stun, "stun:private.example:3578");
+        for (field, value) in [
+            ("url", "http://private.example"),
+            ("url", "https://user@private.example/x"),
+            ("url", "https://private.example?token=secret"),
+            ("stun", "stun:wrong/path"),
+            ("certSha256", "abcd"),
+            ("unexpected", "secret"),
+        ] {
+            let mut bad = config.clone();
+            bad[field] = value.into();
+            assert!(SignalSettings::save(&dir, Some(&bad.to_string()), true).is_err());
+            assert_eq!(SignalSettings::load(&dir).source, SignalSource::Personal);
+        }
+        SignalSettings::save(&dir, None, false).unwrap();
+        let restored = SignalSettings::load(&dir);
+        assert_eq!(restored.source, SignalSource::Default);
+        assert_eq!(restored.profile, Some(exported));
+        fs::write(dir.join(PROFILE), "{").unwrap();
+        assert!(Coordinator::load(&dir).is_err());
+        SignalSettings::save(&dir, None, false).unwrap();
+        assert_eq!(SignalSettings::load(&dir).source, SignalSource::Default);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_turn_wrapper_only_delivers_the_signed_offer() {
         let offer = serde_json::json!({
             "op": "offer", "host": "", "client": "", "session": "session-1",
             "time": 3, "data": "sdp", "cert": "", "sig": ""
@@ -274,9 +468,9 @@ mod tests {
             "host": "relay.example", "port": 3478, "username": "temporary",
             "password": "fixture", "relayOnly": false
         });
-        for (body, relayed) in [
-            (offer.clone(), false),
-            (serde_json::json!({ "offer": offer, "turn": turn }), true),
+        for body in [
+            offer.clone(),
+            serde_json::json!({ "offer": offer, "turn": turn }),
         ] {
             let body = body.to_string();
             let wire = format!(
@@ -284,12 +478,7 @@ mod tests {
                 body.len()
             );
             let response = read_response(wire.as_bytes()).unwrap().unwrap();
-            let (offer, config) = response.parts();
-            assert_eq!(offer.session, "session-1");
-            assert_eq!(
-                config.map(|c| serde_json::to_value(c).unwrap()),
-                relayed.then(|| turn.clone())
-            );
+            assert_eq!(response.offer().session, "session-1");
         }
         assert!(legacy_poll_required(&io::Error::other(HttpStatus(401))));
         assert!(!legacy_poll_required(&io::Error::other(HttpStatus(429))));

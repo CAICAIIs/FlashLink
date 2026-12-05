@@ -66,7 +66,6 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private Thread bridgeOutput;
     private volatile boolean closed;
     private String selectedRoute = "P2P 直连";
-    private int relayStartKbps;
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
     // connection Activity that Android may reclaim while the Game remains visible.
     private static FlashLinkWanRoute playing;
@@ -121,38 +120,26 @@ final class FlashLinkWanRoute implements AutoCloseable {
         diagnostic = new FlashLinkWanDiagnostics(app, host, session);
     }
 
-    ComputerDetails.AddressTuple open() throws Exception {
-        JSONObject config;
-        try (InputStream in = app.getAssets().open("wan-service.json")) {
-            config = new JSONObject(read(in, 16384));
+    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn) throws Exception {
+        FlashLinkSignalProfile config;
+        try {
+            config = FlashLinkSignalStore.active(app, host);
+        } catch (Exception invalid) {
+            throw new Failure("信令配置无效。请在高级连接设置中重新导入，或选择官方信令。", invalid);
         }
-        endpoint = new URL(new URL(config.getString("url")), "/v2/exchange");
-        if (!"https".equals(endpoint.getProtocol())) throw new IOException("HTTPS required");
-        tls = pinnedService(config.getString("certSha256"));
-        String stun = config.getString("stun");
-        Object alternate = config.opt("stunAlternate");
-        String alternateStun = "";
-        if (alternate != null && alternate != JSONObject.NULL) {
-            if (!(alternate instanceof String)) throw new Failure("备用 STUN 地址配置无效。", null);
-            try {
-                alternateStun = FlashLinkWanProbe.checkedAlternate(stun, (String) alternate);
-            } catch (IllegalArgumentException invalid) {
-                throw new Failure("备用 STUN 地址配置无效。", invalid);
-            }
-        }
-        if (!alternateStun.isEmpty()) diagnostic.mark("stun_alternate_configured");
+        endpoint = config.origin.resolve("/v2/exchange").toURL();
+        tls = pinnedService(config.pin);
+        if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
         JSONObject location = exchange("locate", "");
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         diagnostic.mark("host_online");
-        boolean custom = FlashLinkTurnStore.configured(app, host);
-        FlashLinkTurn turn = chooseTurn(location, custom);
-        boolean advertiseRelay = location.optBoolean("relaySupported", false) && (!custom || turn != null);
+        FlashLinkTurn turn = personalTurn(location, savedTurn);
         // A previous player can still be releasing its loopback ports and TURN allocation.
         Future<?> previous = pendingShutdown;
         if (previous != null) previous.get();
-        startBridge(stun, alternateStun, base, turn);
-        String offer = FlashLinkWanProbe.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), advertiseRelay, custom);
+        startBridge(config.stun, config.alternate, base, turn);
+        String offer = FlashLinkWanProbe.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
         diagnostic.mark("offer_collected");
         exchange("offer", offer);
         diagnostic.mark("offer_accepted");
@@ -163,7 +150,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             pause(Wait.ANSWER, deadline, 1150);
         }
         diagnostic.mark("answer_received");
-        byte[] description;
+        String description;
         try {
             description = verifiedAnswer(answer);
         } catch (Exception e) {
@@ -171,63 +158,48 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Failure("已收到电脑应答，但配对身份、签名或有效时间验证失败。", e);
         }
         diagnostic.mark("answer_verified");
+        if (FlashLinkWanProbe.hasRelayCandidate(description)) {
+            diagnostic.mark("unexpected_host_relay");
+            throw new Failure("电脑提供了旧版中转线路。请更新 Windows 端后重试。", null);
+        }
         synchronized (this) {
             checkOpen();
             File pending = new File(directory, "answer.tmp");
-            try (OutputStream out = new FileOutputStream(pending)) { out.write(description); }
+            try (OutputStream out = new FileOutputStream(pending)) { out.write(description.getBytes(StandardCharsets.UTF_8)); }
             if (!pending.renameTo(new File(directory, "remote.sdp"))) throw new IOException("ICE handoff failed");
         }
         diagnostic.mark("answer_handed_to_bridge");
         if (!("127.0.0.1:" + base).equals(waitFile("ready", Wait.CHANNEL, 128).trim())) {
             throw new IOException("Unexpected bridge endpoint");
         }
-        File route = new File(directory, "route");
-        if (route.isFile()) {
-            try (InputStream in = new FileInputStream(route)) {
-                String selected = read(in, 32).trim();
-                selectedRoute = FlashLinkWanProbe.routeLabel(selected);
-                relayStartKbps = FlashLinkWanProbe.relayStartKbps(selected, custom, location.opt("turnStartKbps"));
-            }
+        String selected;
+        // The bridge publishes its selected route atomically before the ready marker.
+        try (InputStream in = new FileInputStream(new File(directory, "route"))) {
+            selected = read(in, 32).trim();
         }
+        if (!FlashLinkWanProbe.allowsRoute(selected, turn)) {
+            diagnostic.mark("unexpected_route");
+            throw new Failure("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
+        }
+        selectedRoute = FlashLinkWanProbe.routeLabel(selected);
         diagnostic.mark("bridge_ready");
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
     String selectedRoute() { return selectedRoute; }
-    int relayStartKbps() { return relayStartKbps; }
 
-    private FlashLinkTurn chooseTurn(JSONObject location, boolean custom) {
-        if (!location.optBoolean("relaySupported", false)) {
-            diagnostic.mark("relay_unsupported");
+    private FlashLinkTurn personalTurn(JSONObject location, FlashLinkTurn saved) throws Failure {
+        if (saved == null) return null;
+        if (!location.optBoolean("clientTurnSupported", false) || !location.optBoolean("relaySupported", false)) {
+            diagnostic.mark("relay_custom_unsupported");
+            if (saved.relayOnly) {
+                throw new Failure("已设为始终使用自建中继。请更新电脑端和协调服务以支持此连接方式。", null);
+            }
             return null;
         }
-        if (custom) {
-            if (!location.optBoolean("clientTurnSupported", false)) {
-                diagnostic.mark("relay_custom_unsupported");
-                return null;
-            }
-            try {
-                FlashLinkTurn turn = FlashLinkTurnStore.load(app, host);
-                if (turn == null) return null;
-                diagnostic.mark("relay_custom_configured");
-                return turn;
-            } catch (Exception invalid) {
-                diagnostic.mark("relay_custom_unreadable");
-                return null;
-            }
-        }
-        JSONObject service = location.optJSONObject("turn");
-        if (service != null) {
-            try {
-                FlashLinkTurn turn = FlashLinkTurnStore.decode(service);
-                diagnostic.mark("relay_service_configured");
-                return turn;
-            } catch (Exception invalid) {
-                diagnostic.mark("relay_service_invalid");
-            }
-        }
-        diagnostic.mark("relay_no_local_credentials");
-        return null;
+        diagnostic.mark("relay_custom_configured");
+        if (saved.relayOnly) diagnostic.mark("relay_required");
+        return saved;
     }
 
     private synchronized void startBridge(String stun, String alternateStun, int base, FlashLinkTurn turn) throws Exception {
@@ -282,6 +254,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
         long remaining = deadline - SystemClock.elapsedRealtime();
         if (remaining <= 0) {
             diagnostic.mark(stage.name() + "_timeout");
+            if (stage == Wait.OFFER || stage == Wait.CHANNEL) {
+                String reason = diagnostic.failureMessage();
+                if (reason != null) throw new Failure(reason, null);
+            }
             throw new Failure(stage.description + "超时。可复制连接诊断。", null);
         }
         Thread.sleep(Math.min(millis, remaining));
@@ -327,7 +303,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
             diagnostic.mark(op + "_http_" + status);
             if (status == 404) {
-                throw new Failure("电脑离线或已解除授权。请确认电脑正在运行 FlashLink，并在已授权设备中检查这台手机或平板。", null);
+                throw new Failure("当前信令服务器找不到这台已配对电脑。请确认电脑在线、两端选择了同一信令服务，并检查手机授权。", null);
             }
             if (status == 401) {
                 throw new Failure("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
@@ -337,11 +313,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw e;
         } catch (IOException e) {
             diagnostic.mark(op + "_io_failure");
-            throw new Failure("协调服务暂时不可用。请检查互联网连接后重试。", e);
+            throw new Failure("无法连接所选信令服务器 " + endpoint.getAuthority() + "。请检查网络和服务器配置。", e);
         } finally { connection.disconnect(); }
     }
 
-    private byte[] verifiedAnswer(JSONObject answer) throws Exception {
+    private String verifiedAnswer(JSONObject answer) throws Exception {
         long now = System.currentTimeMillis() / 1000;
         long time = answer.getLong("time");
         String data = answer.getString("data");
@@ -358,7 +334,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (!verifier.verify(Base64.decode(answer.getString("sig"), Base64.DEFAULT))) {
             throw new CertificateException("Invalid host signature");
         }
-        return bytes;
+        return data;
     }
 
     private byte[] signedBytes(String op, long time, String data) throws Exception {

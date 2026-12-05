@@ -9,7 +9,7 @@ final class FlashLinkWanProbe {
 
     static String routeLabel(String route) {
         switch (route) {
-            case "relay": return "服务器中转（TURN）";
+            case "relay": return "自建 TURN 中继";
             case "ipv6": return "IPv6 直连";
             case "ipv4": return "IPv4 直连";
             case "direct": return "P2P 直连";
@@ -17,16 +17,32 @@ final class FlashLinkWanProbe {
         }
     }
 
-    static String offer(String sdp, boolean peerSupportsRelay, boolean custom) {
-        if (!peerSupportsRelay) return sdp;
-        return sdp + (sdp.endsWith("\n") ? "" : "\r\n") + "a=x-flashlink-relay:1\r\n"
-                + (custom ? "a=x-flashlink-client-turn:1\r\n" : "");
+    static boolean tryKnownAddresses(boolean retryWithIce, FlashLinkTurn turn) {
+        return !retryWithIce && (turn == null || !turn.relayOnly);
     }
 
-    static int relayStartKbps(String route, boolean custom, Object suggestion) {
-        if (!"relay".equals(route) || custom || !(suggestion instanceof Integer)) return 0;
-        int kbps = (Integer) suggestion;
-        return FlashLinkLiveSetting.Kind.BITRATE.valid(kbps) ? kbps : 0;
+    static boolean allowsRoute(String route, FlashLinkTurn turn) {
+        if ("relay".equals(route)) return turn != null;
+        boolean direct = "direct".equals(route) || "ipv4".equals(route) || "ipv6".equals(route);
+        return direct && (turn == null || !turn.relayOnly);
+    }
+
+    static String offer(String sdp, boolean usingPersonalTurn) {
+        if (!usingPersonalTurn) return sdp;
+        return sdp + (sdp.endsWith("\n") ? "" : "\r\n") + "a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n";
+    }
+
+    // Only the phone has a personal TURN allocation. An answer containing a relay
+    // address would let a legacy host send traffic through its own relay.
+    static boolean hasRelayCandidate(String sdp) {
+        String prefix = "a=candidate:";
+        for (String raw : sdp.split("\n")) {
+            String line = raw.trim();
+            if (!line.regionMatches(true, 0, prefix, 0, prefix.length())) continue;
+            String[] fields = line.split("\\s+", 9);
+            if (fields.length >= 8 && "relay".equalsIgnoreCase(fields[7])) return true;
+        }
+        return false;
     }
 
     /** Only an explicitly configured STUN destination can be passed to the bridge. */
@@ -41,7 +57,7 @@ final class FlashLinkWanProbe {
         return value;
     }
 
-    private static URI stunUri(String value) {
+    static URI stunUri(String value) {
         if (!value.startsWith("stun:") || value.endsWith(":")) throw new IllegalArgumentException("Invalid STUN endpoint");
         URI uri = URI.create("stun://" + value.substring(5));
         if (uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
@@ -54,31 +70,28 @@ final class FlashLinkWanProbe {
 
     /** Describe only the milestones observed on this phone in this signed session. */
     static String failureMessage(Set<String> events) {
-        if (!events.contains("offer_collected") && events.contains("host_online")) {
-            if (events.contains("relay_custom_configured"))
-                return "手机未能收集连接地址。请检查自建 TURN 的地址、凭据和 UDP 网络，或恢复默认中转。";
-            if (events.contains("relay_service_configured"))
-                return "手机已获取中转配置，但未能收集连接地址。请检查 UDP 网络和中转服务的可用配额。";
+        if (events.contains("relay_required") && !(events.contains("ice_connected") || events.contains("ice_completed"))
+                && (!events.contains("offer_collected") || events.contains("ice_failed") || events.contains("peer_failed")
+                    || events.contains("negotiation_timeout") || events.contains("CHANNEL_timeout"))) {
+            return "已设为始终使用自建中继，此次未能通过它连接。请检查 TURN 地址、凭据、UDP 监听端口和中继端口段。";
         }
+        if (!events.contains("offer_collected") && events.contains("host_online") && events.contains("relay_custom_configured"))
+            return "手机未能收集连接地址。请检查自建 TURN 的地址、凭据和 UDP 网络。";
         if (events.contains("remote_rejected"))
             return "电脑应答已通过验签，但手机的连接引擎无法应用其中的连接信息。";
-        if (!events.contains("remote_applied") || !events.contains("ice_failed")) return null;
+        if (!events.contains("remote_applied") || !(events.contains("ice_failed")
+                || events.contains("negotiation_timeout") || events.contains("CHANNEL_timeout"))) return null;
+        if (events.contains("ice_connected") || events.contains("ice_completed"))
+            return "两端已找到可用的网络路径，但串流通道未能打开。请重试或复制最近跨网诊断。";
         if (events.contains("relay_custom_configured"))
-            return "未能建立跨网通道。请检查自建 TURN 的地址、凭据及 UDP 可达性，或在高级连接设置中恢复默认中转。";
-        if (events.contains("relay_service_configured"))
-            return "未能建立跨网通道。请检查两端网络能否使用 UDP，并复制诊断查看直连和中转候选。";
-        if (events.contains("relay_unsupported"))
-            return "未能建立直连。当前协调服务或电脑版本未提供中转，请确认服务和两端 FlashLink 均已更新。";
-        if (events.contains("relay_custom_unreadable"))
-            return "本机无法读取自建 TURN 凭据，直连也未成功。请在高级连接设置中重新保存凭据或恢复默认中转。";
+            return "未能建立跨网通道。请检查自建 TURN 的地址、用户名和密码，并确认服务器已放行 UDP 监听端口和中继端口段。";
         if (events.contains("relay_custom_unsupported"))
-            return "直连未成功。请更新协调服务和电脑端以启用自建 TURN，或在高级连接设置中恢复默认中转。";
-        if (events.contains("relay_service_invalid") || events.contains("relay_no_local_credentials"))
-            return "未能建立跨网通道。本次手机未获得可用的中转配置，请检查协调服务或在高级连接设置中配置自建 TURN。";
+            return "直连未成功。请更新电脑端和协调服务，以使用已配置的自建 TURN 中继。";
+        String next = "可更换网络重试，或在「高级连接设置」配置「自建 TURN 中继」。";
         if (events.contains("ice_peer_request_received") || events.contains("ice_pair_response_received"))
-            return "手机收到了电脑的直连探测或回应，但未能建立可用的直连路径。";
+            return "手机收到了电脑的探测回应，但未能建立直连。" + next;
         if (events.contains("ice_peer_check_send_failed") && !events.contains("ice_peer_check_sent"))
-            return "手机已验证电脑应答，但发送直连探测时发生网络错误。";
-        return "电脑应答已验证。手机在直连探测结束前没有收到电脑的有效探测或回应。";
+            return "手机发送直连探测时发生网络错误。" + next;
+        return "未能建立 P2P 直连，手机没有收到电脑的有效探测或回应。" + next;
     }
 }

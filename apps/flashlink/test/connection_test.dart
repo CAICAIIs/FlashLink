@@ -436,6 +436,7 @@ void main() {
     await tester.tap(find.text('首次连接'));
     await tester.pumpAndSettle();
     expect(find.text('核对配对码'), findsOneWidget);
+    expect(find.textContaining('配置自己的 TURN 中继'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

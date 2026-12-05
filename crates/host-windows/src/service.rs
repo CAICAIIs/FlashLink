@@ -45,6 +45,7 @@ pub enum Event {
     Failed(String),
 }
 pub enum Action {
+    ReloadSignaling,
     CheckUpdateIdle,
     StopForUpdate,
     SetPrivacy(bool),
@@ -347,8 +348,9 @@ fn run_engine(
         exe: engine.path.clone(),
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
-    let _wan =
-        super::wan::Host::start(dir, &engine.path, base, nearby.session_controls.clone(), ui);
+    let start_wan =
+        || super::wan::Host::start(dir, &engine.path, base, nearby.session_controls.clone(), ui);
+    let mut wan = start_wan();
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;
     let mut next_poll = Instant::now();
@@ -448,6 +450,10 @@ fn run_engine(
         let stopping_for_update = matches!(&command, Ok(Action::StopForUpdate));
         let check_update = stopping_for_update || matches!(&command, Ok(Action::CheckUpdateIdle));
         match command {
+            Ok(Action::ReloadSignaling) => {
+                drop(wan.take());
+                wan = start_wan();
+            }
             Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
             Ok(Action::ListDevices) => {
                 let _ = ui.send(Event::Devices(api.devices()));

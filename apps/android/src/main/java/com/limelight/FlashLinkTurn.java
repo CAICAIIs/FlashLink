@@ -26,12 +26,12 @@ final class FlashLinkTurn {
         this.relayOnly = relayOnly;
     }
 
-    static FlashLinkTurn fromInput(String address, String username, String password) {
+    static FlashLinkTurn fromInput(String address, String username, String password, boolean relayOnly) {
         String value = address.trim();
         if (value.startsWith("turn:")) value = value.substring(5);
         if (value.endsWith("?transport=udp")) value = value.substring(0, value.indexOf('?'));
         URI uri = endpoint(value);
-        return new FlashLinkTurn(uri.getHost(), uri.getPort() == -1 ? 3478 : uri.getPort(), username, password, false);
+        return new FlashLinkTurn(uri.getHost(), uri.getPort() == -1 ? 3478 : uri.getPort(), username, password, relayOnly);
     }
 
     String address() {
