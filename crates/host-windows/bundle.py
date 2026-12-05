@@ -75,7 +75,25 @@ def embed_ui(host, archive):
     return host + archive + footer
 
 
-def build_patched_host(original, engine_dir, target, ui_digest):
+def build_wan_bridge(build_dir):
+    source = ROOT / "tools/wan-probe/native"
+    subprocess.run(["cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
+                    "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"], check=True)
+    subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", "wan_bridge",
+                    "--parallel", "4"], check=True)
+    candidates = (build_dir / "Release/wan_bridge.exe", build_dir / "wan_bridge.exe")
+    bridge = next((p for p in candidates if p.is_file()), None)
+    if bridge is None:
+        raise ValueError(f"CMake did not produce the Windows x64 WAN bridge in {build_dir}")
+    licenses = [build_dir / "wan-licenses" / f"{name}.txt" for name in
+                ("libdatachannel", "libjuice", "mbedtls", "nlohmann-json", "plog", "usrsctp")]
+    for notice in licenses:
+        if not notice.is_file() or not notice.stat().st_size:
+            raise ValueError(f"WAN bridge dependency license missing: {notice.name}")
+    return bridge, licenses
+
+
+def build_patched_host(original, engine_dir, target, ui_digest, bridge):
     # Keep the pinned runtime assets and replace only the executable. The build
     # script records exactly which source revision and patch produced it.
     binary = (engine_dir / "sunshine.exe").read_bytes()
@@ -84,6 +102,8 @@ def build_patched_host(original, engine_dir, target, ui_digest):
     if (engine_dir / "flashlink-engine.txt").read_text().split() != [ENGINE_COMMIT, patch_hash, exe_hash]:
         raise ValueError("Sunshine build does not match the current FlashLink patch. Rebuild the engine.")
     output = io.BytesIO()
+    wan = bridge.read_bytes()
+    wan_hash = hashlib.sha256(wan).hexdigest()
     with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
         original_exe = base.getinfo(LEGACY_MEMBER)
         for item in base.infolist():
@@ -93,9 +113,11 @@ def build_patched_host(original, engine_dir, target, ui_digest):
                 engine.writestr(item, base.read(item))
         info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", original_exe.date_time)
         engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
+        engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
     archive = output.getvalue()
     zip_hash = hashlib.sha256(archive).hexdigest()
     env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
+           "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
@@ -106,7 +128,7 @@ def build_patched_host(original, engine_dir, target, ui_digest):
         if message.get("executable"):
             executables[message["target"]["name"]] = pathlib.Path(message["executable"])
     host = executables["flashlink-host"].read_bytes()
-    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest)):
+    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash)):
         raise ValueError("Host does not contain the expected runtime digests")
     return archive, host, executables["portable-launcher"].read_bytes()
 
@@ -122,6 +144,8 @@ def main():
     parser.add_argument("--target", default="x86_64-pc-windows-msvc")
     parser.add_argument("--rust-sysroot", type=pathlib.Path)
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
+    parser.add_argument("--wan-build", type=pathlib.Path, default=ROOT / "target/wan-bridge",
+                        help="CMake build directory for the Windows x64 WAN bridge")
     parser.add_argument("--ui-dir", type=pathlib.Path, default=DEFAULT_UI_DIR,
                         help="Flutter Desktop Release directory embedded in both downloads "
                              f"(default: {DEFAULT_UI_DIR.relative_to(ROOT)})")
@@ -141,8 +165,10 @@ def main():
     if hashlib.sha256(original).hexdigest() != DIGEST:
         parser.error("Sunshine ZIP digest differs from the pinned upstream release")
     legacy_launcher = None
+    wan_licenses = []
     if args.engine_dir:
-        original, host, legacy_launcher = build_patched_host(original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest())
+        bridge, wan_licenses = build_wan_bridge(args.wan_build)
+        original, host, legacy_launcher = build_patched_host(original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(), bridge)
     else:
         host = args.exe.read_bytes()
         if DIGEST.encode() not in host:
@@ -178,6 +204,8 @@ def main():
             out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")
             out.write(ROOT/"LICENSES/IBM-Plex-OFL-1.1.txt", "licenses/IBM-Plex-OFL-1.1.txt")
             out.write(args.sunshine_license, "licenses/Sunshine-LICENSE")
+            for license_ in wan_licenses:
+                out.write(license_, f"licenses/wan/{license_.name}")
             with zipfile.ZipFile(io.BytesIO(original)) as engine:
                 for item in engine.infolist():
                     if not item.is_dir():

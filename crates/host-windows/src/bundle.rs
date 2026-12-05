@@ -94,6 +94,25 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+pub fn wan_bridge(engine: &Path) -> io::Result<PathBuf> {
+    let path = engine.with_file_name("wan_bridge.exe");
+    let path = if cfg!(debug_assertions) {
+        env::var_os("FLASHLINK_WAN_BRIDGE")
+            .map(PathBuf::from)
+            .unwrap_or(path)
+    } else {
+        path
+    };
+    if let Some(hash) = option_env!("FLASHLINK_WAN_EXE_SHA256") {
+        if hash_file(&path)? != hash {
+            return Err(io::Error::other("跨网直连组件校验失败"));
+        }
+    } else if !path.is_file() {
+        return Err(io::Error::other("缺少跨网直连组件 wan_bridge.exe"));
+    }
+    Ok(path)
+}
+
 // Both downloads carry the same UI immediately after the PE. In the single-file
 // download the existing engine, notices and PACK-1 footer follow this overlay.
 struct UiArchive {
@@ -386,6 +405,7 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
     if exe.is_file()
         && fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
         && hash_file(&exe)? == EXE_HASH
+        && (option_env!("FLASHLINK_WAN_EXE_SHA256").is_none() || wan_bridge(&exe).is_ok())
         && installed.join("Sunshine/assets/web/index.html").is_file()
     {
         return Ok(Some(exe));

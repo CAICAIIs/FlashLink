@@ -329,6 +329,22 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('opens a remembered paired host directly from the list on cellular', (tester) async {
+    final player = FakePlayer()
+      ..paired = [const PairedDeviceCover(device)]
+      ..fail = PlatformException(code: 'no_wifi');
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    expect(find.text('无法查找电脑'), findsNothing);
+    await tester.tap(find.text(device.name).first);
+    await tester.pump();
+    expect(player.launched[2], device.id);
+    player.exit.complete();
+    await tester.pumpAndSettle();
+  });
+
   testWidgets('pairing errors are shown once without leaking into settings',
       (tester) async {
     final player = FakePlayer();

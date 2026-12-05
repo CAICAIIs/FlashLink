@@ -1327,7 +1327,7 @@ index 4c75058..ca843c3 100644
       * @brief Encode the next frame using the platform-specific input surface.
       *
 diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
-index 8e33cad..2689315 100644
+index 8e33cad..4637313 100644
 --- a/src/nvhttp.cpp
 +++ b/src/nvhttp.cpp
 @@ -59,11 +59,16 @@ namespace nvhttp {
@@ -1429,7 +1429,24 @@ index 8e33cad..2689315 100644
  
      // Generate the unique identifiers for this connection that we will send later during RTSP handshake
      unsigned char raw_payload[8];
-@@ -1375,7 +1398,12 @@ namespace nvhttp {
+@@ -1049,8 +1072,16 @@ namespace nvhttp {
+       response->write(data.str());
+       response->close_connection_after_response = true;
+     });
+ 
++    // A bridge uses this dedicated loopback source for every WAN GameStream socket.
++    // Enrollment remains a LAN operation, regardless of HTTP transport or certificate.
++    if (net::addr_to_normalized_string(request->remote_endpoint().address()) == "127.0.0.2") {
++      tree.put("root.<xmlattr>.status_code", 403);
++      tree.put("root.<xmlattr>.status_message", "Pair on the local network first");
++      return;
++    }
++
+     auto args = request->parse_query_string();
+     if (args.find("uniqueid"s) == std::end(args)) {
+       tree.put("root.<xmlattr>.status_code", 400);
+       tree.put("root.<xmlattr>.status_message", "Missing uniqueid parameter");
+@@ -1375,7 +1406,12 @@ namespace nvhttp {
      }
  
      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
@@ -1443,7 +1460,7 @@ index 8e33cad..2689315 100644
  
      if (rtsp_stream::session_count() == 0) {
        // The display should be restored in case something fails as there are no other sessions.
-@@ -1490,7 +1518,12 @@ namespace nvhttp {
+@@ -1490,7 +1526,12 @@ namespace nvhttp {
      if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
        host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
      }
@@ -1457,7 +1474,7 @@ index 8e33cad..2689315 100644
  
      if (no_active_sessions) {
        // We want to prepare display only if there are no active sessions at
-@@ -1666,8 +1699,6 @@ namespace nvhttp {
+@@ -1666,8 +1707,6 @@ namespace nvhttp {
          return verified;
        }
  

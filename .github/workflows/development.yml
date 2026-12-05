@@ -58,7 +58,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             apps/android
-            crates/host-windows
+            crates
             integrations/sunshine
             release
             test
@@ -90,9 +90,9 @@ jobs:
           fi
       - name: Test update manifest validation
         run: python3 -m unittest discover -s release -p test_prepare.py
-      - name: Check the direct connection prototype
+      - name: Check WAN signaling and the direct connection probe
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- tools/wan-probe; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- tools/wan-probe crates/wan-signaling; then
             python3 -m compileall -q tools/wan-probe
             cargo test --locked --manifest-path tools/wan-probe/server/Cargo.toml
           fi

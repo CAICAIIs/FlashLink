@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/client", "crates/host-windows", "crates/update"]
+members = ["crates/client", "crates/host-windows", "crates/update", "crates/wan-signaling"]
 
 [workspace.package]
 license = "GPL-3.0-only"

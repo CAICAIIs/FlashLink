@@ -4,6 +4,11 @@ package com.limelight;
 /** Host-JVM regression test for the exact recovery policy used by the Android APK. */
 public final class FlashLinkReconnectTest {
     public static void main(String[] args) {
+        FlashLinkReconnect.PlaybackLoss wan = new FlashLinkReconnect.PlaybackLoss();
+        wan.record(5000, 1000, 0, true);
+        assert wan.takeDeadline(true) == 70000;
+        wan.record(9000, 8500, 70000, true);
+        assert wan.takeDeadline(true) == 70000; // Failed ICE retries share the original budget.
         FlashLinkReconnect.PlaybackLoss pip = new FlashLinkReconnect.PlaybackLoss();
         assert pip.takeDeadline(true) == 0;
         pip.record(5000, 1000, 0);

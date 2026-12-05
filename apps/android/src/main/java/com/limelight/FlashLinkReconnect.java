@@ -4,6 +4,7 @@ package com.limelight;
 /** Uses Android monotonic elapsed time for one interrupted foreground session. */
 final class FlashLinkReconnect {
     static final long WINDOW_MS = 15_000;
+    static final long WAN_WINDOW_MS = 65_000;
     private static final long[] DELAYS_MS = {750, 1500, 3000, 4000};
     long deadline;
     int attempts;
@@ -13,9 +14,13 @@ final class FlashLinkReconnect {
         private long deadline;
 
         void record(long now, long startedAt, long previousDeadline) {
+            record(now, startedAt, previousDeadline, false);
+        }
+
+        void record(long now, long startedAt, long previousDeadline, boolean wan) {
             if (deadline != 0) return;
             boolean stable = startedAt > 0 && now - startedAt >= WINDOW_MS;
-            deadline = previousDeadline == 0 || stable ? now + WINDOW_MS : previousDeadline;
+            deadline = previousDeadline == 0 || stable ? now + (wan ? WAN_WINDOW_MS : WINDOW_MS) : previousDeadline;
         }
 
         long takeDeadline(boolean resumed) {

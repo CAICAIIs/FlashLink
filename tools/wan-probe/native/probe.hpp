@@ -7,6 +7,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -38,5 +39,6 @@ struct Channels {
     Channel control, media;
 };
 
-void negotiate(rtc::PeerConnection &peer, const Options &options, Channels &channels);
+void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &channels,
+               const std::string &prefix = {}, std::function<void(Channel)> on_extra = {});
 void measure(const Options &options, const Channels &channels);

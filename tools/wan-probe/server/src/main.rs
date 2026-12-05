@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod paired;
 mod rooms;
 mod transport;
 
@@ -21,7 +22,7 @@ async fn main() -> Result<(), Error> {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
-            println!("wan-coordinator --https HOST:PORT --cert CERT.pem --key KEY.pem [--token-file FILE]\nAlternatively set FLASHLINK_PROBE_TOKEN to 64 random lowercase hex digits.");
+            println!("wan-coordinator --https HOST:PORT --cert CERT.pem --key KEY.pem [--token-file FILE]\nSupply a token file or FLASHLINK_PROBE_TOKEN only to enable the v1 diagnostics.");
             return Ok(());
         }
         let value = args.next().ok_or("missing option value")?;
@@ -34,12 +35,12 @@ async fn main() -> Result<(), Error> {
         }
     }
     let token = match (token_file, env::var("FLASHLINK_PROBE_TOKEN").ok()) {
-        (Some(path), None) => fs::read_to_string(path)?,
-        (None, Some(value)) => value,
-        _ => return Err("supply exactly one token file or FLASHLINK_PROBE_TOKEN".into()),
+        (Some(path), None) => Some(fs::read_to_string(path)?),
+        (None, value) => value,
+        _ => return Err("supply only one of token file and FLASHLINK_PROBE_TOKEN".into()),
     };
-    let token = token.trim();
-    if !rooms::lower_hex(token, 64) {
+    let token = token.as_deref().map(str::trim);
+    if token.is_some_and(|s| !rooms::lower_hex(s, 64)) {
         return Err("a 32-byte random token in lowercase hex is required".into());
     }
     let chain = CertificateDer::pem_file_iter(cert.ok_or("--cert is required")?)?

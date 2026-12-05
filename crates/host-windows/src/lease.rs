@@ -4,11 +4,12 @@ use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{pem::PemObject, CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+use sha2::{Digest, Sha256};
 
 use std::{fs, io, path::PathBuf};
 
 #[derive(Debug)]
-pub struct PairedClients(pub PathBuf);
+pub struct PairedClients(pub PathBuf, pub Option<[u8; 32]>);
 impl PairedClients {
     pub fn enabled(&self) -> io::Result<Vec<CertificateDer<'static>>> {
         let data: serde_json::Value = serde_json::from_slice(&fs::read(&self.0)?)?;
@@ -36,7 +37,7 @@ impl PairedClients {
 }
 impl ClientCertVerifier for PairedClients {
     fn client_auth_mandatory(&self) -> bool {
-        false
+        self.1.is_some()
     }
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
@@ -48,8 +49,11 @@ impl ClientCertVerifier for PairedClients {
         _: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
         if self
-            .enabled()
-            .is_ok_and(|list| list.iter().any(|known| known == cert))
+            .1
+            .is_none_or(|required| required == <[u8; 32]>::from(Sha256::digest(cert.as_ref())))
+            && self
+                .enabled()
+                .is_ok_and(|list| list.iter().any(|known| known == cert))
         {
             Ok(ClientCertVerified::assertion())
         } else {
@@ -105,7 +109,7 @@ mod tests {
             fs::write(&file, json!({"root":{"named_devices":devices}}).to_string()).unwrap()
         };
         let leaf = CertificateDer::from_pem_slice(a.as_bytes()).unwrap();
-        let verifier = PairedClients(file.clone());
+        let verifier = PairedClients(file.clone(), None);
         let other = CertificateDer::from_pem_slice(b.as_bytes()).unwrap();
         write(json!([{"cert":a,"enabled":"true"},{"cert":b,"enabled":"false"}]));
         assert!(verifier
@@ -117,6 +121,14 @@ mod tests {
         let first = json!({"uuid":"dev-1","name":"Pixel 9","cert":a,"enabled":true});
         let mut second = json!({"uuid":"dev-2","name":"Pixel 9","cert":b,"enabled":true});
         write(json!([first, second]));
+        let session = PairedClients(file.clone(), Some(Sha256::digest(leaf.as_ref()).into()));
+        assert!(session.client_auth_mandatory());
+        assert!(session
+            .verify_client_cert(&leaf, &[], UnixTime::now())
+            .is_ok());
+        assert!(session
+            .verify_client_cert(&other, &[], UnixTime::now())
+            .is_err());
         assert!(verifier
             .verify_client_cert(&other, &[], UnixTime::now())
             .is_ok());

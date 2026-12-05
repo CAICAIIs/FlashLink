@@ -45,6 +45,10 @@ mod ui_bridge;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wallpaper;
+#[cfg(windows)]
+mod wan;
+#[cfg(windows)]
+mod wan_http;
 use std::ffi::OsString;
 #[cfg(any(test, windows))]
 use std::path::Path;

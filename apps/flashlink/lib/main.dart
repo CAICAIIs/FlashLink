@@ -155,7 +155,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final busy = controller.phase != SessionPhase.idle || controller.locating;
     final status = online != null
         ? FlStatus.online
-        : controller.discoveryError != null
+        : saved != null || controller.discoveryError != null
             ? FlStatus.uncertain
             : FlStatus.offline;
     return FlEntrance(
@@ -425,7 +425,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           expanded: _showOnline,
           onTap: () => setState(() => _showOnline = !_showOnline)),
       if (_showOnline) ...[
-        if (nearby.isEmpty)
+        if (nearby.isEmpty &&
+            (_filter == _Filter.online || missing.every((d) => controller.coverFor(d.id) == null)))
           _Empty(
               scanning: !controller.scanned || controller.scanning,
               failure: controller.discoveryError,
@@ -465,6 +466,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   online: false,
                   cover: controller.coverFor(device.id),
                   selected: wide && selected?.id == device.id,
+                  opening: controller.activeDevice == device.id,
+                  onConnect: controller.coverFor(device.id) != null &&
+                          controller.phase == SessionPhase.idle
+                      ? () => _showResult(controller.connect(device))
+                      : null,
                   uncertain: controller.discoveryError != null,
                   onDetails: () => _openDetail(device, wide)),
             ),
@@ -524,7 +530,7 @@ class _ConnectLabel extends StatelessWidget {
                   ? '正在连接…'
                   : online
                       ? '进入桌面'
-                      : saved ? '尝试上次地址' : '设备不可用',
+                      : saved ? '连接已配对电脑' : '设备不可用',
               style: TextStyle(
                   color: fg,
                   fontSize: 16,
@@ -631,13 +637,13 @@ class _DeviceRow extends StatelessWidget {
     final p = FlPalette.of(context);
     final status = online
         ? FlStatus.online
-        : uncertain
+        : cover != null || uncertain
             ? FlStatus.uncertain
             : FlStatus.offline;
     return Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: FlPressable(
-          enabled: online ? onConnect != null : true,
+          enabled: online || cover != null ? onConnect != null : true,
           child: AnimatedContainer(
             duration: FlMotion.of(context, FlMotion.medium),
             decoration: BoxDecoration(
@@ -653,9 +659,9 @@ class _DeviceRow extends StatelessWidget {
                   child: Semantics(
                       button: true,
                       label:
-                          online ? '连接 ${device.name}' : '查看 ${device.name}',
+                          online || cover != null ? '连接 ${device.name}' : '查看 ${device.name}',
                       child: InkWell(
-                          onTap: online ? onConnect : onDetails,
+                          onTap: online || cover != null ? onConnect : onDetails,
                           child: Row(children: [
                             SizedBox(
                                 width: MediaQuery.sizeOf(context).width < 350
@@ -749,7 +755,7 @@ class _Help extends StatelessWidget {
     (
       Icons.verified_user_outlined,
       '核对配对码',
-      '首次连接时核对两端的完整确认码，在电脑上点“允许连接”。之后点同一设备即可进入桌面。'
+      '首次连接时核对两端的完整确认码，在电脑上点“允许连接”。之后即使换了网络，也可以点此前配对的电脑尝试直连。'
     ),
   ];
 

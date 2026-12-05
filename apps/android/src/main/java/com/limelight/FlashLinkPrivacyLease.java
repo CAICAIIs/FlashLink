@@ -31,6 +31,8 @@ final class FlashLinkPrivacyLease {
     private String finalSample;
     private String lastVolume;
     private int revision;
+    private Runnable onFinalReport;
+    private boolean workerDone;
 
     static FlashLinkPrivacyLease start(Activity activity, String host, int base, byte[] serverCert,
                                        boolean managed, Preflight preflight) {
@@ -75,6 +77,15 @@ final class FlashLinkPrivacyLease {
 
     void close(boolean ended) {
         finish(ended ? "end" : "drop");
+    }
+
+    synchronized void closeAfterReport(Runnable completed) {
+        if (workerDone) {
+            completed.run();
+        } else {
+            onFinalReport = completed;
+            close(true);
+        }
     }
 
     void handoff() {
@@ -179,6 +190,12 @@ final class FlashLinkPrivacyLease {
             synchronized (this) {
                 if (session.preparing()) preflight.result(this, FlashLinkAudioControl.Reply.NO);
                 else if (!session.terminal() && managed) warnUnconfirmed(FlashLinkAudioControl.Reply.NO);
+            }
+        } finally {
+            synchronized (this) {
+                workerDone = true;
+                if (onFinalReport != null) onFinalReport.run();
+                onFinalReport = null;
             }
         }
     }

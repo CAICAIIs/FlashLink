@@ -2,7 +2,22 @@
 
 阶段一用 Windows 发送端和独立的 Android 测试 App 验证 ICE 直连。探针在可靠通道双向测量控制消息 RTT，同时在无序、零重传通道发送定速的模拟媒体。两个通道都使用 DTLS 加密。Windows 和 Android 共用同一份原生程序，已有 FlashLink 发行包可以独立使用。
 
-Rust 协调服务交换一次 offer 和一次 answer。独立的 coturn 进程通过 STUN Binding 返回映射地址。两端检查候选地址和实际选中的路径，拒绝中继。测试邀请相当于访问该实验服务的凭据，适合通过可信渠道分享给测试者。正式的设备配对、撤销授权和串流引擎集成属于下一阶段。
+Rust 协调服务交换 offer 和 answer。独立的 coturn 进程通过 STUN Binding 返回映射地址。两端检查候选地址和实际选中的路径，拒绝中继。阶段一探针使用带令牌的实验邀请，阶段二客户端使用现有的局域网配对证书。
+
+## 已配对设备的跨网连接
+
+Windows 使用实际运行的引擎端口和当前已授权设备的证书指纹向 `POST /v2/exchange` 登记。Android 首先探测已保存的主机地址。需要 ICE 时，它用自己的配对私钥签名查询主机端口，随后发起 offer。双方校验对端签名、主机与客户端指纹、会话 ID 和时间，再将 SDP 交给本地传输组件。撤销授权会使正在使用该授权的桥接会话关闭。
+
+服务在内存中短期保存在线信息、授权指纹和签名后的协商消息。部署时允许入站 TCP 8443 和 UDP 3478，并使用下面的 STUN-only 配置。协调服务可以只提供 v2；若同时提供 v1 探针和统计接口，请另外配置测试令牌。更换 TLS 证书前，请安排更新两个客户端内置的 [服务配置](../../release/wan-service.json)，并用新证书重新生成 v1 探针邀请。私钥留在部署主机上。
+
+两端打包的 `wan_bridge` 仅处理 GameStream 使用的 TCP 和 UDP 通道。Android 端把串流连接交给回环监听器，Windows 端只连接本机的串流引擎和本次会话专用的控制监听器。Windows 与 Android 的系统管理端口没有参与转发。
+
+下列命令可验证桥接组件的 TCP 半关闭、并发会话和双向 UDP，并在本机模拟突发视频包。播放器的实际编码、解码和运营商 NAT 需要另做端到端验证。
+
+```sh
+cmake --build build/wan --target wan_bridge
+python tools/wan-probe/test_bridge.py build/wan/wan_bridge.exe --video-seconds 8
+```
 
 ## 启动协调服务
 

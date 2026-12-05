@@ -69,7 +69,7 @@ pub async fn serve(
     let capacity = Arc::new(Semaphore::new(64));
     loop {
         let permit = Arc::clone(&capacity).acquire_owned().await.unwrap();
-        let (socket, _) = listener.accept().await?;
+        let (socket, peer) = listener.accept().await?;
         let tls = tls.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -83,7 +83,7 @@ pub async fn serve(
             };
             let handler = service_fn(move |req| {
                 let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(state.handle(req).await) }
+                async move { Ok::<_, Infallible>(state.handle(peer.ip().to_canonical(), req).await) }
             });
             let connection = http1::Builder::new()
                 .keep_alive(false)
@@ -130,7 +130,7 @@ mod tests {
         let task = tokio::spawn(serve(
             listener,
             TlsAcceptor::from(Arc::new(tls)),
-            Arc::new(Coordinator::new("test")),
+            Arc::new(Coordinator::new(Some("test"))),
         ));
         let request = |method: &str, path: &str, body: &str, auth: &str| {
             let message = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {auth}\r\nContent-Length: {}\r\n\r\n{body}", body.len());

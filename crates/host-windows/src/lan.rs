@@ -6,7 +6,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -269,8 +269,7 @@ impl Write for DeadlineSocket {
 fn receive(
     stream: TcpStream,
     tls: Arc<ServerConfig>,
-    inbox: &Mutex<Inbox>,
-    host_code: &str,
+    pairing: Option<(&Mutex<Inbox>, &str)>,
     streams: &Mutex<Streams>,
     controls: &SyncSender<StreamRequest>,
     wallpapers: &WallpaperCache,
@@ -329,8 +328,10 @@ fn receive(
             reply.is_some_and(|reply| reply.recv_timeout(Duration::from_millis(1500)) == Ok(true))
         })
     } else {
-        parse_pair(&line, peer, host_code)
-            .is_some_and(|p| inbox.lock().is_ok_and(|mut q| q.store(p)))
+        pairing.is_some_and(|(inbox, host_code)| {
+            parse_pair(&line, peer, host_code)
+                .is_some_and(|p| inbox.lock().is_ok_and(|mut q| q.store(p)))
+        })
     };
     encrypted.write_all(if accepted {
         b"OK\n"
@@ -343,11 +344,95 @@ fn receive(
 }
 
 pub struct Nearby {
+    pub session_controls: SessionControls,
     controls: Receiver<StreamRequest>,
     streams: Arc<Mutex<Streams>>,
     inbox: Arc<Mutex<Inbox>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+pub struct SessionControls {
+    cert: PathBuf,
+    key: PathBuf,
+    streams: Arc<Mutex<Streams>>,
+    controls: SyncSender<StreamRequest>,
+    wallpapers: WallpaperCache,
+}
+
+fn control_tls(
+    cert_path: &Path,
+    key_path: &Path,
+    required: Option<[u8; 32]>,
+) -> io::Result<Arc<ServerConfig>> {
+    let cert = CertificateDer::from_pem_file(cert_path).map_err(io::Error::other)?;
+    let key = PrivateKeyDer::from_pem_file(key_path).map_err(io::Error::other)?;
+    let mut config = ServerConfig::builder()
+        .with_client_cert_verifier(Arc::new(super::lease::PairedClients(
+            cert_path.with_file_name("flashlink-state.json"),
+            required,
+        )))
+        .with_single_cert(vec![cert], key)
+        .map_err(io::Error::other)?;
+    config.send_tls13_tickets = 0;
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    Ok(Arc::new(config))
+}
+
+/// Each WAN bridge can reach only its own control listener. Unlike the LAN listener it
+/// requires the offering device's current paired certificate and has no pairing inbox.
+pub struct SessionListener {
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+    controls: SessionControls,
+    active: Arc<AtomicUsize>,
+}
+
+impl SessionControls {
+    pub fn listen(&self, owner: [u8; 32]) -> io::Result<SessionListener> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(SessionListener {
+            listener,
+            tls: control_tls(&self.cert, &self.key, Some(owner))?,
+            controls: self.clone(),
+            active: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+}
+
+impl SessionListener {
+    pub fn port(&self) -> io::Result<u16> {
+        Ok(self.listener.local_addr()?.port())
+    }
+
+    pub fn accept(&self) {
+        while self.active.load(Ordering::Acquire) < 8 {
+            let Ok((stream, _)) = self.listener.accept() else {
+                break;
+            };
+            self.active.fetch_add(1, Ordering::AcqRel);
+            let (tls, data, count) = (self.tls.clone(), self.controls.clone(), self.active.clone());
+            if thread::Builder::new()
+                .name("FlashLink WAN control".into())
+                .spawn(move || {
+                    let _ = receive(
+                        stream,
+                        tls,
+                        None,
+                        &data.streams,
+                        &data.controls,
+                        &data.wallpapers,
+                    );
+                    count.fetch_sub(1, Ordering::AcqRel);
+                })
+                .is_err()
+            {
+                self.active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
 }
 
 impl Nearby {
@@ -369,21 +454,18 @@ impl Nearby {
         let fingerprint = format!("{:x}", Sha256::digest(cert.as_ref()));
         let prefix = fingerprint[..12].to_ascii_uppercase();
         let host_code = format!("{} {} {}", &prefix[..4], &prefix[4..8], &prefix[8..12]);
-        let key = PrivateKeyDer::from_pem_file(key_path).map_err(io::Error::other)?;
-        let mut config = ServerConfig::builder()
-            .with_client_cert_verifier(Arc::new(super::lease::PairedClients(
-                cert_path.with_file_name("flashlink-state.json"),
-            )))
-            .with_single_cert(vec![cert], key)
-            .map_err(io::Error::other)?;
-        config.send_tls13_tickets = 0;
-        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        let tls = Arc::new(config);
+        let tls = control_tls(cert_path, key_path, None)?;
         let streams = Arc::new(Mutex::new(Streams::default()));
         let active_streams = streams.clone();
         let (control_tx, controls) = mpsc::sync_channel(8);
-        let udp = UdpSocket::bind((bind_address, DISCOVERY_PORT))
-            .map_err(|e| io::Error::new(e.kind(), format!("设备发现 UDP {DISCOVERY_PORT}: {e}")))?;
+        let discovery_port = DISCOVERY_PORT;
+        #[cfg(test)]
+        let discovery_port = std::env::var("FLASHLINK_WAN_TEST_DISCOVERY_PORT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(discovery_port);
+        let udp = UdpSocket::bind((bind_address, discovery_port))
+            .map_err(|e| io::Error::new(e.kind(), format!("设备发现 UDP {discovery_port}: {e}")))?;
         udp.set_read_timeout(Some(POLL))?;
         let listener = TcpListener::bind((bind_address, consent))
             .map_err(|e| io::Error::new(e.kind(), format!("设备授权 TCP {consent}: {e}")))?;
@@ -400,6 +482,13 @@ impl Nearby {
         let stop = Arc::new(AtomicBool::new(false));
         let (queue, signal) = (inbox.clone(), stop.clone());
         let wallpapers = WallpaperCache::new(cert_path.parent().unwrap_or(Path::new(".")).into());
+        let session_controls = SessionControls {
+            cert: cert_path.into(),
+            key: key_path.into(),
+            streams: streams.clone(),
+            controls: control_tx.clone(),
+            wallpapers: wallpapers.clone(),
+        };
         let worker = thread::Builder::new()
             .name("FlashLink nearby".into())
             .spawn(move || {
@@ -437,8 +526,7 @@ impl Nearby {
                                 let _ = receive(
                                     stream,
                                     tls,
-                                    &queue,
-                                    &host_code,
+                                    Some((&queue, &host_code)),
                                     &reports,
                                     &controls,
                                     &wallpapers,
@@ -453,6 +541,7 @@ impl Nearby {
                 }
             })?;
         Ok(Self {
+            session_controls,
             controls,
             streams,
             inbox,

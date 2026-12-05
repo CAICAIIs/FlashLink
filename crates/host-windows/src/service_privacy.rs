@@ -101,7 +101,7 @@ impl<'a> PrivacySession<'a> {
 
     fn running(&mut self) -> Result<Vec<MediaSession>, String> {
         let running = self.api.media_sessions()?;
-        let enabled = PairedClients(self.dir.join("flashlink-state.json"))
+        let enabled = PairedClients(self.dir.join("flashlink-state.json"), None)
             .enabled()
             .map_err(|_| "无法读取已授权设备列表。".to_owned())?
             .into_iter()

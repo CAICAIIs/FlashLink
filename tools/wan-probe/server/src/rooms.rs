@@ -4,6 +4,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Mutex,
@@ -31,8 +32,10 @@ struct Room {
 }
 
 pub struct Coordinator {
-    bearer: Vec<u8>,
+    bearer: Option<Vec<u8>>,
     rooms: Mutex<HashMap<String, Room>>,
+    paired: Mutex<super::paired::Directory>,
+    budgets: Mutex<HashMap<IpAddr, (Instant, u16)>>,
     pub traffic: Counters,
 }
 
@@ -42,7 +45,7 @@ pub fn lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn direct_sdp(bytes: &[u8]) -> bool {
+pub(super) fn direct_sdp(bytes: &[u8]) -> bool {
     let Ok(sdp) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -85,10 +88,12 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
 }
 
 impl Coordinator {
-    pub fn new(token: &str) -> Self {
+    pub fn new(token: Option<&str>) -> Self {
         Self {
-            bearer: format!("Bearer {token}").into_bytes(),
+            bearer: token.map(|t| format!("Bearer {t}").into_bytes()),
             rooms: Mutex::default(),
+            paired: Mutex::default(),
+            budgets: Mutex::default(),
             traffic: Counters::default(),
         }
     }
@@ -137,13 +142,76 @@ impl Coordinator {
         Ok(None)
     }
 
-    pub async fn handle(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+    // Bound public signing requests before parsing JSON or checking a certificate.
+    // Charge more to register a new host than to refresh an existing host.
+    fn admit(&self, peer: IpAddr, now: Instant, cost: u16) -> bool {
+        let mut budgets = self.budgets.lock().unwrap();
+        if !budgets.contains_key(&peer) && budgets.len() >= 4096 {
+            budgets.retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
+        }
+        if budgets.len() >= 4096 && !budgets.contains_key(&peer) {
+            return false;
+        }
+        let budget = budgets.entry(peer).or_insert((now, 0));
+        if now.duration_since(budget.0) >= Duration::from_secs(60) {
+            *budget = (now, 0);
+        }
+        if budget.1 + cost > 600 {
+            return false;
+        }
+        budget.1 += cost;
+        true
+    }
+
+    pub async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let (parts, input) = request.into_parts();
+        if parts.uri.path() == "/v2/exchange" {
+            if parts.method != Method::POST {
+                return empty(StatusCode::METHOD_NOT_ALLOWED);
+            }
+            if !self.admit(peer, Instant::now(), 1) {
+                return empty(StatusCode::TOO_MANY_REQUESTS);
+            }
+            let bytes = match Limited::new(input, 64 * 1024).collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                    return empty(StatusCode::PAYLOAD_TOO_LARGE)
+                }
+                Err(_) => return empty(StatusCode::BAD_REQUEST),
+            };
+            let Ok(message) = serde_json::from_slice::<flashlink_wan_signaling::Envelope>(&bytes)
+            else {
+                return empty(StatusCode::BAD_REQUEST);
+            };
+            let now = flashlink_wan_signaling::unix_time();
+            if message.verify(now).is_err() {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            if message.op == "poll"
+                && !self.paired.lock().unwrap().knows_host(&message.host)
+                && !self.admit(peer, Instant::now(), 15)
+            {
+                return empty(StatusCode::TOO_MANY_REQUESTS);
+            }
+            return match self
+                .paired
+                .lock()
+                .unwrap()
+                .exchange(message, Instant::now(), now)
+            {
+                Ok(Some(body)) => reply(StatusCode::OK, body, "application/json"),
+                Ok(None) => empty(StatusCode::NO_CONTENT),
+                Err(status) => empty(status),
+            };
+        }
         let auth = parts
             .headers
             .get(header::AUTHORIZATION)
             .map_or(&[][..], |v| v.as_bytes());
-        if !bool::from(self.bearer.ct_eq(auth)) {
+        let Some(bearer) = &self.bearer else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        if !bool::from(bearer.ct_eq(auth)) {
             return empty(StatusCode::UNAUTHORIZED);
         }
         let path = parts.uri.path();
@@ -203,8 +271,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_budgets_are_per_source_and_expire() {
+        let service = Coordinator::new(None);
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        let now = Instant::now();
+        for _ in 0..40 {
+            assert!(service.admit(ip, now, 15));
+        }
+        assert!(!service.admit(ip, now, 1));
+        assert!(service.admit(other, now, 1));
+        assert!(service.admit(ip, now + Duration::from_secs(60), 1));
+    }
+
+    #[test]
     fn never_allocate_on_read_and_reclaim_expired_rooms() {
-        let service = Coordinator::new("test");
+        let service = Coordinator::new(Some("test"));
         let now = Instant::now();
         let bytes = Bytes::from_static(b"test");
         assert_eq!(service.exchange(now, "id", true, None), Ok(None));

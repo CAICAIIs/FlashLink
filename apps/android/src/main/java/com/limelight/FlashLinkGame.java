@@ -34,6 +34,7 @@ import java.util.concurrent.Future;
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
 public final class FlashLinkGame extends Game {
     static final String DEADLINE = "dev.flashlink.recoveryDeadline";
+    static final String WAN_BRIDGE = "dev.flashlink.wanBridge";
     static final int NETWORK_LOST = RESULT_FIRST_USER + 1;
     static final int EXPIRED = RESULT_FIRST_USER + 2;
     static final int STREAM_FAILED = RESULT_FIRST_USER + 3;
@@ -90,8 +91,7 @@ public final class FlashLinkGame extends Game {
             else if (reply.state == FlashLinkPrivacyControl.State.UNAVAILABLE) notifySetting(reply.reason);
             // Only the explicit privacy leave command authorizes an immediate unlocked restore.
             // The ordinary final lease report still closes the audio session on older hosts.
-            closeLease(true);
-            finish();
+            finishWithAudioReport();
         }
     });
     private AndroidAudioRenderer audioRenderer;
@@ -280,6 +280,14 @@ public final class FlashLinkGame extends Game {
                 .registerOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         trackpadMotion.setSensitivity(FlashLinkTrackpadPreferences.read(this));
         recoveryDeadline = getIntent().getLongExtra(DEADLINE, 0);
+        String bridge = getIntent().getStringExtra(WAN_BRIDGE);
+        if (bridge != null && !FlashLinkWanRoute.ownsPlayback(bridge)) {
+            // Android restored this Activity in a fresh process. Negotiate a new
+            // path to the saved host before using any loopback endpoint again.
+            endWith(NETWORK_LOST, recoveryDeadline > 0 ? recoveryDeadline :
+                    SystemClock.elapsedRealtime() + FlashLinkReconnect.WAN_WINDOW_MS);
+            return;
+        }
         if (recoveryDeadline > 0) {
             timer.postDelayed(expire, Math.max(0, recoveryDeadline - SystemClock.elapsedRealtime()));
         }
@@ -591,7 +599,8 @@ public final class FlashLinkGame extends Game {
     private void transportInterrupted() {
         if (isFinishing() || isDestroyed()) return;
         timer.removeCallbacks(expire);
-        playbackLoss.record(SystemClock.elapsedRealtime(), startedAt, recoveryDeadline);
+        playbackLoss.record(SystemClock.elapsedRealtime(), startedAt, recoveryDeadline,
+                getIntent().hasExtra(WAN_BRIDGE));
         Log.i(LOG, "STREAM_INTERRUPTED");
         returnInterruptedPlayback();
     }
@@ -855,6 +864,16 @@ public final class FlashLinkGame extends Game {
         if (startedAt != 0 && privacyLease != null && !privacySender.isShutdown()) {
             privacy.leave(lockOnPrivacyExit());
         } else {
+            finishWithAudioReport();
+        }
+    }
+
+    private void finishWithAudioReport() {
+        if (privacyLease != null && getIntent().hasExtra(WAN_BRIDGE)) {
+            // The player releases the bridge when its Activity is destroyed.
+            // Give the terminal volume policy the same transport as the last heartbeat.
+            privacyLease.closeAfterReport(() -> timer.post(this::finish));
+        } else {
             closeLease(true);
             finish();
         }
@@ -925,5 +944,6 @@ public final class FlashLinkGame extends Game {
         closeLease(true);
         timer.removeCallbacksAndMessages(null);
         super.onDestroy();
+        if (!isChangingConfigurations()) FlashLinkWanRoute.endPlayback(getIntent().getStringExtra(WAN_BRIDGE));
     }
 }

@@ -22,7 +22,10 @@ COMMON_PIN = "8af4562af672dd6b9ed28553ead172984fd9a683"
 COMMON = Path("app/src/main/jni/moonlight-core/moonlight-common-c")
 ORIGIN = "https://github.com/moonlight-stream/moonlight-android.git"
 MODULE = ROOT / "apps/flashlink"
-RUST_TARGET = "aarch64-linux-android"
+ANDROID_TARGETS = {
+    "arm64-v8a": ("aarch64-linux-android", "android-arm64", "arm64"),
+    "x86_64": ("x86_64-linux-android", "android-x64", "x64"),
+}
 RELEASE_CERT_SHA256 = "aed857abe3a382a0d61111bc9f69df5edcff7ee1f73027a28d773816c52f6bbf"
 PLEX_LICENSE = ROOT / "LICENSES/IBM-Plex-OFL-1.1.txt"
 
@@ -93,16 +96,17 @@ def prepare(output, origin):
     shutil.copy2(host / "LICENSE.txt", assets / "Moonlight-GPLv3.txt")
     shutil.copy2(ANDROID / "NOTICE.txt", assets / "FlashLink-Moonlight.txt")
     shutil.copy2(ROOT / "release/update-key.der", assets.parent / "flashlink-update-key.der")
+    shutil.copy2(ROOT / "release/wan-service.json", assets.parent)
     return host
 
 
-def android_ndk():
+def android_ndk(rust_target):
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if not sdk:
         raise ValueError("Set ANDROID_HOME to your Android SDK with platforms;android-36 installed.")
     version = os.environ.get("FLASHLINK_NDK_VERSION", "28.2.13676358")
     ndk = Path(sdk) / "ndk" / version
-    compiler = f"{RUST_TARGET}24-clang" + (".cmd" if os.name == "nt" else "")
+    compiler = f"{rust_target}24-clang" + (".cmd" if os.name == "nt" else "")
     paths = list(ndk.glob(f"toolchains/llvm/prebuilt/*/bin/{compiler}"))
     if len(paths) != 1:
         raise ValueError(f"Cannot locate {compiler} in Android NDK {ndk}.")
@@ -118,14 +122,14 @@ def flutter_artifact(repo):
     return coordinates, poms[0].with_suffix(".aar")
 
 
-def check_flutter_payload(compiler, aar, apk):
+def check_flutter_payload(compiler, aar, apk, abi):
     # Android may strip ELF symbols when packaging. The GNU build ID survives this step.
     readelf = compiler.parent / ("llvm-readelf.exe" if os.name == "nt" else "llvm-readelf")
     with tempfile.TemporaryDirectory() as directory, zipfile.ZipFile(aar) as library:
         before = Path(directory) / "flutter-module.so"
         after = Path(directory) / "packaged-app.so"
-        before.write_bytes(library.read("jni/arm64-v8a/libapp.so"))
-        after.write_bytes(apk.read("lib/arm64-v8a/libapp.so"))
+        before.write_bytes(library.read(f"jni/{abi}/libapp.so"))
+        after.write_bytes(apk.read(f"lib/{abi}/libapp.so"))
         notes = subprocess.check_output([readelf, "--notes", before, after], text=True)
     ids = re.findall(r"Build ID: ([a-fA-F0-9]+)", notes)
     if len(ids) != 2 or ids[0] != ids[1]:
@@ -171,45 +175,66 @@ def sign_release(apk, config, destination, official):
         signed.replace(destination)
 
 
-def build(output, host, signing_config=None, official=False):
-    compiler, version = android_ndk()
+def build(output, host, signing_config=None, official=False, abi="arm64-v8a"):
+    rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
+    compiler, version = android_ndk(rust_target)
     rust_env = os.environ.copy()
-    rust_env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"] = str(compiler)
+    rust_env[f"CARGO_TARGET_{rust_target.upper().replace('-', '_')}_LINKER"] = str(compiler)
     target = output / "cargo"
-    run(["cargo", "build", "--locked", "--release", "--target", RUST_TARGET,
+    run(["cargo", "build", "--locked", "--release", "--target", rust_target,
          "--target-dir", target, "-p", "flashlink-client"], ROOT, rust_env)
-    abi = host / "app/src/main/jniLibs/arm64-v8a"
-    abi.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target / RUST_TARGET / "release/libflashlink_client.so", abi)
+    libs = host / "app/src/main/jniLibs" / abi
+    libs.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(target / rust_target / "release/libflashlink_client.so", libs)
+    sdk = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"])
+    toolchain = sdk / "ndk" / version / "build/cmake/android.toolchain.cmake"
+    bridge = output / f"wan-android-{suffix_arch}"
+    cmake = ["cmake", "-S", ROOT / "tools/wan-probe/native", "-B", bridge, "-G", "Ninja",
+             f"-DCMAKE_TOOLCHAIN_FILE={toolchain}", "-DCMAKE_BUILD_TYPE=Release",
+             f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-24", "-DANDROID_STL=c++_static"]
+    deps = os.environ.get("FLASHLINK_WAN_DEPS")
+    if deps:
+        for dep in ("mbedtls", "libdatachannel"):
+            cmake.append(f"-DFETCHCONTENT_SOURCE_DIR_{dep.upper()}={(Path(deps) / dep).resolve()}")
+    run(cmake, ROOT)
+    run(["cmake", "--build", bridge, "--target", "wan_bridge", "--parallel", "4"], ROOT)
+    shutil.copy2(bridge / "wan_bridge", libs / "libwan_bridge.so")
+    notices = bridge / "wan-licenses"
+    shutil.copytree(notices, host / "app/src/main/assets/licenses/wan", dirs_exist_ok=True)
 
     flutter = os.environ.get("FLUTTER_BIN") or shutil.which("flutter")
     if not flutter:
         raise ValueError("Set FLUTTER_BIN to the Flutter 3.38.9 executable or add it to PATH.")
     run([flutter, "build", "aar", "--no-debug", "--no-profile", "--build-number=1",
-         "--target-platform=android-arm64"], MODULE)
+         f"--target-platform={flutter_target}"], MODULE)
     repo = MODULE / "build/host/outputs/repo"
     artifact, aar = flutter_artifact(repo)
     gradle = host / ("gradlew.bat" if os.name == "nt" else "gradlew")
     variant = "release" if signing_config else "debug"
     product = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["android"]
     run([gradle, f":app:assembleNonRoot{variant.title()}", f"-PflashlinkNdkVersion={version}",
-         f"-PflashlinkVersionName={product['version']}", f"-PflashlinkVersionCode={product['build']}",
+         f"-PflashlinkVersionName={product['version']}", f"-PflashlinkVersionCode={product['build']}", f"-PflashlinkAbi={abi}",
          f"-PflashlinkJavaSrc={ANDROID / 'src/main/java'}",
          f"-PflashlinkFlutterArtifact={artifact}", f"-PflashlinkFlutterRepo={repo}"], host)
     suffix = "-unsigned" if signing_config else ""
     apk = host / f"app/build/outputs/apk/nonRoot/{variant}/app-nonRoot-{variant}{suffix}.apk"
     with zipfile.ZipFile(apk) as package:
-        required = {"libflutter.so", "libapp.so", "libflashlink_client.so", "libmoonlight-core.so"}
-        missing = [name for name in required if f"lib/arm64-v8a/{name}" not in package.namelist()]
+        required = {"libflutter.so", "libapp.so", "libflashlink_client.so", "libmoonlight-core.so", "libwan_bridge.so"}
+        missing = [name for name in required if f"lib/{abi}/{name}" not in package.namelist()]
         if missing:
             raise ValueError("Incomplete APK. Missing native libraries: " + ", ".join(missing))
         if package.read("assets/flashlink-update-key.der") != (ROOT / "release/update-key.der").read_bytes():
             raise ValueError("APK update verification key does not match this release")
+        if package.read("assets/wan-service.json") != (ROOT / "release/wan-service.json").read_bytes():
+            raise ValueError("APK WAN service config does not match this release")
+        for notice in notices.glob("*.txt"):
+            if package.read(f"assets/licenses/wan/{notice.name}") != notice.read_bytes():
+                raise ValueError(f"APK WAN license mismatch: {notice.name}")
         font_notice = f"assets/licenses/{PLEX_LICENSE.name}"
         if font_notice not in package.namelist() or package.read(font_notice) != PLEX_LICENSE.read_bytes():
             raise ValueError("APK is missing the complete IBM Plex copyright and font license")
-        check_flutter_payload(compiler, aar, package)
-    destination = output / f"flashlink-arm64-{variant}.apk"
+        check_flutter_payload(compiler, aar, package, abi)
+    destination = output / f"flashlink-{suffix_arch}-{variant}.apk"
     if signing_config:
         sign_release(apk, signing_config, destination, official)
     else:
@@ -228,9 +253,13 @@ def main():
                         help="Apply and verify integration against the pinned host; skip compilation.")
     parser.add_argument("--upstream", default=ORIGIN,
                         help="Clone source (may be a local Moonlight git mirror containing tag v12.1).")
+    parser.add_argument("--abi", choices=tuple(ANDROID_TARGETS), default="arm64-v8a",
+                        help="Build for a phone (default) or an x86_64 development emulator.")
     parser.add_argument("--output", type=Path,
                         help="Use a separate build directory and leave the APK in install/ unchanged.")
     args = parser.parse_args()
+    if args.release and args.abi != "arm64-v8a":
+        parser.error("Distributed APKs use arm64-v8a.")
     signing_config = None
     if args.sign_verification_apk and (args.prepare_only or args.output):
         parser.error("--sign-verification-apk writes a signed copy alongside the template; use it on its own.")
@@ -256,7 +285,7 @@ def main():
         print(f"Patched Moonlight {PIN} in {host}")
     else:
         official = args.release and args.output is None
-        apk = build(output, host, signing_config, official)
+        apk = build(output, host, signing_config, official, args.abi)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 

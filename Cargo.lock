@@ -165,6 +165,7 @@ dependencies = [
  "base64",
  "cc",
  "flashlink-update",
+ "flashlink-wan-signaling",
  "getrandom 0.3.4",
  "if-addrs",
  "image",
@@ -186,6 +187,18 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "flashlink-wan-signaling"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -67,6 +67,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private volatile boolean stopped;
     private volatile NvHTTP current;
     private volatile FlashLinkConsent consent;
+    private FlashLinkWanRoute wan;
     private final Runnable timeout = () -> fail("配对已超时，请在两端重新发起连接。");
 
     @Override protected void onCreate(Bundle state) {
@@ -293,7 +294,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void buildFooter(FlashLinkDesign.Palette palette) {
-        TextView footer = text("仅在同一局域网内连接 · 两端确认后开始串流",
+        TextView footer = text("首次配对请连接同一局域网 · 已配对的电脑可跨网直连",
                 12, palette.muted, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
@@ -498,7 +499,22 @@ public final class FlashLinkSessionActivity extends Activity {
         return http;
     }
 
+    private synchronized void closeWan() {
+        if (wan != null) {
+            wan.close();
+            wan = null;
+        }
+    }
+
+    private synchronized FlashLinkWanRoute newWanRoute(X509Certificate cert) throws Exception {
+        if (stopped) throw new IOException("Session closed");
+        closeWan();
+        wan = new FlashLinkWanRoute(this, cert);
+        return wan;
+    }
+
     private void connect() {
+        closeWan();
         ComputerDatabaseManager database = null;
         String stage = "打开本机证书库";
         try {
@@ -524,27 +540,74 @@ public final class FlashLinkSessionActivity extends Activity {
             String uid = new IdentityManager(this).getUniqueId();
             database = new ComputerDatabaseManager(this);
             X509Certificate trusted = null;
+            ComputerDetails saved = null;
             for (ComputerDetails known : database.getAllComputers()) {
                 if (known.serverCert != null && digest.equals(FlashLinkConsent.fingerprint(known.serverCert))) {
                     trusted = known.serverCert;
+                    saved = known;
                     break;
                 }
             }
-            NvHTTP http = client(address, port - 5, uid, trusted);
+            NvHTTP http = null;
             ComputerDetails details = null;
-            if (trusted != null) {
-                try {
-                    stage = "验证已配对的电脑";
-                    setStage(stage);
-                    details = http.getComputerDetails(http.getAuthenticatedServerInfo());
-                } catch (HostHttpResponseException e) {
-                    if (e.getErrorCode() != 401 && e.getErrorCode() != 403) throw e;
+            boolean bridged = false;
+            boolean rememberAddress = true;
+            if (saved != null) {
+                stage = "验证已配对的电脑";
+                setStage(stage);
+                java.util.LinkedHashSet<ComputerDetails.AddressTuple> candidates = new java.util.LinkedHashSet<>();
+                candidates.add(address);
+                if (saved.localAddress != null) candidates.add(saved.localAddress);
+                if (saved.ipv6Address != null) candidates.add(saved.ipv6Address);
+                if (saved.remoteAddress != null) candidates.add(saved.remoteAddress);
+                boolean revoked = false;
+                for (ComputerDetails.AddressTuple candidate : candidates) {
+                    http = client(candidate, candidate.port - 5, uid, trusted);
+                    try {
+                        details = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                    } catch (HostHttpResponseException e) {
+                        if (e.getErrorCode() != 401 && e.getErrorCode() != 403) throw e;
+                        revoked = true;
+                        break;
+                    } catch (IOException unreachable) {
+                        if (stopped) return;
+                        continue; // Every subsequent route is pinned to the same host.
+                    }
+                    rememberAddress = address.equals(candidate);
+                    address = candidate;
+                    break;
                 }
+                if (details == null && !revoked) {
+                    stage = "建立跨网络直连";
+                    setStage(stage);
+                    address = newWanRoute(trusted).open();
+                    bridged = true;
+                    rememberAddress = false;
+                    http = client(address, address.port - 5, uid, trusted);
+                    details = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                    if (details.pairState != PairingManager.PairState.PAIRED) {
+                        throw new UserVisibleError("此电脑已取消授权。请回到同一局域网后重新配对。");
+                    }
+                }
+                if (details != null && !saved.uuid.equals(details.uuid)) {
+                    throw new CertificateException("Unexpected paired computer");
+                }
+                if (bridged) Log.i(FlashLinkGame.LOG, "WAN_BRIDGE_VERIFIED");
             }
+            host = address.address;
+            port = address.port;
             if (details == null || details.pairState != PairingManager.PairState.PAIRED) {
                 if (recovery.deadline > 0) {
                     throw new UserVisibleError("此电脑已取消配对。请从设备列表重新连接并授权。");
                 }
+                // A cached address alone cannot initiate pairing away from the original LAN.
+                boolean local = false;
+                try {
+                    for (java.util.Map<String, String> pc : FlashLinkDiscovery.scan(this, host)) {
+                        if (digest.equals(pc.get("id"))) local = true;
+                    }
+                } catch (IOException | IllegalArgumentException ignored) { }
+                if (!local) throw new UserVisibleError("请让两端连接同一局域网后完成配对。");
                 consent = new FlashLinkConsent(digest);
                 if (stopped) return;
                 handler.postDelayed(timeout, 90000);
@@ -588,7 +651,9 @@ public final class FlashLinkSessionActivity extends Activity {
             String displayName = getIntent().getStringExtra(FlashLinkActivity.NAME);
             if (displayName != null && !displayName.trim().isEmpty()) details.name = displayName;
             if (stopped) return;
-            if (!database.updateComputer(details)) throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
+            if (rememberAddress && !database.updateComputer(details)) {
+                throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
+            }
             runOnUiThread(() -> {
                 if (!stopped) {
                     hidePin();
@@ -606,6 +671,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
             }
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
+            game.putExtra(Game.EXTRA_HTTPS_PORT, port - 5);
             game.setClass(this, FlashLinkGame.class);
             game.putExtra(FlashLinkGame.DEADLINE, recovery.deadline);
             stage = "连接电脑声音控制通道";
@@ -636,6 +702,8 @@ public final class FlashLinkSessionActivity extends Activity {
             String message = e instanceof UserVisibleError ? e.getMessage()
                     : e instanceof javax.net.ssl.SSLException || e instanceof CertificateException
                     ? "无法核实电脑身份，请重新搜索并核对电脑。"
+                    : "建立跨网络直连".equals(stage)
+                    ? "无法与电脑建立直连。请确认电脑在线、已授权此设备，且两端网络允许直连。"
                     : ("读取电脑串流信息".equals(stage) || "验证已配对的电脑".equals(stage))
                     ? stage + "失败。请在电脑端「设置 → 防火墙规则」放行串流端口，并确认当前 Wi-Fi/热点为“专用网络”。"
                     : stage + "失败。请确认电脑仍在运行 FlashLink，并检查电脑上的授权提示。";
@@ -662,7 +730,7 @@ public final class FlashLinkSessionActivity extends Activity {
                         openIfResumed();
                     });
         } else {
-            builder.setMessage("这台电脑支持声音控制。请检查电脑和局域网后重试，以使用已设置的播放位置和断开策略。");
+            builder.setMessage("这台电脑支持声音控制。请检查电脑和网络后重试，以使用已设置的播放位置和断开策略。");
         }
         android.app.AlertDialog dialog = builder.create();
         dialog.setOnShowListener(d -> {
@@ -682,13 +750,26 @@ public final class FlashLinkSessionActivity extends Activity {
         }
         handler.removeCallbacks(recoveryTimeout);
         gameOpen = true;
-        startActivityForResult(ready, PLAY_DESKTOP);
+        String playbackId = null;
+        try {
+            if (wan != null) {
+                playbackId = FlashLinkWanRoute.beginPlayback(wan);
+                ready.putExtra(FlashLinkGame.WAN_BRIDGE, playbackId);
+                wan = null; // The Game now owns the bridge until playback ends.
+            }
+            startActivityForResult(ready, PLAY_DESKTOP);
+        } catch (RuntimeException unavailable) {
+            FlashLinkWanRoute.endPlayback(playbackId);
+            gameOpen = false;
+            fail("无法打开串流播放器，请重试。");
+        }
         ready = null;
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != PLAY_DESKTOP) return;
+        closeWan();
         gameOpen = false;
         if (result == FlashLinkGame.STREAM_FAILED && data != null) {
             fail(data.getStringExtra(FlashLinkGame.ERROR_TITLE), data.getStringExtra(FlashLinkGame.ERROR_DETAIL));
@@ -715,7 +796,7 @@ public final class FlashLinkSessionActivity extends Activity {
         hideRetry();
         updatePhase(Phase.CONNECTING);
         setStatus("连接中断，正在尝试重连…");
-        setDetail("保持设备在同一 Wi-Fi，稍候会自动恢复");
+        setDetail("正在重新查找已配对电脑的可用连接");
         closeButton.setText("取消重连");
         handler.removeCallbacks(recoveryTimeout);
         handler.postDelayed(recoveryTimeout, recovery.deadline - now);
@@ -731,7 +812,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private void expireRecovery() {
         if (stopped || isFinishing()) return;
         Log.i(FlashLinkGame.LOG, "RETRY_EXHAUSTED");
-        fail("自动重连已超时，请确认电脑和 Wi-Fi 状态后重新连接。");
+        fail("自动重连已超时，请确认电脑和网络状态后重新连接。");
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -747,6 +828,7 @@ public final class FlashLinkSessionActivity extends Activity {
 
     private void stopWork() {
         stopped = true;
+        closeWan();
         handler.removeCallbacksAndMessages(null);
         FlashLinkConsent pending = consent;
         if (pending != null) pending.close();
@@ -755,7 +837,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void fail(String message) {
-        fail(message, "请确认电脑仍在运行 FlashLink，并检查两端的局域网连接。");
+        fail(message, "请确认电脑仍在运行 FlashLink，并检查两端的网络连接。");
     }
 
     private void fail(String title, String reason) {

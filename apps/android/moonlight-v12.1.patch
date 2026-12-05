@@ -2,7 +2,7 @@ diff --git a/app/build.gradle b/app/build.gradle
 index 9d13f4b..d04243e 100644
 --- a/app/build.gradle
 +++ b/app/build.gradle
-@@ -1,18 +1,21 @@
+@@ -1,18 +1,22 @@
  apply plugin: 'com.android.application'
  
  android {
@@ -10,6 +10,7 @@ index 9d13f4b..d04243e 100644
 +    ndkVersion project.property("flashlinkNdkVersion")
 +    sourceSets.main.java.srcDir(project.property("flashlinkJavaSrc"))
 +    sourceSets.main.res.srcDir(new File(project.property("flashlinkJavaSrc"), "../res"))
++    packagingOptions.jniLibs.useLegacyPackaging = true
  
 -    compileSdk 34
 +    compileSdk 36
@@ -19,7 +20,7 @@ index 9d13f4b..d04243e 100644
      defaultConfig {
 -        minSdk 16
 +        minSdk 24
-+        ndk { abiFilters "arm64-v8a" }
++        ndk { abiFilters project.findProperty("flashlinkAbi") ?: "arm64-v8a" }
          targetSdk 34
  
 -        versionName "12.1"
@@ -1337,7 +1338,15 @@ index f892e9f..a5631b1 100644
          connectionAllowed.release();
      }
 
-@@ -223,4 +237,8 @@ public class NvConnection {
+@@ -127,3 +141,7 @@ public class NvConnection {
+     private int detectServerConnectionType() {
++        // The FlashLink WAN bridge exposes the paired host on local loopback.
++        if ("127.0.0.1".equals(context.serverAddress.address)) {
++            return StreamConfiguration.STREAM_CFG_REMOTE;
++        }
+         ConnectivityManager connMgr = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+@@ -223,6 +241,10 @@ public class NvConnection {
      {
          NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider);
 
@@ -1345,7 +1354,10 @@ index f892e9f..a5631b1 100644
 +            if (stopRequested) return false;
 +            pendingHttp = h;
 +        }
-         String serverInfo = h.getServerInfo(true);
+-        String serverInfo = h.getServerInfo(true);
++        String serverInfo = context.serverCert == null ? h.getServerInfo(true) : h.getAuthenticatedServerInfo();
+         
+         context.serverAppVersion = h.getServerVersion(serverInfo);
 @@ -315,6 +333,9 @@ public class NvConnection {
                          context.connListener.displayMessage("Failed to resume existing session");
                          return false;
