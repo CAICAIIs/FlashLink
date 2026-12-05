@@ -319,7 +319,20 @@ fn settings_with_modes(settings: &str, modes: &[(u32, u32)]) -> io::Result<Strin
     let (prefix, suffix) = settings
         .split_once("</resolutions>")
         .ok_or_else(|| io::Error::other("虚拟屏配置缺少 resolutions 节点"))?;
-    let mut result = prefix.to_owned();
+    // Keep the embedded upstream file byte-for-byte verifiable. Correct its 244 Hz
+    // typo on disk for fresh installs and existing installs with the stock rate list.
+    let global_start = DEFAULT_SETTINGS
+        .find("<global>")
+        .expect("pinned MttVDD global settings");
+    let stock_rates = DEFAULT_SETTINGS[global_start..]
+        .split_inclusive("</global>")
+        .next()
+        .unwrap();
+    let corrected_rates = stock_rates.replace(
+        "<g_refresh_rate>244</g_refresh_rate>",
+        "<g_refresh_rate>240</g_refresh_rate>",
+    );
+    let mut result = prefix.replacen(stock_rates, &corrected_rates, 1);
     let mut known = std::collections::BTreeSet::new();
     for block in prefix.split("<resolution>").skip(1) {
         let number = |start, end| {
@@ -790,5 +803,31 @@ mod tests {
         assert_eq!(updated.matches("<width>3840</width>").count(), 1);
         assert!(updated.contains("<width>3440</width><height>1440</height>"));
         assert_eq!(settings_with_modes(&updated, &sizes).unwrap(), updated);
+    }
+
+    #[test]
+    fn corrects_stock_global_rates_without_removing_30hz_or_custom_settings() {
+        let corrected = settings_with_modes(DEFAULT_SETTINGS, &[]).unwrap();
+        assert!(corrected.contains("<g_refresh_rate>240</g_refresh_rate>"));
+        assert!(!corrected.contains("<g_refresh_rate>244</g_refresh_rate>"));
+        assert!(corrected.contains("<g_refresh_rate>144</g_refresh_rate>"));
+        assert_eq!(
+            corrected.matches("<refresh_rate>30</refresh_rate>").count(),
+            5
+        );
+        assert_eq!(settings_with_modes(&corrected, &[]).unwrap(), corrected);
+
+        // A previous install may have additional desktop sizes and user preferences.
+        let existing = DEFAULT_SETTINGS
+            .replace("</resolutions>", "<resolution><width>3440</width><height>1440</height><refresh_rate>75</refresh_rate></resolution></resolutions>")
+            .replace("<logging>false", "<logging>true");
+        assert_eq!(
+            settings_with_modes(&existing, &[]).unwrap(),
+            existing.replace("<g_refresh_rate>244", "<g_refresh_rate>240")
+        );
+
+        let customized =
+            existing.replace("</global>", "<g_refresh_rate>75</g_refresh_rate></global>");
+        assert_eq!(settings_with_modes(&customized, &[]).unwrap(), customized);
     }
 }

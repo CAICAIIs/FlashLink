@@ -1,4 +1,4 @@
-"""Unit tests for staging the Flutter Desktop host UI in bundle.py (no Cargo or network)."""
+"""Offline checks for the bundled display driver and Flutter Desktop host UI."""
 
 import importlib.util
 import hashlib
@@ -26,6 +26,14 @@ RELEASE_FILES = {
     "data/icudtl.dat": b"icu",
     "data/flutter_assets/AssetManifest.bin": b"manifest",
 }
+
+
+class BundledDriver(unittest.TestCase):
+    def test_embedded_driver_assets_match_release_digests(self):
+        for name, digest in bundle.VDD_DIGESTS.items():
+            with self.subTest(name=name):
+                asset = (bundle.ASSETS / "mttvdd" / name).read_bytes()
+                self.assertEqual(hashlib.sha256(asset).hexdigest(), digest)
 
 
 class UiStaging(unittest.TestCase):

@@ -194,6 +194,55 @@ pub fn normalize_scaling(raw: i32) -> i32 {
     }
 }
 
+/// Physical panels report their refresh rate as a rational that is rarely a whole
+/// number (a "144 Hz" mode is typically 143998/1000 or 144001/1000 over DP/HDMI),
+/// while MttVDD only advertises whole-Hz modes (144/1). Round half up so a virtual
+/// plan can request the mode the virtual display actually exposes.
+pub fn rounded_refresh_hz(numerator: u32, denominator: u32) -> Option<u32> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let hz = (u64::from(numerator) * 2 + u64::from(denominator)) / (2 * u64::from(denominator));
+    u32::try_from(hz).ok().filter(|&hz| hz > 0)
+}
+
+/// Refresh rates to request for the virtual display, most faithful first: the exact
+/// rational reported by the physical primary, then its whole-Hz rounding when the
+/// physical rate is not already an integer. An empty result means the physical
+/// primary did not report a usable rate.
+pub fn refresh_rate_candidates(numerator: u32, denominator: u32) -> Vec<(u32, u32)> {
+    if numerator == 0 || denominator == 0 {
+        return Vec::new();
+    }
+    let Some(hz) = rounded_refresh_hz(numerator, denominator) else {
+        return vec![(numerator, denominator)];
+    };
+    if u64::from(hz) * u64::from(denominator) == u64::from(numerator) {
+        vec![(hz, 1)]
+    } else {
+        vec![(numerator, denominator), (hz, 1)]
+    }
+}
+
+/// Two refresh rates describe the same mode when they are the same rational or when
+/// both round to the same whole Hz (143998/1000 vs 144/1). An unspecified rate on
+/// either side never matches: Windows then picks the display's default mode.
+pub fn refresh_rate_equivalent(actual: (u32, u32), wanted: (u32, u32)) -> bool {
+    if actual.0 == 0 || actual.1 == 0 || wanted.0 == 0 || wanted.1 == 0 {
+        return false;
+    }
+    if u64::from(actual.0) * u64::from(wanted.1) == u64::from(wanted.0) * u64::from(actual.1) {
+        return true;
+    }
+    matches!(
+        (
+            rounded_refresh_hz(actual.0, actual.1),
+            rounded_refresh_hz(wanted.0, wanted.1)
+        ),
+        (Some(actual_hz), Some(wanted_hz)) if actual_hz == wanted_hz
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PathLogInfo {
     pub adapter_high: i32,
@@ -309,6 +358,45 @@ pub fn format_display_error(phase: &str, code: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_fractional_panel_rates_to_the_whole_hz_virtual_mode() {
+        assert_eq!(rounded_refresh_hz(143998, 1000), Some(144));
+        assert_eq!(rounded_refresh_hz(144001, 1000), Some(144));
+        assert_eq!(rounded_refresh_hz(143855, 1000), Some(144));
+        assert_eq!(rounded_refresh_hz(59940, 1000), Some(60));
+        assert_eq!(rounded_refresh_hz(144, 1), Some(144));
+        assert_eq!(rounded_refresh_hz(288, 2), Some(144));
+        assert_eq!(rounded_refresh_hz(0, 0), None);
+        assert_eq!(rounded_refresh_hz(120, 0), None);
+    }
+
+    #[test]
+    fn offers_the_exact_rate_then_its_whole_hz_rounding() {
+        assert_eq!(
+            refresh_rate_candidates(143998, 1000),
+            vec![(143998, 1000), (144, 1)]
+        );
+        // An already whole-number rate gets no duplicate candidate.
+        assert_eq!(refresh_rate_candidates(144, 1), vec![(144, 1)]);
+        assert_eq!(refresh_rate_candidates(288, 2), vec![(144, 1)]);
+        assert!(refresh_rate_candidates(0, 0).is_empty());
+        assert!(refresh_rate_candidates(60, 0).is_empty());
+    }
+
+    #[test]
+    fn treats_fractional_and_whole_hz_rates_as_the_same_mode() {
+        assert!(refresh_rate_equivalent((144, 1), (144, 1)));
+        assert!(refresh_rate_equivalent((288, 2), (144, 1)));
+        assert!(refresh_rate_equivalent((143998, 1000), (144, 1)));
+        assert!(refresh_rate_equivalent((144, 1), (143998, 1000)));
+        assert!(!refresh_rate_equivalent((60, 1), (144, 1)));
+        // An unspecified rate never matches: Windows picks the display's default mode.
+        assert!(!refresh_rate_equivalent((0, 0), (144, 1)));
+        assert!(!refresh_rate_equivalent((144, 1), (0, 0)));
+        assert!(!refresh_rate_equivalent((144, 0), (144, 1)));
+        assert!(!refresh_rate_equivalent((0, 1), (0, 1)));
+    }
 
     #[test]
     fn sorts_active_virtual_candidates_before_inactive_ones() {
