@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Rect;
+import android.graphics.Region;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -319,6 +320,10 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
     private void updateModeViews() {
         boolean showLayer = layerVisible && mode != Mode.HIDDEN;
+        if (!showLayer || (mode == Mode.EXPANDED ? card : dockHandle).getVisibility() != VISIBLE) {
+            dragPointer = -1;
+            draggingCard = draggingHandle = false;
+        }
         setVisibility(showLayer ? VISIBLE : GONE);
         card.setVisibility(showLayer && mode == Mode.EXPANDED ? VISIBLE : GONE);
         dockHandle.setVisibility(showLayer && mode == Mode.DOCKED ? VISIBLE : GONE);
@@ -473,6 +478,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     }
 
     @Override protected void onDetachedFromWindow() {
+        dragPointer = -1;
+        draggingCard = draggingHandle = false;
         state.releaseAll();
         dockHandle.removeCallbacks(fadeHandle);
         dockHandle.animate().cancel();
@@ -482,6 +489,19 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         requestLayout();
         return super.onApplyWindowInsets(insets);
+    }
+
+    @Override public boolean gatherTransparentRegion(Region region) {
+        boolean opaque = super.gatherTransparentRegion(region);
+        if (dragPointer >= 0 && region != null && getParent() instanceof View) {
+            // SurfaceView's window transparency hint is recomputed during layout. The keyboard
+            // moves by translation between layouts, so reserve its travel area until release.
+            // This changes compositor culling only; touch bounds still follow the keyboard.
+            ((View) getParent()).getLocationInWindow(location);
+            region.op(location[0] + safe.left, location[1] + safe.top,
+                    location[0] + safe.right, location[1] + safe.bottom, Region.Op.DIFFERENCE);
+        }
+        return opaque;
     }
 
     private void updateSafeArea(int width, int height) {
@@ -592,6 +612,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 dragInitialLeft = Math.round(getX());
                 dragInitialTop = Math.round(getY());
                 draggingCard = false;
+                requestLayout();
                 return true;
             case MotionEvent.ACTION_MOVE: {
                 if (dragPointer < 0 || event.getPointerId(0) != dragPointer) return true;
@@ -642,6 +663,7 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
                 dragInitialLeft = Math.round(getX());
                 dragInitialTop = Math.round(getY());
                 draggingHandle = false;
+                requestLayout();
                 wakeDockHandle();
                 dockHandle.setPressed(true);
                 return true;

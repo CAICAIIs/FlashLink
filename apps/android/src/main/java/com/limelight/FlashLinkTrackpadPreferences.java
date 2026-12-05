@@ -8,7 +8,7 @@ import android.preference.PreferenceManager;
 public final class FlashLinkTrackpadPreferences {
     public static final String KEY = "flashlink_trackpad_sensitivity_tenths";
     static final int MIN = 3;
-    static final int MAX = 30;
+    static final int MAX = 60;
     private static final int DEFAULT = 10;
 
     private FlashLinkTrackpadPreferences() {}

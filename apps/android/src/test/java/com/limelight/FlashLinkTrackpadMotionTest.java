@@ -17,7 +17,7 @@ public final class FlashLinkTrackpadMotionTest implements FlashLinkTrackpadMotio
     }
 
     private void run() {
-        for (int speed : new int[]{3, 10, 17, 30}) {
+        for (int speed : new int[]{3, 10, 17, 30, 45, 60}) {
             motion.setSensitivity(speed);
             for (int i = 0; i < 80; i++) motion.move(0.25, -0.125, this);
             expect(2 * speed, -speed);

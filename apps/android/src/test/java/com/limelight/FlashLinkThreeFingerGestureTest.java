@@ -64,11 +64,11 @@ public final class FlashLinkThreeFingerGestureTest {
         f = new Fixture(true);
         f.motion.setSensitivity(3);
         f.chord.sample(3, IDS, new float[]{59, 109, 159}, Y);
-        f.motion.setSensitivity(30);
+        f.motion.setSensitivity(60);
         f.chord.sample(3, IDS, new float[]{59.25f, 109.25f, 159.25f}, Y);
         f.chord.sample(3, IDS, new float[]{60, 110, 160}, Y);
         f.chord.lift(true, 100);
-        f.expect("press", "3,0", "1,0", "2,0", "release");
+        f.expect("press", "3,0", "2,0", "4,0", "release");
 
         for (boolean trackpad : new boolean[]{true, false}) {
             f = new Fixture(trackpad);
