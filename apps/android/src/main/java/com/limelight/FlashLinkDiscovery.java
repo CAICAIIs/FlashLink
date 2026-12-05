@@ -30,6 +30,26 @@ import java.util.UUID;
 final class FlashLinkDiscovery {
     private static final int PORT = 47980;
 
+    static boolean onLocalLink(Context context, String host) {
+        if (!android.util.Patterns.IP_ADDRESS.matcher(host).matches()) return false;
+        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        Network network = cm.getActiveNetwork();
+        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+        if (caps == null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) return false;
+        LinkProperties link = cm.getLinkProperties(network);
+        if (link == null) return false;
+        try {
+            InetAddress address = InetAddress.getByName(host);
+            for (RouteInfo route : link.getRoutes()) {
+                InetAddress gateway = route.getGateway();
+                if (!route.isDefaultRoute() && (gateway == null || gateway.isAnyLocalAddress())
+                        && route.matches(address)) return true;
+            }
+        } catch (java.net.UnknownHostException ignored) { }
+        return false;
+    }
+
     static List<Map<String, String>> scan(Context context) throws IOException {
         return scan(context, null);
     }

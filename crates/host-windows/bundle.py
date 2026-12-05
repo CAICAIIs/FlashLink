@@ -86,14 +86,16 @@ def build_wan_bridge(build_dir):
     if bridge is None:
         raise ValueError(f"CMake did not produce the Windows x64 WAN bridge in {build_dir}")
     licenses = [build_dir / "wan-licenses" / f"{name}.txt" for name in
-                ("libdatachannel", "libjuice", "mbedtls", "nlohmann-json", "plog", "usrsctp")]
+                 ("libdatachannel", "libjuice", "libplum", "mbedtls", "nlohmann-json", "plog", "usrsctp")]
+    licenses.extend(source / name for name in ("libplum-session-leases.patch",
+                    "libdatachannel-stun-observer.patch", "libjuice-stun-observer.patch"))
     for notice in licenses:
         if not notice.is_file() or not notice.stat().st_size:
             raise ValueError(f"WAN bridge dependency license missing: {notice.name}")
     return bridge, licenses
 
 
-def build_patched_host(original, engine_dir, target, ui_digest, bridge):
+def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_config):
     # Keep the pinned runtime assets and replace only the executable. The build
     # script records exactly which source revision and patch produced it.
     binary = (engine_dir / "sunshine.exe").read_bytes()
@@ -117,6 +119,7 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge):
     archive = output.getvalue()
     zip_hash = hashlib.sha256(archive).hexdigest()
     env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
+           "FLASHLINK_WAN_BUILD_CONFIG": str(wan_config.resolve(strict=True)),
            "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
     build = subprocess.check_output(
@@ -128,6 +131,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge):
         if message.get("executable"):
             executables[message["target"]["name"]] = pathlib.Path(message["executable"])
     host = executables["flashlink-host"].read_bytes()
+    if wan_config.read_bytes() not in host:
+        raise ValueError("Host does not contain the selected WAN service configuration")
     if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash)):
         raise ValueError("Host does not contain the expected runtime digests")
     return archive, host, executables["portable-launcher"].read_bytes()
@@ -146,12 +151,18 @@ def main():
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
     parser.add_argument("--wan-build", type=pathlib.Path, default=ROOT / "target/wan-bridge",
                         help="CMake build directory for the Windows x64 WAN bridge")
+    parser.add_argument("--wan-config", type=pathlib.Path,
+                        help="WAN service JSON to embed (default: release/wan-service.json)")
     parser.add_argument("--ui-dir", type=pathlib.Path, default=DEFAULT_UI_DIR,
                         help="Flutter Desktop Release directory embedded in both downloads "
                              f"(default: {DEFAULT_UI_DIR.relative_to(ROOT)})")
     parser.add_argument("--output", type=pathlib.Path,
                         help="Write a separate EXE/ZIP pair here. By default update dist/ and install/.")
     args = parser.parse_args()
+    if args.wan_config and not args.engine_dir:
+        parser.error("An already built --exe cannot embed a different --wan-config")
+    if args.wan_config and not args.output:
+        parser.error("--wan-config requires an explicit --output for the custom package")
     update_install = args.output is None
     if update_install:
         args.output = ROOT / "dist" / "FlashLink-Windows-x64.zip"
@@ -168,7 +179,9 @@ def main():
     wan_licenses = []
     if args.engine_dir:
         bridge, wan_licenses = build_wan_bridge(args.wan_build)
-        original, host, legacy_launcher = build_patched_host(original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(), bridge)
+        wan_config = args.wan_config or ROOT / "release/wan-service.json"
+        original, host, legacy_launcher = build_patched_host(
+            original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(), bridge, wan_config)
     else:
         host = args.exe.read_bytes()
         if DIGEST.encode() not in host:

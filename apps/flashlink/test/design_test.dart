@@ -20,6 +20,8 @@ class _Player implements Player {
   @override
   Future<void> openSettings() async {}
   @override
+  Future<void> openWanSettings(String deviceId) async {}
+  @override
   Future<void> launch(String host, String name, String deviceId,
           int attemptId, VoidCallback onOpened) =>
       Future.value();

@@ -16,6 +16,13 @@ const Map<String, Object?> _welcomeJson = <String, Object?>{
     },
     'address': '192.168.1.5',
     'port': 47989,
+    'wan': <String, Object?>{
+      'registration': 'coordinator_unavailable',
+      'connected': 1,
+      'relayed': 1,
+      'connecting': 0,
+      'mapping': 'unavailable',
+    },
     'consent': <String, Object?>{
       'id': 'pair-1',
       'name': 'Pixel',
@@ -58,6 +65,10 @@ void main() {
     expect(snapshot.engine.state, EngineState.online);
     expect(snapshot.engine.title, '已就绪');
     expect(snapshot.endpoint, '192.168.1.5:47989');
+    expect(snapshot.wan?.registration, 'coordinator_unavailable');
+    expect(snapshot.wan?.connected, 1);
+    expect(snapshot.wan?.relayed, 1);
+    expect(snapshot.wan?.mapping, 'unavailable');
     expect(snapshot.consent?.code, '482913');
     expect(snapshot.privacy.control, PrivacyControl.disable);
     expect(snapshot.privacy.active, isTrue);
@@ -88,6 +99,7 @@ void main() {
     expect(snapshot.endpoint, isNull);
     expect(snapshot.consent, isNull);
     expect(snapshot.devices, isNull);
+    expect(snapshot.wan, isNull);
     expect(snapshot.engine.state, EngineState.starting);
     expect(snapshot.privacy.control, PrivacyControl.busy);
     expect(snapshot.update.progress, isNull);

@@ -47,6 +47,7 @@ class FakePlayer implements Player {
   int scans = 0;
   String? lastAddress;
   int settingsCount = 0;
+  final wanSettingsFor = <String>[];
   Object? fail;
   Completer<List<NearbyDevice>>? pendingScan;
   List<NearbyDevice> devices = [device];
@@ -65,6 +66,8 @@ class FakePlayer implements Player {
 
   @override
   Future<void> openSettings() async => settingsCount++;
+  @override
+  Future<void> openWanSettings(String deviceId) async => wanSettingsFor.add(deviceId);
 
   @override
   Future<List<NearbyDevice>> discover({String? address}) async {
@@ -85,6 +88,15 @@ class FakePlayer implements Player {
 }
 
 void main() {
+  test('WAN settings belong to the specific paired device even when it is offline', () async {
+    final player = FakePlayer()..devices = []..paired = [const PairedDeviceCover(device)];
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+    await controller.discover();
+    await controller.openWanSettings('unknown');
+    await controller.openWanSettings(device.id);
+    expect(player.wanSettingsFor, [device.id]);
+  });
   test('cold start restores a paired offline device before LAN scan finishes',
       () async {
     const cached = PairedDeviceCover(device, posterPath: '/cache/poster.jpg');

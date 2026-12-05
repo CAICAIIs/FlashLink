@@ -43,6 +43,24 @@ public final class FlashLinkReconnectTest {
         for (int code : new int[]{0, -101, -102, -103, -104, 401, 403, 0x80030023}) {
             assert !FlashLinkReconnect.transportLost(code);
         }
+        assert FlashLinkReconnect.retryPublicHandshake(false, true, 110); // ENet timeout
+        assert FlashLinkReconnect.retryPublicHandshake(true, false, 111); // RTSP connection refused
+        assert FlashLinkReconnect.retryPublicHandshake(true, false, -1); // Partial encrypted RTSP reply
+        assert !FlashLinkReconnect.retryPublicHandshake(false, true, -1);
+        assert !FlashLinkReconnect.retryPublicHandshake(false, false, 110);
+        for (int code : new int[]{0, 401, 403, 500, -101}) {
+            assert !FlashLinkReconnect.retryPublicHandshake(true, false, code);
+        }
+        // With only the public video port blocked, audio starts normally. ENet (-1) or
+        // the loss-stats sender (EAGAIN) can beat the video thread's timeout (-100).
+        for (int code : new int[]{-1, 11, -100, 110}) {
+            assert FlashLinkReconnect.retryBeforeFirstFrame(true, false, code);
+            assert !FlashLinkReconnect.retryBeforeFirstFrame(true, true, code);
+            assert !FlashLinkReconnect.retryBeforeFirstFrame(false, false, code);
+        }
+        for (int code : new int[]{0, -101, -102, -103, -104, 0x80030023}) {
+            assert !FlashLinkReconnect.retryBeforeFirstFrame(true, false, code);
+        }
         System.out.println("Android recovery policy passed");
     }
 }

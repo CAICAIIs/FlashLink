@@ -1,0 +1,44 @@
+diff --git a/src/pcp.c b/src/pcp.c
+index e1d089f..aefa002 100644
+--- a/src/pcp.c
++++ b/src/pcp.c
+@@ -149,5 +149,5 @@ int pcp_map(protocol_state_t *state, const client_mapping_t *mapping, protocol_m
+ 		if (impl->use_natpmp) {
+ 			// RFC 6886: The RECOMMENDED Port Mapping Lifetime is 7200 seconds (two hours).
+-			const uint32_t lifetime = 7200; // seconds
++			const uint32_t lifetime = 120; // FlashLink: short renewable ICE socket lease
+ 
+ 			PLUM_LOG_DEBUG("Mapping with NAT-PMP...");
+@@ -164,5 +164,5 @@ int pcp_map(protocol_state_t *state, const client_mapping_t *mapping, protocol_m
+ 			// available, or 24 hours. RFC 6886: The RECOMMENDED Port Mapping Lifetime is 7200
+ 			// seconds (two hours).
+-			const uint32_t lifetime = 7200; // seconds
++			const uint32_t lifetime = 120; // FlashLink: short renewable ICE socket lease
+ 
+ 			PLUM_LOG_DEBUG("Mapping with PCP...");
+@@ -270,5 +270,5 @@ static int write_pcp_header(struct pcp_request_header *header, uint8_t opcode, u
+ 	header->version = PCP_VERSION;
+ 	header->opcode = opcode;
+-	header->lifetime = lifetime;
++	header->lifetime = htonl(lifetime);
+ 
+ 	addr_record_t local;
+diff --git a/src/upnp.c b/src/upnp.c
+index ba1f9e6..6e5cc81 100644
+--- a/src/upnp.c
++++ b/src/upnp.c
+@@ -140,5 +140,5 @@ int upnp_map(protocol_state_t *state, const client_mapping_t *mapping,
+ 	}
+ 
+-	int lifetime = 7200; // seconds
++	int lifetime = 120; // FlashLink: short renewable ICE socket lease
+ 
+ 	int query_count = 0;
+@@ -167,6 +167,5 @@ int upnp_map(protocol_state_t *state, const client_mapping_t *mapping,
+ 				break;
+ 			case 725: // The NAT implementation only supports permanent lease times on port mapping
+-				duration = 0;
+-				break;
++				return PROTOCOL_ERR_PROTOCOL_FAILED;
+ 			case 729: // Attempted port mapping is not allowed due to conflict with other mechanisms
+ 				// NAT port mapping rules can be created by other mechanisms besides UPnP IGD.

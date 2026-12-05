@@ -43,6 +43,7 @@ public final class FlashLinkActivity extends FlutterActivity {
             attemptId = savedInstanceState.getLong(SAVED_ATTEMPT);
         }
         super.onCreate(savedInstanceState);
+        FlashLinkWanRoute.cleanupAbandoned(this);
         updates = new FlashLinkUpdates(this, savedInstanceState);
         seedDisplayResolution();
     }
@@ -146,6 +147,16 @@ public final class FlashLinkActivity extends FlutterActivity {
                         runOnUiThread(() -> result.error("discovery_failed", "无法搜索附近电脑，请检查局域网连接。", null));
                     }
                 }, "FlashLink LAN discovery").start();
+                return;
+            }
+            if (call.method.equals("wanSettings")) {
+                String id = call.argument("id");
+                if (attemptId != 0 || id == null || !id.matches("[a-f0-9]{64}")) {
+                    result.error("unavailable", "请先选择一台已配对的电脑。", null);
+                    return;
+                }
+                FlashLinkWanSettings.show(this, id);
+                result.success(null);
                 return;
             }
             if (call.method.equals("settings")) {

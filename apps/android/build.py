@@ -28,6 +28,7 @@ ANDROID_TARGETS = {
 }
 RELEASE_CERT_SHA256 = "aed857abe3a382a0d61111bc9f69df5edcff7ee1f73027a28d773816c52f6bbf"
 PLEX_LICENSE = ROOT / "LICENSES/IBM-Plex-OFL-1.1.txt"
+DEFAULT_WAN_CONFIG = ROOT / "release/wan-service.json"
 
 
 def run(args, cwd, env=None):
@@ -61,7 +62,7 @@ def verify_patches(host, *patches):
                        cwd=host, env=env, check=True)
 
 
-def prepare(output, origin):
+def prepare(output, origin, wan_config=DEFAULT_WAN_CONFIG):
     android_patch, bridge_patch, common_patch = [
         (ANDROID / name).read_bytes().replace(b"\r\n", b"\n") for name in
         ("moonlight-v12.1.patch", "moonlight-live-settings.patch", "moonlight-common-live-settings.patch")]
@@ -96,7 +97,7 @@ def prepare(output, origin):
     shutil.copy2(host / "LICENSE.txt", assets / "Moonlight-GPLv3.txt")
     shutil.copy2(ANDROID / "NOTICE.txt", assets / "FlashLink-Moonlight.txt")
     shutil.copy2(ROOT / "release/update-key.der", assets.parent / "flashlink-update-key.der")
-    shutil.copy2(ROOT / "release/wan-service.json", assets.parent)
+    shutil.copy2(wan_config, assets.parent / "wan-service.json")
     return host
 
 
@@ -175,7 +176,7 @@ def sign_release(apk, config, destination, official):
         signed.replace(destination)
 
 
-def build(output, host, signing_config=None, official=False, abi="arm64-v8a"):
+def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG):
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
     compiler, version = android_ndk(rust_target)
     rust_env = os.environ.copy()
@@ -225,7 +226,7 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a"):
             raise ValueError("Incomplete APK. Missing native libraries: " + ", ".join(missing))
         if package.read("assets/flashlink-update-key.der") != (ROOT / "release/update-key.der").read_bytes():
             raise ValueError("APK update verification key does not match this release")
-        if package.read("assets/wan-service.json") != (ROOT / "release/wan-service.json").read_bytes():
+        if package.read("assets/wan-service.json") != wan_config.read_bytes():
             raise ValueError("APK WAN service config does not match this release")
         for notice in notices.glob("*.txt"):
             if package.read(f"assets/licenses/wan/{notice.name}") != notice.read_bytes():
@@ -257,7 +258,12 @@ def main():
                         help="Build for a phone (default) or an x86_64 development emulator.")
     parser.add_argument("--output", type=Path,
                         help="Use a separate build directory and leave the APK in install/ unchanged.")
+    parser.add_argument("--wan-config", type=Path, metavar="FILE",
+                        help="Embed a separate coordinator and STUN configuration in an --output build.")
     args = parser.parse_args()
+    if args.wan_config and not args.output:
+        parser.error("--wan-config requires a separate --output directory.")
+    wan_config = (args.wan_config or DEFAULT_WAN_CONFIG).resolve(strict=True)
     if args.release and args.abi != "arm64-v8a":
         parser.error("Distributed APKs use arm64-v8a.")
     signing_config = None
@@ -280,12 +286,12 @@ def main():
         print(f"Signed verification APK: {signed}")
         return
     output = (args.output or ROOT / "build/android").resolve()
-    host = prepare(output, args.upstream)
+    host = prepare(output, args.upstream, wan_config)
     if args.prepare_only:
         print(f"Patched Moonlight {PIN} in {host}")
     else:
         official = args.release and args.output is None
-        apk = build(output, host, signing_config, official, args.abi)
+        apk = build(output, host, signing_config, official, args.abi, wan_config)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 

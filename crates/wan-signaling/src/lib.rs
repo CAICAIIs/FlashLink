@@ -48,7 +48,9 @@ impl Envelope {
         let client_ok = lower_hex(&self.client, 64);
         let session_ok = lower_hex(&self.session, 32);
         match self.op.as_str() {
-            "poll" if self.client.is_empty() && self.session.is_empty() => Ok(&self.host),
+            "poll" | "poll-turn" if self.client.is_empty() && self.session.is_empty() => {
+                Ok(&self.host)
+            }
             "locate" | "read" if client_ok && session_ok && self.data.is_empty() => {
                 Ok(&self.client)
             }

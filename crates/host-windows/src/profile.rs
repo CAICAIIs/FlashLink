@@ -83,6 +83,12 @@ impl Profile {
             format!("port={port}"),
             format!("sunshine_name={ENGINE_NAME}"),
             format!("credentials_file={}", auth.display()),
+            if crate::lan::dual_stack_socket().is_ok() {
+                "address_family=both"
+            } else {
+                "address_family=ipv4"
+            }
+            .to_owned(),
             "origin_web_ui_allowed=pc".to_string(),
             "lan_encryption_mode=2".to_string(),
             "wan_encryption_mode=2".to_string(),

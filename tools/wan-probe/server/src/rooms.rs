@@ -45,7 +45,7 @@ pub fn lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn direct_sdp(bytes: &[u8]) -> bool {
+pub(super) fn valid_sdp(bytes: &[u8], allow_relay: bool) -> bool {
     let Ok(sdp) = std::str::from_utf8(bytes) else {
         return false;
     };
@@ -64,8 +64,11 @@ pub(super) fn direct_sdp(bytes: &[u8]) -> bool {
         }
         if line.starts_with("a=candidate:") {
             let mut fields = line.split_ascii_whitespace().skip(6);
-            if fields.next() != Some("typ")
-                || !matches!(fields.next(), Some("host" | "srflx" | "prflx"))
+            let marker = fields.next();
+            let kind = fields.next();
+            if marker != Some("typ")
+                || !(matches!(kind, Some("host" | "srflx" | "prflx"))
+                    || allow_relay && kind == Some("relay"))
             {
                 return false;
             }
@@ -88,11 +91,16 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
 }
 
 impl Coordinator {
+    #[cfg(test)]
     pub fn new(token: Option<&str>) -> Self {
+        Self::with_turn(token, None)
+    }
+
+    pub fn with_turn(token: Option<&str>, turn: Option<crate::turn::Issuer>) -> Self {
         Self {
             bearer: token.map(|t| format!("Bearer {t}").into_bytes()),
             rooms: Mutex::default(),
-            paired: Mutex::default(),
+            paired: Mutex::new(super::paired::Directory::new(turn)),
             budgets: Mutex::default(),
             traffic: Counters::default(),
         }
@@ -145,6 +153,7 @@ impl Coordinator {
     // Bound public signing requests before parsing JSON or checking a certificate.
     // Charge more to register a new host than to refresh an existing host.
     fn admit(&self, peer: IpAddr, now: Instant, cost: u16) -> bool {
+        let peer = crate::turn::source_network(peer);
         let mut budgets = self.budgets.lock().unwrap();
         if !budgets.contains_key(&peer) && budgets.len() >= 4096 {
             budgets.retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
@@ -183,22 +192,25 @@ impl Coordinator {
             else {
                 return empty(StatusCode::BAD_REQUEST);
             };
-            let now = flashlink_wan_signaling::unix_time();
-            if message.verify(now).is_err() {
-                return empty(StatusCode::UNAUTHORIZED);
+            if message.op == "locate" && !self.admit(peer, Instant::now(), 8) {
+                return empty(StatusCode::TOO_MANY_REQUESTS);
             }
-            if message.op == "poll"
+            if matches!(message.op.as_str(), "poll" | "poll-turn")
                 && !self.paired.lock().unwrap().knows_host(&message.host)
                 && !self.admit(peer, Instant::now(), 15)
             {
                 return empty(StatusCode::TOO_MANY_REQUESTS);
             }
-            return match self
-                .paired
-                .lock()
-                .unwrap()
-                .exchange(message, Instant::now(), now)
-            {
+            let now = flashlink_wan_signaling::unix_time();
+            if message.verify(now).is_err() {
+                return empty(StatusCode::UNAUTHORIZED);
+            }
+            return match self.paired.lock().unwrap().exchange_from(
+                message,
+                Instant::now(),
+                now,
+                peer,
+            ) {
                 Ok(Some(body)) => reply(StatusCode::OK, body, "application/json"),
                 Ok(None) => empty(StatusCode::NO_CONTENT),
                 Err(status) => empty(status),
@@ -248,7 +260,7 @@ impl Coordinator {
                     Err(_) => return empty(StatusCode::BAD_REQUEST),
                 };
                 self.traffic.sdp_in.fetch_add(bytes.len() as u64, Relaxed);
-                if !direct_sdp(&bytes) {
+                if !valid_sdp(&bytes, false) {
                     return empty(StatusCode::BAD_REQUEST);
                 }
                 Some(bytes)

@@ -1327,7 +1327,7 @@ index 4c75058..ca843c3 100644
       * @brief Encode the next frame using the platform-specific input surface.
       *
 diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
-index 8e33cad..4637313 100644
+index 8e33cad..ac117cf 100644
 --- a/src/nvhttp.cpp
 +++ b/src/nvhttp.cpp
 @@ -59,11 +59,16 @@ namespace nvhttp {
@@ -1434,9 +1434,9 @@ index 8e33cad..4637313 100644
        response->close_connection_after_response = true;
      });
  
-+    // A bridge uses this dedicated loopback source for every WAN GameStream socket.
-+    // Enrollment remains a LAN operation, regardless of HTTP transport or certificate.
-+    if (net::addr_to_normalized_string(request->remote_endpoint().address()) == "127.0.0.2") {
++    // New devices must pair locally, including when the stream ports were manually forwarded.
++    const auto peer = net::addr_to_normalized_string(request->remote_endpoint().address());
++    if (peer == "127.0.0.2" || net::from_address(peer) == net::net_e::WAN) {
 +      tree.put("root.<xmlattr>.status_code", 403);
 +      tree.put("root.<xmlattr>.status_message", "Pair on the local network first");
 +      return;
@@ -2638,13 +2638,86 @@ index 417fcf0..0eb8b3f 100644
              VALUE "LegalCopyright",   "https://raw.githubusercontent.com/LizardByte/Sunshine/master/LICENSE"
          END
 diff --git a/src/rtsp.cpp b/src/rtsp.cpp
-index c7135dd..05edfd7 100644
+index c7135dd..0377dcb 100644
 --- a/src/rtsp.cpp
 +++ b/src/rtsp.cpp
-@@ -640,6 +640,17 @@ namespace rtsp_stream {
+@@ -13,6 +13,7 @@ extern "C" {
+ #include <array>
+ #include <cctype>
+ #include <format>
++#include <mutex>
+ #include <set>
+ #include <unordered_map>
+ #include <utility>
+@@ -553,7 +554,11 @@ namespace rtsp_stream {
+ 
+       auto socket = std::move(next_socket);
+ 
+-      auto launch_session {launch_event.view(0s)};
++      std::shared_ptr<launch_session_t> launch_session;
++      {
++        std::lock_guard lock {launch_mutex};
++        launch_session = pending_launch;
++      }
+       if (launch_session) {
+         // Associate the current RTSP session with this socket and start reading
+         socket->session = launch_session;
+@@ -593,21 +598,19 @@ namespace rtsp_stream {
+      * @param launch_session Streaming session information.
+      */
+     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+-      // If a launch event is still pending, don't overwrite it.
+-      if (launch_event.view(0s)) {
++      std::lock_guard lock {launch_mutex};
++      if (pending_launch) {
+         return;
+       }
+ 
+-      // Raise the new launch session to prepare for the RTSP handshake
+-      launch_event.raise(std::move(launch_session));
+-
+-      // Arm the timer to expire this launch session if the client times out
++      pending_launch = std::move(launch_session);
+       raised_timer.expires_after(config::stream.ping_timeout);
+-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
++      raised_timer.async_wait([this, id = pending_launch->id](const boost::system::error_code &ec) {
+         if (!ec) {
+-          auto discarded = launch_event.pop(0s);
+-          if (discarded) {
+-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
++          std::lock_guard lock {launch_mutex};
++          if (pending_launch && pending_launch->id == id) {
++            BOOST_LOG(debug) << "Event timeout: "sv << pending_launch->unique_id;
++            pending_launch.reset();
+           }
+         }
+       });
+@@ -618,16 +621,10 @@ namespace rtsp_stream {
+      * @param launch_session_id The ID of the session to clear.
+      */
+     void session_clear(uint32_t launch_session_id) {
+-      // We currently only support a single pending RTSP session,
+-      // so the ID should always match the one for that session.
+-      auto launch_session = launch_event.view(0s);
+-      if (launch_session) {
+-        if (launch_session->id != launch_session_id) {
+-          BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
+-        } else {
+-          raised_timer.cancel();
+-          launch_event.pop();
+-        }
++      std::lock_guard lock {launch_mutex};
++      if (pending_launch && pending_launch->id == launch_session_id) {
++        raised_timer.cancel();
++        pending_launch.reset();
+       }
+     }
+ 
+@@ -640,7 +637,16 @@ namespace rtsp_stream {
        return (int) _session_slots->size();
      }
  
+-    safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
 +    std::vector<active_session_t> active_sessions() {
 +      auto lg = _session_slots.lock();
 +      std::vector<active_session_t> sessions;
@@ -2655,11 +2728,19 @@ index c7135dd..05edfd7 100644
 +      }
 +      return sessions;
 +    }
-+
-     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
  
      /**
-@@ -762,6 +773,10 @@ namespace rtsp_stream {
+      * @brief Clear launch sessions.
+@@ -732,6 +738,8 @@ namespace rtsp_stream {
+ 
+     boost::asio::io_context io_context;
+     tcp::acceptor acceptor {io_context};
++    std::mutex launch_mutex;
++    std::shared_ptr<launch_session_t> pending_launch;
+     boost::asio::steady_timer raised_timer {io_context};
+ 
+     std::shared_ptr<socket_t> next_socket;
+@@ -762,6 +770,10 @@ namespace rtsp_stream {
      input::terminate_gamepads();
    }
  
@@ -2670,7 +2751,7 @@ index c7135dd..05edfd7 100644
    /**
     * @brief Terminate active sessions associated with a client certificate.
     */
-@@ -1257,23 +1272,9 @@ namespace rtsp_stream {
+@@ -1257,23 +1269,9 @@ namespace rtsp_stream {
      if (configuredBitrateKbps) {
        BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
  
@@ -2697,6 +2778,15 @@ index c7135dd..05edfd7 100644
      }
  
      if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
+@@ -1302,7 +1300,7 @@ namespace rtsp_stream {
+     auto stream_session = stream::session::alloc(config, session);
+     server->insert(stream_session);
+ 
+-    if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
++    if (stream::session::start(*stream_session, sock.remote_endpoint().address(), sock.local_endpoint().address())) {
+       BOOST_LOG(error) << "Failed to start a streaming session"sv;
+ 
+       server->remove(stream_session);
 diff --git a/src/rtsp.h b/src/rtsp.h
 index 8fa8dd6..1f60589 100644
 --- a/src/rtsp.h
@@ -2717,7 +2807,7 @@ index 8fa8dd6..1f60589 100644
     * @brief Terminates all running streaming sessions.
     */
 diff --git a/src/stream.cpp b/src/stream.cpp
-index 1291c9c..7008a0d 100644
+index 1291c9c..bc427fa 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -365,6 +365,24 @@ namespace stream {
@@ -2786,7 +2876,23 @@ index 1291c9c..7008a0d 100644
    /**
     * @brief Runtime state for one audio/video streaming session.
     */
-@@ -546,11 +598,16 @@ namespace stream {
+@@ -503,6 +555,7 @@ namespace stream {
+     boost::asio::ip::address localAddress;  ///< Local address.
+ 
+     struct {
++      message_queue_t initial_pings = std::make_shared<message_queue_t::element_type>(30);
+       std::string ping_payload;  ///< Payload expected from video-channel ping packets.
+ 
+       int lowseq;  ///< Next base sequence number for video RTP packets.
+@@ -519,6 +572,7 @@ namespace stream {
+ 
+     struct {
+       crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for audio-packet encryption.
++      message_queue_t initial_pings = std::make_shared<message_queue_t::element_type>(30);
+       std::string ping_payload;  ///< Payload expected from audio-channel ping packets.
+ 
+       std::uint16_t sequenceNumber;  ///< Next RTP sequence number for an audio packet.
+@@ -546,11 +600,16 @@ namespace stream {
        net::peer_t peer;  ///< Connected ENet peer for the control channel.
        std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
  
@@ -2803,7 +2909,26 @@ index 1291c9c..7008a0d 100644
      std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
      std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
  
-@@ -1120,6 +1177,48 @@ namespace stream {
+@@ -698,18 +757,6 @@ namespace stream {
+ 
+       session_p->control.peer = peer;
+ 
+-      // Use the local address from the control connection as the source address
+-      // for other communications to the client. This is necessary to ensure
+-      // proper routing on multi-homed hosts.
+-      auto local_address = platf::from_sockaddr((sockaddr *) &peer->localAddress.address);
+-      try {
+-        session_p->localAddress = boost::asio::ip::make_address(local_address);
+-      } catch (const boost::system::system_error &e) {
+-        BOOST_LOG(error) << "boost::system::system_error in address parsing: " << e.what() << " (code: " << e.code() << ")"sv;
+-        throw;
+-      }
+-
+-      BOOST_LOG(debug) << "Control local address ["sv << local_address << ']';
+       BOOST_LOG(debug) << "Control peer address ["sv << peer_addr << ':' << peer_port << ']';
+ 
+       // Insert this into the map for O(1) lookups in the future
+@@ -1120,6 +1167,48 @@ namespace stream {
      return 0;
    }
  
@@ -2852,7 +2977,7 @@ index 1291c9c..7008a0d 100644
    /**
     * @brief Send the selected HDR mode to the connected client over the control channel.
     *
-@@ -1190,6 +1289,65 @@ namespace stream {
+@@ -1190,6 +1279,65 @@ namespace stream {
          << "---end stats---";
      });
  
@@ -2918,7 +3043,7 @@ index 1291c9c..7008a0d 100644
      server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
        BOOST_LOG(debug) << "type [IDX_REQUEST_IDR_FRAME]"sv;
  
-@@ -1361,6 +1519,18 @@ namespace stream {
+@@ -1361,6 +1509,18 @@ namespace stream {
                send_feedback_msg(session, *feedback_msg);
              }
  
@@ -2937,7 +3062,51 @@ index 1291c9c..7008a0d 100644
              auto &hdr_queue = session->control.hdr_queue;
              while (session->control.peer && hdr_queue->peek()) {
                auto hdr_info = hdr_queue->pop();
-@@ -2194,6 +2364,16 @@ namespace stream {
+@@ -1408,7 +1568,7 @@ namespace stream {
+         }
+       }
+ 
+-      session->shutdown_event->raise(true);
++      session::stop(*session);
+       session->controlEnd.raise(true);
+     }
+ 
+@@ -2071,7 +2231,7 @@ namespace stream {
+    * @return Network operation status.
+    */
+   int recv_ping(session_t *session, decltype(broadcast)::ptr_t ref, socket_e type, std::string_view expected_payload, udp::endpoint &peer, std::chrono::milliseconds timeout) {
+-    auto messages = std::make_shared<message_queue_t::element_type>(30);
++    const auto &messages = type == socket_e::video ? session->video.initial_pings : session->audio.initial_pings;
+     av_session_id_t session_id = std::string {expected_payload};
+ 
+     // Only allow matches on the peer address for legacy clients
+@@ -2093,11 +2253,11 @@ namespace stream {
+     auto start_time = std::chrono::steady_clock::now();
+     auto current_time = start_time;
+ 
+-    while (current_time - start_time < config::stream.ping_timeout) {
++    while (current_time - start_time < timeout) {
+       auto delta_time = current_time - start_time;
+ 
+-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+-      if (!msg_opt) {
++      auto msg_opt = messages->pop(timeout - delta_time);
++      if (!msg_opt || session->shutdown_event->peek()) {
+         break;
+       }
+ 
+@@ -2119,7 +2279,9 @@ namespace stream {
+       return 0;
+     }
+ 
+-    BOOST_LOG(error) << "Initial Ping Timeout"sv;
++    if (!session->shutdown_event->peek()) {
++      BOOST_LOG(error) << "Initial Ping Timeout"sv;
++    }
+     return -1;
+   }
+ 
+@@ -2194,6 +2356,16 @@ namespace stream {
        return session.client_cert;
      }
  
@@ -2954,7 +3123,65 @@ index 1291c9c..7008a0d 100644
      /**
       * @brief Stop the active streaming session and prevent new packets from being queued.
       */
-@@ -2291,7 +2471,8 @@ namespace stream {
+@@ -2206,6 +2378,9 @@ namespace stream {
+       }
+ 
+       session.shutdown_event->raise(true);
++      // Wake handshake workers even when their UDP route never delivered a first ping.
++      session.video.initial_pings->stop();
++      session.audio.initial_pings->stop();
+     }
+ 
+     /**
+@@ -2232,6 +2407,9 @@ namespace stream {
+       session.audioThread.join();
+       BOOST_LOG(debug) << "Waiting for control to end..."sv;
+       session.controlEnd.view();
++      // A disconnected client may never have reached ENet to retire its RTSP key.
++      rtsp_stream::launch_session_clear(session.launch_session_id);
++
+       // Reset input on session stop to avoid stuck repeated keys
+       BOOST_LOG(debug) << "Resetting Input..."sv;
+       input::reset(session.input);
+@@ -2262,7 +2440,7 @@ namespace stream {
+     /**
+      * @brief Start the audio, video, and control workers for a streaming session.
+      */
+-    int start(session_t &session, const std::string &addr_string) {
++    int start(session_t &session, const boost::asio::ip::address &remote_address, const boost::asio::ip::address &local_address) {
+       session.input = input::alloc(session.mail, session.input_session_id);
+ 
+       session.broadcast_ref = broadcast.ref();
+@@ -2270,8 +2448,12 @@ namespace stream {
+         return -1;
+       }
+ 
+-      session.control.expected_peer_address = addr_string;
+-      BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
++      // Audio pings can arrive before the ENet control handshake. Use the interface
++      // selected by RTSP before publishing the session or starting either media worker.
++      // A dual-stack Windows socket needs IP_PKTINFO for IPv4-mapped destinations.
++      session.localAddress = net::normalize_address(local_address);
++      session.control.expected_peer_address = remote_address.to_string();
++      BOOST_LOG(debug) << "Expecting incoming session connections from "sv << remote_address << " to "sv << session.localAddress;
+ 
+       // Insert this session into the session list
+       {
+@@ -2279,11 +2461,10 @@ namespace stream {
+         session.broadcast_ref->control_server._sessions->push_back(&session);
+       }
+ 
+-      auto addr = boost::asio::ip::make_address(addr_string);
+-      session.video.peer.address(addr);
++      session.video.peer.address(remote_address);
+       session.video.peer.port(0);
+ 
+-      session.audio.peer.address(addr);
++      session.audio.peer.address(remote_address);
+       session.audio.peer.port(0);
+ 
+       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+@@ -2291,7 +2472,8 @@ namespace stream {
        session.audioThread = std::jthread {audioThread, &session};
        session.videoThread = std::jthread {videoThread, &session};
  
@@ -2964,7 +3191,7 @@ index 1291c9c..7008a0d 100644
  
        // If this is the first session, invoke the platform callbacks
        if (++running_sessions == 1) {
-@@ -2318,7 +2499,16 @@ namespace stream {
+@@ -2318,7 +2500,16 @@ namespace stream {
        session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
  
        session->config = config;
@@ -2983,7 +3210,7 @@ index 1291c9c..7008a0d 100644
        session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
        session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
 diff --git a/src/stream.h b/src/stream.h
-index c0b0f96..0f0ee1c 100644
+index c0b0f96..5cb86a8 100644
 --- a/src/stream.h
 +++ b/src/stream.h
 @@ -41,6 +41,8 @@ namespace stream {
@@ -2995,7 +3222,21 @@ index c0b0f96..0f0ee1c 100644
    namespace session {
      /**
       * @brief Enumerates supported state options.
-@@ -94,5 +96,6 @@ namespace stream {
+@@ -64,10 +66,11 @@ namespace stream {
+      * @brief Start a streaming session for the supplied peer address.
+      *
+      * @param session Active streaming or pairing session for the request.
+-     * @param addr_string Addr string.
++     * @param remote_address RTSP peer used to match incoming media pings.
++     * @param local_address RTSP interface used to send media back to this peer.
+      * @return Start status.
+      */
+-    int start(session_t &session, const std::string &addr_string);
++    int start(session_t &session, const boost::asio::ip::address &remote_address, const boost::asio::ip::address &local_address);
+     /**
+      * @brief Stop a streaming session and prevent more packets from being queued.
+      *
+@@ -94,5 +97,6 @@ namespace stream {
       * @return PEM certificate associated with the session's client.
       */
      const std::string &client_cert(session_t &session);

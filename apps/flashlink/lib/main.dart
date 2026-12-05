@@ -225,6 +225,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                     label: const Text('刷新状态'))),
           ]),
         ])),
+        if (saved != null)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: busy ? null : () => _showResult(controller.openWanSettings(device.id)),
+              icon: const Icon(Icons.settings_ethernet_rounded),
+              label: const Text('高级连接设置'),
+            ),
+          ),
         const SizedBox(height: 12),
         FlCard(
           color: p.blueSoft,
@@ -755,7 +764,7 @@ class _Help extends StatelessWidget {
     (
       Icons.verified_user_outlined,
       '核对配对码',
-      '首次连接时核对两端的完整确认码，在电脑上点“允许连接”。之后即使换了网络，也可以点此前配对的电脑尝试直连。'
+      '首次连接时核对两端的完整确认码，在电脑上点“允许连接”。换网后点已配对的电脑，应用会自动尝试直连或可用的服务器中转。'
     ),
   ];
 

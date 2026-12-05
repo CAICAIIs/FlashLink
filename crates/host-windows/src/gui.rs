@@ -942,6 +942,7 @@ pub fn window(options: Options) -> Result<(), String> {
         }
         for event in event_rx.try_iter() {
             match event {
+                Event::Wan(_) => (),
                 Event::UpdateIdle(idle) => update_idle = idle,
                 Event::StoppedForUpdate => {
                     handoff = true;

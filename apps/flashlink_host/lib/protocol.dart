@@ -265,6 +265,21 @@ class UpdateInfo {
   final OfferInfo? offer;
 }
 
+class WanInfo {
+  WanInfo.fromJson(Map<String, Object?> data)
+      : registration = _string(data['registration']),
+        connected = _intOrNull(data['connected']) ?? 0,
+        relayed = _intOrNull(data['relayed']) ?? 0,
+        connecting = _intOrNull(data['connecting']) ?? 0,
+        mapping = _string(data['mapping']);
+
+  final String registration;
+  final int connected;
+  final int relayed;
+  final int connecting;
+  final String mapping;
+}
+
 /// The complete host state pushed by `welcome` and `snapshot` frames.
 class Snapshot {
   const Snapshot({
@@ -274,6 +289,7 @@ class Snapshot {
     required this.privacy,
     required this.update,
     this.address,
+    this.wan,
     this.port,
     this.consent,
     this.devices,
@@ -289,6 +305,7 @@ class Snapshot {
         privacy: PrivacyInfo.fromJson(_map(json['privacy'])),
         update: UpdateInfo.fromJson(_map(json['update'])),
         address: _string(json['address']).isEmpty ? null : _string(json['address']),
+        wan: _map(json['wan']) == null ? null : WanInfo.fromJson(_map(json['wan'])!),
         port: _intOrNull(json['port']),
         consent: _map(json['consent']) == null
             ? null
@@ -308,6 +325,7 @@ class Snapshot {
   final PrivacyInfo privacy;
   final UpdateInfo update;
   final String? address;
+  final WanInfo? wan;
   final int? port;
   final ConsentRequest? consent;
   final List<DeviceInfo>? devices;

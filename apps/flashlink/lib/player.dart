@@ -42,6 +42,7 @@ abstract interface class Player {
   Future<void> launch(String host, String name, String deviceId, int attemptId,
       VoidCallback onOpened);
   Future<void> openSettings();
+  Future<void> openWanSettings(String deviceId);
 }
 
 /// The native launch result completes when the embedded activity returns.
@@ -74,6 +75,10 @@ final class AndroidPlayer implements Player {
 
   @override
   Future<void> openSettings() => channel.invokeMethod<void>('settings');
+
+  @override
+  Future<void> openWanSettings(String deviceId) =>
+      channel.invokeMethod<void>('wanSettings', {'id': deviceId});
 
   @override
   Future<void> launch(String host, String name, String deviceId, int attemptId,

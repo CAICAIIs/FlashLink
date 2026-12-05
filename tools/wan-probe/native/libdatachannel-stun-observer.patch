@@ -1,0 +1,29 @@
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -102,15 +102,18 @@
+ 	std::vector<IceServer> servers = config.iceServers;
+ 	std::shuffle(servers.begin(), servers.end(), utils::random_engine());
+ 
+-	// Pick a STUN server
+-	for (auto &server : servers) {
++	// Preserve the configured primary before the optional IPv4 observer.
++	jconfig.relay_only = config.iceTransportPolicy == TransportPolicy::Relay;
++	for (const auto &server : config.iceServers) {
+ 		if (!server.hostname.empty() && server.type == IceServer::Type::Stun) {
+-			if (server.port == 0)
+-				server.port = 3478; // STUN UDP port
+-			PLOG_INFO << "Using STUN server \"" << server.hostname << ":" << server.port << "\"";
+-			jconfig.stun_server_host = server.hostname.c_str();
+-			jconfig.stun_server_port = server.port;
+-			break;
++			if (!jconfig.stun_server_host) {
++				jconfig.stun_server_host = server.hostname.c_str();
++				jconfig.stun_server_port = server.port ? server.port : 3478;
++			} else {
++				jconfig.alternate_stun_host = server.hostname.c_str();
++				jconfig.alternate_stun_port = server.port ? server.port : 3478;
++				break;
++			}
+ 		}
+ 	}
+ 

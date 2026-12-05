@@ -1,0 +1,298 @@
+--- a/include/juice/juice.h
++++ b/include/juice/juice.h
+@@ -115,6 +115,11 @@
+ 	juice_cb_recv_t cb_recv;
+ 
+ 	void *user_ptr;
++
++	// Optional second IPv4 Binding destination, pre-resolved by the caller.
++	const char *alternate_stun_host;
++	uint16_t alternate_stun_port;
++	bool relay_only;
+ 
+ } juice_config_t;
+ 
+--- a/src/agent.h
++++ b/src/agent.h
+@@ -57,8 +57,7 @@
+ #define NOMINATION_TIMEOUT 2000
+ 
+ // TURN refresh period
+-#define TURN_LIFETIME 600000                        // msecs (10 min)
+-#define TURN_REFRESH_PERIOD (TURN_LIFETIME - 60000) // msecs (lifetime - 1 min)
++#define TURN_LIFETIME 120000 // ms; bounds orphaned allocations after a hard exit
+ 
+ // Max STUN and TURN server entries
+ #define MAX_SERVER_ENTRIES_COUNT 2 // max STUN server entries
+@@ -68,7 +67,7 @@
+ #define MAX_TURN_REDIRECTIONS 1
+ 
+ // Compute max candidates and entries count
+-#define MAX_STUN_SERVER_RECORDS_COUNT MAX_SERVER_ENTRIES_COUNT
++#define MAX_STUN_SERVER_RECORDS_COUNT (MAX_SERVER_ENTRIES_COUNT + 1)
+ #define MAX_HOST_CANDIDATES_COUNT ((ICE_MAX_CANDIDATES_COUNT - MAX_STUN_SERVER_RECORDS_COUNT) / 2)
+ #define MAX_PEER_REFLEXIVE_CANDIDATES_COUNT MAX_HOST_CANDIDATES_COUNT
+ #define MAX_CANDIDATE_PAIRS_COUNT (ICE_MAX_CANDIDATES_COUNT * (1 + MAX_RELAY_ENTRIES_COUNT))
+@@ -99,6 +98,7 @@
+ } agent_stun_entry_state_t;
+ 
+ typedef struct agent_turn_state {
++	timediff_t refresh_period; // half the lifetime granted by the server, in ms
+ 	turn_map_t map;
+ 	stun_credentials_t credentials;
+ 	const char *password;
+@@ -149,6 +149,10 @@
+ 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
+ 	timestamp_t nomination_timestamp;
+ 	bool gathering_done;
++	agent_stun_entry_t *alternate_stun_entry;
++	addr_record_t primary_mapping;
++	addr_record_t alternate_mapping;
++	timestamp_t stun_sample_deadline;
+ 
+ 	conn_registry_t *registry;
+ 	int conn_index;
+@@ -205,7 +209,7 @@
+ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
+                                 agent_stun_entry_t *entry);
+ int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entry_t *entry,
+-                                     stun_method_t method);
++                                     stun_method_t method, uint32_t lifetime);
+ int agent_process_turn_create_permission(juice_agent_t *agent, const stun_message_t *msg,
+                                          agent_stun_entry_t *entry);
+ int agent_send_turn_create_permission_request(juice_agent_t *agent, agent_stun_entry_t *entry,
+--- a/src/agent.c
++++ b/src/agent.c
+@@ -100,6 +100,9 @@
+ 	agent->config.concurrency_mode = config->concurrency_mode;
+ 	agent->config.stun_server_host = alloc_string_copy(config->stun_server_host, &alloc_failed);
+ 	agent->config.stun_server_port = config->stun_server_port;
++	agent->config.alternate_stun_host = alloc_string_copy(config->alternate_stun_host, &alloc_failed);
++	agent->config.alternate_stun_port = config->alternate_stun_port;
++	agent->config.relay_only = config->relay_only;
+ 	agent->config.bind_address = alloc_string_copy(config->bind_address, &alloc_failed);
+ 	agent->config.local_port_range_begin = config->local_port_range_begin;
+ 	agent->config.local_port_range_end = config->local_port_range_end;
+@@ -166,6 +169,17 @@
+ 	}
+ 
+ 	if (agent->conn_impl) {
++		// RFC 8656 8.1. Release each allocation while its authenticated
++		// socket is still alive, including unused fallback candidates.
++		conn_lock(agent);
++		for (int i = 0; i < agent->entries_count; ++i) {
++			agent_stun_entry_t *entry = agent->entries + i;
++			if (entry->turn && entry->turn->sent_with_credentials) {
++				juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++				agent_send_turn_allocate_request(agent, entry, STUN_METHOD_REFRESH, 0);
++			}
++		}
++		conn_unlock(agent);
+ 		conn_destroy(agent);
+ 	}
+ 
+@@ -180,6 +194,7 @@
+ 
+ 	// Free strings in config
+ 	free((void *)agent->config.stun_server_host);
++	free((void *)agent->config.alternate_stun_host);
+ 	for (int i = 0; i < agent->config.turn_servers_count; ++i) {
+ 		juice_turn_server_t *turn_server = agent->config.turn_servers + i;
+ 		free((void *)turn_server->host);
+@@ -340,6 +355,24 @@
+ 	}
+ 
+ 	return 0;
++}
++
++static agent_stun_entry_t *register_stun_server(juice_agent_t *agent, const addr_record_t *record,
++                                                timediff_t delay) {
++	if (agent->entries_count >= MAX_STUN_ENTRIES_COUNT)
++		return NULL;
++	for (int i = 0; i < agent->entries_count; ++i) {
++		agent_stun_entry_t *entry = agent->entries + i;
++		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER && addr_record_is_equal(&entry->record, record, true))
++			return NULL;
++	}
++	agent_stun_entry_t *entry = agent->entries + agent->entries_count++;
++	entry->type = AGENT_STUN_ENTRY_TYPE_SERVER;
++	entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
++	entry->record = *record;
++	juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++	agent_arm_transmission(agent, entry, delay);
++	return entry;
+ }
+ 
+ int agent_resolve_servers(juice_agent_t *agent) {
+@@ -469,24 +502,22 @@
+ 
+ 			JLOG_INFO("Using STUN server %s:%s", agent->config.stun_server_host, service);
+ 
+-			for (int i = 0; i < records_count; ++i) {
+-				if (i >= MAX_SERVER_ENTRIES_COUNT)
+-					break;
+-				JLOG_VERBOSE("Registering STUN entry %d for server request", agent->entries_count);
+-				agent_stun_entry_t *entry = agent->entries + agent->entries_count;
+-				entry->type = AGENT_STUN_ENTRY_TYPE_SERVER;
+-				entry->state = AGENT_STUN_ENTRY_STATE_PENDING;
+-				entry->pair = NULL;
+-				entry->record = records[i];
+-				juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+-				entry->transaction_id_expired = false;
+-				++agent->entries_count;
+-
+-				agent_arm_transmission(agent, entry, STUN_PACING_TIME * i);
+-			}
++			for (int i = 0; i < records_count && i < MAX_SERVER_ENTRIES_COUNT; ++i)
++				register_stun_server(agent, &records[i], STUN_PACING_TIME * i);
+ 		} else {
+ 			JLOG_ERROR("STUN server address resolution failed");
+ 		}
++	}
++
++	if (agent->config.alternate_stun_host) {
++		addr_record_t record = {0};
++		struct sockaddr_in *dest = (struct sockaddr_in *)&record.addr;
++		dest->sin_family = AF_INET;
++		dest->sin_port = htons(agent->config.alternate_stun_port);
++		record.len = sizeof(*dest);
++		record.socktype = SOCK_DGRAM;
++		if (inet_pton(AF_INET, agent->config.alternate_stun_host, &dest->sin_addr) == 1)
++			agent->alternate_stun_entry = register_stun_server(agent, &record, STUN_PACING_TIME);
+ 	}
+ 
+ 	agent_update_gathering_done(agent);
+@@ -924,6 +955,16 @@
+ 		agent_stun_entry_t *entry = agent->entries + i;
+ 
+ 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
++			if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER && agent->stun_sample_deadline) {
++				if (now >= agent->stun_sample_deadline) {
++					entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
++					entry->next_transmission = 0;
++					agent_update_gathering_done(agent);
++					continue;
++				}
++				if (*next_timestamp > agent->stun_sample_deadline)
++					*next_timestamp = agent->stun_sample_deadline;
++			}
+ 			if (entry->next_transmission > now)
+ 				continue;
+ 
+@@ -962,7 +1003,7 @@
+ 				int ret;
+ 				switch (entry->type) {
+ 				case AGENT_STUN_ENTRY_TYPE_RELAY:
+-					ret = agent_send_turn_allocate_request(agent, entry, STUN_METHOD_ALLOCATE);
++					ret = agent_send_turn_allocate_request(agent, entry, STUN_METHOD_ALLOCATE, TURN_LIFETIME / 1000);
+ 					break;
+ 
+ 				default:
+@@ -1035,7 +1076,7 @@
+ 				// RFC 8445 5.1.1.4. Keeping Candidates Alive:
+ 				// Refreshes for allocations are done using the Refresh transaction, as described in
+ 				// [RFC5766]
+-				ret = agent_send_turn_allocate_request(agent, entry, STUN_METHOD_REFRESH);
++				ret = agent_send_turn_allocate_request(agent, entry, STUN_METHOD_REFRESH, TURN_LIFETIME / 1000);
+ 				break;
+ 			case AGENT_STUN_ENTRY_TYPE_SERVER:
+ 				// RFC 8445 5.1.1.4. Keeping Candidates Alive:
+@@ -1536,8 +1577,29 @@
+ 		JLOG_DEBUG("Received STUN Binding success response from %s",
+ 		           entry->type == AGENT_STUN_ENTRY_TYPE_CHECK ? "peer" : "server");
+ 
+-		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER)
++		if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER) {
++			if (!addr_record_is_equal(src, &entry->record, true) || relayed)
++				return -1;
+ 			JLOG_INFO("STUN server binding successful");
++			if (msg->mapped.len && msg->mapped.addr.ss_family == AF_INET &&
++			    addr_get_port((const struct sockaddr *)&msg->mapped.addr) != 0 &&
++			    !addr_is_any((const struct sockaddr *)&msg->mapped.addr)) {
++				const bool alternate = entry == agent->alternate_stun_entry;
++				addr_record_t *slot = alternate ? &agent->alternate_mapping : &agent->primary_mapping;
++				if (!slot->len) {
++					*slot = msg->mapped;
++					JLOG_DEBUG(alternate ? "Alternate IPv4 mapping observed" : "Primary IPv4 mapping observed");
++					if (agent->primary_mapping.len && agent->alternate_mapping.len) {
++						bool same = addr_record_is_equal(&agent->primary_mapping, &agent->alternate_mapping, true);
++						JLOG_DEBUG(same ? "IPv4 mappings match" : "IPv4 mappings differ");
++					}
++				}
++				// One successful observer is sufficient. Allow a second reply/retry but
++				// never delay a working route for the full STUN retransmission budget.
++				if (agent->alternate_stun_entry && !agent->stun_sample_deadline)
++					agent->stun_sample_deadline = current_timestamp() + 1000;
++			}
++		}
+ 
+ 		if (entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
+ 			entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
+@@ -1799,6 +1861,10 @@
+ 
+ 	// Direct send
+ 	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
++	if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && msg_class == STUN_CLASS_REQUEST &&
++	    entry->record.addr.ss_family == AF_INET && entry->pair && entry->pair->remote &&
++	    entry->pair->remote->type == ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE)
++		JLOG_DEBUG(ret < 0 ? "IPv4 srflx peer check send failed" : "IPv4 srflx peer check sent");
+ 	if (ret < 0) {
+ 		if (ret == -SENETUNREACH)
+ 			JLOG_INFO("STUN binding failed: Network unreachable");
+@@ -1830,9 +1896,14 @@
+ 		JLOG_DEBUG("Received TURN %s success response",
+ 		           msg->msg_method == STUN_METHOD_ALLOCATE ? "Allocate" : "Refresh");
+ 
++		if (msg->lifetime_set && msg->lifetime > 0) {
++			uint32_t granted = msg->lifetime < TURN_LIFETIME / 1000 ? msg->lifetime : TURN_LIFETIME / 1000;
++			entry->turn->refresh_period = (timediff_t)granted * 500;
++		}
+ 		if (msg->msg_method == STUN_METHOD_REFRESH) {
+ 			JLOG_DEBUG("TURN refresh successful");
+-			// There is nothing to do
++			if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE)
++				agent_arm_keepalive(agent, entry);
+ 			break;
+ 		}
+ 
+@@ -1994,7 +2065,7 @@
+ }
+ 
+ int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entry_t *entry,
+-                                     stun_method_t method) {
++                                     stun_method_t method, uint32_t lifetime) {
+ 	if (method != STUN_METHOD_ALLOCATE && method != STUN_METHOD_REFRESH)
+ 		return -1;
+ 
+@@ -2016,7 +2087,8 @@
+ 	msg.msg_method = method;
+ 	memcpy(msg.transaction_id, entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+ 
+-	msg.lifetime = TURN_LIFETIME / 1000; // seconds
++	msg.lifetime_set = true; // zero is the explicit deallocation request
++	msg.lifetime = lifetime;
+ 
+ 	// Include allocation attributes in Allocate request only
+ 	if (method == STUN_METHOD_ALLOCATE) {
+@@ -2525,7 +2597,9 @@
+ int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *remote) {
+ 	// Here is the trick: local non-relayed candidates are undifferentiated for sending.
+ 	// Therefore, we don't need to match remote candidates with local ones.
+-	if (agent_add_candidate_pair(agent, NULL, remote))
++	// Hiding host candidates in SDP alone still permits peer-reflexive checks
++	// to bypass TURN. Enforce relay-only policy in the actual checklist.
++	if (!agent->config.relay_only && agent_add_candidate_pair(agent, NULL, remote))
+ 		return -1;
+ 
+ 	// However, we need still to differenciate local relayed candidates
+@@ -2568,7 +2642,9 @@
+ 	timediff_t period;
+ 	switch (entry->type) {
+ 	case AGENT_STUN_ENTRY_TYPE_RELAY:
+-		period = agent->remote.candidates_count > 0 ? TURN_REFRESH_PERIOD : STUN_KEEPALIVE_PERIOD;
++		period = entry->turn->refresh_period ? entry->turn->refresh_period : TURN_LIFETIME / 2;
++		if (agent->remote.candidates_count == 0 && period > STUN_KEEPALIVE_PERIOD)
++			period = STUN_KEEPALIVE_PERIOD;
+ 		break;
+ 	case AGENT_STUN_ENTRY_TYPE_SERVER:
+ 		period = STUN_KEEPALIVE_PERIOD;

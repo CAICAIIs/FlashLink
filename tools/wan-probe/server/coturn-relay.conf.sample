@@ -1,0 +1,38 @@
+# Generate a private configuration with configure-turn.sh before running coturn.
+realm=flashlink
+use-auth-secret
+fingerprint
+listening-port=@PORT@
+# configure-turn.sh requires an IPv4 address for both sockets. An IPv6 peer
+# deny range starting at :: would also match public IPv4 peers in coturn 4.6.
+listening-ip=@LOCAL_IP@
+relay-ip=@LOCAL_IP@
+external-ip=@PUBLIC_IP@/@LOCAL_IP@
+min-port=49160
+max-port=49259
+no-tcp
+no-tcp-relay
+no-tls
+no-dtls
+no-cli
+no-rfc5780
+no-software-attribute
+no-multicast-peers
+# Quotas are per username and server-wide. Bandwidth values are bytes/second.
+user-quota=8
+total-quota=64
+max-allocate-lifetime=120
+max-bps=10000000
+bps-capacity=40000000
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.0.0.0-192.0.0.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=198.18.0.0-198.19.255.255
+denied-peer-ip=224.0.0.0-255.255.255.255
+log-file=stdout
+simple-log

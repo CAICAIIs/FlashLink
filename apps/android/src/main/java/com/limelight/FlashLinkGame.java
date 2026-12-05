@@ -35,9 +35,11 @@ import java.util.concurrent.Future;
 public final class FlashLinkGame extends Game {
     static final String DEADLINE = "dev.flashlink.recoveryDeadline";
     static final String WAN_BRIDGE = "dev.flashlink.wanBridge";
+    static final String PUBLIC_DIRECT = "dev.flashlink.publicDirect";
     static final int NETWORK_LOST = RESULT_FIRST_USER + 1;
     static final int EXPIRED = RESULT_FIRST_USER + 2;
     static final int STREAM_FAILED = RESULT_FIRST_USER + 3;
+    static final int RETRY_WITH_ICE = RESULT_FIRST_USER + 4;
     static final String ERROR_TITLE = "dev.flashlink.errorTitle";
     static final String ERROR_DETAIL = "dev.flashlink.errorDetail";
     static final String LOG = "FlashLinkSession";
@@ -49,6 +51,7 @@ public final class FlashLinkGame extends Game {
     private long recoveryDeadline;
     private final FlashLinkReconnect.PlaybackLoss playbackLoss = new FlashLinkReconnect.PlaybackLoss();
     private long startedAt;
+    private boolean switchingToIce;
     private boolean foreground;
     private FlashLinkConnectionScreen connectingScreen;
     private String startupDiagnostic;
@@ -335,6 +338,7 @@ public final class FlashLinkGame extends Game {
             timer.removeCallbacks(expire);
             if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame();
             Log.i(LOG, recoveryDeadline == 0 ? "STREAM_STARTED" : "STREAM_RESUMED");
+            FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "stream_started");
             if (privacyLease == null) privacyLease = startLease(null);
             else privacyLease.connected();
             if (!managedAudio() && recoveryDeadline == 0) {
@@ -368,6 +372,9 @@ public final class FlashLinkGame extends Game {
 
     private void streamReady() {
         if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()) return;
+        FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "first_frame_presented");
+        FlashLinkWanSettings.record(this, getIntent().getStringExtra(FlashLinkActivity.ID),
+                getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         startupDiagnostic = null;
         dismissConnectionProgress();
         streamStatus = new FlashLinkStreamStatus(this);
@@ -561,7 +568,7 @@ public final class FlashLinkGame extends Game {
 
     @Override public void connectionTerminated(int code) {
         runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed()) return;
+            if (isFinishing() || isDestroyed() || switchingToIce) return;
             if (privacy.leaving()) {
                 closeLiveSettings();
                 closeLease(true);
@@ -574,7 +581,14 @@ public final class FlashLinkGame extends Game {
             }
             releaseControls();
             closeLiveSettings();
-            closeLease(!FlashLinkReconnect.transportLost(code));
+            boolean retryIce = foreground && FlashLinkReconnect.retryBeforeFirstFrame(
+                    canRetryPublicRoute(), activeQuality != null, code);
+            closeLease(!retryIce && !FlashLinkReconnect.transportLost(code));
+            if (retryIce) {
+                Log.i(LOG, "PUBLIC_ROUTE_LOST_BEFORE_FIRST_FRAME " + code);
+                switchToIce();
+                return;
+            }
             if (!FlashLinkReconnect.transportLost(code) || (startedAt == 0 && recoveryDeadline == 0)) {
                 timer.removeCallbacks(expire);
                 // Upstream collects connectivity diagnostics before displaying its error screen.
@@ -588,12 +602,26 @@ public final class FlashLinkGame extends Game {
     @Override public void stageFailed(String stage, int ports, int error) {
         if (isFinishing()) return;
         runOnUiThread(() -> { if (startedAt == 0) closeLease(false); });
-        if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
+        boolean rtsp = (ports & MoonBridge.ML_PORT_FLAG_TCP_48010) != 0;
+        boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
+        if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
+            runOnUiThread(this::switchToIce);
+        } else if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
             runOnUiThread(this::transportInterrupted);
         } else {
             timer.removeCallbacks(expire);
             super.stageFailed(stage, ports, error);
         }
+    }
+
+    private boolean canRetryPublicRoute() {
+        return recoveryDeadline == 0 && getIntent().getBooleanExtra(PUBLIC_DIRECT, false);
+    }
+
+    private void switchToIce() {
+        if (switchingToIce || isFinishing() || isDestroyed()) return;
+        switchingToIce = true;
+        stopConnectionForQuality(() -> endWith(RETRY_WITH_ICE, 0));
     }
 
     private void transportInterrupted() {

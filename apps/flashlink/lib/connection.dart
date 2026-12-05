@@ -122,6 +122,16 @@ final class ConnectionController extends ChangeNotifier {
     return null;
   }
 
+  Future<String?> openWanSettings(String deviceId) async {
+    if (_disposed || phase != SessionPhase.idle || !_paired.containsKey(deviceId)) return null;
+    try {
+      await _player.openWanSettings(deviceId);
+      return null;
+    } catch (_) {
+      return '无法打开这台电脑的连接设置。';
+    }
+  }
+
   Future<String?> connect(NearbyDevice device) async {
     if (_locating) return null;
     final target = _visible.contains(device.id)

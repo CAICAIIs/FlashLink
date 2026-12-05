@@ -187,6 +187,8 @@ pub struct UpdateInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub wan: Option<crate::wan::Status>,
     pub host_name: String,
     pub host_version: String,
     pub engine: EngineInfo,
@@ -203,6 +205,7 @@ pub struct Snapshot {
 
 /// Backend view of the host, folded from service events and rendered as snapshots.
 pub struct State {
+    wan: Option<crate::wan::Status>,
     host_name: String,
     engine: EngineInfo,
     address: Option<String>,
@@ -245,6 +248,7 @@ fn engine_info(state: EngineState, title: &str, details: &str) -> EngineInfo {
 impl State {
     pub fn new(host_name: String) -> Self {
         Self {
+            wan: None,
             host_name,
             engine: engine_info(
                 EngineState::Starting,
@@ -266,6 +270,7 @@ impl State {
 
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            wan: self.wan,
             host_name: self.host_name.clone(),
             host_version: flashlink_update::WINDOWS_VERSION.to_string(),
             engine: self.engine.clone(),
@@ -324,6 +329,7 @@ impl State {
 
     /// Reset to the starting phase before the engine worker is launched again.
     pub fn restarting(&mut self) {
+        self.wan = None;
         self.engine = engine_info(
             EngineState::Starting,
             "正在启动串流引擎…",
@@ -337,6 +343,7 @@ impl State {
     }
 
     pub fn stopped(&mut self) {
+        self.wan = None;
         self.engine = engine_info(
             EngineState::Stopped,
             "串流引擎已停止",
@@ -353,6 +360,7 @@ impl State {
     pub fn apply(&mut self, event: &Event) -> Vec<ServerMsg> {
         let mut out = Vec::new();
         match event {
+            Event::Wan(status) => self.wan = Some(*status),
             Event::UpdateIdle(_) | Event::StoppedForUpdate => return out,
             Event::Paused(desktop) => {
                 let (title, details, note) = match desktop {
@@ -374,6 +382,7 @@ impl State {
                     Desktop::Ready => return out,
                 };
                 self.engine = engine_info(EngineState::Paused, title, details);
+                self.wan = None;
                 self.exe = None;
                 self.consent = None;
                 self.privacy = busy_privacy(note);
@@ -432,6 +441,7 @@ impl State {
             }
             Event::Dismiss => self.consent = None,
             Event::Failed(text) => {
+                self.wan = None;
                 self.engine = engine_info(EngineState::Failed, "主机未就绪", text);
                 self.exe = None;
                 self.port = None;

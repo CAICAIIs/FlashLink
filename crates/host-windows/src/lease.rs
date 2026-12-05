@@ -1,5 +1,5 @@
-//! Pairing is still available without a certificate. A playback heartbeat must prove possession of
-//! a currently enabled, exactly pinned Moonlight identity through the TLS client handshake.
+//! Only a local pairing request may omit its certificate. Every authenticated client proves
+//! possession of a currently enabled Moonlight identity during the TLS handshake.
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{pem::PemObject, CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -8,8 +8,15 @@ use sha2::{Digest, Sha256};
 
 use std::{fs, io, path::PathBuf};
 
+#[derive(Clone, Copy, Debug)]
+pub enum ClientAuth {
+    LocalPairing,
+    Paired,
+    Session([u8; 32]),
+}
+
 #[derive(Debug)]
-pub struct PairedClients(pub PathBuf, pub Option<[u8; 32]>);
+pub struct PairedClients(pub PathBuf, pub ClientAuth);
 impl PairedClients {
     pub fn enabled(&self) -> io::Result<Vec<CertificateDer<'static>>> {
         let data: serde_json::Value = serde_json::from_slice(&fs::read(&self.0)?)?;
@@ -37,7 +44,7 @@ impl PairedClients {
 }
 impl ClientCertVerifier for PairedClients {
     fn client_auth_mandatory(&self) -> bool {
-        self.1.is_some()
+        !matches!(self.1, ClientAuth::LocalPairing)
     }
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
@@ -48,12 +55,14 @@ impl ClientCertVerifier for PairedClients {
         _: &[CertificateDer<'_>],
         _: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
+        if let ClientAuth::Session(required) = self.1 {
+            if required != <[u8; 32]>::from(Sha256::digest(cert.as_ref())) {
+                return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
+            }
+        }
         if self
-            .1
-            .is_none_or(|required| required == <[u8; 32]>::from(Sha256::digest(cert.as_ref())))
-            && self
-                .enabled()
-                .is_ok_and(|list| list.iter().any(|known| known == cert))
+            .enabled()
+            .is_ok_and(|list| list.iter().any(|known| known == cert))
         {
             Ok(ClientCertVerified::assertion())
         } else {
@@ -109,7 +118,9 @@ mod tests {
             fs::write(&file, json!({"root":{"named_devices":devices}}).to_string()).unwrap()
         };
         let leaf = CertificateDer::from_pem_slice(a.as_bytes()).unwrap();
-        let verifier = PairedClients(file.clone(), None);
+        let verifier = PairedClients(file.clone(), ClientAuth::Paired);
+        assert!(verifier.client_auth_mandatory());
+        assert!(!PairedClients(file.clone(), ClientAuth::LocalPairing).client_auth_mandatory());
         let other = CertificateDer::from_pem_slice(b.as_bytes()).unwrap();
         write(json!([{"cert":a,"enabled":"true"},{"cert":b,"enabled":"false"}]));
         assert!(verifier
@@ -121,7 +132,10 @@ mod tests {
         let first = json!({"uuid":"dev-1","name":"Pixel 9","cert":a,"enabled":true});
         let mut second = json!({"uuid":"dev-2","name":"Pixel 9","cert":b,"enabled":true});
         write(json!([first, second]));
-        let session = PairedClients(file.clone(), Some(Sha256::digest(leaf.as_ref()).into()));
+        let session = PairedClients(
+            file.clone(),
+            ClientAuth::Session(Sha256::digest(leaf.as_ref()).into()),
+        );
         assert!(session.client_auth_mandatory());
         assert!(session
             .verify_client_cert(&leaf, &[], UnixTime::now())

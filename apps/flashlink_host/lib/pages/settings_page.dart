@@ -205,6 +205,10 @@ class _GeneralSettingsTab extends StatelessWidget {
               ),
             )
           else ...[
+            if (snapshot.wan case final wan?) ...[
+              _WanSettingsCard(info: wan, port: snapshot.port),
+              const SizedBox(height: FlSpace.lg),
+            ],
             FlEntrance(
               index: 1,
               child: _UpdateStatusCard(
@@ -231,6 +235,55 @@ class _GeneralSettingsTab extends StatelessWidget {
               ),
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+class _WanSettingsCard extends StatelessWidget {
+  const _WanSettingsCard({required this.info, required this.port});
+  final WanInfo info;
+  final int? port;
+
+  @override
+  Widget build(BuildContext context) {
+    final registration = switch (info.registration) {
+      'needs_pairing' => '先在同一 Wi-Fi 下配对手机或平板。',
+      'registering' => '正在向协调服务登记…',
+      'registered' => '已登记。在外网也可以点已配对的电脑尝试连接。',
+      'coordinator_unavailable' => '暂时无法联系协调服务。局域网仍可连接，主机会自动重试。',
+      'pairing_data_unavailable' => '暂时无法读取授权设备，正在重试。',
+      'component_unavailable' => '无法启动跨网组件。请检查运行日志，或重新安装完整的 Windows 版本。',
+      _ => '正在获取登记状态…',
+    };
+    final direct = info.connected - info.relayed;
+    final summary = info.connected > 0
+        ? [
+            if (direct > 0) '直连 $direct 个会话',
+            if (info.relayed > 0) '服务器中转 ${info.relayed} 个会话',
+          ].join(' · ')
+        : info.connecting > 0 ? '正在建立跨网连接…' : registration;
+    final mapping = switch (info.mapping) {
+      'mapped' => '路由器已建立临时 UDP 映射',
+      'unneeded' => '主机已有公网 IPv4 地址，无需映射',
+      'checking' => '正在向路由器请求临时 UDP 映射…',
+      'unavailable' => '路由器未提供可用的自动映射',
+      _ => '发起跨网连接时检测',
+    };
+    return FlCard(
+      padding: EdgeInsets.zero,
+      child: ExpansionTile(
+        key: const PageStorageKey<String>('wan-settings'),
+        leading: const FlIconBadge(Icons.public_outlined),
+        title: const Text('跨网连接'),
+        subtitle: Text(summary),
+        childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+        expandedCrossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (summary != registration) Text(registration),
+          Text('路由器自动映射 · $mapping'),
+          if (port != null) Text('本机串流基准端口 · $port'),
         ],
       ),
     );
