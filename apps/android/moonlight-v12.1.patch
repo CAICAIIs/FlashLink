@@ -932,8 +932,9 @@ diff --git a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchCo
 index 7ed8f09..f365ee7 100644
 --- a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
 +++ b/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
-@@ -4,15 +4,16 @@ import android.os.Handler;
+@@ -4,15 +4,17 @@ import android.os.Handler;
  import android.os.Looper;
++import android.view.HapticFeedbackConstants;
  import android.view.View;
 
 +import com.limelight.FlashLinkTrackpadMotion;
@@ -954,7 +955,7 @@ index 7ed8f09..f365ee7 100644
      private long originalTouchTime = 0;
      private boolean cancelled;
      private boolean confirmedMove;
-@@ -30,6 +31,7 @@ public class RelativeTouchContext implements TouchContext {
+@@ -30,6 +32,7 @@ public class RelativeTouchContext implements TouchContext {
      private final View targetView;
      private final PreferenceConfiguration prefConfig;
      private final Handler handler;
@@ -962,7 +963,11 @@ index 7ed8f09..f365ee7 100644
 
      private final Runnable dragTimerRunnable = new Runnable() {
          @Override
-@@ -50,39 +52,13 @@ public class RelativeTouchContext implements TouchContext {
+@@ -47,42 +49,17 @@ public class RelativeTouchContext implements TouchContext {
+             // We haven't been cancelled before the timer expired so begin dragging
+             confirmedDrag = true;
+             conn.sendMouseButtonDown(getMouseButtonIndex());
++            targetView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
          }
      };
 
