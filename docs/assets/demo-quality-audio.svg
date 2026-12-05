@@ -1,0 +1,185 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 248" width="860" height="248" role="img" aria-label="FlashLink 会话内实时调画质与全桌面音频路由演示">
+  <defs>
+    <linearGradient id="bg3" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFF9FC" />
+      <stop offset="55%" stop-color="#FAFBFF" />
+      <stop offset="100%" stop-color="#F4F8FF" />
+    </linearGradient>
+    <linearGradient id="pink3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F69AC0" />
+      <stop offset="100%" stop-color="#E0669A" />
+    </linearGradient>
+    <linearGradient id="blue3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7CB5F8" />
+      <stop offset="100%" stop-color="#4A8BE0" />
+    </linearGradient>
+    <linearGradient id="brand3" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F69AC0" />
+      <stop offset="100%" stop-color="#4A8BE0" />
+    </linearGradient>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; }
+    .mono { font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace; }
+
+    /* Left Card: 6s Quality Tier cycle (Smooth -> High -> Ultra) */
+    .tier-pill {
+      animation: slideTier 6s ease-in-out infinite;
+    }
+    @keyframes slideTier {
+      0%, 26% { transform: translateX(0px); }
+      33%, 59% { transform: translateX(120px); }
+      66%, 92% { transform: translateX(240px); }
+      100% { transform: translateX(0px); }
+    }
+
+    .tab-q1 { animation: txtQ1 6s ease-in-out infinite; }
+    .tab-q2 { animation: txtQ2 6s ease-in-out infinite; }
+    .tab-q3 { animation: txtQ3 6s ease-in-out infinite; }
+    @keyframes txtQ1 { 0%, 27% { fill: #FFFFFF; } 32%, 95% { fill: #555B6E; } 100% { fill: #FFFFFF; } }
+    @keyframes txtQ2 { 0%, 27% { fill: #555B6E; } 33%, 60% { fill: #FFFFFF; } 65%, 100% { fill: #555B6E; } }
+    @keyframes txtQ3 { 0%, 60% { fill: #555B6E; } 66%, 93% { fill: #FFFFFF; } 98%, 100% { fill: #555B6E; } }
+
+    .bar-fill {
+      animation: fillBitrate 6s ease-in-out infinite;
+    }
+    @keyframes fillBitrate {
+      0%, 26% { transform: scaleX(0.28); }
+      33%, 59% { transform: scaleX(0.56); }
+      66%, 92% { transform: scaleX(1.0); }
+      100% { transform: scaleX(0.28); }
+    }
+
+    .mbps-10 { animation: showA 6s ease-in-out infinite; }
+    .mbps-20 { animation: showB 6s ease-in-out infinite; }
+    .mbps-40 { animation: showC 6s ease-in-out infinite; }
+    @keyframes showA { 0%, 27% { opacity: 1; } 32%, 95% { opacity: 0; } 100% { opacity: 1; } }
+    @keyframes showB { 0%, 27% { opacity: 0; } 33%, 60% { opacity: 1; } 65%, 100% { opacity: 0; } }
+    @keyframes showC { 0%, 60% { opacity: 0; } 66%, 93% { opacity: 1; } 98%, 100% { opacity: 0; } }
+
+    /* Right Card: 6s Audio Route cycle (Both -> Mobile Only) */
+    .audio-pill {
+      animation: slideAudio 6s ease-in-out infinite;
+    }
+    @keyframes slideAudio {
+      0%, 42% { transform: translateX(0px); }
+      50%, 92% { transform: translateX(180px); }
+      100% { transform: translateX(0px); }
+    }
+
+    .tab-a1 { animation: txtA1 6s ease-in-out infinite; }
+    .tab-a2 { animation: txtA2 6s ease-in-out infinite; }
+    @keyframes txtA1 { 0%, 44% { fill: #FFFFFF; } 50%, 93% { fill: #555B6E; } 98%, 100% { fill: #FFFFFF; } }
+    @keyframes txtA2 { 0%, 44% { fill: #555B6E; } 50%, 93% { fill: #FFFFFF; } 98%, 100% { fill: #555B6E; } }
+
+    .pc-sound-on { animation: pcOn 6s ease-in-out infinite; }
+    .pc-sound-off { animation: pcOff 6s ease-in-out infinite; }
+    @keyframes pcOn { 0%, 44% { opacity: 1; } 50%, 93% { opacity: 0; } 98%, 100% { opacity: 1; } }
+    @keyframes pcOff { 0%, 44% { opacity: 0; } 50%, 93% { opacity: 1; } 98%, 100% { opacity: 0; } }
+
+    /* Animated equalizer bars */
+    .eq1 { animation: eqBounce 0.9s ease-in-out infinite; }
+    .eq2 { animation: eqBounce 0.9s ease-in-out 0.2s infinite; }
+    .eq3 { animation: eqBounce 0.9s ease-in-out 0.4s infinite; }
+    .eq4 { animation: eqBounce 0.9s ease-in-out 0.15s infinite; }
+    @keyframes eqBounce {
+      0%, 100% { transform: scaleY(0.35); }
+      50% { transform: scaleY(1); }
+    }
+  </style>
+
+  <!-- Outer Light Canvas -->
+  <rect x="0" y="0" width="860" height="248" rx="20" fill="url(#bg3)" />
+  <rect x="1" y="1" width="858" height="246" rx="19" fill="none" stroke="#D8DFEE" stroke-width="1.5" />
+
+  <!-- ================= LEFT CARD: LIVE QUALITY ================= -->
+  <g class="font">
+    <rect x="20" y="20" width="400" height="208" rx="15" fill="#FFFFFF" stroke="#E4E9F4" stroke-width="1.2" />
+
+    <circle cx="40" cy="44" r="4.5" fill="#4A8BE0" />
+    <text x="52" y="48.5" fill="#232429" font-size="13" font-weight="600">会话内实时调画质</text>
+    <rect x="294" y="33" width="110" height="22" rx="11" fill="#EBF8F2" stroke="#B7E4D0" />
+    <text x="349" y="47.5" fill="#1F8A61" font-size="10" font-weight="600" text-anchor="middle">NVENC 不停流生效</text>
+
+    <!-- Segmented Quality Selector -->
+    <rect x="40" y="70" width="360" height="36" rx="10" fill="#F1F4FA" stroke="#E2E7F2" />
+    <g class="tier-pill">
+      <rect x="44" y="74" width="112" height="28" rx="8" fill="url(#blue3)" />
+    </g>
+    <text x="100" y="92" font-size="11.5" font-weight="600" text-anchor="middle" class="tab-q1">流畅 · 10M</text>
+    <text x="220" y="92" font-size="11.5" font-weight="600" text-anchor="middle" class="tab-q2">高清 · 20M</text>
+    <text x="340" y="92" font-size="11.5" font-weight="600" text-anchor="middle" class="tab-q3">超清 · 40M</text>
+
+    <!-- Bitrate Progress Bar -->
+    <text x="40" y="132" fill="#6D7282" font-size="11">目标码率</text>
+    <text x="398" y="132" fill="#3B7DD8" font-size="11.5" font-weight="700" text-anchor="end" class="mono mbps-10">10 Mbps · 1080p · 60帧</text>
+    <text x="398" y="132" fill="#2F6EC7" font-size="11.5" font-weight="700" text-anchor="end" class="mono mbps-20">20 Mbps · 1080p · 90帧</text>
+    <text x="398" y="132" fill="#D4508A" font-size="11.5" font-weight="700" text-anchor="end" class="mono mbps-40">40 Mbps · 1440p · 120帧</text>
+
+    <rect x="40" y="144" width="360" height="10" rx="5" fill="#EDF1F8" />
+    <g transform="translate(40, 144)">
+      <rect x="0" y="0" width="360" height="10" rx="5" fill="url(#brand3)" class="bar-fill" />
+    </g>
+
+    <!-- Feature Chips -->
+    <rect x="40" y="176" width="128" height="28" rx="8" fill="#F6F8FC" stroke="#E4E9F4" />
+    <text x="104" y="194" fill="#464C5E" font-size="10.5" text-anchor="middle">0.5–150M 自定义</text>
+
+    <rect x="178" y="176" width="106" height="28" rx="8" fill="#F6F8FC" stroke="#E4E9F4" />
+    <text x="231" y="194" fill="#464C5E" font-size="10.5" text-anchor="middle">独立调分辨率</text>
+
+    <rect x="294" y="176" width="106" height="28" rx="8" fill="#F6F8FC" stroke="#E4E9F4" />
+    <text x="347" y="194" fill="#464C5E" font-size="10.5" text-anchor="middle">实时延迟浮窗</text>
+  </g>
+
+  <!-- ================= RIGHT CARD: AUDIO ROUTING ================= -->
+  <g class="font">
+    <rect x="440" y="20" width="400" height="208" rx="15" fill="#FFFFFF" stroke="#E4E9F4" stroke-width="1.2" />
+
+    <circle cx="460" cy="44" r="4.5" fill="#E0669A" />
+    <text x="472" y="48.5" fill="#232429" font-size="13" font-weight="600">全桌面音频路由</text>
+    <rect x="708" y="33" width="116" height="22" rx="11" fill="#FEF1F7" stroke="#F6C8DC" />
+    <text x="766" y="47.5" fill="#C94B82" font-size="10" font-weight="600" text-anchor="middle">保留电脑原音量刻度</text>
+
+    <!-- Segmented Audio Selector -->
+    <rect x="460" y="70" width="360" height="36" rx="10" fill="#F1F4FA" stroke="#E2E7F2" />
+    <g class="audio-pill">
+      <rect x="464" y="74" width="172" height="28" rx="8" fill="url(#pink3)" />
+    </g>
+    <text x="550" y="92" font-size="11.5" font-weight="600" text-anchor="middle" class="tab-a1">两端同时播放</text>
+    <text x="730" y="92" font-size="11.5" font-weight="600" text-anchor="middle" class="tab-a2">仅手机 / 平板播放</text>
+
+    <!-- PC Endpoint Box -->
+    <rect x="460" y="122" width="170" height="60" rx="10" fill="#F8F9FD" stroke="#E4E9F4" />
+    <text x="476" y="142" fill="#232429" font-size="11" font-weight="600">Windows 扬声器 / 耳机</text>
+    <!-- PC Sound ON -->
+    <g class="pc-sound-on">
+      <text x="476" y="164" fill="#1F8A61" font-size="10.5">正在同步输出</text>
+      <g transform="translate(588, 168)">
+        <rect x="0" y="-18" width="4" height="18" rx="2" fill="#32A879" class="eq1" />
+        <rect x="8" y="-22" width="4" height="22" rx="2" fill="#32A879" class="eq2" />
+        <rect x="16" y="-14" width="4" height="14" rx="2" fill="#32A879" class="eq3" />
+      </g>
+    </g>
+    <!-- PC Sound MUTED -->
+    <g class="pc-sound-off">
+      <rect x="476" y="152" width="94" height="19" rx="9.5" fill="#FEF0F6" stroke="#F6C8DC" />
+      <text x="523" y="165" fill="#C94B82" font-size="9.5" font-weight="600" text-anchor="middle">已临时静音</text>
+    </g>
+
+    <!-- Mobile Endpoint Box -->
+    <rect x="650" y="122" width="170" height="60" rx="10" fill="#F6FAFF" stroke="#CCE0FA" />
+    <text x="666" y="142" fill="#232429" font-size="11" font-weight="600">手机 / 平板</text>
+    <text x="666" y="164" fill="#3B7DD8" font-size="10.5">全桌面声音播放</text>
+    <g transform="translate(776, 168)">
+      <rect x="0" y="-20" width="4" height="20" rx="2" fill="#F69AC0" class="eq4" />
+      <rect x="8" y="-24" width="4" height="24" rx="2" fill="#E0669A" class="eq1" />
+      <rect x="16" y="-18" width="4" height="18" rx="2" fill="#7CB5F8" class="eq2" />
+      <rect x="24" y="-22" width="4" height="22" rx="2" fill="#4A8BE0" class="eq3" />
+    </g>
+
+    <!-- Bottom Footer Hint -->
+    <text x="640" y="206" fill="#6D7282" font-size="10.5" text-anchor="middle">断开后可自动跟随手机/平板媒体音量，或保持电脑静音</text>
+  </g>
+</svg>

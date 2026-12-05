@@ -1,0 +1,308 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 310" width="860" height="310" role="img" aria-label="FlashLink 悬浮控制中心、75% 虚拟键盘与自定义快捷按键演示">
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFF9FC" />
+      <stop offset="55%" stop-color="#FAFBFF" />
+      <stop offset="100%" stop-color="#F4F8FF" />
+    </linearGradient>
+    <linearGradient id="screenSky2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EEF5FF" />
+      <stop offset="55%" stop-color="#F6F2FB" />
+      <stop offset="100%" stop-color="#FDEFF6" />
+    </linearGradient>
+    <linearGradient id="pink2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F69AC0" />
+      <stop offset="100%" stop-color="#E0669A" />
+    </linearGradient>
+    <linearGradient id="blue2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7CB5F8" />
+      <stop offset="100%" stop-color="#4A8BE0" />
+    </linearGradient>
+    <clipPath id="viewportClip">
+      <rect x="34" y="42" width="792" height="244" rx="14" />
+    </clipPath>
+  </defs>
+
+  <style>
+    .font { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; }
+    .mono { font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace; }
+
+    /* 9s animation cycle:
+       0-45%: Control Center expanded on right + Custom Shortcut Overlay active on left
+       45-92%: Control Center closes -> 75% Built-in PC Virtual Keyboard slides up and triggers Ctrl + C
+       92-100%: Keyboard slides down smoothly */
+    .dock-panel {
+      animation: dockCycle 9s ease-in-out infinite;
+    }
+    @keyframes dockCycle {
+      0%, 4% { opacity: 0; transform: translateX(18px); }
+      10%, 40% { opacity: 1; transform: translateX(0); }
+      46%, 100% { opacity: 0; transform: translateX(18px); }
+    }
+
+    .kbd-sheet {
+      animation: kbdCycle 9s ease-in-out infinite;
+    }
+    @keyframes kbdCycle {
+      0%, 46% { opacity: 0; transform: translateY(115px); }
+      54%, 88% { opacity: 1; transform: translateY(0); }
+      95%, 100% { opacity: 0; transform: translateY(115px); }
+    }
+
+    .shortcut-skip {
+      animation: skipPress 9s ease-in-out infinite;
+    }
+    .shortcut-skip-txt {
+      animation: skipTxt 9s ease-in-out infinite;
+    }
+    @keyframes skipPress {
+      0%, 16% { fill: #FFFFFF; fill-opacity: 0.86; stroke: #F2B5D0; }
+      20%, 30% { fill: #E0669A; fill-opacity: 0.96; stroke: #E0669A; }
+      35%, 100% { fill: #FFFFFF; fill-opacity: 0.86; stroke: #F2B5D0; }
+    }
+    @keyframes skipTxt {
+      0%, 16% { fill: #C94B82; }
+      20%, 30% { fill: #FFFFFF; }
+      35%, 100% { fill: #C94B82; }
+    }
+
+    .key-ctrl {
+      animation: ctrlGlow 9s ease-in-out infinite;
+    }
+    .key-ctrl-txt {
+      animation: ctrlTxt 9s ease-in-out infinite;
+    }
+    @keyframes ctrlGlow {
+      0%, 58% { fill: #F3F5FA; stroke: #DCE2EE; }
+      62%, 82% { fill: #E0669A; stroke: #E0669A; }
+      87%, 100% { fill: #F3F5FA; stroke: #DCE2EE; }
+    }
+    @keyframes ctrlTxt {
+      0%, 58% { fill: #353947; }
+      62%, 82% { fill: #FFFFFF; }
+      87%, 100% { fill: #353947; }
+    }
+
+    .key-c {
+      animation: cGlow 9s ease-in-out infinite;
+    }
+    .key-c-txt {
+      animation: cTxt 9s ease-in-out infinite;
+    }
+    @keyframes cGlow {
+      0%, 66% { fill: #F3F5FA; stroke: #DCE2EE; }
+      70%, 80% { fill: #4A8BE0; stroke: #4A8BE0; }
+      85%, 100% { fill: #F3F5FA; stroke: #DCE2EE; }
+    }
+    @keyframes cTxt {
+      0%, 66% { fill: #232429; }
+      70%, 80% { fill: #FFFFFF; }
+      85%, 100% { fill: #232429; }
+    }
+
+    .combo-toast {
+      animation: comboShow 9s ease-in-out infinite;
+    }
+    @keyframes comboShow {
+      0%, 67% { opacity: 0; transform: translateY(6px); }
+      71%, 83% { opacity: 1; transform: translateY(0); }
+      88%, 100% { opacity: 0; transform: translateY(6px); }
+    }
+
+    .mode-pill-1 {
+      animation: modeOne 9s ease-in-out infinite;
+    }
+    .mode-pill-2 {
+      animation: modeTwo 9s ease-in-out infinite;
+    }
+    @keyframes modeOne {
+      0%, 44% { opacity: 1; }
+      49%, 92% { opacity: 0; }
+      97%, 100% { opacity: 1; }
+    }
+    @keyframes modeTwo {
+      0%, 44% { opacity: 0; }
+      49%, 92% { opacity: 1; }
+      97%, 100% { opacity: 0; }
+    }
+  </style>
+
+  <!-- Outer Light Canvas -->
+  <rect x="0" y="0" width="860" height="310" rx="20" fill="url(#bg2)" />
+  <rect x="1" y="1" width="858" height="308" rx="19" fill="none" stroke="#D8DFEE" stroke-width="1.5" />
+
+  <!-- Top Header -->
+  <g class="font">
+    <circle cx="28" cy="22" r="4.5" fill="#E0669A" />
+    <text x="41" y="26" fill="#232429" font-size="12.5" font-weight="600">悬浮控制中心 · 自定义快捷按键 · 内置 75% PC 虚拟键盘</text>
+    <g class="mode-pill-1">
+      <rect x="688" y="10" width="142" height="22" rx="11" fill="#EEF5FF" stroke="#C5DDFC" />
+      <text x="759" y="25" fill="#3B7DD8" font-size="10.5" font-weight="600" text-anchor="middle">控制中心 &amp; 快捷键</text>
+    </g>
+    <g class="mode-pill-2">
+      <rect x="688" y="10" width="142" height="22" rx="11" fill="#FEF1F7" stroke="#F6C8DC" />
+      <text x="759" y="25" fill="#C94B82" font-size="10.5" font-weight="600" text-anchor="middle">75% 悬浮 PC 键盘</text>
+    </g>
+  </g>
+
+  <!-- Stream Viewport Frame -->
+  <rect x="30" y="38" width="800" height="252" rx="17" fill="#FFFFFF" stroke="#DCE3F0" stroke-width="1.5" />
+
+  <g clip-path="url(#viewportClip)">
+    <!-- Bright Airy Desktop Canvas -->
+    <rect x="34" y="42" width="792" height="244" fill="url(#screenSky2)" />
+    <!-- Subtle decorative light desktop window -->
+    <rect x="172" y="76" width="380" height="172" rx="10" fill="#FFFFFF" fill-opacity="0.88" stroke="#DCE3F0" />
+    <rect x="172" y="76" width="380" height="24" rx="10" fill="#F5F7FC" />
+    <circle cx="188" cy="88" r="3.5" fill="#E0669A" fill-opacity="0.85" />
+    <circle cx="200" cy="88" r="3.5" fill="#E0AE52" fill-opacity="0.85" />
+    <circle cx="212" cy="88" r="3.5" fill="#52BA8E" fill-opacity="0.85" />
+    <rect x="192" y="116" width="180" height="10" rx="5" fill="#E2E7F2" />
+    <rect x="192" y="136" width="290" height="8" rx="4" fill="#EDF1F8" />
+    <rect x="192" y="152" width="240" height="8" rx="4" fill="#EDF1F8" />
+    <rect x="192" y="178" width="120" height="26" rx="8" fill="#EEF5FF" stroke="#C5DDFC" />
+    <text x="252" y="195" fill="#3B7DD8" font-size="10.5" font-weight="600" text-anchor="middle" class="font">Desktop · 1440p</text>
+
+    <!-- Live Status Pill Top Center -->
+    <rect x="372" y="50" width="116" height="20" rx="10" fill="#FFFFFF" fill-opacity="0.90" stroke="#DCE3F0" />
+    <text x="430" y="63.5" fill="#3B4050" font-size="10" font-weight="600" text-anchor="middle" class="mono">11ms · 60帧</text>
+
+    <!-- LEFT: Custom Semi-Transparent Shortcut Overlay Buttons -->
+    <g class="font">
+      <rect x="52" y="76" width="76" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.84" stroke="#C5DDFC" />
+      <text x="90" y="94" fill="#3B7DD8" font-size="11" font-weight="600" text-anchor="middle">Ctrl</text>
+
+      <rect x="52" y="114" width="76" height="28" rx="14" stroke-width="1.2" class="shortcut-skip" />
+      <text x="90" y="132" font-size="11" font-weight="600" text-anchor="middle" class="shortcut-skip-txt">Skip 快进</text>
+
+      <rect x="52" y="152" width="76" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.84" stroke="#D8DFEE" />
+      <text x="90" y="170" fill="#3A3F50" font-size="11" font-weight="600" text-anchor="middle">Enter</text>
+
+      <rect x="52" y="190" width="76" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.84" stroke="#D8DFEE" />
+      <text x="90" y="208" fill="#3A3F50" font-size="11" font-weight="600" text-anchor="middle">Esc</text>
+
+      <text x="90" y="238" fill="#6D7282" font-size="9.5" text-anchor="middle">自定义按键浮层</text>
+    </g>
+
+    <!-- RIGHT: Floating Control Center Panel (Animated Phase 1) -->
+    <g class="dock-panel font">
+      <rect x="556" y="58" width="212" height="212" rx="14" fill="#FFFFFF" fill-opacity="0.96" stroke="#D8DFEE" stroke-width="1.2" />
+      <text x="572" y="80" fill="#232429" font-size="11.5" font-weight="600">悬浮控制中心</text>
+      <rect x="698" y="66" width="56" height="18" rx="9" fill="#FEF1F7" stroke="#F6C8DC" />
+      <text x="726" y="78.5" fill="#C94B82" font-size="9" font-weight="600" text-anchor="middle">直接触控</text>
+
+      <!-- 2x3 Control Grid -->
+      <rect x="570" y="92" width="88" height="36" rx="9" fill="#EEF5FF" stroke="#BFD9FB" />
+      <text x="614" y="114" fill="#2F6EC7" font-size="10.5" font-weight="600" text-anchor="middle">触控 / 触控板</text>
+
+      <rect x="666" y="92" width="88" height="36" rx="9" fill="#FEF1F7" stroke="#F5C4D9" />
+      <text x="710" y="114" fill="#C94B82" font-size="10.5" font-weight="600" text-anchor="middle">虚拟键盘</text>
+
+      <rect x="570" y="136" width="88" height="36" rx="9" fill="#F6F8FC" stroke="#E4E9F4" />
+      <text x="614" y="158" fill="#3D4252" font-size="10.5" text-anchor="middle">画面设置</text>
+
+      <rect x="666" y="136" width="88" height="36" rx="9" fill="#F6F8FC" stroke="#E4E9F4" />
+      <text x="710" y="158" fill="#3D4252" font-size="10.5" text-anchor="middle">声音路由</text>
+
+      <rect x="570" y="180" width="88" height="36" rx="9" fill="#F6F8FC" stroke="#E4E9F4" />
+      <text x="614" y="202" fill="#3D4252" font-size="10.5" text-anchor="middle">切换显示器</text>
+
+      <rect x="666" y="180" width="88" height="36" rx="9" fill="#F6F8FC" stroke="#E4E9F4" />
+      <text x="710" y="202" fill="#3D4252" font-size="10.5" text-anchor="middle">防窥模式</text>
+
+      <!-- Trackpad Sensitivity Slider -->
+      <text x="572" y="236" fill="#6D7282" font-size="9.5">触控板灵敏度</text>
+      <text x="752" y="236" fill="#3B7DD8" font-size="9.5" font-weight="600" text-anchor="end" class="mono">1.4×</text>
+      <rect x="572" y="246" width="180" height="5" rx="2.5" fill="#E8ECF5" />
+      <rect x="572" y="246" width="96" height="5" rx="2.5" fill="url(#blue2)" />
+      <circle cx="668" cy="248.5" r="5.5" fill="#FFFFFF" stroke="#4A8BE0" stroke-width="1.8" />
+    </g>
+
+    <!-- Floating Lightning Orb on Right Edge -->
+    <g transform="translate(796, 162)">
+      <circle cx="0" cy="0" r="16" fill="url(#pink2)" stroke="#FFFFFF" stroke-width="1.8" />
+      <g transform="translate(-10, -10) scale(0.01953)" fill="none" stroke="#FFFFFF" stroke-width="120" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M 568 166 L 242 594 L 522 594" />
+        <path d="M 502 430 L 782 430 L 456 858" />
+      </g>
+    </g>
+
+    <!-- Combo Key Toast above keyboard -->
+    <g class="combo-toast font">
+      <rect x="358" y="128" width="144" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.96" stroke="#F4BDD5" />
+      <text x="430" y="144" fill="#C94B82" font-size="10.5" font-weight="600" text-anchor="middle">已发送组合键 Ctrl + C</text>
+    </g>
+
+    <!-- BOTTOM: Built-in 75% Floating PC Virtual Keyboard (Animated Phase 2) -->
+    <g class="kbd-sheet font">
+      <rect x="166" y="160" width="528" height="120" rx="12" fill="#FFFFFF" fill-opacity="0.97" stroke="#D5DCEB" stroke-width="1.2" />
+      <!-- Drag Top Bar -->
+      <rect x="398" y="167" width="64" height="4" rx="2" fill="#D5DCEB" />
+      <text x="180" y="176" fill="#6D7282" font-size="9">75% 内置 PC 键盘 · 单击组合 / 双击锁定</text>
+      <text x="680" y="176" fill="#3B7DD8" font-size="9" font-weight="600" text-anchor="end">缩放 · 透明度 · 边缘收起</text>
+
+      <!-- Row 1: Function / Number row -->
+      <g fill="#F3F5FA" stroke="#DCE2EE" font-size="8.5" text-anchor="middle">
+        <rect x="178" y="184" width="32" height="18" rx="4" /><text x="194" y="196" fill="#353947" stroke="none">Esc</text>
+        <rect x="214" y="184" width="28" height="18" rx="4" /><text x="228" y="196" fill="#52586A" stroke="none">F1</text>
+        <rect x="246" y="184" width="28" height="18" rx="4" /><text x="260" y="196" fill="#52586A" stroke="none">F2</text>
+        <rect x="278" y="184" width="28" height="18" rx="4" /><text x="292" y="196" fill="#52586A" stroke="none">F3</text>
+        <rect x="310" y="184" width="28" height="18" rx="4" /><text x="324" y="196" fill="#52586A" stroke="none">F4</text>
+        <rect x="342" y="184" width="28" height="18" rx="4" /><text x="356" y="196" fill="#52586A" stroke="none">F5</text>
+        <rect x="374" y="184" width="28" height="18" rx="4" /><text x="388" y="196" fill="#52586A" stroke="none">F6</text>
+        <rect x="406" y="184" width="28" height="18" rx="4" /><text x="420" y="196" fill="#52586A" stroke="none">F7</text>
+        <rect x="438" y="184" width="28" height="18" rx="4" /><text x="452" y="196" fill="#52586A" stroke="none">F8</text>
+        <rect x="470" y="184" width="28" height="18" rx="4" /><text x="484" y="196" fill="#52586A" stroke="none">F9</text>
+        <rect x="502" y="184" width="32" height="18" rx="4" /><text x="518" y="196" fill="#52586A" stroke="none">F10</text>
+        <rect x="538" y="184" width="32" height="18" rx="4" /><text x="554" y="196" fill="#52586A" stroke="none">F11</text>
+        <rect x="574" y="184" width="32" height="18" rx="4" /><text x="590" y="196" fill="#52586A" stroke="none">F12</text>
+        <rect x="610" y="184" width="34" height="18" rx="4" /><text x="627" y="196" fill="#52586A" stroke="none">Del</text>
+        <rect x="648" y="184" width="34" height="18" rx="4" /><text x="665" y="196" fill="#52586A" stroke="none">PgUp</text>
+      </g>
+
+      <!-- Row 2: QWERTY -->
+      <g fill="#F3F5FA" stroke="#DCE2EE" font-size="9" text-anchor="middle">
+        <rect x="178" y="206" width="40" height="20" rx="4" /><text x="198" y="219" fill="#52586A" stroke="none">Tab</text>
+        <rect x="222" y="206" width="32" height="20" rx="4" /><text x="238" y="219" fill="#232429" stroke="none">Q</text>
+        <rect x="258" y="206" width="32" height="20" rx="4" /><text x="274" y="219" fill="#232429" stroke="none">W</text>
+        <rect x="294" y="206" width="32" height="20" rx="4" /><text x="310" y="219" fill="#232429" stroke="none">E</text>
+        <rect x="330" y="206" width="32" height="20" rx="4" /><text x="346" y="219" fill="#232429" stroke="none">R</text>
+        <rect x="366" y="206" width="32" height="20" rx="4" /><text x="382" y="219" fill="#232429" stroke="none">T</text>
+        <rect x="402" y="206" width="32" height="20" rx="4" /><text x="418" y="219" fill="#232429" stroke="none">Y</text>
+        <rect x="438" y="206" width="32" height="20" rx="4" /><text x="454" y="219" fill="#232429" stroke="none">U</text>
+        <rect x="474" y="206" width="32" height="20" rx="4" /><text x="490" y="219" fill="#232429" stroke="none">I</text>
+        <rect x="510" y="206" width="32" height="20" rx="4" /><text x="526" y="219" fill="#232429" stroke="none">O</text>
+        <rect x="546" y="206" width="32" height="20" rx="4" /><text x="562" y="219" fill="#232429" stroke="none">P</text>
+        <rect x="582" y="206" width="62" height="20" rx="4" /><text x="613" y="219" fill="#52586A" stroke="none">Backspace</text>
+        <rect x="648" y="206" width="34" height="20" rx="4" /><text x="665" y="219" fill="#52586A" stroke="none">PgDn</text>
+      </g>
+
+      <!-- Row 3: Shift + ZXCV (C highlighted) -->
+      <g fill="#F3F5FA" stroke="#DCE2EE" font-size="9" text-anchor="middle">
+        <rect x="178" y="230" width="54" height="20" rx="4" /><text x="205" y="243" fill="#52586A" stroke="none">Shift</text>
+        <rect x="236" y="230" width="32" height="20" rx="4" /><text x="252" y="243" fill="#232429" stroke="none">Z</text>
+        <rect x="272" y="230" width="32" height="20" rx="4" /><text x="288" y="243" fill="#232429" stroke="none">X</text>
+        <rect x="308" y="230" width="32" height="20" rx="4" class="key-c" /><text x="324" y="243" font-weight="700" stroke="none" class="key-c-txt">C</text>
+        <rect x="344" y="230" width="32" height="20" rx="4" /><text x="360" y="243" fill="#232429" stroke="none">V</text>
+        <rect x="380" y="230" width="32" height="20" rx="4" /><text x="396" y="243" fill="#232429" stroke="none">B</text>
+        <rect x="416" y="230" width="32" height="20" rx="4" /><text x="432" y="243" fill="#232429" stroke="none">N</text>
+        <rect x="452" y="230" width="32" height="20" rx="4" /><text x="468" y="243" fill="#232429" stroke="none">M</text>
+        <rect x="488" y="230" width="88" height="20" rx="4" /><text x="532" y="243" fill="#52586A" stroke="none">Enter</text>
+        <rect x="614" y="230" width="30" height="20" rx="4" /><text x="629" y="243" fill="#353947" stroke="none">↑</text>
+      </g>
+
+      <!-- Row 4: Ctrl (highlighted) + Win + Alt + Space + Arrows -->
+      <g fill="#F3F5FA" stroke="#DCE2EE" font-size="9" text-anchor="middle">
+        <rect x="178" y="254" width="44" height="20" rx="4" class="key-ctrl" /><text x="200" y="267" font-weight="700" stroke="none" class="key-ctrl-txt">Ctrl</text>
+        <rect x="226" y="254" width="38" height="20" rx="4" /><text x="245" y="267" fill="#52586A" stroke="none">Win</text>
+        <rect x="268" y="254" width="38" height="20" rx="4" /><text x="287" y="267" fill="#52586A" stroke="none">Alt</text>
+        <rect x="310" y="254" width="182" height="20" rx="4" /><text x="401" y="267" fill="#727788" stroke="none">Space</text>
+        <rect x="496" y="254" width="38" height="20" rx="4" /><text x="515" y="267" fill="#52586A" stroke="none">Alt</text>
+        <rect x="538" y="254" width="38" height="20" rx="4" /><text x="557" y="267" fill="#52586A" stroke="none">Fn</text>
+        <rect x="580" y="254" width="30" height="20" rx="4" /><text x="595" y="267" fill="#353947" stroke="none">←</text>
+        <rect x="614" y="254" width="30" height="20" rx="4" /><text x="629" y="267" fill="#353947" stroke="none">↓</text>
+        <rect x="648" y="254" width="30" height="20" rx="4" /><text x="663" y="267" fill="#353947" stroke="none">→</text>
+      </g>
+    </g>
+  </g>
+</svg>
