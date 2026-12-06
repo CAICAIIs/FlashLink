@@ -1,14 +1,14 @@
 <div align="center">
   <img src="design/icon/flashlink-icon-1024.png" alt="FlashLink Logo" width="96" height="96" />
   <h1>FlashLink</h1>
-  <p><strong>专注局域网高画质、低延迟的开源远程连接工具</strong></p>
-  <p><em>用 Android 手机或平板直连 Windows 电脑 —— 清晰立绘、顺手触控，躺床上愉快推 Galgame。</em></p>
+  <p><strong>高画质、低延迟的开源远程连接工具 —— 局域网高清直连，出门也能远程畅玩</strong></p>
+  <p><em>用 Android 手机或平板连接 Windows 电脑 —— 清晰立绘、顺手触控，在家躺床上、出门用流量都能愉快推 Galgame。</em></p>
 
   <p>
     <a href="https://github.com/RicardoMin/FlashLink/releases/latest">
       <img src="https://img.shields.io/github/v/release/RicardoMin/FlashLink?label=Release&color=e0669a" alt="Latest Release" />
     </a>
-    <img src="https://img.shields.io/badge/Mode-LAN%20First-4a8be0" alt="LAN First" />
+    <img src="https://img.shields.io/badge/Mode-LAN%20%2B%20WAN%20P2P-4a8be0" alt="LAN + WAN P2P" />
     <img src="https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Android%20arm64-2ea44f" alt="Platforms" />
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-GPL--3.0--only-blue" alt="License" />
@@ -20,7 +20,7 @@
     <a href="#-核心特性">核心特性</a> ·
     <a href="#-支持平台">支持平台</a> ·
     <a href="docs/usage.md">使用说明</a> ·
-    <a href="docs/architecture.md">架构说明</a> ·
+    <a href="tools/wan-probe/README.md">自建服务端</a> ·
     <a href="#-roadmap">Roadmap</a>
   </p>
 </div>
@@ -29,9 +29,9 @@
 
 ## 💡 项目简介
 
-想在家用手机或平板连上 Windows 电脑推 Galgame、玩游戏或操作桌面，却不想忍受收费、繁琐配置或被压糊的立绘与小字？
+想用手机或平板连上 Windows 电脑推 Galgame、玩游戏或操作桌面，却不想忍受收费、繁琐配置或被压糊的立绘与小字？
 
-**FlashLink** 可以从 Android 手机或平板连接 Windows 10/11 x64 电脑。在家通过局域网高清串流，出门后用移动数据点同一张电脑卡片。默认尝试 P2P 直连。需要中继时，可以让自己的服务器转发加密串流。
+**FlashLink** 专注**高画质、低延迟、开箱即用**的远程连接体验：在家通过局域网免云端直连，出门切移动数据或其他 Wi-Fi 仍点同一张电脑卡片远程连接。默认由官方信令协助建立端到端加密 **P2P 直连**（画面、声音与操作不经手官方服务器），并支持**自建 VPS 信令**与独立启停的**个人 TURN 中继**。
 
 ***
 
@@ -43,16 +43,17 @@
 | :--- | :--- | :--- |
 | **Windows 被控端** | Windows 10 / 11 x64（桌面已解锁） | `FlashLink-Windows-x64.exe`（单文件）或 `FlashLink-Windows-x64.zip`（便携解压） |
 | **Android 控制端** | Android 7.0+，arm64 | `FlashLink-Android-arm64.apk`（正式签名包） |
-| **自建服务器（可选）** | Linux x64，Ubuntu 22.04 / Debian 12 或更新版本 | `FlashLink-Server-linux-x64.tar.gz` · [部署信令或个人中继](tools/wan-probe/README.md#自建信令服务器) |
+| **自建服务器（可选）** | Linux x64（Ubuntu 22.04 / Debian 12+） | `FlashLink-Server-linux-x64.tar.gz` · [部署信令或个人中继](tools/wan-probe/README.md#自建信令服务器) |
 
 > [!NOTE]
 > Windows 端内置基于 Sunshine 二次开发的串流引擎与按需启用的防窥驱动，Android 端内置 Moonlight 播放器；电脑已有 Sunshine 时可共存。
 
 1. **运行电脑端**：启动 `FlashLink-Windows-x64.exe`（或便携版 `FlashLink.exe`），等待显示「已就绪」。
-2. **连接设备**：同一局域网打开 Android 端，在「我的设备」中选择电脑（搜不到可点 `+` 手动填 IPv4）。
-3. **确认授权**：核对两端完整确认码并在电脑点「允许连接」即可进入桌面，后续一点即连。
+2. **局域网首次配对**：同一局域网打开 Android 端，在「我的设备」选择电脑（搜不到可点 `+` 手动填 IPv4）。
+3. **确认授权即连**：核对两端完整确认码并在电脑点「允许连接」进入桌面，后续一点即连。
+4. **出门跨网连接**：保持家里的电脑开机联网并运行主机，出门切换移动数据或异地 Wi-Fi 后，直接点同一张已配对卡片即可 P2P 远程连接；按需可配置[自建信令或个人 TURN 中继](docs/usage.md#从外网连接已配对的电脑)。
 
-详细手势、防窥设置、故障排查与卸载步骤请查看 [使用说明](docs/usage.md)。
+详细手势、跨网排障、防窥设置与卸载步骤请查看 [使用说明](docs/usage.md)。
 
 ***
 
@@ -60,7 +61,7 @@
 
 ### 🎨 原画画质与全桌面声音
 
-* **原画高刷，低延迟监控**：默认按屏幕匹配 720p / 1080p / 1440p（支持本机分辨率），硬件编解码 60–120 FPS+，可开启顶部实时延迟与帧率浮窗。
+* **原画高刷，低延迟监控**：默认按屏幕匹配 1080p / 2K / 4K（支持本机分辨率），硬件编解码 60–120 FPS+，可开启顶部实时延迟与帧率浮窗。
 * **会话内实时调参**：串流中随时切换**流畅（10M）/ 高清（20M）/ 超清（40M）**或 **0.5–150 Mbps** 自定义码率，独立调分辨率与帧率（NVENC 主机不停流即时生效）。
 * **全桌面音频路由**：支持**两端同时**、**仅手机/平板**、**仅电脑**随时切换；「仅手机/平板」覆盖全桌面多设备音频且保留电脑原音量刻度，断开后可跟随移动设备音量或保持静音。
 
@@ -79,11 +80,16 @@
   <img src="docs/assets/demo-controls.svg" alt="悬浮控制中心、75% 内置 PC 虚拟键盘与自定义快捷按键演示" width="860" />
 </p>
 
-### ⚡ 局域网直连与隐私防窥
+### 🌐 局域网 + 跨网直连与隐私防窥
 
-* **免云端加密直连**：自动发现 + 手动 IPv4 + 尝试上次地址；证书指纹与确认码双向校验，同型号多设备按独立 ID 管理，断网或画中画返回支持 15 秒自动重连。
+* **局域网免云端直连**：自动发现 + 手动 IPv4 + 尝试上次地址；证书指纹与确认码双向校验，同型号多设备按独立 ID 管理，断网或画中画返回支持 15 秒自动重连。
+* **跨网 P2P 直连、自建信令与个人中继**：在家配对一次，出门直接点原电脑卡片连接。默认通过官方信令协助打洞直连，画面与操作端到端直传；支持导入 `client.json` 切换自建 VPS 信令，并可为单台电脑独立启停个人 TURN 中继（直连失败回退，或开启「始终使用此中继」）。[跨网使用说明](docs/usage.md#从外网连接已配对的电脑)
 * **一键隐私防窥黑屏**：普通串流免提权；按需启用虚拟屏驱动后，可在手机、平板或主机端一键熄灭实体屏，支持多设备协同及断开/掉线自动锁屏恢复。[防窥说明](docs/usage.md#防窥模式)
-* **轻量驻留与签名更新**：Windows 关闭窗口驻留托盘；双端支持应用内签名校验自动检查更新（Windows 自动读取系统代理），串流完全可离线使用。[检查更新](docs/usage.md#检查更新)
+* **轻量驻留与签名更新**：Windows 关闭窗口驻留托盘；双端支持应用内签名校验自动检查更新（Windows 自动读取系统代理），局域网串流完全可离线使用。[检查更新](docs/usage.md#检查更新)
+
+<p align="center">
+  <img src="docs/assets/demo-wan-connect.svg" alt="跨网 P2P 加密直连、自建信令与个人 TURN 中继演示" width="860" />
+</p>
 
 ***
 
@@ -91,8 +97,9 @@
 
 | 平台 | 角色 | 状态 |
 | :--- | :--- | :---: |
-| **Windows 10 / 11 (x64)** | 被控端（Host） | 支持 |
-| **Android 7.0+ (arm64)** | 手机 / 平板控制端（Client） | 支持 |
+| **Windows 10 / 11 (x64)** | 被控端（Host） | ✅ 已支持 |
+| **Android 7.0+ (arm64)** | 手机 / 平板控制端（Client） | ✅ 已支持 |
+| **Linux (x64)** | 自建信令 / 中继服务端（可选） | ✅ 已支持 |
 | **iPadOS / iOS** | 手机 / 平板控制端（Client） | 🗓️ 规划中 |
 | **Windows** | 控制端（Client） | 🗓️ 规划中 |
 | **macOS / Linux** | 被控端（Host） | 🗓️ 规划中 |
@@ -101,16 +108,17 @@
 
 ## 🗺️ Roadmap
 
-### ✅ V1.0（已发布）
+### ✅ V1.2（当前版本）· 跨网 P2P 直连、自建信令与个人中继
+
+* [x] 局域网配对一次即可跨网连接：默认官方信令协助打洞 P2P 直连，画面与操作端到端加密直传
+* [x] 支持自建 Linux x64 信令服务器（双端导入 `client.json` 切换）与独立启停的个人 TURN 中继（直连失败回退 / 始终使用此中继）
+
+### ✅ V1.0 · 局域网高清串流与触控体验
 
 * [x] Windows → Android 局域网高清低延迟串流、自动发现、手动 IPv4 与证书加密配对
 * [x] 画质档位 / 自定义码率、60–120 FPS+、NVENC 实时调参、实时延迟与帧率浮窗
 * [x] 直接触控、全屏触控板（灵敏度可调）、75% 内置 PC 键盘与自定义快捷按键浮层
 * [x] 多显示器切换、全桌面音频路由、一键防窥黑屏、壁纸封面与应用内签名更新
-
-### V1.2 跨网连接
-
-* [x] 局域网配对一次，之后从「我的设备」点电脑即可连接。默认使用官方信令协助直连，也可以让手机和电脑通过自己的 VPS 找到对方。个人 TURN 中继可独立启用，在直连不通时转发串流。[跨网连接使用说明](docs/usage.md#从外网连接已配对的电脑)
 
 ### 🚧 后续规划
 
@@ -122,7 +130,8 @@
 
 ## 📚 文档与源码
 
-* [使用说明（docs/usage.md）](docs/usage.md) — 配对、手势表、防窥、排查、卸载与[从源码构建](docs/usage.md#从源码构建)
+* [使用说明（docs/usage.md）](docs/usage.md) — 配对、跨网连接、手势表、防窥、排查、卸载与[从源码构建](docs/usage.md#从源码构建)
+* [跨网与服务端部署（tools/wan-probe/README.md）](tools/wan-probe/README.md) — 自建信令服务器与个人 TURN 中继部署指南
 * [技术架构（docs/architecture.md）](docs/architecture.md) — 双端模块、协议与会话控制说明
 * [发布流程（docs/releasing.md）](docs/releasing.md) — 版本管理与签名清单发布流程
 
@@ -134,9 +143,11 @@ FlashLink 的实现离不开以下开源项目与组件：
 
 * **[Sunshine](https://github.com/SunshineStream/Sunshine)**（GPL-3.0）：Windows 桌面采集、硬件编码与串流引擎基座
 * **[Moonlight Android](https://github.com/moonlight-stream/moonlight-android)** & **[moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c)**（GPL-3.0）：Android 原生串流协议、硬件解码与播放管线
+* **[libdatachannel](https://github.com/paullouisageneau/libdatachannel)**（MPL-2.0，含 `libjuice` / `usrsctp` / `Mbed TLS`）：跨网 ICE / DTLS 加密直连与中继桥接传输
+* **[coturn](https://github.com/coturn/coturn)**（BSD-3-Clause）：可选自建 STUN 地址发现与个人 TURN 中继服务
 * **[Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver)**（MIT）：Windows 虚拟显示驱动，支撑防窥黑屏输出
 * **[Flutter](https://github.com/flutter/flutter)**（BSD-3-Clause）：Android 与 Windows 控制面板跨端 UI 框架
-* **[Rust](https://www.rust-lang.org/)**（MIT / Apache-2.0）：主机服务编排、发现授权、防窥守护、安全更新与客户端核心
+* **[Rust](https://www.rust-lang.org/)**（MIT / Apache-2.0）：主机服务编排、发现授权、信令协调、防窥守护、安全更新与客户端核心
 * **[IBM Plex](https://github.com/IBM/plex)**（SIL OFL 1.1）：内置 `IBM Plex Sans SC` 与 `IBM Plex Mono` 字体
 
 ***
