@@ -199,6 +199,12 @@ ViGEmBus 是已归档的第三方开源驱动。FlashLink 不内置它的安装�
 4. 防窥开启时，「防窥中主动断开时先锁定电脑」默认勾选。最后一台设备主动退出时，主机会先锁定 Windows 再恢复实体屏。取消勾选后主动退出，会直接恢复桌面。所有设备意外掉线时，主机会在检测到断线后留出 15 秒重连，超时后先锁屏再恢复显示。
 5. 如果 Windows 意外接通实体屏，切换瞬间本机可能短暂可见。主机会尝试重新关闭已知实体屏；若已授权串流期间反复失败，主机会退出防窥并提示。若恢复一直未完成，可在本机已解锁且串流已停止时选择「主机 → 本机恢复显示…」。拔下的外屏重新接入后，请保持桌面解锁，以便主机恢复原布局。
 
+## Windows 弹出管理员授权时
+
+第一次运行带有系统串流组件的 Windows 主机时，FlashLink 会请你在电脑上批准安装。之后照常从手机进入远程桌面，即可在原播放器里查看并点击 Windows 管理员授权弹窗。已有的设备配对会自动带入。更新系统串流组件或批准新设备配对时，Windows 会再请求管理员确认。
+
+如果跳过安装，普通串流仍可使用。遇到安全桌面时，更新后的手机客户端会提示在电脑上确认或取消。弹窗结束后提示会自动消失。可在 Windows「设置 → 应用 → 已安装的应用」卸载 FlashLink Stream Runtime。
+
 ## 画质设置和连接问题
 
 在安卓「设置 → 播放设置」可调整分辨率、帧率、码率并查看性能统计。首次使用时默认请求60帧，分辨率按屏幕大小选择。2560×1440 及以上的屏幕默认请求 1440p，1920×1080 级屏幕请求 1080p，更小的屏幕请求 720p。可根据小字清晰度、语音连续性和实际渲染帧率调整。
@@ -289,6 +295,8 @@ cd ../..
 ```
 
 构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会将它嵌入两种发行格式的主程序，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`data/app.so`、Flutter 资源或 VC++ 运行库 时会直接报错。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
+
+Windows 发行构建使用 WiX 3.14 制作内置串流运行时。构建机的 `WIX` 环境变量应指向含有 `bin/candle.exe` 和 `bin/light.exe` 的安装目录。
 
 ```powershell
 python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release

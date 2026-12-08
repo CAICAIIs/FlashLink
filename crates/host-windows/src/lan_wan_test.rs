@@ -49,12 +49,18 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
     let (cert, key) = new_identity(&dir, "host");
     let (paired, paired_key) = new_identity(&dir, "phone");
     let (unknown, unknown_key) = new_identity(&dir, "unknown");
+    // Keep the engine roster separate from user-profile files. A stale copy next
+    // to the host certificate must never restore access after revocation.
+    let engine_dir = dir.join("engine");
+    fs::create_dir_all(&engine_dir).unwrap();
+    let paired_devices = engine_dir.join("flashlink-state.json");
     let set_enabled = |enabled: bool| {
-        fs::write(dir.join("flashlink-state.json"), serde_json::json!({
+        fs::write(&paired_devices, serde_json::json!({
             "root":{"named_devices":[{"cert":fs::read_to_string(&paired).unwrap(),"enabled":enabled}]}
         }).to_string()).unwrap();
     };
     set_enabled(true);
+    fs::copy(&paired_devices, dir.join("flashlink-state.json")).unwrap();
     let port = control_listener(Ipv4Addr::UNSPECIFIED, 0)
         .unwrap()
         .local_addr()
@@ -67,6 +73,8 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
         "Test",
         &cert,
         &key,
+        &paired_devices,
+        true,
     )
     .unwrap();
     let request =
@@ -103,6 +111,12 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
     let phone: Option<(&Path, &Path)> = Some((&paired, &paired_key));
     assert_eq!(request(local, None, pair).unwrap(), "OK\n");
     assert_eq!(request(external, phone, caps).unwrap(), "OK\n");
+    for address in [local, external] {
+        assert_eq!(
+            request(address, phone, "FLASHLINK_STREAM/3\n").unwrap(),
+            "READY OK\n"
+        );
+    }
     assert_eq!(request(external, phone, pair).unwrap(), "NO\n");
     assert!(request(external, None, caps).is_err());
     assert!(request(external, Some((&unknown, &unknown_key)), caps).is_err());

@@ -53,6 +53,17 @@ jobs:
       - name: Build patched Sunshine
         shell: msys2 {0}
         run: bash crates/host-windows/build-sunshine.sh
+      - name: Prepare Windows Installer build tools
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP wix314-binaries.zip
+          Invoke-WebRequest "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
+            throw "Unexpected WiX archive digest"
+          }
+          $wixRoot = Join-Path $env:RUNNER_TEMP flashlink-wix
+          Expand-Archive $archive (Join-Path $wixRoot bin)
+          "WIX=$wixRoot" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Package Windows x64 host
         shell: pwsh
         run: |
@@ -82,6 +93,22 @@ jobs:
           Expand-Archive dist/FlashLink-Windows-x64.zip target/package-check
           Set-Location target/package-check/Sunshine
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          # An administrative extraction exercises the MSI without registering it on the runner.
+          $layout = Join-Path $env:RUNNER_TEMP flashlink-service-layout
+          $msi = (Resolve-Path tools/flashlink-stream-runtime.msi).Path
+          $argsForMsi = @('/a', ('"' + $msi + '"'), '/qn', ('TARGETDIR="' + $layout + '"'))
+          $extract = Start-Process "$env:SystemRoot/System32/msiexec.exe" -ArgumentList $argsForMsi -Wait -PassThru -WindowStyle Hidden
+          if ($extract.ExitCode) { throw "Service runtime extraction failed ($($extract.ExitCode))." }
+          $runtime = Join-Path $layout 'FlashLink Stream'
+          foreach ($pair in @(
+            @{ source = '.\FlashLinkStream.exe'; installed = 'sunshine.exe' },
+            @{ source = '.\tools\sunshinesvc.exe'; installed = 'tools\sunshinesvc.exe' },
+            @{ source = '.\zlib1.dll'; installed = 'zlib1.dll' }
+          )) {
+            if ((Get-FileHash $pair.source).Hash -ne (Get-FileHash (Join-Path $runtime $pair.installed)).Hash) {
+              throw "Unexpected installed component $($pair.installed)"
+            }
+          }
           $identity = (Get-Item .\FlashLinkStream.exe).VersionInfo
           if ($identity.OriginalFilename -ne 'FlashLinkStream.exe' -or $identity.FileDescription -ne 'FlashLink 串流引擎') {
             throw "The packaged engine is missing its FlashLink identity."

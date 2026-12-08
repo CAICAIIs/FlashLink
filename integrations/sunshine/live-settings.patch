@@ -175,7 +175,7 @@ index 28a3d81..6de8bd9 100644
          if (control->set_sink(*sink)) {
            return;
 diff --git a/src/confighttp.cpp b/src/confighttp.cpp
-index 1b47397..a98a589 100644
+index 1b47397..66f6047 100644
 --- a/src/confighttp.cpp
 +++ b/src/confighttp.cpp
 @@ -53,6 +53,7 @@
@@ -186,10 +186,35 @@ index 1b47397..a98a589 100644
  
  using namespace std::literals;
  
-@@ -1270,10 +1271,75 @@ namespace confighttp {
+@@ -518,7 +519,8 @@ namespace confighttp {
+     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
+ 
+     for (auto &[name, val] : request->header) {
+-      BOOST_LOG(debug) << name << " -- " << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
++      const bool secret = boost::iequals(name, "Authorization") || boost::iequals(name, "X-FlashLink-Enrollment");
++      BOOST_LOG(debug) << name << " -- " << (secret ? "CREDENTIALS REDACTED" : val);
+     }
+ 
+     BOOST_LOG(debug) << " [--] "sv;
+@@ -1259,7 +1261,7 @@ namespace confighttp {
+    *
+    * @api_examples{/api/clients/list| GET| null}
+    */
+-  void getClients(const resp_https_t &response, const req_https_t &request) {
++  void getClients(const resp_https_t &response, const req_https_t &request, bool secure_desktop) {
+     if (!authenticate(response, request)) {
+       return;
+     }
+@@ -1270,10 +1272,81 @@ namespace confighttp {
  
      nlohmann::json output_tree;
      output_tree["named_certs"] = named_certs;
++    output_tree["secure_desktop"] = secure_desktop;
++#ifdef _WIN32
++    if (secure_desktop) {
++      output_tree["process_id"] = GetCurrentProcessId();
++    }
++#endif
 +    auto &active = output_tree["active_sessions"] = nlohmann::json::array();
 +    for (const auto &session : rtsp_stream::active_sessions()) {
 +      active.push_back({{"cert", session.cert}, {"id", session.id}, {"age_ms", session.age_ms}});
@@ -262,14 +287,218 @@ index 1b47397..a98a589 100644
    /**
     * @brief Enable or disable a client.
     * @param response The HTTP response object.
-@@ -2360,6 +2426,7 @@ namespace confighttp {
-     server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
-     server.resource["^/api/apps/close$"]["POST"] = closeApp;
-     server.resource["^/api/clients/list$"]["GET"] = getClients;
+@@ -1288,6 +1361,7 @@ namespace confighttp {
+    *
+    * @api_examples{/api/clients/update| POST| {"uuid":"<uuid>","enabled":true}}
+    */
++  template<bool allow_enable>
+   void updateClient(resp_https_t response, req_https_t request) {
+     if (!check_content_type(response, request, "application/json")) {
+       return;
+@@ -1309,6 +1383,10 @@ namespace confighttp {
+       nlohmann::json output_tree;
+       std::string uuid = input_tree.value("uuid", "");
+       bool enabled = input_tree.value("enabled", true);
++      if (!allow_enable && enabled) {
++        bad_request(response, request, "Device enrollment requires local authorization");
++        return;
++      }
+       output_tree["status"] = nvhttp::set_client_enabled(uuid, enabled);
+ 
+       if (!enabled && output_tree["status"]) {
+@@ -1365,7 +1443,11 @@ namespace confighttp {
+       nlohmann::json output_tree;
+       const nlohmann::json input_tree = nlohmann::json::parse(ss);
+       const std::string uuid = input_tree.value("uuid", "");
++      const auto cert = nvhttp::get_cert_by_uuid(uuid);
+       const bool removed = nvhttp::unpair_client(uuid);
++      if (removed && !cert.empty()) {
++        rtsp_stream::terminate_sessions_by_cert(cert);
++      }
+       output_tree["status"] = removed;
+ 
+       if (removed && nvhttp::get_all_clients().empty()) {
+@@ -2307,6 +2389,33 @@ namespace confighttp {
+     }
+   }
+ 
++  // Only the ordinary host owns interactive pairing and the full configuration UI.
++  // Inspect the process token rather than a request thread's impersonation token.
++  enum class engine_account { user, system, unknown };
++
++  static engine_account current_engine_account() {
++#ifdef _WIN32
++    HANDLE token {};
++    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
++      return engine_account::unknown;
++    }
++    alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] {};
++    DWORD size {};
++    const bool queried = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
++    CloseHandle(token);
++    if (!queried) {
++      return engine_account::unknown;
++    }
++    const auto user = reinterpret_cast<const TOKEN_USER *>(buffer)->User.Sid;
++    if (!IsValidSid(user)) {
++      return engine_account::unknown;
++    }
++    return IsWellKnownSid(user, WinLocalSystemSid) ? engine_account::system : engine_account::user;
++#else
++    return engine_account::user;
++#endif
++  }
++
+   /**
+    * @brief Start the HTTPS configuration server.
+    */
+@@ -2317,7 +2426,22 @@ namespace confighttp {
+     const auto port_https = net::map_port(PORT_HTTPS);
+     const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
+ 
+-    https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
++    const auto account = current_engine_account();
++    const bool user_management = account == engine_account::user;
++    const bool secure_desktop = account == engine_account::system && config::video.capture == "ddx";
++    auto management_cert = config::nvhttp.cert;
++    auto management_key = config::nvhttp.pkey;
++    if (!user_management) {
++      // The GameStream identity was imported from the user's portable profile.
++      // A separate private key authenticates administrator management requests.
++      management_key = (platf::appdata() / "enrollment" / "manager.key").string();
++      management_cert = (platf::appdata() / "manager.pem").string();
++      if ((!fs::exists(management_key) || !fs::exists(management_cert)) &&
++          http::create_creds(management_key, management_cert)) {
++        return;
++      }
++    }
++    https_server_t server {management_cert, management_key};
+ 
+     // Helper to create page handler lambdas without repeating the signature
+     auto page_handler = [](const char *file, bool require_auth = true, bool redirect_if_username = false) {
+@@ -2341,56 +2465,77 @@ namespace confighttp {
+     server.default_resource["PUT"] = bad_request_handler;
+     server.default_resource["GET"] = not_found_handler;
+ 
+-    // web pages
+-    server.resource["^/$"]["GET"] = page_handler("index.html");
+-    server.resource["^/apps/?$"]["GET"] = page_handler("apps.html");
+-    server.resource["^/clients/?$"]["GET"] = page_handler("clients.html");
+-    server.resource["^/config/?$"]["GET"] = page_handler("config.html");
+-    server.resource["^/featured/?$"]["GET"] = page_handler("featured.html");
+-    server.resource["^/logout/?$"]["GET"] = page_handler("logout.html", false);
+-    server.resource["^/password/?$"]["GET"] = page_handler("password.html");
+-    server.resource["^/pin/?$"]["GET"] = page_handler("pin.html");
+-    server.resource["^/troubleshooting/?$"]["GET"] = page_handler("troubleshooting.html");
+-    server.resource["^/welcome/?$"]["GET"] = page_handler("welcome.html", false, true);
+-
+-    // rest api
+-    server.resource["^/api/browse$"]["GET"] = browseDirectory;
+-    server.resource["^/api/apps$"]["GET"] = getApps;
+-    server.resource["^/api/apps$"]["POST"] = saveApp;
+-    server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
+-    server.resource["^/api/apps/close$"]["POST"] = closeApp;
+-    server.resource["^/api/clients/list$"]["GET"] = getClients;
+-    server.resource["^/api/clients/unpair$"]["POST"] = unpair;
+-    server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
+-    server.resource["^/api/clients/update$"]["POST"] = updateClient;
+-    server.resource["^/api/config$"]["GET"] = getConfig;
+-    server.resource["^/api/config$"]["POST"] = saveConfig;
+-    server.resource["^/api/configLocale$"]["GET"] = getLocale;
+-    server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
+-    server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
+-    server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
+-    server.resource["^/api/password$"]["POST"] = savePassword;
+-    server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
++    // These authenticated operations also serve the machine runtime. Its local
++    // control channel can reject pairing and revoke clients. Enrolling another
++    // device on the machine engine requires a separate administrator credential.
++    server.resource["^/api/clients/list$"]["GET"] = [secure_desktop](const auto &response, const auto &request) {
++      getClients(response, request, secure_desktop);
++    };
 +    server.resource["^/api/flashlink/displays$"]["POST"] = flashlinkDisplays;
-     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
-     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
-     server.resource["^/api/clients/update$"]["POST"] = updateClient;
+     server.resource["^/api/pin$"]["GET"] = getPendingPairings;
+-    server.resource["^/api/pin$"]["POST"] = savePin;
+-    server.resource["^/api/logs$"]["GET"] = getLogs;
+-    server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
+-    server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
+-    server.resource["^/api/restart$"]["POST"] = restart;
+-    server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
+-    server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
+-    server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
+-
+-    // static/dynamic resources
+-    server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
+-    server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
+-    server.resource["^/assets\\/.+$"]["GET"] = getAsset;
++    server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
++    if (secure_desktop) {
++      const auto enrollment = file_handler::read_file((platf::appdata() / "enrollment" / "token").string().c_str());
++      server.resource["^/api/pin$"]["POST"] = [enrollment](const auto &response, const auto &request) {
++        const auto supplied = request->header.find("X-FlashLink-Enrollment");
++        if (enrollment.size() != 64 || supplied == request->header.end() ||
++            supplied->second.size() != enrollment.size() ||
++            CRYPTO_memcmp(enrollment.data(), supplied->second.data(), enrollment.size()) != 0) {
++          response->write(SimpleWeb::StatusCode::client_error_forbidden);
++          return;
++        }
++        savePin(response, request);
++      };
++    }
++    server.resource["^/api/clients/unpair$"]["POST"] = unpair;
++    server.resource["^/api/clients/update$"]["POST"] = user_management ? updateClient<true> : updateClient<false>;
++    if (user_management) {
++      // web pages
++      server.resource["^/$"]["GET"] = page_handler("index.html");
++      server.resource["^/apps/?$"]["GET"] = page_handler("apps.html");
++      server.resource["^/clients/?$"]["GET"] = page_handler("clients.html");
++      server.resource["^/config/?$"]["GET"] = page_handler("config.html");
++      server.resource["^/featured/?$"]["GET"] = page_handler("featured.html");
++      server.resource["^/logout/?$"]["GET"] = page_handler("logout.html", false);
++      server.resource["^/password/?$"]["GET"] = page_handler("password.html");
++      server.resource["^/pin/?$"]["GET"] = page_handler("pin.html");
++      server.resource["^/troubleshooting/?$"]["GET"] = page_handler("troubleshooting.html");
++      server.resource["^/welcome/?$"]["GET"] = page_handler("welcome.html", false, true);
++
++      // rest api
++      server.resource["^/api/browse$"]["GET"] = browseDirectory;
++      server.resource["^/api/apps$"]["GET"] = getApps;
++      server.resource["^/api/apps$"]["POST"] = saveApp;
++      server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
++      server.resource["^/api/apps/close$"]["POST"] = closeApp;
++      server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
++      server.resource["^/api/config$"]["GET"] = getConfig;
++      server.resource["^/api/config$"]["POST"] = saveConfig;
++      server.resource["^/api/configLocale$"]["GET"] = getLocale;
++      server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
++      server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
++      server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
++      server.resource["^/api/password$"]["POST"] = savePassword;
++      server.resource["^/api/pin$"]["POST"] = savePin;
++      server.resource["^/api/logs$"]["GET"] = getLogs;
++      server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
++      server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
++      server.resource["^/api/restart$"]["POST"] = restart;
++      server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
++      server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
++      server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
++
++      // static/dynamic resources
++      server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
++      server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
++      server.resource["^/assets\\/.+$"]["GET"] = getAsset;
++    }
+ 
+     server.config.reuse_address = true;
+-    server.config.address = net::get_bind_address(address_family);
++    server.config.address = user_management ? net::get_bind_address(address_family) : "127.0.0.1";
+     server.config.port = port_https;
+ 
+-    const auto display_addr = net::get_bind_address_url_host();
++    const auto display_addr = user_management ? net::get_bind_address_url_host() : "127.0.0.1";
+ 
+     auto accept_and_run = [&](auto *server) {
+       try {
 diff --git a/src/display_selection.h b/src/display_selection.h
 new file mode 100644
 index 0000000..90a6798
@@ -1327,7 +1556,7 @@ index 4c75058..ca843c3 100644
       * @brief Encode the next frame using the platform-specific input surface.
       *
 diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
-index 8e33cad..ac117cf 100644
+index 8e33cad..7f2d468 100644
 --- a/src/nvhttp.cpp
 +++ b/src/nvhttp.cpp
 @@ -59,11 +59,16 @@ namespace nvhttp {
@@ -1405,7 +1634,7 @@ index 8e33cad..ac117cf 100644
      auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
  
      launch_session->id = ++session_id_counter;
-@@ -510,8 +520,21 @@ namespace nvhttp {
+@@ -510,8 +520,18 @@ namespace nvhttp {
        launch_session->rtsp_iv_counter = 0;
      }
      launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
@@ -1418,19 +1647,15 @@ index 8e33cad..ac117cf 100644
 +    launch_session->client_cert = crypto::pem(certificate);
 +    {
 +      std::lock_guard lock {client_auth_mutex()};
-+      const auto client = std::ranges::find_if(client_root.named_devices, [&](const auto &entry) {
-+        return entry.enabled && entry.cert == launch_session->client_cert;
-+      });
-+      if (client == client_root.named_devices.end()) {
++      if (!is_client_enabled(certificate.get())) {
 +        return nullptr;
 +      }
-+      launch_session->client_name = client->name;
++      launch_session->client_name = std::ranges::find(client_root.named_devices, launch_session->client_cert, &named_cert_t::cert)->name;
 +    }
  
      // Generate the unique identifiers for this connection that we will send later during RTSP handshake
      unsigned char raw_payload[8];
-@@ -1049,8 +1072,16 @@ namespace nvhttp {
-       response->write(data.str());
+@@ -1050,6 +1070,14 @@ namespace nvhttp {
        response->close_connection_after_response = true;
      });
  
@@ -1445,8 +1670,7 @@ index 8e33cad..ac117cf 100644
      auto args = request->parse_query_string();
      if (args.find("uniqueid"s) == std::end(args)) {
        tree.put("root.<xmlattr>.status_code", 400);
-       tree.put("root.<xmlattr>.status_message", "Missing uniqueid parameter");
-@@ -1375,7 +1406,12 @@ namespace nvhttp {
+@@ -1375,7 +1403,12 @@ namespace nvhttp {
      }
  
      host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
@@ -1460,7 +1684,7 @@ index 8e33cad..ac117cf 100644
  
      if (rtsp_stream::session_count() == 0) {
        // The display should be restored in case something fails as there are no other sessions.
-@@ -1490,7 +1526,12 @@ namespace nvhttp {
+@@ -1490,7 +1523,12 @@ namespace nvhttp {
      if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
        host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
      }
@@ -1474,7 +1698,7 @@ index 8e33cad..ac117cf 100644
  
      if (no_active_sessions) {
        // We want to prepare display only if there are no active sessions at
-@@ -1666,8 +1707,6 @@ namespace nvhttp {
+@@ -1666,8 +1704,6 @@ namespace nvhttp {
          return verified;
        }
  
@@ -1483,6 +1707,45 @@ index 8e33cad..ac117cf 100644
        verified = 1;
  
        return verified;
+@@ -1753,21 +1789,29 @@ namespace nvhttp {
+     save_state();
+   }
+ 
++  bool client_may_stream(std::string_view canonical_cert) {
++    std::lock_guard lock {client_auth_mutex()};
++    const auto &devices = client_root.named_devices;
++    const auto client = std::ranges::find(devices, canonical_cert, &named_cert_t::cert);
++    return client != devices.end() && client->enabled &&
++           std::ranges::find(std::next(client), devices.end(), canonical_cert, &named_cert_t::cert) == devices.end();
++  }
++
+   bool unpair_client(const std::string_view uuid) {
+     std::lock_guard lock {client_auth_mutex()};
+-    bool removed = false;
+-    for (auto it = client_root.named_devices.begin(); it != client_root.named_devices.end();) {
+-      if ((*it).uuid == uuid) {
+-        it = client_root.named_devices.erase(it);
+-        removed = true;
+-      } else {
+-        ++it;
+-      }
++    auto &devices = client_root.named_devices;
++    auto client = std::ranges::find(devices, uuid, &named_cert_t::uuid);
++    if (client == devices.end()) {
++      return false;
+     }
+ 
++    // All records with this certificate represent the same private key.
++    // Removing just one could make an ambiguous identity eligible again.
++    const auto cert = client->cert;
++    std::erase_if(devices, [&](const auto &entry) { return entry.cert == cert; });
+     rebuild_client_cert_chain();
+     save_state();
+-    return removed;
++    return true;
+   }
+ 
+   bool set_client_enabled(const std::string_view uuid, bool enabled) {
 diff --git a/src/platform/common.h b/src/platform/common.h
 index 325f913..3acd5d6 100644
 --- a/src/platform/common.h
@@ -2638,7 +2901,7 @@ index 417fcf0..0eb8b3f 100644
              VALUE "LegalCopyright",   "https://raw.githubusercontent.com/LizardByte/Sunshine/master/LICENSE"
          END
 diff --git a/src/rtsp.cpp b/src/rtsp.cpp
-index c7135dd..0377dcb 100644
+index c7135dd..6de9c65 100644
 --- a/src/rtsp.cpp
 +++ b/src/rtsp.cpp
 @@ -13,6 +13,7 @@ extern "C" {
@@ -2649,7 +2912,15 @@ index c7135dd..0377dcb 100644
  #include <set>
  #include <unordered_map>
  #include <utility>
-@@ -553,7 +554,11 @@ namespace rtsp_stream {
+@@ -27,6 +28,7 @@ extern "C" {
+ #include "input.h"
+ #include "logging.h"
+ #include "network.h"
++#include "nvhttp.h"
+ #include "rtsp.h"
+ #include "stream.h"
+ #include "sync.h"
+@@ -553,7 +555,11 @@ namespace rtsp_stream {
  
        auto socket = std::move(next_socket);
  
@@ -2662,7 +2933,7 @@ index c7135dd..0377dcb 100644
        if (launch_session) {
          // Associate the current RTSP session with this socket and start reading
          socket->session = launch_session;
-@@ -593,21 +598,19 @@ namespace rtsp_stream {
+@@ -593,21 +599,19 @@ namespace rtsp_stream {
       * @param launch_session Streaming session information.
       */
      void session_raise(std::shared_ptr<launch_session_t> launch_session) {
@@ -2692,7 +2963,7 @@ index c7135dd..0377dcb 100644
            }
          }
        });
-@@ -618,16 +621,10 @@ namespace rtsp_stream {
+@@ -618,16 +622,10 @@ namespace rtsp_stream {
       * @param launch_session_id The ID of the session to clear.
       */
      void session_clear(uint32_t launch_session_id) {
@@ -2713,7 +2984,7 @@ index c7135dd..0377dcb 100644
        }
      }
  
-@@ -640,7 +637,16 @@ namespace rtsp_stream {
+@@ -640,7 +638,16 @@ namespace rtsp_stream {
        return (int) _session_slots->size();
      }
  
@@ -2731,7 +3002,40 @@ index c7135dd..0377dcb 100644
  
      /**
       * @brief Clear launch sessions.
-@@ -732,6 +738,8 @@ namespace rtsp_stream {
+@@ -684,23 +691,18 @@ namespace rtsp_stream {
+       }
+     }
+ 
+-    /**
+-     * @brief Removes the provided session from the set of sessions.
+-     * @param session The session to remove.
+-     */
+-    void remove(const std::shared_ptr<stream::session_t> &session) {
+-      auto lg = _session_slots.lock();
+-      _session_slots->erase(session);
+-    }
+-
+-    /**
+-     * @brief Inserts the provided session into the set of sessions.
+-     * @param session The session to insert.
+-     */
+-    void insert(const std::shared_ptr<stream::session_t> &session) {
++    // Serialize admission and revocation across the final roster check and publication.
++    int start_session(const std::shared_ptr<stream::session_t> &session, const tcp::socket &sock) {
+       auto lg = _session_slots.lock();
++      if (!nvhttp::client_may_stream(stream::session::client_cert(*session))) {
++        return 403;
++      }
++      if (stream::session::start(*session, sock.remote_endpoint().address(), sock.local_endpoint().address())) {
++        return 500;
++      }
+       _session_slots->emplace(session);
+       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
++      return 200;
+     }
+ 
+     /**
+@@ -732,6 +734,8 @@ namespace rtsp_stream {
  
      boost::asio::io_context io_context;
      tcp::acceptor acceptor {io_context};
@@ -2740,7 +3044,7 @@ index c7135dd..0377dcb 100644
      boost::asio::steady_timer raised_timer {io_context};
  
      std::shared_ptr<socket_t> next_socket;
-@@ -762,6 +770,10 @@ namespace rtsp_stream {
+@@ -762,6 +766,10 @@ namespace rtsp_stream {
      input::terminate_gamepads();
    }
  
@@ -2751,7 +3055,7 @@ index c7135dd..0377dcb 100644
    /**
     * @brief Terminate active sessions associated with a client certificate.
     */
-@@ -1257,23 +1269,9 @@ namespace rtsp_stream {
+@@ -1257,23 +1265,9 @@ namespace rtsp_stream {
      if (configuredBitrateKbps) {
        BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
  
@@ -2778,15 +3082,23 @@ index c7135dd..0377dcb 100644
      }
  
      if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
-@@ -1302,7 +1300,7 @@ namespace rtsp_stream {
+@@ -1300,13 +1294,9 @@ namespace rtsp_stream {
+     }
+ 
      auto stream_session = stream::session::alloc(config, session);
-     server->insert(stream_session);
- 
+-    server->insert(stream_session);
+-
 -    if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
-+    if (stream::session::start(*stream_session, sock.remote_endpoint().address(), sock.local_endpoint().address())) {
-       BOOST_LOG(error) << "Failed to start a streaming session"sv;
+-      BOOST_LOG(error) << "Failed to start a streaming session"sv;
+-
+-      server->remove(stream_session);
+-      respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
++    const auto status = server->start_session(stream_session, sock);
++    if (status != 200) {
++      respond(sock, session, &option, status, status == 403 ? "Forbidden" : "Internal Server Error", req->sequenceNumber, {});
+       return;
+     }
  
-       server->remove(stream_session);
 diff --git a/src/rtsp.h b/src/rtsp.h
 index 8fa8dd6..1f60589 100644
 --- a/src/rtsp.h
@@ -4957,3 +5269,480 @@ index 0000000..bfb2715
 +    EXPECT_EQ(attempts, 1);
 +  }
 +}
+diff --git a/src/nvhttp.h b/src/nvhttp.h
+index fe7e2c6..0bbc972 100644
+--- a/src/nvhttp.h
++++ b/src/nvhttp.h
+@@ -330,6 +330,9 @@ namespace nvhttp {
+    */
+   bool unpair_client(std::string_view uuid);
+ 
++  // Revalidate the authenticated peer when its pending RTSP launch becomes a live session.
++  bool client_may_stream(std::string_view canonical_cert);
++
+   /**
+    * @brief Enable or disable a client.
+    * @param uuid The UUID of the client.
+diff --git a/tests/unit/test_nvhttp_client_auth.cpp b/tests/unit/test_nvhttp_client_auth.cpp
+index eddaf20..8a93190 100644
+--- a/tests/unit/test_nvhttp_client_auth.cpp
++++ b/tests/unit/test_nvhttp_client_auth.cpp
+@@ -139,6 +139,23 @@ TEST_F(ClientAuthorizationTest, DuplicateCertificateIdentityFailsClosed) {
+   EXPECT_FALSE(nvhttp::test_support::authorize_client_certificate(credentials.x509));
+ }
+ 
++TEST_F(ClientAuthorizationTest, RevocationRemovesDuplicateKeysAndKeepsOtherDevicesWithTheSameName) {
++  const auto first = test_utils::certificates::generate_ca_credentials();
++  const auto second = crypto::gen_creds("other device", 2048);
++  const auto uuid = nvhttp::test_support::add_client("phone", first.x509, true);
++  ASSERT_FALSE(uuid.empty());
++  ASSERT_TRUE(nvhttp::client_may_stream(first.x509));
++  ASSERT_FALSE(nvhttp::test_support::add_client("phone", first.x509, false).empty());
++  ASSERT_FALSE(nvhttp::test_support::add_client("phone", second.x509, true).empty());
++  EXPECT_FALSE(nvhttp::client_may_stream(first.x509));
++  ASSERT_TRUE(nvhttp::unpair_client(uuid));
++  nvhttp::test_support::reset_client_state();
++  nvhttp::test_support::reload_client_state();
++  EXPECT_EQ(nvhttp::get_all_clients().size(), 1);
++  EXPECT_FALSE(nvhttp::client_may_stream(first.x509));
++  EXPECT_TRUE(nvhttp::client_may_stream(second.x509));
++}
++
+ TEST_F(ClientAuthorizationTest, ConcurrentStateChangesRemainConsistent) {
+   const auto credentials = test_utils::certificates::generate_ca_credentials();
+   const auto uuid = nvhttp::test_support::add_client("concurrent", credentials.x509, true);
+diff --git a/tools/sunshinesvc.cpp b/tools/sunshinesvc.cpp
+index e23ecf9..5d5d60f 100644
+--- a/tools/sunshinesvc.cpp
++++ b/tools/sunshinesvc.cpp
+@@ -3,13 +3,13 @@
+  * @brief Handles launching Sunshine.exe into user sessions as SYSTEM
+  */
+ #define WIN32_LEAN_AND_MEAN
+-#include <format>
++#include <charconv>
++#include <atomic>
+ #include <string>
++#include <string_view>
+ #include <Windows.h>
+ #include <WtsApi32.h>
+-
+-// local includes
+-#include "src/logging.h"
++#include <sddl.h>
+ 
+ // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
+ #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+@@ -19,9 +19,10 @@
+ SERVICE_STATUS_HANDLE service_status_handle;
+ SERVICE_STATUS service_status;
+ HANDLE stop_event;
+-HANDLE session_change_event;
++std::atomic<DWORD> owner_session {0xFFFFFFFF};
++std::wstring engine_path;
+ 
+-constexpr auto SERVICE_NAME = "SunshineService";
++constexpr auto SERVICE_NAME = "FlashLinkStream";
+ 
+ DWORD WINAPI HandlerEx(DWORD dwControl, DWORD dwEventType, LPVOID lpEventData, LPVOID lpContext) {
+   switch (dwControl) {
+@@ -29,10 +30,12 @@ DWORD WINAPI HandlerEx(DWORD dwControl, DWORD dwEventType, LPVOID lpEventData, L
+       return NO_ERROR;
+ 
+     case SERVICE_CONTROL_SESSIONCHANGE:
+-      // If a new session connects to the console, restart Sunshine
+-      // to allow it to spawn inside the new console session.
+-      if (dwEventType == WTS_CONSOLE_CONNECT) {
+-        SetEvent(session_change_event);
++      // End this host lease on the first loss of its interactive session, even if
++      // Windows unlocks the same session before the service worker wakes up.
++      if (lpEventData && static_cast<WTSSESSION_NOTIFICATION *>(lpEventData)->dwSessionId == owner_session &&
++          (dwEventType == WTS_SESSION_LOCK || dwEventType == WTS_SESSION_LOGOFF ||
++           dwEventType == WTS_CONSOLE_DISCONNECT || dwEventType == WTS_REMOTE_DISCONNECT)) {
++        SetEvent(stop_event);
+       }
+       return NO_ERROR;
+ 
+@@ -66,10 +69,6 @@ HANDLE CreateJobObjectForChildProcess() {
+   // This ensures we don't leave an orphaned Sunshine.exe running with an inherited handle to our log file.
+   job_limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+ 
+-  // Allow Sunshine.exe to use CREATE_BREAKAWAY_FROM_JOB when spawning processes to ensure they can to live beyond
+-  // the lifetime of SunshineSvc.exe. This avoids unexpected user data loss if we crash or are killed.
+-  job_limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+-
+   if (!SetInformationJobObject(job_handle, JobObjectExtendedLimitInformation, &job_limit_info, sizeof(job_limit_info))) {
+     CloseHandle(job_handle);
+     return nullptr;
+@@ -119,57 +118,73 @@ HANDLE DuplicateTokenForSession(DWORD console_session_id) {
+   return new_token;
+ }
+ 
+-HANDLE OpenLogFileHandle() {
+-  WCHAR log_file_name[MAX_PATH];
+-
+-  // Create sunshine.log in the Temp folder (usually %SYSTEMROOT%\Temp)
+-  GetTempPathW(_countof(log_file_name), log_file_name);
+-  wcscat_s(log_file_name, L"sunshine.log");
+-
+-  // Preserve previous service output before opening the current log.
+-  logging::rotate_log_file(log_file_name);
+-
+-  // The file handle must be inheritable for our child process to use it
+-  SECURITY_ATTRIBUTES security_attributes = {sizeof(security_attributes), nullptr, TRUE};
+-
+-  // Create the current sunshine.log
+-  return CreateFileW(log_file_name, GENERIC_WRITE, FILE_SHARE_READ, &security_attributes, CREATE_ALWAYS, 0, nullptr);
++// StartService takes the host PID, a validated base port and a gamepad flag.
++// Engine and profile paths always come from the protected installation.
++bool IsUnlockedOwnerSession(DWORD session) {
++  if (session == 0 || session != WTSGetActiveConsoleSessionId()) {
++    return false;
++  }
++  wchar_t *raw {};
++  DWORD size {};
++  if (!WTSQuerySessionInformationW(nullptr, session, WTSSessionInfoEx, &raw, &size)) {
++    return false;
++  }
++  const auto *info = reinterpret_cast<const WTSINFOEXW *>(raw);
++  const bool unlocked = size >= sizeof(*info) && info->Level == 1 &&
++                        info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
++                        info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
++  WTSFreeMemory(raw);
++  return unlocked;
+ }
+ 
+-bool RunTerminationHelper(HANDLE console_token, DWORD pid) {
+-  WCHAR module_path[MAX_PATH];
+-  GetModuleFileNameW(nullptr, module_path, _countof(module_path));
+-  std::wstring command;
+-
+-  command += L'"';
+-  command += module_path;
+-  command += L'"';
+-  command += std::format(L" --terminate {}", pid);
+-
+-  STARTUPINFOW startup_info = {};
+-  startup_info.cb = sizeof(startup_info);
+-  startup_info.lpDesktop = (LPWSTR) L"winsta0\\default";
+-
+-  // Execute ourselves as a detached process in the user session with the --terminate argument.
+-  // This will allow us to attach to Sunshine's console and send it a Ctrl-C event.
+-  PROCESS_INFORMATION process_info;
+-  if (!CreateProcessAsUserW(console_token, module_path, (LPWSTR) command.c_str(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, nullptr, nullptr, &startup_info, &process_info)) {
++bool IsEnrolledOwner(HANDLE token, const wchar_t *sid_text) {
++  PSID owner {};
++  if (!ConvertStringSidToSidW(sid_text, &owner)) {
+     return false;
+   }
++  alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] {};
++  DWORD size {};
++  const bool matches = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size) &&
++                       EqualSid(owner, reinterpret_cast<TOKEN_USER *>(buffer)->User.Sid);
++  LocalFree(owner);
++  return matches;
++}
+ 
+-  // Wait for the termination helper to complete
+-  WaitForSingleObject(process_info.hProcess, INFINITE);
+-
+-  // Check the exit status of the helper process
+-  DWORD exit_code;
+-  GetExitCodeProcess(process_info.hProcess, &exit_code);
+-
+-  // Cleanup handles
+-  CloseHandle(process_info.hProcess);
+-  CloseHandle(process_info.hThread);
++bool HostOwnsSession(HANDLE host, DWORD session, const wchar_t *sid) {
++  HANDLE process_token {}, console_user {};
++  if (!OpenProcessToken(host, TOKEN_QUERY, &process_token)) {
++    return false;
++  }
++  const bool matches = IsEnrolledOwner(process_token, sid) && WTSQueryUserToken(session, &console_user) &&
++                       IsEnrolledOwner(console_user, sid);
++  if (console_user) {
++    CloseHandle(console_user);
++  }
++  CloseHandle(process_token);
++  return matches;
++}
+ 
+-  // If the helper process returned 0, it succeeded
+-  return exit_code == 0;
++/**
++ * @brief Require the installer configuration and the enrolled identity before starting a stream.
++ * The service working directory is the protected installation directory. Missing
++ * files must not cause Sunshine to generate a new identity or use its defaults.
++ */
++bool HasEnrolledProfile() {
++  auto attributes = GetFileAttributesW(L"flashlink-config");
++  if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
++      (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
++    return false;
++  }
++  for (const auto *name : {L"machine-stream.conf", L"flashlink-config\\host.key", L"flashlink-config\\host.pem",
++                           L"flashlink-config\\state.json", L"flashlink-config\\auth.json"}) {
++    WIN32_FILE_ATTRIBUTE_DATA file {};
++    if (!GetFileAttributesExW(name, GetFileExInfoStandard, &file) ||
++        (file.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
++        (!file.nFileSizeHigh && !file.nFileSizeLow)) {
++      return false;
++    }
++  }
++  return true;
+ }
+ 
+ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+@@ -200,123 +215,87 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+     return;
+   }
+ 
+-  // Create an auto-reset session change event
+-  session_change_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+-  if (session_change_event == nullptr) {
+-    // Tell SCM we failed to start
+-    service_status.dwWin32ExitCode = GetLastError();
+-    service_status.dwCurrentState = SERVICE_STOPPED;
+-    SetServiceStatus(service_status_handle, &service_status);
+-    return;
+-  }
+-
+-  auto log_file_handle = OpenLogFileHandle();
+-  if (log_file_handle == INVALID_HANDLE_VALUE) {
+-    // Tell SCM we failed to start
+-    service_status.dwWin32ExitCode = GetLastError();
+-    service_status.dwCurrentState = SERVICE_STOPPED;
+-    SetServiceStatus(service_status_handle, &service_status);
+-    return;
++  DWORD host_pid {};
++  DWORD port {};
++  DWORD gamepad {};
++  const auto number = [](const char *value, DWORD &output) {
++    const std::string_view arg {value};
++    const auto [end, error] = std::from_chars(arg.data(), arg.data() + arg.size(), output);
++    return error == std::errc {} && end == arg.data() + arg.size();
++  };
++  DWORD session {};
++  wchar_t sid[256] {};
++  DWORD sid_size = sizeof(sid);
++  HANDLE host {};
++  if (dwArgc == 4 && number(lpszArgv[1], host_pid) && host_pid && number(lpszArgv[2], port) &&
++      port >= 1032 && port <= 65514 && number(lpszArgv[3], gamepad) && gamepad <= 1) {
++    host = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, host_pid);
+   }
+-
+-  // We can use a single STARTUPINFOEXW for all the processes that we launch
+-  STARTUPINFOEXW startup_info = {};
+-  startup_info.StartupInfo.cb = sizeof(startup_info);
+-  startup_info.StartupInfo.lpDesktop = (LPWSTR) L"winsta0\\default";
+-  startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+-  startup_info.StartupInfo.hStdInput = nullptr;
+-  startup_info.StartupInfo.hStdOutput = log_file_handle;
+-  startup_info.StartupInfo.hStdError = log_file_handle;
+-
+-  // Allocate an attribute list with space for 2 entries
+-  startup_info.lpAttributeList = AllocateProcThreadAttributeList(2);
+-  if (startup_info.lpAttributeList == nullptr) {
+-    // Tell SCM we failed to start
+-    service_status.dwWin32ExitCode = GetLastError();
++  if (!host || !ProcessIdToSessionId(host_pid, &session) || !IsUnlockedOwnerSession(session) ||
++      RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\FlashLink\\Stream", L"OwnerSid",
++                   RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, sid, &sid_size) != ERROR_SUCCESS ||
++      !HostOwnsSession(host, session, sid) || !HasEnrolledProfile()) {
++    if (host) {
++      CloseHandle(host);
++    }
++    service_status.dwWin32ExitCode = ERROR_ACCESS_DENIED;
+     service_status.dwCurrentState = SERVICE_STOPPED;
+     SetServiceStatus(service_status_handle, &service_status);
+     return;
+   }
+-
+-  // Only allow Sunshine.exe to inherit the log file handle, not all inheritable handles
+-  UpdateProcThreadAttribute(startup_info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &log_file_handle, sizeof(log_file_handle), nullptr, nullptr);
++  owner_session = session;
+ 
+   // Tell SCM we're running (and stoppable now)
+   service_status.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PRESHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
+   service_status.dwCurrentState = SERVICE_RUNNING;
+   SetServiceStatus(service_status_handle, &service_status);
+ 
+-  // Loop every 3 seconds until the stop event is set or Sunshine.exe is running
+-  while (WaitForSingleObject(stop_event, 3000) != WAIT_OBJECT_0) {
+-    auto console_session_id = WTSGetActiveConsoleSessionId();
+-    if (console_session_id == 0xFFFFFFFF) {
+-      // No console session yet
+-      continue;
+-    }
+-
+-    auto console_token = DuplicateTokenForSession(console_session_id);
+-    if (console_token == nullptr) {
+-      continue;
++  // The engine and its fixed configuration live in the protected MSI directory.
++  // Attach the job at process creation so a crashing service cannot orphan it.
++  // DXGI can reacquire the secure desktop after a desktop switch. WGC cannot.
++  auto command_line = L"\"" + engine_path + L"\" machine-stream.conf port=" + std::to_wstring(port);
++  command_line += gamepad ? L" controller=enabled" : L" controller=disabled";
++  const auto process_dacl = std::wstring {L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x101001;;;"} + sid + L")";
++  PSECURITY_DESCRIPTOR descriptor {};
++  SECURITY_ATTRIBUTES access {sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE};
++  HANDLE job = CreateJobObjectForChildProcess();
++  HANDLE token = DuplicateTokenForSession(owner_session);
++  STARTUPINFOEXW startup {};
++  startup.StartupInfo.cb = sizeof(startup);
++  startup.StartupInfo.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
++  startup.lpAttributeList = AllocateProcThreadAttributeList(1);
++  PROCESS_INFORMATION process {};
++  HANDLE lease[] = {stop_event, host};
++  if (job && token && startup.lpAttributeList &&
++      ConvertStringSecurityDescriptorToSecurityDescriptorW(process_dacl.c_str(), SDDL_REVISION_1, &descriptor, nullptr) &&
++      (access.lpSecurityDescriptor = descriptor) &&
++      UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof(job), nullptr, nullptr) &&
++      WaitForMultipleObjects(2, lease, FALSE, 0) == WAIT_TIMEOUT && IsUnlockedOwnerSession(owner_session) &&
++      CreateProcessAsUserW(token, engine_path.c_str(), command_line.data(), &access, nullptr, FALSE,
++                           CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
++                           nullptr, nullptr, &startup.StartupInfo, &process)) {
++    HANDLE active[] = {stop_event, host, process.hProcess};
++    while (WaitForMultipleObjects(3, active, FALSE, 500) == WAIT_TIMEOUT && IsUnlockedOwnerSession(owner_session)) {
+     }
+-
+-    // Job objects cannot span sessions, so we must create one for each process
+-    auto job_handle = CreateJobObjectForChildProcess();
+-    if (job_handle == nullptr) {
+-      CloseHandle(console_token);
+-      continue;
+-    }
+-
+-    // Start Sunshine.exe inside our job object
+-    UpdateProcThreadAttribute(startup_info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_handle, sizeof(job_handle), nullptr, nullptr);
+-
+-    PROCESS_INFORMATION process_info;
+-    if (!CreateProcessAsUserW(console_token, L"Sunshine.exe", nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, (LPSTARTUPINFOW) &startup_info, &process_info)) {
+-      CloseHandle(console_token);
+-      CloseHandle(job_handle);
+-      continue;
+-    }
+-
+-    bool still_running;
+-    do {
+-      // Wait for the stop event to be set, Sunshine.exe to terminate, or the console session to change
+-      const HANDLE wait_objects[] = {stop_event, process_info.hProcess, session_change_event};
+-      switch (WaitForMultipleObjects(_countof(wait_objects), wait_objects, FALSE, INFINITE)) {
+-        case WAIT_OBJECT_0 + 2:
+-          if (WTSGetActiveConsoleSessionId() == console_session_id) {
+-            // The active console session didn't actually change. Let Sunshine keep running.
+-            still_running = true;
+-            continue;
+-          }
+-          // Fall-through to terminate Sunshine.exe and start it again.
+-        case WAIT_OBJECT_0:
+-          // The service is shutting down, so try to gracefully terminate Sunshine.exe.
+-          // If it doesn't terminate in 20 seconds, we will forcefully terminate it.
+-          if (!RunTerminationHelper(console_token, process_info.dwProcessId) || WaitForSingleObject(process_info.hProcess, 20000) != WAIT_OBJECT_0) {
+-            // If it won't terminate gracefully, kill it now
+-            TerminateProcess(process_info.hProcess, ERROR_PROCESS_ABORTED);
+-          }
+-          still_running = false;
+-          break;
+-
+-        case WAIT_OBJECT_0 + 1:
+-          {
+-            // Sunshine terminated itself.
+-
+-            DWORD exit_code;
+-            if (GetExitCodeProcess(process_info.hProcess, &exit_code) && exit_code == ERROR_SHUTDOWN_IN_PROGRESS) {
+-              // Sunshine is asking for us to shut down, so gracefully stop ourselves.
+-              SetEvent(stop_event);
+-            }
+-            still_running = false;
+-            break;
+-          }
+-      }
+-    } while (still_running);
+-
+-    CloseHandle(process_info.hThread);
+-    CloseHandle(process_info.hProcess);
+-    CloseHandle(console_token);
+-    CloseHandle(job_handle);
++    CloseHandle(job);
++    job = nullptr;
++    WaitForSingleObject(process.hProcess, INFINITE);
++    CloseHandle(process.hThread);
++    CloseHandle(process.hProcess);
++  } else {
++    service_status.dwWin32ExitCode = ERROR_SERVICE_NOT_ACTIVE;
++  }
++  if (job) {
++    CloseHandle(job);
++  }
++  LocalFree(descriptor);
++  if (token) {
++    CloseHandle(token);
++  }
++  CloseHandle(host);
++  if (startup.lpAttributeList) {
++    DeleteProcThreadAttributeList(startup.lpAttributeList);
++    HeapFree(GetProcessHeap(), 0, startup.lpAttributeList);
+   }
+ 
+   // Let SCM know we've stopped
+@@ -324,47 +303,31 @@ VOID WINAPI ServiceMain(DWORD dwArgc, LPTSTR *lpszArgv) {
+   SetServiceStatus(service_status_handle, &service_status);
+ }
+ 
+-// This will run in a child process in the user session
+-int DoGracefulTermination(DWORD pid) {
+-  // Attach to Sunshine's console
+-  if (!AttachConsole(pid)) {
+-    return GetLastError();
+-  }
+-
+-  // Disable our own Ctrl-C handling
+-  SetConsoleCtrlHandler(nullptr, TRUE);
+-
+-  // Send a Ctrl-C event to Sunshine
+-  if (!GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)) {
+-    return GetLastError();
+-  }
+-
+-  return 0;
+-}
+-
+-int main(int argc, char *argv[]) {
++int main() {
+   static const SERVICE_TABLE_ENTRY service_table[] = {
+     {(LPSTR) SERVICE_NAME, ServiceMain},
+     {nullptr, nullptr}
+   };
+ 
+-  // Check if this is a reinvocation of ourselves to send Ctrl-C to Sunshine.exe
+-  if (argc == 3 && strcmp(argv[1], "--terminate") == 0) {
+-    return DoGracefulTermination(atol(argv[2]));
+-  }
+-
+   // By default, services have their current directory set to %SYSTEMROOT%\System32.
+   // We want to use the directory where Sunshine.exe is located instead of system32.
+   // This requires stripping off 2 path components: the file name and the last folder
+   WCHAR module_path[MAX_PATH];
+-  GetModuleFileNameW(nullptr, module_path, _countof(module_path));
++  auto length = GetModuleFileNameW(nullptr, module_path, _countof(module_path));
++  if (!length || length >= _countof(module_path)) {
++    return ERROR_BAD_PATHNAME;
++  }
+   for (auto i = 0; i < 2; i++) {
+     auto last_sep = wcsrchr(module_path, '\\');
+-    if (last_sep) {
+-      *last_sep = 0;
++    if (!last_sep) {
++      return ERROR_BAD_PATHNAME;
+     }
++    *last_sep = 0;
++  }
++  engine_path = std::wstring {module_path} + L"\\sunshine.exe";
++  if (!SetCurrentDirectoryW(module_path)) {
++    return GetLastError();
+   }
+-  SetCurrentDirectoryW(module_path);
+ 
+   // Trigger our ServiceMain()
+   return StartServiceCtrlDispatcher(service_table);

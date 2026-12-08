@@ -49,10 +49,12 @@ cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DSUNSHINE_ASSETS_DIR=assets -DSUNSHINE_PUBLISHER_NAME=FlashLink \
     -DSUNSHINE_ICON_PATH="$(cygpath -m "$root/apps/flashlink_host/windows/runner/resources/app_icon.ico")" \
     -DSUNSHINE_PUBLISHER_ISSUE_URL=https://github.com/RicardoMin/FlashLink/issues
-cmake --build "$build" --target sunshine --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-strip "$build/sunshine.exe"
+cmake --build "$build" --target sunshine sunshinesvc --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+strip "$build/sunshine.exe" "$build/tools/sunshinesvc.exe"
 mkdir -p "$work/engine"
 cp "$build/sunshine.exe" "$work/engine/sunshine.exe"
+cp "$build/tools/sunshinesvc.exe" "$work/engine/sunshinesvc.exe"
 cp "$src/LICENSE" "$work/engine/Sunshine-LICENSE"
 exe_hash=$(sha256sum "$work/engine/sunshine.exe" | cut -d' ' -f1)
-printf '%s\n' "$revision" "$patch_hash" "$exe_hash" > "$work/engine/flashlink-engine.txt"
+svc_hash=$(sha256sum "$work/engine/sunshinesvc.exe" | cut -d' ' -f1)
+printf '%s\n' "$revision" "$patch_hash" "$exe_hash" "$svc_hash" > "$work/engine/flashlink-engine.txt"

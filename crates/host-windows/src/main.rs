@@ -46,6 +46,8 @@ mod privacy_vdd_service;
 #[cfg(windows)]
 mod service;
 #[cfg(windows)]
+mod stream_runtime;
+#[cfg(windows)]
 mod ui_bridge;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -221,6 +223,23 @@ fn main() -> ExitCode {
             }
             // ExitCode::from(u8) cannot carry full Windows setup errors or restart-required (3010).
             std::process::exit(privacy_driver::setup_exit_code());
+        }
+        if op.as_deref() == Some(std::ffi::OsStr::new(stream_runtime::SETUP_ARGUMENT)) {
+            let Some(pid) = args.next().and_then(|arg| arg.to_str()?.parse().ok()) else {
+                return ExitCode::FAILURE;
+            };
+            return if args.next().is_none() && stream_runtime::install(pid).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        if op.as_deref() == Some(std::ffi::OsStr::new(stream_runtime::PAIR_ARGUMENT)) {
+            return if stream_runtime::enrollment(args.collect()).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
         }
         if op.as_deref() == Some(std::ffi::OsStr::new("--privacy-guard"))
             || op.as_deref() == Some(std::ffi::OsStr::new("--privacy-recover"))

@@ -27,6 +27,7 @@ final class FlashLinkStreamStatus extends TextView {
     private volatile ScheduledExecutorService sampler;
     private FlashLinkStreamMetrics metrics;
     private boolean poorConnection;
+    private boolean restricted;
     private final Runnable frameTimeout = this::render;
 
     FlashLinkStreamStatus(FlashLinkGame activity) {
@@ -70,10 +71,18 @@ final class FlashLinkStreamStatus extends TextView {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    void setRestricted(boolean value) {
+        if (restricted == value) return;
+        restricted = value;
+        setVisibility(restricted || sampler != null ? VISIBLE : GONE);
+        if (restricted || sampler != null) render();
+        if (restricted) requestApplyInsets();
+    }
+
     void setShown(boolean shown) {
         if ((sampler != null) == shown) return;
         removeCallbacks(frameTimeout);
-        setVisibility(shown ? View.VISIBLE : View.GONE);
+        setVisibility(shown || restricted ? View.VISIBLE : View.GONE);
         if (!shown) {
             ScheduledExecutorService session = sampler;
             sampler = null;
@@ -123,6 +132,10 @@ final class FlashLinkStreamStatus extends TextView {
     }
 
     private void render() {
+        if (restricted) {
+            setText(R.string.fl_desktop_restricted);
+            return;
+        }
         SpannableStringBuilder text = new SpannableStringBuilder(metrics.latencyText());
         if (metrics.highlightLatency(poorConnection)) {
             text.setSpan(new ForegroundColorSpan(warningColor), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);

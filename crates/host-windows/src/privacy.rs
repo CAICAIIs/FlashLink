@@ -11,7 +11,7 @@ use std::{
     io::{self, BufRead, Write},
     mem::size_of,
     os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::Path,
@@ -22,12 +22,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
+    Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, WAIT_OBJECT_0},
     System::{
         RemoteDesktop::*,
         Threading::{
-            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-            PROCESS_TERMINATE,
+            GetCurrentProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     },
 };
@@ -110,6 +110,26 @@ pub fn record(dir: &Path, event: &str) {
         let _ = writeln!(file, "{secs} {event}");
     }
 }
+/// UOI_IO checks whether our own desktop receives input, including while Windows
+/// is displaying consent on another desktop. The thread owns the borrowed handle.
+pub fn input_desktop_restricted() -> bool {
+    use windows_sys::Win32::System::{
+        StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
+        Threading::GetCurrentThreadId,
+    };
+    let mut receives_input: i32 = 0;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            GetThreadDesktop(GetCurrentThreadId()),
+            UOI_IO,
+            (&raw mut receives_input).cast(),
+            size_of::<i32>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    ok != 0 && receives_input == 0 && locked() == Some(false)
+}
+
 pub fn locked() -> Option<bool> {
     let mut session = 0;
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
@@ -492,12 +512,62 @@ fn restore_while_connected(
     Ok(false)
 }
 
-fn protect_engine(pid: u32) -> Result<OwnedHandle, String> {
-    let raw = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-    if raw.is_null() {
-        return Err(format!("无法监控串流进程：{}", io::Error::last_os_error()));
+// The host opens the engine once. Only the newly spawned guard receives a
+// non-inheritable handle for that exact process, even if its PID is later reused.
+fn grant_engine(engine: BorrowedHandle<'_>, guard: &Child) -> io::Result<usize> {
+    let mut granted = ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            engine.as_raw_handle(),
+            guard.as_raw_handle(),
+            &mut granted,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            0,
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    // The value belongs to the child process and must never be closed in the parent.
+    Ok(granted as usize)
+}
+
+fn receive_engine(pid: u32, reader: &mut impl BufRead) -> Result<OwnedHandle, String> {
+    let mut line = String::new();
+    std::io::Read::take(reader, 64)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    let value: usize = line
+        .strip_suffix('\n')
+        .and_then(|s| s.strip_prefix("engine "))
+        .and_then(|s| s.parse().ok())
+        .filter(|n| *n != 0 && *n <= isize::MAX as usize)
+        .ok_or("未收到串流引擎句柄")?;
+    let raw = value as std::os::windows::io::RawHandle;
+    if pid == 0 || pid == std::process::id() || unsafe { GetProcessId(raw) } != pid {
+        return Err("串流引擎句柄与本次进程不匹配。".into());
+    }
+    // Only take Rust ownership of a handle created here. The OS closes the
+    // incoming grant when this single-session guard exits.
+    let mut owned = ptr::null_mut();
+    let process = unsafe { GetCurrentProcess() };
+    if unsafe {
+        DuplicateHandle(
+            process,
+            raw,
+            process,
+            &mut owned,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(owned) })
 }
 fn stop_engine(engine: &OwnedHandle) {
     unsafe {
@@ -581,6 +651,9 @@ fn release_vdd_lease(dir: &Path, lease: &mut Option<privacy_vdd_service::VddLeas
 }
 
 pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
+    let engine = engine
+        .map(|pid| receive_engine(pid, &mut io::stdin().lock()))
+        .transpose()?;
     let guard_lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -612,13 +685,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
         }
         return restore(dir, &journal, None, local_override);
     }
-    let Some(pid) = engine else {
+    let Some(engine) = engine else {
         return Ok(());
     };
     if locked() != Some(false) {
         return Err("请在当前已解锁的 Windows 桌面开启隐私。".into());
     }
-    let engine = protect_engine(pid)?;
     let original = Topology::active()?;
     if !original.has_physical_output() {
         return Err("当前没有可保护的物理显示器。".into());
@@ -935,7 +1007,11 @@ pub struct Guard {
     pipe: Option<ChildStdin>,
 }
 impl Guard {
-    pub fn start(dir: &Path, pid: u32, beat: Instant) -> Result<Self, String> {
+    pub fn start(dir: &Path, engine: BorrowedHandle<'_>, beat: Instant) -> Result<Self, String> {
+        let pid = unsafe { GetProcessId(engine.as_raw_handle()) };
+        if pid == 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
         let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--privacy-guard")
             .arg(dir)
@@ -947,7 +1023,13 @@ impl Guard {
             .spawn()
             .map_err(|e| e.to_string())?;
         let mut pipe = child.stdin.take().unwrap();
-        writeln!(pipe, "beat").map_err(|e| e.to_string())?;
+        if let Err(error) =
+            grant_engine(engine, &child).and_then(|handle| writeln!(pipe, "engine {handle}\nbeat"))
+        {
+            // Dropping stdin ends a guard that did not receive the complete handshake.
+            // A guard already recovering an abandoned display must finish independently.
+            return Err(format!("无法将串流引擎交给防窥守护进程：{error}"));
+        }
         let out = child.stdout.take().unwrap();
         let (tx, messages) = mpsc::channel();
         let reader = thread::spawn(move || {
@@ -1093,6 +1175,68 @@ pub fn request_local_restore(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_receives_only_its_engine_process() {
+        use std::os::windows::io::AsHandle;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        const MODE: &str = "FLASHLINK_GUARD_TEST_ROLE";
+        match std::env::var(MODE).as_deref() {
+            Ok("engine") => {
+                io::stdin().lock().read_line(&mut String::new()).unwrap();
+                return;
+            }
+            Ok("guard") => {
+                let pid = std::env::var("FLASHLINK_GUARD_TEST_PID")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut input = io::stdin().lock();
+                assert!(receive_engine(0, &mut input).is_err());
+                let handle = receive_engine(pid, &mut input).unwrap();
+                let mut flags = 0;
+                assert_ne!(
+                    unsafe { GetHandleInformation(handle.as_raw_handle(), &mut flags) },
+                    0
+                );
+                assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+                stop_engine(&handle);
+                assert_eq!(
+                    unsafe { WaitForSingleObject(handle.as_raw_handle(), 5000) },
+                    WAIT_OBJECT_0
+                );
+                return;
+            }
+            _ => (),
+        }
+        let launch = |role: &str| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "privacy::tests::guard_receives_only_its_engine_process",
+            ])
+            .env(MODE, role)
+            .stdin(Stdio::piped());
+            cmd
+        };
+        let mut engine = launch("engine").spawn().unwrap();
+        let mut guard = launch("guard")
+            .env("FLASHLINK_GUARD_TEST_PID", engine.id().to_string())
+            .spawn()
+            .unwrap();
+        let value = grant_engine(engine.as_handle(), &guard).unwrap();
+        writeln!(
+            guard.stdin.take().unwrap(),
+            "engine {value}\nengine {value}"
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(guard.as_raw_handle(), 10000) },
+            WAIT_OBJECT_0
+        );
+        assert!(guard.wait().unwrap().success());
+        assert_eq!(engine.wait().unwrap().code(), Some(ENGINE_EXIT as i32));
+    }
 
     #[test]
     fn only_an_explicit_visible_exit_overrides_a_closed_guard_pipe() {

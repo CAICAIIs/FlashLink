@@ -2,7 +2,6 @@
 mod diagnostics;
 
 use crate::lan::{SessionControls, SessionListener};
-use crate::lease::{ClientAuth, PairedClients};
 use crate::service::Event;
 use crate::wan_http::{Coordinator, OfferResponse};
 use crate::windows_job::KillOnClose;
@@ -324,7 +323,7 @@ fn supervise(
         &fs::read(dir.join("flashlink-key.pem"))?,
     )
     .map_err(io::Error::other)?;
-    let clients = PairedClients(dir.join("flashlink-state.json"), ClientAuth::Paired);
+    let clients = controls.paired_clients();
     let (send, replies) = mpsc::channel::<Reply>();
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut seen = HashMap::new();

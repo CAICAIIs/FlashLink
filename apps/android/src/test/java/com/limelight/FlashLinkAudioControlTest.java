@@ -73,8 +73,35 @@ public final class FlashLinkAudioControlTest {
         assert lease.preparing();
     }
 
+    private static void liveDesktopReports() throws IOException {
+        FlashLinkAudioControl.LiveHeartbeat live = new FlashLinkAudioControl.LiveHeartbeat();
+        String report = "FLASHLINK_STREAM/2 4 7 live both sync 50 0";
+        Reply blocked = live.send(message -> {
+            assert message.equals("FLASHLINK_STREAM/3 4 7 live both sync 50 0");
+            return "RESTRICTED OK";
+        }, report);
+        assert live.restricted && blocked == Reply.OK;
+        assert live.send(message -> "READY OK", report) == Reply.OK && !live.restricted;
+        assert live.send(message -> "RESTRICTED NO", report) == Reply.NO && live.restricted;
+        Reply conflict = live.send(message -> {
+            assert message.equals("FLASHLINK_STREAM/3");
+            return "READY AUDIO_ROUTE_IN_USE";
+        }, "FLASHLINK_STREAM/1");
+        assert !live.restricted && conflict == Reply.AUDIO_ROUTE_IN_USE;
+        java.util.List<String> sent = new java.util.ArrayList<>();
+        FlashLinkAudioControl.WireRequest oldHost = message -> {
+            sent.add(message);
+            return message.startsWith("FLASHLINK_STREAM/3") ? "NO" : "OK";
+        };
+        assert live.send(oldHost, report) == Reply.OK;
+        assert live.send(oldHost, "FLASHLINK_STREAM/1") == Reply.OK;
+        assert sent.equals(java.util.Arrays.asList("FLASHLINK_STREAM/3 4 7 live both sync 50 0",
+                report, "FLASHLINK_STREAM/1"));
+    }
+
     public static void main(String[] args) throws IOException {
         preflightLifecycle();
+        liveDesktopReports();
         assert reply("OK\n") == Reply.OK;
         assert reply("NO\n") == Reply.NO;
         for (String truncated : new String[]{"", "O", "NO", "XX\n", "AUDIO_ROUTE_IN_USE", "AUDIO_ROUTE_IN_USE_\n"}) {

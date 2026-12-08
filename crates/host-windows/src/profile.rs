@@ -3,12 +3,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const ENGINE_NAME: &str = "FlashLink";
-const APPS: &str = r#"{"env":{},"apps":[{"name":"Desktop","image-path":"desktop.png"}]}"#;
+const APPS: &str = include_str!("../assets/desktop-apps.json");
 
 pub struct Profile {
     pub config: PathBuf,
     pub log: PathBuf,
     pub auth: PathBuf,
+    pub paired_devices: PathBuf,
     pub overrides: Vec<String>,
     _lock: File,
 }
@@ -81,10 +82,12 @@ impl Profile {
         )?;
         create_if_missing(&directory.join("flashlink-apps.json"), APPS.as_bytes())?;
 
+        let paired_devices = directory.join("flashlink-state.json");
         let mut overrides = vec![
             format!("port={port}"),
             format!("sunshine_name={ENGINE_NAME}"),
             format!("credentials_file={}", auth.display()),
+            format!("file_state={}", paired_devices.display()),
             if crate::lan::dual_stack_socket().is_ok() {
                 "address_family=both"
             } else {
@@ -112,7 +115,6 @@ impl Profile {
         // Keep state, identity and credentials under this Windows user's profile directory.
         for (key, name) in [
             ("file_apps", "flashlink-apps.json"),
-            ("file_state", "flashlink-state.json"),
             ("pkey", "flashlink-key.pem"),
             ("cert", "flashlink-cert.pem"),
             ("log_path", "flashlink-sunshine.log"),
@@ -123,6 +125,7 @@ impl Profile {
             config,
             log,
             auth,
+            paired_devices,
             overrides,
             _lock: lock,
         })

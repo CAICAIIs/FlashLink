@@ -156,6 +156,7 @@ pub struct Api {
     authorization: String,
     cert_der: Vec<u8>,
     tls: native_tls::TlsConnector,
+    enrollment: Option<String>,
 }
 
 #[cfg(windows)]
@@ -175,6 +176,7 @@ impl Api {
             authorization: creds.authorization,
             cert_der: cert.to_der().map_err(|e| e.to_string())?,
             tls,
+            enrollment: None,
         })
     }
 
@@ -219,7 +221,10 @@ impl Api {
         } else {
             body.to_string()
         };
-        write!(stream,"{method} {path} HTTP/1.0\r\nHost: localhost:{}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",self.port,self.authorization,body.len()).map_err(|e|e.to_string())?;
+        let enrollment = self.enrollment.as_ref().map_or_else(String::new, |token| {
+            format!("X-FlashLink-Enrollment: {token}\r\n")
+        });
+        write!(stream,"{method} {path} HTTP/1.0\r\nHost: localhost:{}\r\nAuthorization: {}\r\n{enrollment}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",self.port,self.authorization,body.len()).map_err(|e|e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
         let mut reader = BufReader::new(stream.take(96 * 1024));
         let mut line = String::new();
@@ -274,6 +279,23 @@ impl Api {
         result["status"]
             .as_bool()
             .ok_or_else(|| "本机引擎未确认配对结果".into())
+    }
+
+    pub fn secure_desktop_process(&self) -> Result<u32, String> {
+        let response = self.request("GET", "/api/clients/list", Value::Null)?;
+        response["process_id"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0 && response["secure_desktop"] == true)
+            .ok_or_else(|| "无法确认安全桌面引擎进程".into())
+    }
+
+    pub fn allow_machine_enrollment(&mut self, token: String) -> Result<(), String> {
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("系统串流配对凭据无效".into());
+        }
+        self.enrollment = Some(token);
+        Ok(())
     }
 
     pub fn devices(&self) -> Result<Vec<PairedDevice>, String> {

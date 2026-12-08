@@ -27,6 +27,11 @@ final class FlashLinkPrivacyLease {
         void result(FlashLinkPrivacyLease lease, FlashLinkAudioControl.Reply reply);
     }
 
+    interface DesktopListener {
+        void changed(FlashLinkPrivacyLease lease, boolean restricted);
+    }
+
+    private final DesktopListener desktopListener;
     private final Preflight preflight;
     private String finalSample;
     private String lastVolume;
@@ -35,8 +40,8 @@ final class FlashLinkPrivacyLease {
     private boolean workerDone;
 
     static FlashLinkPrivacyLease start(Activity activity, String host, int base, byte[] serverCert,
-                                       boolean managed, Preflight preflight) {
-        return new FlashLinkPrivacyLease(activity.getApplicationContext(), host, base, serverCert, managed, preflight);
+                                       boolean managed, Preflight preflight, DesktopListener desktopListener) {
+        return new FlashLinkPrivacyLease(activity.getApplicationContext(), host, base, serverCert, managed, preflight, desktopListener);
     }
 
     // The host can discard a late final report from an Activity replaced by a newer stream.
@@ -48,8 +53,9 @@ final class FlashLinkPrivacyLease {
     }
 
     private FlashLinkPrivacyLease(Context context, String host, int base, byte[] serverCert,
-                                  boolean managed, Preflight preflight) {
+                                  boolean managed, Preflight preflight, DesktopListener desktopListener) {
         this.preflight = preflight;
+        this.desktopListener = desktopListener;
         this.app = context;
         this.host = host;
         this.base = base;
@@ -137,8 +143,11 @@ final class FlashLinkPrivacyLease {
 
     private void run() {
         boolean reportedFailure = false;
+        boolean restricted = false;
+        FlashLinkAudioControl.LiveHeartbeat heartbeat = new FlashLinkAudioControl.LiveHeartbeat();
         try {
             SSLContext tls = tls();
+            FlashLinkAudioControl.WireRequest liveRequest = message -> exchange(tls, host, base, message, FlashLinkAudioControl::readLine);
             FlashLinkAudioControl.Request request = message -> exchange(tls, host, base, message, FlashLinkAudioControl::readReply);
             while (true) {
                 final String phase;
@@ -157,7 +166,13 @@ final class FlashLinkPrivacyLease {
                 }
                 FlashLinkAudioControl.Reply reply = FlashLinkAudioControl.Reply.NO;
                 try {
-                    if (message != null) {
+                    if (phase.equals("live")) {
+                        reply = heartbeat.send(liveRequest, message);
+                        if (heartbeat.restricted != restricted) {
+                            restricted = heartbeat.restricted;
+                            desktopListener.changed(this, restricted);
+                        }
+                    } else if (message != null) {
                         int attempts = terminal || phase.equals("prepare") ? 2 : 1;
                         reply = FlashLinkAudioControl.exchange(request, message, attempts);
                     }

@@ -59,6 +59,7 @@ public final class FlashLinkGame extends Game {
     private FlashLinkVirtualKeyboard virtualKeyboard;
     private volatile FlashLinkStreamStatus streamStatus;
     private boolean poorConnection;
+    private boolean desktopRestricted;
     private FlashLinkStreamTouch streamTouch;
     private final SharedPreferences.OnSharedPreferenceChangeListener trackpadPreferenceChanged = (prefs, key) -> {
         if (key == null || FlashLinkTrackpadPreferences.KEY.equals(key)) {
@@ -336,7 +337,7 @@ public final class FlashLinkGame extends Game {
                 return;
             }
             timer.removeCallbacks(expire);
-            if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame();
+            if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame(desktopRestricted);
             Log.i(LOG, recoveryDeadline == 0 ? "STREAM_STARTED" : "STREAM_RESUMED");
             FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "stream_started");
             if (privacyLease == null) privacyLease = startLease(null);
@@ -491,7 +492,9 @@ public final class FlashLinkGame extends Game {
 
     private void refreshStatusOverlay() {
         if (streamStatus != null) {
-            streamStatus.setShown(foreground && !isInPictureInPictureMode() && isStatusOverlayEnabled());
+            boolean visible = foreground && !isInPictureInPictureMode();
+            streamStatus.setRestricted(visible && desktopRestricted);
+            streamStatus.setShown(visible && isStatusOverlayEnabled());
         }
     }
 
@@ -578,6 +581,7 @@ public final class FlashLinkGame extends Game {
                 return;
             }
             if (streamStatus != null) {
+                streamStatus.setRestricted(false);
                 streamStatus.setShown(false);
                 streamStatus = null;
             }
@@ -687,7 +691,13 @@ public final class FlashLinkGame extends Game {
     private FlashLinkPrivacyLease startLease(FlashLinkPrivacyLease.Preflight preflight) {
         return FlashLinkPrivacyLease.start(this, getIntent().getStringExtra(EXTRA_HOST),
                 getIntent().getIntExtra(EXTRA_PORT, com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT),
-                getIntent().getByteArrayExtra(EXTRA_SERVER_CERT), managedAudio(), preflight);
+                getIntent().getByteArrayExtra(EXTRA_SERVER_CERT), managedAudio(), preflight,
+                (lease, restricted) -> runOnUiThread(() -> {
+                    if (privacyLease != lease || isFinishing() || isDestroyed()) return;
+                    desktopRestricted = restricted;
+                    if (connectingScreen != null) connectingScreen.awaitFirstFrame(restricted);
+                    refreshStatusOverlay();
+                }));
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
@@ -971,6 +981,8 @@ public final class FlashLinkGame extends Game {
         if (privacyLease != null) {
             privacyLease.close(ended);
             privacyLease = null;
+            desktopRestricted = false;
+            refreshStatusOverlay();
         }
     }
 

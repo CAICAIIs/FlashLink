@@ -82,16 +82,51 @@ fn appdata() -> io::Result<PathBuf> {
         .map(|d| PathBuf::from(d).join("FlashLink"))
         .ok_or_else(|| io::Error::other("缺少当前用户的本地目录"))
 }
-fn nonce() -> io::Result<String> {
+pub(crate) fn nonce() -> io::Result<String> {
     let mut bytes = [0u8; 12];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn hash_file(path: &Path) -> io::Result<String> {
+pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
+}
+
+// The developer --exe package uses the DLL from the pinned upstream ZIP.
+const UPSTREAM_DLLS: &str =
+    r#"{"zlib1.dll":"11cd91171765cd65f1c3362e3df67e5f5a618a6b88c8cdec899b802eaf1c7b0d"}"#;
+
+fn verify_libraries(directory: &Path, manifest: &str) -> io::Result<()> {
+    let libraries: std::collections::BTreeMap<String, String> = serde_json::from_str(manifest)?;
+    for (name, digest) in libraries {
+        let path = directory.join(&name);
+        if hash_file(&path).is_ok_and(|actual| actual == digest) {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("内置串流引擎依赖 {name} 缺失或校验失败。"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
+    if hash_file(exe)? != EXE_HASH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "内置串流引擎版本不匹配。",
+        ));
+    }
+    let directory = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("引擎目录无效"))?;
+    verify_libraries(
+        directory,
+        option_env!("FLASHLINK_ENGINE_DLL_MANIFEST").unwrap_or(UPSTREAM_DLLS),
+    )
 }
 
 pub fn wan_bridge(engine: &Path) -> io::Result<PathBuf> {
@@ -363,11 +398,8 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
         .parent()
         .ok_or_else(|| io::Error::other("无法定位主机目录"))?;
     let path = dir.join(ENGINE_MEMBER);
-    if !path.is_file() || hash_file(&path)? != EXE_HASH {
-        return Err(io::Error::other(
-            "内置串流引擎缺失或与主机版本不匹配，请重新完整解压 FlashLink 便携包。",
-        ));
-    }
+    verify_bundled_engine(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("请重新完整解压 FlashLink 便携包：{e}")))?;
     Ok(Engine {
         path,
         isolated: PATCHED_ENGINE,
@@ -404,7 +436,7 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
     fs::write(notices, text)?;
     if exe.is_file()
         && fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
-        && hash_file(&exe)? == EXE_HASH
+        && verify_bundled_engine(&exe).is_ok()
         && (option_env!("FLASHLINK_WAN_EXE_SHA256").is_none() || wan_bridge(&exe).is_ok())
         && installed.join("Sunshine/assets/web/index.html").is_file()
     {
@@ -436,9 +468,10 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
             .arg(&unpack)
             .creation_flags(0x08000000)
             .status()?;
-        if !status.success() || hash_file(&unpack.join(ENGINE_MEMBER))? != EXE_HASH {
+        if !status.success() {
             return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
         }
+        verify_bundled_engine(&unpack.join(ENGINE_MEMBER))?;
         fs::write(unpack.join(".zip-sha256"), ZIP_HASH)?;
         if installed.try_exists()? {
             let previous = root.join(format!("previous-runtime-{token}"));
@@ -460,4 +493,30 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
     })();
     let _ = fs::remove_dir_all(stage);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_checks_every_packaged_library_on_reuse() {
+        let dir = env::temp_dir().join(format!("flashlink-dll-check-{}", nonce().unwrap()));
+        fs::create_dir_all(dir.join("tools")).unwrap();
+        fs::write(dir.join("zlib1.dll"), b"primary library").unwrap();
+        let extra = dir.join("tools/extra.dll");
+        fs::write(&extra, b"second library").unwrap();
+        let manifest = serde_json::json!({
+            "zlib1.dll": hash_file(&dir.join("zlib1.dll")).unwrap(),
+            "tools/extra.dll": hash_file(&extra).unwrap()
+        })
+        .to_string();
+
+        verify_libraries(&dir, &manifest).unwrap();
+        fs::write(&extra, b"edited library").unwrap();
+        assert!(verify_libraries(&dir, &manifest).is_err());
+        fs::remove_file(&extra).unwrap();
+        assert!(verify_libraries(&dir, &manifest).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

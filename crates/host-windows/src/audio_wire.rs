@@ -57,7 +57,10 @@ pub(super) struct Report {
 impl Report {
     pub(super) fn parse(line: &[u8]) -> Option<Self> {
         let line = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
-        let mut fields = line.strip_prefix("FLASHLINK_STREAM/2 ")?.split(' ');
+        let fields = line
+            .strip_prefix("FLASHLINK_STREAM/2 ")
+            .or_else(|| line.strip_prefix("FLASHLINK_STREAM/3 "))?;
+        let mut fields = fields.split(' ');
         let number = |s: &str| {
             if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
                 s.parse::<u64>().ok()
@@ -661,6 +664,18 @@ mod tests {
 
     fn report(fields: &str) -> Option<Report> {
         Report::parse(format!("FLASHLINK_STREAM/2 {fields}\n").as_bytes())
+    }
+
+    #[test]
+    fn desktop_aware_heartbeat_preserves_audio_sequence_and_payload() {
+        let old = report("42 9 live both sync 67 1").unwrap();
+        let current = Report::parse(b"FLASHLINK_STREAM/3 42 9 live both sync 67 1\n").unwrap();
+        assert_eq!(
+            (current.id, current.seq, current.sample),
+            (old.id, old.seq, old.sample)
+        );
+        assert!(current.phase == Phase::Live);
+        assert!(Report::parse(b"FLASHLINK_STREAM/3 42 9 live both sync 101 1\n").is_none());
     }
 
     #[test]
