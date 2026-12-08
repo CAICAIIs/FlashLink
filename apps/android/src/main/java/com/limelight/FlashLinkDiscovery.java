@@ -14,12 +14,14 @@ import java.io.IOException;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,21 +35,27 @@ final class FlashLinkDiscovery {
     static boolean onLocalLink(Context context, String host) {
         if (!android.util.Patterns.IP_ADDRESS.matcher(host).matches()) return false;
         ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+        InetAddress address;
+        try {
+            address = InetAddress.getByName(host);
+        } catch (java.net.UnknownHostException ignored) {
+            return false;
+        }
         Network network = cm.getActiveNetwork();
         NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-        if (caps == null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) return false;
-        LinkProperties link = cm.getLinkProperties(network);
-        if (link == null) return false;
-        try {
-            InetAddress address = InetAddress.getByName(host);
-            for (RouteInfo route : link.getRoutes()) {
-                InetAddress gateway = route.getGateway();
-                if (!route.isDefaultRoute() && (gateway == null || gateway.isAnyLocalAddress())
-                        && route.matches(address)) return true;
+        if (caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            LinkProperties link = cm.getLinkProperties(network);
+            if (link != null) {
+                for (RouteInfo route : link.getRoutes()) {
+                    InetAddress gateway = route.getGateway();
+                    if (!route.isDefaultRoute() && (gateway == null || gateway.isAnyLocalAddress())
+                            && route.matches(address)) return true;
+                }
             }
-        } catch (java.net.UnknownHostException ignored) { }
-        return false;
+        }
+        return FlashLinkHotspot.matchesLocalSubnet(address, nonLanInterfaceNames(cm));
     }
 
     static List<Map<String, String>> scan(Context context) throws IOException {
@@ -66,27 +74,100 @@ final class FlashLinkDiscovery {
             }
         }
         ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-        Set<Network> networks = new LinkedHashSet<>();
-        Network active = cm.getActiveNetwork();
-        if (active != null) networks.add(active);
-        Collections.addAll(networks, cm.getAllNetworks());
-        for (Network network : networks) {
+        Set<String> excluded = nonLanInterfaceNames(cm);
+        Map<String, Map<String, String>> found = new LinkedHashMap<>();
+        boolean attempted = false;
+        boolean succeeded = false;
+        IOException lastError = null;
+
+        if (cm != null) {
+            Set<Network> networks = new LinkedHashSet<>();
+            Network active = cm.getActiveNetwork();
+            if (active != null) networks.add(active);
+            Collections.addAll(networks, cm.getAllNetworks());
+            for (Network network : networks) {
+                NetworkCapabilities capabilities = cm.getNetworkCapabilities(network);
+                if (capabilities == null || !(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+                    continue;
+                }
+                LinkProperties link = cm.getLinkProperties(network);
+                if (link != null && link.getInterfaceName() != null) {
+                    excluded.add(link.getInterfaceName());
+                    if (target == null) {
+                        attempted = true;
+                        try {
+                            scan(network, null, broadcastTargets(link), null, found);
+                            succeeded = true;
+                        } catch (IOException e) {
+                            lastError = e;
+                        }
+                    } else {
+                        for (RouteInfo route : link.getRoutes()) {
+                            if (!route.isDefaultRoute() && route.matches(target)) {
+                                attempted = true;
+                                try {
+                                    scan(network, null, Collections.singleton(target), target, found);
+                                    succeeded = true;
+                                    if (!found.isEmpty()) return new ArrayList<>(found.values());
+                                } catch (IOException e) {
+                                    lastError = e;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also scan active phone hotspot / tethering IPv4 subnets so discovery and local
+        // pairing work while mobile data is active alongside a Wi-Fi or USB hotspot.
+        for (FlashLinkHotspot.InterfaceTarget iface : FlashLinkHotspot.localInterfaces(excluded)) {
+            if (target == null) {
+                attempted = true;
+                try {
+                    Set<InetAddress> destinations = new LinkedHashSet<>();
+                    destinations.add(iface.broadcast);
+                    destinations.add(InetAddress.getByName("255.255.255.255"));
+                    scan(null, iface.local, destinations, null, found);
+                    succeeded = true;
+                } catch (IOException e) {
+                    lastError = e;
+                }
+            } else if (target instanceof Inet4Address
+                    && FlashLinkHotspot.inSubnet(iface.local, iface.prefixLength, (Inet4Address) target)) {
+                attempted = true;
+                try {
+                    scan(null, iface.local, Collections.singleton(target), target, found);
+                    succeeded = true;
+                    if (!found.isEmpty()) return new ArrayList<>(found.values());
+                } catch (IOException e) {
+                    lastError = e;
+                }
+            }
+        }
+
+        if (!found.isEmpty() || succeeded) return new ArrayList<>(found.values());
+        if (attempted && lastError != null) throw lastError;
+        throw new IOException("No Wi-Fi, hotspot, or Ethernet network");
+    }
+
+    private static Set<String> nonLanInterfaceNames(ConnectivityManager cm) {
+        Set<String> excluded = new HashSet<>();
+        if (cm == null) return excluded;
+        for (Network network : cm.getAllNetworks()) {
             NetworkCapabilities capabilities = cm.getNetworkCapabilities(network);
-            if (capabilities == null || !(capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            if (capabilities != null && (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                     || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
                 continue;
             }
             LinkProperties link = cm.getLinkProperties(network);
             if (link != null && link.getInterfaceName() != null) {
-                if (target == null) return scan(network, broadcastTargets(link), null);
-                for (RouteInfo route : link.getRoutes()) {
-                    if (!route.isDefaultRoute() && route.matches(target)) {
-                        return scan(network, Collections.singleton(target), target);
-                    }
-                }
+                excluded.add(link.getInterfaceName());
             }
         }
-        throw new IOException("No Wi-Fi or Ethernet network");
+        return excluded;
     }
 
     private static Set<InetAddress> broadcastTargets(LinkProperties link) throws IOException {
@@ -107,13 +188,14 @@ final class FlashLinkDiscovery {
         return destinations;
     }
 
-    private static List<Map<String, String>> scan(Network network, Set<InetAddress> destinations,
-                                                   InetAddress target) throws IOException {
+    private static void scan(Network network, Inet4Address bindAddress, Set<InetAddress> destinations,
+                             InetAddress target, Map<String, Map<String, String>> found) throws IOException {
         String nonce = UUID.randomUUID().toString().replace("-", "");
         byte[] request = ("FLASHLINK_DISCOVER/1 " + nonce + "\n").getBytes(StandardCharsets.US_ASCII);
-        Map<String, Map<String, String>> found = new LinkedHashMap<>();
-        try (DatagramSocket socket = new DatagramSocket()) {
-            network.bindSocket(socket);
+        try (DatagramSocket socket = bindAddress != null
+                ? new DatagramSocket(new InetSocketAddress(bindAddress, 0))
+                : new DatagramSocket()) {
+            if (network != null) network.bindSocket(socket);
             socket.setBroadcast(target == null);
             IOException sendError = null;
             boolean sent = false;
@@ -155,6 +237,5 @@ final class FlashLinkDiscovery {
                 if (target != null) break;
             }
         }
-        return new ArrayList<>(found.values());
     }
 }
