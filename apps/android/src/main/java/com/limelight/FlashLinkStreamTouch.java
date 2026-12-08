@@ -12,9 +12,12 @@ import android.view.ViewConfiguration;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.PreferenceConfiguration;
 
 /** Keeps the video transform and touch mapping in the coordinate system of the fixed input layer. */
 final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashLinkThreeFingerGesture.Output {
+    // Moonlight scales relative trackpad input by Game's reference resolution.
+    private static final float REFERENCE_WIDTH = 1280, REFERENCE_HEIGHT = 720;
     private final FlashLinkGame game;
     private final View video, container;
     private final NvConnection connection;
@@ -23,6 +26,7 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
     private final int[] contactIds = new int[3];
     private final float[] contactXs = new float[3], contactYs = new float[3];
     private FlashLinkTouchFeedback feedback;
+    private final boolean absoluteMouseMode;
     private boolean claimedTrackpadGesture;
 
     FlashLinkStreamTouch(FlashLinkGame game, View video, NvConnection connection) {
@@ -30,6 +34,7 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
         this.video = video;
         this.container = (View)video.getParent();
         this.connection = connection;
+        absoluteMouseMode = PreferenceConfiguration.readPreferences(game).absoluteMouseMode;
         video.setPivotX(0);
         video.setPivotY(0);
         Handler handler = new Handler(Looper.getMainLooper());
@@ -104,8 +109,31 @@ final class FlashLinkStreamTouch implements FlashLinkTouchGesture.Output, FlashL
         if (feedback != null) feedback.clear();
     }
 
-    @Override public void relativeMove(int dx, int dy) { game.mouseMove(dx, dy); }
+    @Override public void relativeMove(int dx, int dy) {
+        // The native context sends the same movement as a position in this mode. Keep both
+        // paths identical so starting a drag cannot change the pointer speed.
+        if (absoluteMouseMode) {
+            connection.sendMouseMoveAsMousePosition((short)dx, (short)dy,
+                    (short)video.getWidth(), (short)video.getHeight());
+        } else {
+            game.mouseMove(dx, dy);
+        }
+    }
     @Override public void toggleKeyboard() { game.toggleKeyboard(); }
+
+    @Override public void claimTrackpad() {
+        // The native context owns its own drag timer and pointer scaling. Drop it before
+        // this gesture sends the button events for the rest of the sequence.
+        game.cancelNativeTouchContexts();
+        claimedTrackpadGesture = true;
+    }
+
+    @Override public void trackpadMove(float dx, float dy) {
+        int width = video.getWidth(), height = video.getHeight();
+        if (width <= 0 || height <= 0) return;
+        // Keep the pointer speed of the native context so starting a drag does not change it.
+        game.trackpadMotion.move(dx * REFERENCE_WIDTH / width, dy * REFERENCE_HEIGHT / height, this);
+    }
 
     void cancel() {
         threeFinger.cancel();
