@@ -185,7 +185,8 @@ class AppDelegate: FlutterAppDelegate {
   private func setupStatusItem() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     if let button = item.button {
-      if let image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "FlashLink") {
+      if #available(macOS 11.0, *),
+         let image = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: "FlashLink") {
         image.isTemplate = true
         button.image = image
       } else {
