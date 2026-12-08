@@ -107,7 +107,7 @@ fn selected(dir: &Path) -> io::Result<(SignalSettings, Coordinator)> {
     ))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl SignalSettings {
     pub fn load(dir: &Path) -> Self {
         selected(dir)

@@ -21,13 +21,14 @@ use std::time::{Duration, Instant};
 
 const SIGNAL_INTERRUPT: i32 = 2;
 const SIGNAL_TERMINATE: i32 = 15;
-const PAIRING_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const PAIRING_TIMEOUT: Duration = Duration::from_secs(45);
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
     fn kill(pid: i32, sig: i32) -> i32;
+    pub(crate) fn getppid() -> i32;
 }
 
 extern "C" fn stop_on_signal(_: i32) {
@@ -50,7 +51,7 @@ pub fn run(options: Options) -> ExitCode {
     }
 }
 
-fn install_signal_handlers() {
+pub(crate) fn install_signal_handlers() {
     // The handler only sets an atomic flag, so it is safe to run inside a POSIX signal.
     unsafe {
         signal(SIGNAL_INTERRUPT, stop_on_signal as *const () as usize);
@@ -316,7 +317,10 @@ fn native_dialog(approval: &Approval, address: IpAddr) -> NativeDialog {
   set pairingCode to item 2 of argv
   set sourceAddress to item 3 of argv
   try
-    set answer to display dialog "设备：" & deviceName & return & "来源：" & sourceAddress & return & "确认码：" & pairingCode & return & return & "请核对手机屏幕上的同一个确认码。" buttons {"拒绝", "允许连接"} default button "拒绝" cancel button "拒绝" with title "FlashLink 配对确认" with icon caution giving up after 45
+    tell application "System Events"
+      activate
+      set answer to display dialog "设备：" & deviceName & return & "来源：" & sourceAddress & return & "确认码：" & pairingCode & return & return & "请核对手机屏幕上的同一个确认码。" buttons {"拒绝", "允许连接"} default button "拒绝" cancel button "拒绝" with title "FlashLink 配对确认" with icon caution giving up after 45
+    end tell
   on error number -128
     return "deny"
   on error
@@ -569,7 +573,7 @@ fn start_stdin() -> Receiver<String> {
     receive
 }
 
-fn wait_ready(
+pub(crate) fn wait_ready(
     sunshine: &mut ChildGuard,
     base: u16,
     cert: &Path,
@@ -631,7 +635,7 @@ fn certificate_prefix(path: &Path) -> Result<String, String> {
     ))
 }
 
-fn lan_address() -> Option<String> {
+pub(crate) fn lan_address() -> Option<String> {
     let mut fallback = None;
     for interface in if_addrs::get_if_addrs().ok()? {
         let IfAddr::V4(address) = interface.addr else {
@@ -649,7 +653,7 @@ fn lan_address() -> Option<String> {
     fallback
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     command_text("scutil", &["--get", "ComputerName"])
         .or_else(|| command_text("hostname", &["-s"]))
         .unwrap_or_else(|| "FlashLink Mac".into())
@@ -664,7 +668,7 @@ fn command_text(program: &str, args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(directory) = explicit {
         return Ok(directory.to_owned());
     }
@@ -674,7 +678,7 @@ fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
         .ok_or_else(|| "无法确定当前用户主目录（HOME 未设置）。".into())
 }
 
-fn resolve_engine(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_engine(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return engine_binary(path)
             .ok_or_else(|| format!("--sunshine 指定的 Sunshine 引擎不可用：{}", path.display()));
@@ -738,7 +742,7 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-fn resources_dir(engine: &Path) -> Option<PathBuf> {
+pub(crate) fn resources_dir(engine: &Path) -> Option<PathBuf> {
     if engine.file_name()?.to_str()? != "Sunshine" {
         return None;
     }
@@ -762,14 +766,14 @@ fn resources_dir(engine: &Path) -> Option<PathBuf> {
     resources.join("assets").is_dir().then_some(resources)
 }
 
-struct ChildGuard(Child);
+pub(crate) struct ChildGuard(Child);
 
 impl ChildGuard {
-    fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         Self(child)
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.0.try_wait()
     }
 }

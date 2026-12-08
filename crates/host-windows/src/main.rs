@@ -22,6 +22,8 @@ mod lan;
 mod lease;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_ui;
 #[cfg(any(windows, target_os = "macos", test))]
 mod management;
 #[cfg(windows)]
@@ -81,6 +83,12 @@ struct Options {
     port: Option<u16>,
     wan_bridge: Option<PathBuf>,
     no_dialog: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ui_bridge: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ui_port: Option<u16>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ui_token: Option<String>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
@@ -91,7 +99,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
         match key {
             "-h" | "--help" => return Ok(None),
             "--no-dialog" => options.no_dialog = true,
-            "--sunshine" | "--state-dir" | "--port" | "--wan-bridge" => {
+            "--ui-bridge" => options.ui_bridge = true,
+            "--sunshine" | "--state-dir" | "--port" | "--wan-bridge" | "--ui-port"
+            | "--ui-token" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {key}"))?;
@@ -102,6 +112,20 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
                     "--sunshine" => options.sunshine = Some(value.into()),
                     "--state-dir" => options.state_dir = Some(value.into()),
                     "--wan-bridge" => options.wan_bridge = Some(value.into()),
+                    "--ui-token" => {
+                        let token = value
+                            .into_string()
+                            .map_err(|_| "--ui-token must be valid UTF-8")?;
+                        options.ui_token = Some(token);
+                    }
+                    "--ui-port" => {
+                        let port = value
+                            .to_str()
+                            .and_then(|s| s.parse::<u16>().ok())
+                            .filter(|port| *port >= 1024)
+                            .ok_or("--ui-port must be between 1024 and 65535")?;
+                        options.ui_port = Some(port);
+                    }
                     _ => {
                         let port = value
                             .to_str()
@@ -280,6 +304,9 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "macos")]
     {
+        if options.ui_bridge || options.ui_port.is_some() || options.ui_token.is_some() {
+            return macos_ui::run(options);
+        }
         return macos::run(options);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -353,7 +380,17 @@ mod tests {
     #[test]
     fn parses_macos_wan_and_dialog_options() {
         let opts = parse_args(
-            ["--wan-bridge", "build/wan/wan_bridge", "--no-dialog"].map(OsString::from),
+            [
+                "--wan-bridge",
+                "build/wan/wan_bridge",
+                "--no-dialog",
+                "--ui-bridge",
+                "--ui-port",
+                "48123",
+                "--ui-token",
+                "secret-token",
+            ]
+            .map(OsString::from),
         )
         .unwrap()
         .unwrap();
@@ -362,7 +399,11 @@ mod tests {
             Some(PathBuf::from("build/wan/wan_bridge"))
         );
         assert!(opts.no_dialog);
+        assert!(opts.ui_bridge);
+        assert_eq!(opts.ui_port, Some(48123));
+        assert_eq!(opts.ui_token.as_deref(), Some("secret-token"));
         assert!(parse_args(["--wan-bridge"].map(OsString::from)).is_err());
+        assert!(parse_args(["--ui-port", "80"].map(OsString::from)).is_err());
         assert!(parse_args(["--no-dialog", "--port", "0"].map(OsString::from)).is_err());
     }
 }

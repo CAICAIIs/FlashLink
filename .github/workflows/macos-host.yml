@@ -1,0 +1,75 @@
+name: Package macOS host
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [macos-host-and-hotspot]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: Build macOS arm64 package
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+          cache: true
+      - name: Test the Flutter desktop host
+        working-directory: apps/flashlink_host
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --reporter expanded
+      - name: Test and build Rust host on macOS
+        run: |
+          cargo test --locked --workspace
+          cargo build --release --locked -p flashlink-host
+      - name: Build and verify native wan_bridge
+        run: |
+          cmake -S tools/wan-probe/native -B build/wan -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/wan --target wan_bridge -j "$(sysctl -n hw.ncpu)"
+          python3 tools/wan-probe/test_bridge.py build/wan/wan_bridge --video-seconds 2
+      - name: Download matching upstream Sunshine for macOS arm64
+        run: |
+          mkdir -p target/sunshine-macos
+          curl -fL --retry 3 -o target/sunshine-macos/Sunshine-macOS-arm64.dmg \
+            https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg
+          hdiutil attach target/sunshine-macos/Sunshine-macOS-arm64.dmg -nobrowse -readonly -mountpoint /tmp/sunshine-dmg
+          ditto /tmp/sunshine-dmg/Sunshine.app target/sunshine-macos/Sunshine.app
+          hdiutil detach /tmp/sunshine-dmg
+          target/sunshine-macos/Sunshine.app/Contents/MacOS/Sunshine --version | grep -q "63d35f702ee9e362e43263742981836ec0710384"
+      - name: Package FlashLink-macOS-arm64.dmg
+        run: |
+          python3 crates/host-windows/bundle-macos.py \
+            --host-bin target/release/flashlink-host \
+            --wan-bridge build/wan/wan_bridge \
+            --sunshine-app target/sunshine-macos/Sunshine.app \
+            --output-app build/macos-dist/FlashLink.app \
+            --output-dmg dist/FlashLink-macOS-arm64.dmg \
+            --refresh-runner
+      - name: Verify packaged macOS app layout
+        run: |
+          test -x build/macos-dist/FlashLink.app/Contents/Resources/bin/flashlink-host
+          test -x build/macos-dist/FlashLink.app/Contents/Resources/bin/wan_bridge
+          test -x build/macos-dist/FlashLink.app/Contents/Resources/Sunshine.app/Contents/MacOS/Sunshine
+          build/macos-dist/FlashLink.app/Contents/Resources/bin/flashlink-host --help >/dev/null
+          test -f dist/FlashLink-macOS-arm64.dmg
+          ls -lh dist/FlashLink-macOS-arm64.dmg
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: FlashLink-macOS-arm64
+          path: dist/FlashLink-macOS-arm64.dmg
+          if-no-files-found: error
+          retention-days: 7
