@@ -34,6 +34,8 @@ mod privacy_display;
 mod privacy_display_plan;
 #[cfg(windows)]
 mod privacy_driver;
+#[cfg(windows)]
+mod privacy_shutdown;
 #[cfg(any(windows, test))]
 mod privacy_time;
 #[cfg(any(windows, test))]

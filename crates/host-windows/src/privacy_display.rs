@@ -589,11 +589,19 @@ impl Topology {
         Self::query(QDC_ONLY_ACTIVE_PATHS)
     }
 
-    pub fn privacy_target_available() -> Result<bool> {
-        Ok(Self::query(QDC_ALL_PATHS)?
-            .paths
-            .iter()
-            .any(available_privacy_path))
+    /// `Some(true)` while a privacy target is available, `Some(false)` when every path is
+    /// definitely not one, and `None` when a path could not be identified. An unknown state
+    /// must never be read as "disabled".
+    pub fn privacy_target_available() -> Result<Option<bool>> {
+        let mut unknown = false;
+        for path in &Self::query(QDC_ALL_PATHS)?.paths {
+            match available_privacy_path(path) {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        Ok(if unknown { None } else { Some(false) })
     }
 
     fn apply_config(
@@ -906,11 +914,13 @@ impl Topology {
 
     pub fn virtual_only_plan(log_dir: &Path, original: &Self) -> Result<VirtualPlan> {
         let all = Self::query(QDC_ALL_PATHS)?;
+        // An adapter whose identity could not be read must not be planned on: a privacy
+        // layout built on a misidentified output would leave the physical screen unprotected.
         let mut candidates: Vec<_> = all
             .paths
             .iter()
             .copied()
-            .filter(available_privacy_path)
+            .filter(|path| available_privacy_path(path) == Some(true))
             .collect();
         candidates.sort_by_key(|p| {
             candidate_sort_key(
@@ -1712,7 +1722,11 @@ pub fn wait_for_mttvdd_state(
 ) -> Result<()> {
     let start = Instant::now();
     loop {
-        if Topology::privacy_target_available().unwrap_or(false) == expected_available {
+        // A failed query proves nothing: an unknown state must never count as reached, or a
+        // virtual display that is still enabled would look disabled.
+        let reached = Topology::privacy_target_available()
+            .is_ok_and(|state| state == Some(expected_available));
+        if reached {
             append_display_log(
                 log_dir,
                 &format!(
@@ -1771,11 +1785,24 @@ impl Drop for Devices {
     }
 }
 
-fn available_privacy_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
-    path.targetInfo.targetAvailable != 0 && is_mttvdd(path.targetInfo.adapterId)
+/// `Some(true)` when this path is an available privacy target, `Some(false)` when it is
+/// definitely not one, and `None` when the adapter behind it cannot be identified.
+fn available_privacy_path(path: &DISPLAYCONFIG_PATH_INFO) -> Option<bool> {
+    if path.targetInfo.targetAvailable == 0 {
+        return Some(false);
+    }
+    mttvdd_identity(path.targetInfo.adapterId)
 }
 
 fn is_mttvdd(adapter: LUID) -> bool {
+    mttvdd_identity(adapter) == Some(true)
+}
+
+/// `Some(true)` for FlashLink's virtual display, `Some(false)` for anything else, and `None`
+/// when the adapter name or its hardware ID cannot be read. An unreadable identity must stay
+/// unknown: treating it as "not a virtual display" would let a recovery retire its journal
+/// while the display is still enabled.
+fn mttvdd_identity(adapter: LUID) -> Option<bool> {
     // INDIRECT_WIRED also describes actual USB monitors. Identify the PnP hardware ID behind
     // the CCD adapter interface; neither monitor names nor the connector type identify a VDD.
     let mut name = DISPLAYCONFIG_ADAPTER_NAME::default();
@@ -1784,11 +1811,11 @@ fn is_mttvdd(adapter: LUID) -> bool {
     name.header.adapterId = adapter;
     unsafe {
         if DisplayConfigGetDeviceInfo(&mut name.header) != 0 {
-            return false;
+            return None;
         }
         let h = SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut());
         if h == -1 {
-            return false;
+            return None;
         }
         let set = Devices(h);
         let mut interface = SP_DEVICE_INTERFACE_DATA {
@@ -1798,7 +1825,7 @@ fn is_mttvdd(adapter: LUID) -> bool {
         if SetupDiOpenDeviceInterfaceW(set.0, name.adapterDevicePath.as_ptr(), 0, &mut interface)
             == 0
         {
-            return false;
+            return None;
         }
         let mut node = SP_DEVINFO_DATA {
             cbSize: size_of::<SP_DEVINFO_DATA>() as _,
@@ -1825,13 +1852,15 @@ fn is_mttvdd(adapter: LUID) -> bool {
             &mut bytes,
         ) == 0
         {
-            return false;
+            return None;
         }
-        ids[..(bytes as usize / 2).min(ids.len())]
-            .split(|c| *c == 0)
-            .any(|part| {
-                let id = String::from_utf16_lossy(part);
-                id.eq_ignore_ascii_case(r"Root\MttVDD") || id.eq_ignore_ascii_case("MttVDD")
-            })
+        Some(
+            ids[..(bytes as usize / 2).min(ids.len())]
+                .split(|c| *c == 0)
+                .any(|part| {
+                    let id = String::from_utf16_lossy(part);
+                    id.eq_ignore_ascii_case(r"Root\MttVDD") || id.eq_ignore_ascii_case("MttVDD")
+                }),
+        )
     }
 }

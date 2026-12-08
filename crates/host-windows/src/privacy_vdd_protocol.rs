@@ -35,7 +35,11 @@ pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100083;;;IU)";
 pub const MAX_LINE_BYTES: usize = 128;
 /// V3 distinguishes explicit release from loss of the guard process. A new guard
 /// uses ACQUIRE_PROTECTED so a helper replacement race cannot select v2 semantics.
-pub const HELPER_PROTOCOL_VERSION: u32 = 3;
+/// V4 never disconnects the owner's session while Windows ends it, so an installed V3
+/// helper must be replaced before a remote shutdown can complete.
+/// V5 accepts ENDING from the verified lease holder, so a lease lost before its release
+/// never disconnects a session Windows is already closing.
+pub const HELPER_PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -45,6 +49,7 @@ pub enum Request {
     Release,
     Disable,
     RestoreLocal,
+    Ending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +69,7 @@ pub fn parse_request(line: &str) -> Option<Request> {
         "RELEASE" => Some(Request::Release),
         "DISABLE" => Some(Request::Disable),
         "RESTORE_LOCAL" => Some(Request::RestoreLocal),
+        "ENDING" => Some(Request::Ending),
         _ => None,
     }
 }
@@ -76,6 +82,7 @@ pub fn format_request(req: Request) -> &'static str {
         Request::Release => "RELEASE\n",
         Request::Disable => "DISABLE\n",
         Request::RestoreLocal => "RESTORE_LOCAL\n",
+        Request::Ending => "ENDING\n",
     }
 }
 
@@ -176,6 +183,12 @@ impl RecoveryWatch {
 pub struct LeaseTracker {
     active_leases: usize,
     owner: Option<LeaseOwner>,
+    /// Image path of the process the kernel identified on the lease pipe. A notice arriving
+    /// on a separate connection is honoured only from this verified holder.
+    holder_image: Option<String>,
+    /// Windows is ending the owner's session, confirmed for this lease only. A new lease
+    /// starts over, so an earlier notice can never weaken the next owner's protection.
+    ending: bool,
     pub generation: u64,
 }
 
@@ -187,19 +200,32 @@ impl LeaseTracker {
         }
     }
 
-    pub fn acquire(&mut self, owner: LeaseOwner) -> Option<LeaseAction> {
+    pub fn acquire(&mut self, owner: LeaseOwner, image: &str) -> Option<LeaseAction> {
         // An abandoned session retains the display until a verified recovery.
         if self.owner.is_some() && (self.owner != Some(owner) || self.active_leases == 0) {
             return None;
         }
+        if self.active_leases > 0 {
+            // A second lease may only come from the process that already holds one, and must
+            // never replace its identity or drop a session end it already confirmed.
+            let same_holder = self
+                .holder_image
+                .as_deref()
+                .is_some_and(|holder| holder.eq_ignore_ascii_case(image));
+            if !same_holder {
+                return None;
+            }
+            self.active_leases += 1;
+            return Some(LeaseAction::Noop);
+        }
         self.owner = Some(owner);
-        self.active_leases += 1;
-        Some(if self.active_leases == 1 {
-            self.generation = self.generation.wrapping_add(1);
-            LeaseAction::Enable
-        } else {
-            LeaseAction::Noop
-        })
+        self.holder_image = Some(image.to_string());
+        // A live unlocked desktop taking the first lease proves Windows is not ending this
+        // session, even after an earlier owner logged off while this service kept running.
+        self.ending = false;
+        self.active_leases = 1;
+        self.generation = self.generation.wrapping_add(1);
+        Some(LeaseAction::Enable)
     }
 
     pub fn release(&mut self, explicit: bool) -> LeaseAction {
@@ -214,8 +240,47 @@ impl LeaseTracker {
         }
     }
 
+    pub fn owner(&self) -> Option<LeaseOwner> {
+        self.owner
+    }
+
     pub fn pending(&self) -> Option<LeaseOwner> {
         self.owner.filter(|_| self.active_leases == 0)
+    }
+
+    /// The lease holder confirmed over the lease pipe itself that Windows is ending its
+    /// session. That connection already proves the caller holds this lease.
+    pub fn note_lease_ending(&mut self) {
+        if self.owner.is_some() {
+            self.ending = true;
+        }
+    }
+
+    /// The kernel announced the owner's own logoff, which ends its desktop.
+    pub fn note_session_ending(&mut self, session: u32) {
+        if self.owner.is_some_and(|owner| owner.session == session) {
+            self.ending = true;
+        }
+    }
+
+    /// A notice on a separate connection is honoured only from the process that holds the
+    /// lease: any other program in the owner's session must not weaken its protection.
+    /// Returns whether the notice was accepted.
+    pub fn note_ending(&mut self, session: u32, image: &str) -> bool {
+        let verified = self.owner.is_some_and(|owner| owner.session == session)
+            && self
+                .holder_image
+                .as_deref()
+                .is_some_and(|holder| holder.eq_ignore_ascii_case(image));
+        if verified {
+            self.ending = true;
+        }
+        verified
+    }
+
+    /// True while Windows is ending the session that owns this lease.
+    pub fn ending(&self) -> bool {
+        self.ending
     }
 
     pub fn can_recover(&self, session: u32) -> bool {
@@ -225,6 +290,8 @@ impl LeaseTracker {
     pub fn disabled(&mut self) {
         debug_assert_eq!(self.active_leases, 0);
         self.owner = None;
+        self.holder_image = None;
+        self.ending = false;
     }
 }
 
@@ -360,6 +427,7 @@ mod tests {
             Request::Release,
             Request::Disable,
             Request::RestoreLocal,
+            Request::Ending,
         ] {
             assert_eq!(parse_request(format_request(req)), Some(req));
         }
@@ -398,6 +466,8 @@ mod tests {
         assert!(!is_helper_current(None));
     }
 
+    const IMAGE: &str = r"C:\Program Files\FlashLink\flashlink_host.exe";
+
     #[test]
     fn lease_tracker_enables_on_first_acquire_and_disables_on_last_release() {
         let mut tracker = LeaseTracker::default();
@@ -405,18 +475,109 @@ mod tests {
             session: 4,
             logon: 120,
         };
-        assert_eq!(tracker.acquire(owner), Some(LeaseAction::Enable));
-        assert_eq!(tracker.acquire(owner), Some(LeaseAction::Noop));
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Noop));
         assert_eq!(tracker.release(false), LeaseAction::Noop);
         assert!(!tracker.can_recover(4));
         assert_eq!(tracker.release(true), LeaseAction::Disable);
         tracker.disabled();
         assert_eq!(tracker.pending(), None);
-        assert_eq!(tracker.acquire(owner), Some(LeaseAction::Enable));
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
         assert_eq!(tracker.release(false), LeaseAction::Noop);
         assert_eq!(tracker.pending(), Some(owner));
         assert!(!tracker.can_recover(5));
-        assert_eq!(tracker.acquire(owner), None);
+        assert_eq!(tracker.acquire(owner, IMAGE), None);
+    }
+
+    #[test]
+    fn only_the_verified_lease_holder_may_declare_a_session_end() {
+        let owner = LeaseOwner {
+            session: 4,
+            logon: 120,
+        };
+        let mut tracker = LeaseTracker::default();
+        // Without a lease nobody may weaken anyone's protection.
+        assert!(!tracker.note_ending(4, IMAGE));
+        assert!(!tracker.ending());
+
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
+        // Another program in the owner's own session must not weaken its protection.
+        assert!(!tracker.note_ending(4, r"C:\Windows\System32\evil.exe"));
+        // Neither may another session running the same image.
+        assert!(!tracker.note_ending(5, IMAGE));
+        assert!(!tracker.ending());
+
+        // The holder's own host reports the confirmed end, path casing aside.
+        assert!(tracker.note_ending(4, &IMAGE.to_lowercase()));
+        assert!(tracker.ending());
+
+        // A lease recovered after a service restart cannot identify its holder.
+        let mut recovered = LeaseTracker::recover(Some(owner));
+        assert!(!recovered.note_ending(4, IMAGE));
+        assert!(!recovered.ending());
+    }
+
+    #[test]
+    fn a_second_lease_never_replaces_the_holder_or_its_confirmed_end() {
+        let owner = LeaseOwner {
+            session: 4,
+            logon: 120,
+        };
+        let mut tracker = LeaseTracker::default();
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
+        tracker.note_lease_ending();
+
+        // Another program in the same session must not take over the lease.
+        assert_eq!(
+            tracker.acquire(owner, r"C:\Windows\System32\evil.exe"),
+            None
+        );
+        assert_eq!(tracker.owner(), Some(owner));
+        assert!(tracker.ending());
+
+        // The holder itself may take a second lease without losing its confirmed notice.
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Noop));
+        assert!(tracker.ending());
+        assert_eq!(tracker.release(true), LeaseAction::Noop);
+        assert_eq!(tracker.release(true), LeaseAction::Disable);
+    }
+
+    #[test]
+    fn an_ending_notice_never_outlives_the_lease_it_was_confirmed_for() {
+        let owner = LeaseOwner {
+            session: 4,
+            logon: 120,
+        };
+        let mut tracker = LeaseTracker::default();
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
+        tracker.note_lease_ending();
+        assert!(tracker.ending());
+        // Another session's logoff must not touch the owner's lease.
+        tracker.note_session_ending(9);
+        assert!(tracker.ending());
+
+        // A refused lease must keep the current owner and its confirmed notice.
+        assert_eq!(
+            tracker.acquire(
+                LeaseOwner {
+                    session: 9,
+                    logon: 130
+                },
+                IMAGE
+            ),
+            None
+        );
+        assert_eq!(tracker.owner(), Some(owner));
+        assert!(tracker.ending());
+
+        // The next granted lease starts over.
+        tracker.release(true);
+        tracker.disabled();
+        assert!(!tracker.ending());
+        assert_eq!(tracker.acquire(owner, IMAGE), Some(LeaseAction::Enable));
+        assert!(!tracker.ending());
+        tracker.note_session_ending(4);
+        assert!(tracker.ending());
     }
 
     #[test]

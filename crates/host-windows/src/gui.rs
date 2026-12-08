@@ -51,6 +51,7 @@ enum Input {
     Close(HWND),
 }
 thread_local! {static INPUT:RefCell<Vec<Input>>=const{RefCell::new(Vec::new())};}
+thread_local! {static STATE_DIR:RefCell<Option<PathBuf>>=const{RefCell::new(None)};}
 thread_local! {static SHELL_RESTARTED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static BUTTON_PROC:Cell<WNDPROC>=const{Cell::new(None)};}
 thread_local! {static HOVER_BUTTON:Cell<HWND>=const{Cell::new(ptr::null_mut())};}
@@ -107,6 +108,21 @@ unsafe extern "system" fn button_wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPAR
         _ => {}
     }
     CallWindowProcW(BUTTON_PROC.with(Cell::get), w, msg, wp, lp)
+}
+
+/// `WM_ENDSESSION` also arrives when Restart Manager closes this app alone to replace its
+/// files. The user stays logged in then, so the privacy guard must keep protecting the
+/// desktop instead of restoring it in plain view.
+fn session_is_ending(wparam: WPARAM, lparam: LPARAM) -> bool {
+    wparam != 0 && (lparam & ENDSESSION_CLOSEAPP as isize) == 0
+}
+
+fn record_session_end(event: &str) {
+    STATE_DIR.with(|d| {
+        if let Some(dir) = d.borrow().as_deref() {
+            super::privacy::record(dir, event);
+        }
+    });
 }
 
 unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -167,6 +183,21 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             };
             if id != 0 {
                 INPUT.with(|q| q.borrow_mut().push(Input::Button(id)));
+            }
+            0
+        }
+        WM_QUERYENDSESSION => {
+            // Never veto a Windows shutdown or logoff. Windows can still cancel it, so the
+            // session is only treated as ending once WM_ENDSESSION confirms it.
+            record_session_end("host_query_end_session");
+            1
+        }
+        WM_ENDSESSION => {
+            if session_is_ending(wp, lp) {
+                // The session is ending now: tell the worker and the privacy guard to stop
+                // protecting the desktop before Windows tears the session down.
+                super::privacy_shutdown::mark_ending();
+                record_session_end("host_end_session");
             }
             0
         }
@@ -692,9 +723,11 @@ pub(crate) fn start(
 pub fn window(options: Options) -> Result<(), String> {
     // Both download formats enter here. Explain Windows prompts before the UI bridge binds
     // a socket or the worker starts the engine and requests driver elevation.
+    let dir = service::profile_dir(&options)?;
+    STATE_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
     if options.sunshine.is_none()
         && !confirm_first_launch(
-            &service::profile_dir(&options)?,
+            &dir,
             std::env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
             explain_first_launch,
         )
@@ -1539,6 +1572,16 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn closing_one_app_for_an_update_is_not_a_session_end() {
+        assert!(session_is_ending(1, 0));
+        assert!(session_is_ending(1, ENDSESSION_LOGOFF as isize));
+        // Restart Manager closes a single app while the user stays logged in.
+        assert!(!session_is_ending(1, ENDSESSION_CLOSEAPP as isize));
+        // A cancelled shutdown never ends the session.
+        assert!(!session_is_ending(0, 0));
+    }
 
     #[test]
     fn first_launch_is_acknowledged_once_and_skips_existing_profiles() {

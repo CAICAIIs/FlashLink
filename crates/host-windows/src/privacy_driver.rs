@@ -460,7 +460,8 @@ fn usable(state: Device, helper_ready: bool) -> io::Result<Option<Readiness>> {
         }
         Device::Running
             if super::privacy_display::Topology::privacy_target_available()
-                .map_err(io::Error::other)? =>
+                .map_err(io::Error::other)?
+                .unwrap_or(false) =>
         {
             Ok(Some(Readiness::Ready))
         }
