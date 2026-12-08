@@ -3,8 +3,8 @@ mod diagnostics;
 
 use crate::lan::{SessionControls, SessionListener};
 use crate::lease::{ClientAuth, PairedClients};
-use crate::service::Event;
 use crate::wan_http::{Coordinator, OfferResponse};
+#[cfg(windows)]
 use crate::windows_job::KillOnClose;
 use diagnostics::Trace;
 use flashlink_wan_signaling::{
@@ -14,6 +14,7 @@ use flashlink_wan_signaling::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -97,23 +98,34 @@ impl Host {
         engine: &Path,
         base: u16,
         controls: SessionControls,
-        ui: &mpsc::Sender<Event>,
+        bridge: Option<&Path>,
+        on_status: impl Fn(Status) + Send + Sync + 'static,
     ) -> Option<Self> {
         let dir = dir.to_owned();
         let engine = engine.to_owned();
+        let bridge = bridge.map(Path::to_owned);
         let (stop, recv) = mpsc::channel();
-        let events = ui.clone();
+        let on_status = Arc::new(on_status);
+        let worker_status = on_status.clone();
+        let failure_status = on_status;
         let worker = thread::Builder::new()
             .name("FlashLink WAN".into())
             .spawn(move || {
-                if let Err(e) = supervise(&dir, &engine, base, controls, recv, &events) {
+                if let Err(e) = supervise(
+                    &dir,
+                    &engine,
+                    base,
+                    controls,
+                    bridge.as_deref(),
+                    recv,
+                    &*worker_status,
+                ) {
                     note(&dir, &format!("无法开始跨网连接：{e}"));
-                    let _ =
-                        events.send(Event::Wan(Status::new(Registration::ComponentUnavailable)));
+                    worker_status(Status::new(Registration::ComponentUnavailable));
                 }
             })
             .inspect_err(|_| {
-                let _ = ui.send(Event::Wan(Status::new(Registration::ComponentUnavailable)));
+                failure_status(Status::new(Registration::ComponentUnavailable));
             })
             .ok()?;
         Some(Self {
@@ -142,6 +154,77 @@ fn note(dir: &Path, text: &str) {
     }
 }
 
+pub fn resolve_wan_bridge(engine: &Path, explicit: Option<&Path>) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = explicit;
+        crate::bundle::wan_bridge(engine)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(path) = explicit {
+            if path.is_file() {
+                return Ok(path.to_owned());
+            }
+            return Err(io::Error::other(format!(
+                "--wan-bridge 指定的跨网直连组件不存在：{}",
+                path.display()
+            )));
+        }
+        if let Some(path) = std::env::var_os("FLASHLINK_WAN_BRIDGE") {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Ok(path);
+            }
+            return Err(io::Error::other(format!(
+                "FLASHLINK_WAN_BRIDGE 指定的跨网直连组件不存在：{}",
+                path.display()
+            )));
+        }
+        let mut searched = Vec::new();
+        if let Some(path) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("wan_bridge")))
+        {
+            if path.is_file() {
+                return Ok(path);
+            }
+            searched.push(path);
+        }
+        if let Some(path) = engine.parent().map(|dir| dir.join("wan_bridge")) {
+            if path.is_file() {
+                return Ok(path);
+            }
+            searched.push(path);
+        }
+        if let Ok(mut dir) = std::env::current_dir() {
+            for _ in 0..4 {
+                let path = dir.join("build").join("wan").join("wan_bridge");
+                if path.is_file() {
+                    return Ok(path);
+                }
+                searched.push(path);
+                if !dir.pop() {
+                    break;
+                }
+            }
+        }
+        let searched = searched
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        Err(io::Error::other(format!(
+            "未找到跨网直连组件 wan_bridge；请使用 --wan-bridge 指定，或先构建 build/wan/wan_bridge。已查找：{searched}"
+        )))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (engine, explicit);
+        Err(io::Error::other("跨网直连组件仅支持 Windows 和 macOS"))
+    }
+}
+
 struct SignalDir(PathBuf);
 impl Drop for SignalDir {
     fn drop(&mut self) {
@@ -156,6 +239,7 @@ struct Session {
     signal: SignalDir,
     listener: SessionListener,
     child: Child,
+    #[cfg(windows)]
     _job: KillOnClose,
     started: Instant,
     answered: bool,
@@ -186,6 +270,7 @@ impl Session {
         fs::create_dir(&path)?;
         let signal = SignalDir(path);
         fs::write(signal.0.join("remote.sdp"), &offer.data)?;
+        #[cfg(windows)]
         let job = KillOnClose::new()?;
         let mut command = Command::new(exe);
         command
@@ -204,13 +289,15 @@ impl Session {
         if let Some(alt) = &server.stun_alternate {
             command.arg("--stun-alternate").arg(alt);
         }
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
         let mut child = command
             .current_dir(&signal.0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(0x08000000)
             .spawn()?;
+        #[cfg(windows)]
         if let Err(e) = job.attach(&child) {
             let _ = child.kill();
             let _ = child.wait();
@@ -229,6 +316,7 @@ impl Session {
             signal,
             listener,
             child,
+            #[cfg(windows)]
             _job: job,
             started,
             answered: false,
@@ -314,10 +402,11 @@ fn supervise(
     engine: &Path,
     base: u16,
     controls: SessionControls,
+    bridge: Option<&Path>,
     stop: mpsc::Receiver<()>,
-    ui: &mpsc::Sender<Event>,
+    on_status: &impl Fn(Status),
 ) -> io::Result<()> {
-    let bridge = crate::bundle::wan_bridge(engine)?;
+    let bridge = resolve_wan_bridge(engine, bridge)?;
     let server = Arc::new(Coordinator::load(dir)?);
     let id = Identity::from_pem(
         &fs::read(dir.join("flashlink-cert.pem"))?,
@@ -524,7 +613,7 @@ fn supervise(
                 status.add_session(ready, relayed, mapping.as_deref());
             }
             if last_status != Some(status) {
-                let _ = ui.send(Event::Wan(status));
+                on_status(status);
                 last_status = Some(status);
             }
         }
@@ -565,6 +654,7 @@ mod tests {
     /// Keeps the production service alive for an emulator/phone test with a separate host profile.
     /// The operator confirms the exact pairing code in allow.txt and writes stop to finish.
     #[test]
+    #[cfg(windows)]
     #[ignore = "requires an interactive Windows desktop, a bundled engine and an Android client"]
     fn paired_stream_host() {
         use crate::service::{self, Action, Event};
@@ -578,6 +668,7 @@ mod tests {
             sunshine: Some(engine),
             state_dir: Some(work.join("profile")),
             port: Some(base),
+            ..Default::default()
         };
         let (events, inbox) = mpsc::channel();
         let (commands, actions) = mpsc::channel();

@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 #[path = "audio_wire.rs"]
 pub mod audio_wire;
-use audio_wire::{Phase, PlaybackTarget, Report, Streams};
+#[cfg(windows)]
+use audio_wire::PlaybackTarget;
+use audio_wire::{Phase, Report, Streams};
 #[path = "wallpaper_wire.rs"]
 mod wallpaper_wire;
 use crate::wallpaper::WallpaperCache;
@@ -298,7 +300,15 @@ fn receive(
     }
     let mut audio_route_in_use = false;
     let accepted = if line == b"FLASHLINK_AUDIO_CAPS/1\n" || line == b"FLASHLINK_AUDIO_CAPS/2\n" {
-        owner.is_some()
+        #[cfg(windows)]
+        {
+            owner.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = owner;
+            false
+        }
     } else if line == b"FLASHLINK_STREAM/1\n" {
         owner.is_some_and(|id| {
             streams.lock().is_ok_and(|mut s| {
@@ -504,7 +514,18 @@ impl Nearby {
         let mut networks = Subnets::local()?;
         let name = display_name(name);
         let name = if name.is_empty() {
-            "Windows 电脑"
+            #[cfg(windows)]
+            {
+                "Windows 电脑"
+            }
+            #[cfg(target_os = "macos")]
+            {
+                "Mac"
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                "FlashLink"
+            }
         } else {
             &name
         };
@@ -588,10 +609,12 @@ impl Nearby {
         })
     }
 
+    #[cfg(windows)]
     pub fn heartbeat(&self, owner: &[u8; 32]) -> Option<Instant> {
         self.streams.lock().ok()?.privacy_beats.get(owner).copied()
     }
 
+    #[cfg(windows)]
     pub fn privacy_beat(&self, owner: [u8; 32], received_at: Instant) {
         if let Ok(mut streams) = self.streams.lock() {
             streams.privacy_beat(owner, received_at);
@@ -609,6 +632,7 @@ impl Nearby {
             .map_or(true, |s| s.may_resume(Instant::now()))
     }
 
+    #[cfg(windows)]
     pub fn apply_audio(
         &self,
         now: Instant,

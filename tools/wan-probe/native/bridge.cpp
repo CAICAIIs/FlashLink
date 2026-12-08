@@ -444,9 +444,9 @@ void run(const Settings &s) {
 int main(int argc, char **argv) {
     int result = 0;
     try {
-#ifdef __ANDROID__
-        // ProcessBuilder can run on a short-lived Java worker thread. PR_SET_PDEATHSIG
-        // observes that thread's lifetime, whereas the whole app owns this bridge.
+#if defined(__ANDROID__) || defined(__APPLE__)
+        // On Android (ProcessBuilder thread lifetime) and macOS (no Windows Job Object),
+        // exit promptly if the owning host/app process dies abruptly.
         const auto parent = getppid();
         check(parent != 1, "parent unavailable");
         std::thread([parent] {

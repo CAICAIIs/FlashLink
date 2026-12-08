@@ -29,6 +29,7 @@ impl Profile {
     }
 
     // Port selection or package verification can fail before the engine opens its log.
+    #[cfg(any(windows, test))]
     pub fn record_host_error(directory: &Path, error: &str) -> io::Result<()> {
         let _lock = Self::lock(directory)?;
         let mut log = OpenOptions::new()
@@ -93,15 +94,18 @@ impl Profile {
             "lan_encryption_mode=2".to_string(),
             "wan_encryption_mode=2".to_string(),
             "upnp=disabled".to_string(),
-            "install_steam_audio_drivers=disabled".to_string(),
             "controller=disabled".to_string(),
-            "gamepad_driver=vigembus".to_string(),
-            "dd_configuration_option=disabled".to_string(),
-            // Sunshine otherwise adjusts the machine's NVIDIA OpenGL/Vulkan swapchain policy.
-            "nvenc_opengl_vulkan_on_dxgi=disabled".to_string(),
         ];
+        #[cfg(windows)]
+        {
+            overrides.push("install_steam_audio_drivers=disabled".to_string());
+            overrides.push("gamepad_driver=vigembus".to_string());
+            overrides.push("dd_configuration_option=disabled".to_string());
+            // Sunshine otherwise adjusts the machine's NVIDIA OpenGL/Vulkan swapchain policy.
+            overrides.push("nvenc_opengl_vulkan_on_dxgi=disabled".to_string());
+        }
         // Sunshine resolves relative paths under its installation directory's config folder.
-        // Keep state, identity and credentials under this Windows user's profile directory.
+        // Keep state, identity and credentials under this user's profile directory.
         for (key, name) in [
             ("file_apps", "flashlink-apps.json"),
             ("file_state", "flashlink-state.json"),

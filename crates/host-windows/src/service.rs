@@ -348,8 +348,19 @@ fn run_engine(
         exe: engine.path.clone(),
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
-    let start_wan =
-        || super::wan::Host::start(dir, &engine.path, base, nearby.session_controls.clone(), ui);
+    let start_wan = || {
+        let ui = (*ui).clone();
+        super::wan::Host::start(
+            dir,
+            &engine.path,
+            base,
+            nearby.session_controls.clone(),
+            None,
+            move |status| {
+                let _ = ui.send(Event::Wan(status));
+            },
+        )
+    };
     let mut wan = start_wan();
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;

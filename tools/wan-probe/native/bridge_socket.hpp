@@ -97,8 +97,15 @@ inline void bind_local(const Socket &s, int port, bool host_source = false) {
     if (setsockopt(s.get(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<char *>(&exclusive),
                    sizeof(exclusive)) != 0) throw std::runtime_error("could not reserve socket");
 #endif
-    if (bind(s.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+    if (bind(s.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+#ifdef __APPLE__
+        if (host_source && errno == EADDRNOTAVAIL) {
+            address = loopback(port, false);
+            if (bind(s.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) return;
+        }
+#endif
         throw std::runtime_error("could not bind loopback port " + std::to_string(port));
+    }
 }
 
 inline void tcp_options(const Socket &s) {

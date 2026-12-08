@@ -11,14 +11,29 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 
+def _expected_host_sources():
+    if sys.platform != "darwin":
+        return ("127.0.0.2",)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind(("127.0.0.2", 0))
+            return ("127.0.0.2",)
+        except OSError:
+            return ("127.0.0.2", "127.0.0.1")
+
+
+EXPECTED_HOST_SOURCES = _expected_host_sources()
+
+
 class StreamFixture(socketserver.BaseRequestHandler):
     def handle(self):
-        assert self.client_address[0] == "127.0.0.2"
+        assert self.client_address[0] in EXPECTED_HOST_SOURCES
         with self.request.makefile("rb") as stream:
             body = stream.read()
         self.request.sendall(self.server.tag + body[::-1])
@@ -26,7 +41,7 @@ class StreamFixture(socketserver.BaseRequestHandler):
 
 class DatagramFixture(socketserver.BaseRequestHandler):
     def handle(self):
-        assert self.client_address[0] == "127.0.0.2"
+        assert self.client_address[0] in EXPECTED_HOST_SOURCES
         data, sock = self.request
         if data == b"start-video-profile" and self.server.profile_seconds:
             started = time.monotonic()

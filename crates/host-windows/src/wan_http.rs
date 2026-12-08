@@ -107,6 +107,7 @@ fn selected(dir: &Path) -> io::Result<(SignalSettings, Coordinator)> {
     ))
 }
 
+#[cfg(any(windows, test))]
 impl SignalSettings {
     pub fn load(dir: &Path) -> Self {
         selected(dir)

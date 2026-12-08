@@ -102,7 +102,8 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
     let pair = "FLASHLINK_PAIR/1 281202ee7c001f0281202ee7c001f02a 0123 Smartphone\n";
     let phone: Option<(&Path, &Path)> = Some((&paired, &paired_key));
     assert_eq!(request(local, None, pair).unwrap(), "OK\n");
-    assert_eq!(request(external, phone, caps).unwrap(), "OK\n");
+    let caps_reply = if cfg!(windows) { "OK\n" } else { "NO\n" };
+    assert_eq!(request(external, phone, caps).unwrap(), caps_reply);
     assert_eq!(request(external, phone, pair).unwrap(), "NO\n");
     assert!(request(external, None, caps).is_err());
     assert!(request(external, Some((&unknown, &unknown_key)), caps).is_err());

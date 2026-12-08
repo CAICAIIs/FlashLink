@@ -1,10 +1,20 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+#[cfg(any(target_os = "macos", all(not(windows), test)))]
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+#[cfg(any(target_os = "macos", all(not(windows), test)))]
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+#[cfg(target_os = "macos")]
+use rustls::pki_types::pem::PemObject;
+#[cfg(any(target_os = "macos", all(not(windows), test)))]
+use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
 
 pub struct Credentials {
     pub authorization: String,
@@ -38,7 +48,7 @@ fn sunshine_hash(password: &str, salt: &str) -> String {
     digest.iter().rev().map(|b| format!("{b:02X}")).collect()
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(serde::Deserialize)]
 pub struct Pending {
     pub id: String,
@@ -46,7 +56,7 @@ pub struct Pending {
     pub name: String,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(serde::Deserialize)]
 pub struct PairedDevice {
     pub uuid: String,
@@ -150,107 +160,126 @@ fn capture_display_list_encodes_ids_and_limits_names_to_one_wire_line() {
     .is_err());
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", all(not(windows), test)))]
+#[derive(Debug)]
+struct PinnedCertVerifier(Vec<u8>);
+
+#[cfg(any(target_os = "macos", all(not(windows), test)))]
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        if end_entity.as_ref() == self.0.as_slice() {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            signature,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            signature,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub struct Api {
     port: u16,
     authorization: String,
+    #[cfg(windows)]
     cert_der: Vec<u8>,
+    #[cfg(windows)]
     tls: native_tls::TlsConnector,
+    #[cfg(not(windows))]
+    tls: Arc<rustls::ClientConfig>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
+fn write_request(
+    stream: &mut impl std::io::Write,
+    method: &str,
+    path: &str,
+    port: u16,
+    authorization: &str,
+    body: Value,
+) -> Result<(), String> {
+    let body = if body.is_null() {
+        String::new()
+    } else {
+        body.to_string()
+    };
+    write!(stream,"{method} {path} HTTP/1.0\r\nHost: localhost:{port}\r\nAuthorization: {authorization}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).map_err(|e|e.to_string())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn read_json_response(stream: impl std::io::Read) -> Result<Value, String> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(stream.take(96 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let status = line.split_whitespace().nth(1).unwrap_or("?");
+    if status != "200" {
+        return Err(format!("本机 Sunshine 管理接口返回 HTTP {status}"));
+    }
+    let mut length = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Err("管理接口响应中断".into());
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("Content-Length") {
+                length = value.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let len = length
+        .filter(|v| *v <= 64 * 1024)
+        .ok_or("管理接口响应长度异常")?;
+    let mut json = vec![0; len];
+    reader.read_exact(&mut json).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&json).map_err(|e| e.to_string())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 impl Api {
-    pub fn new(base: u16, cert_path: &Path, creds: Credentials) -> Result<Self, String> {
-        let pem = fs::read(cert_path).map_err(|e| format!("读取本机证书失败：{e}"))?;
-        let cert = native_tls::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
-        // Sunshine's self-signed GameStream certificate does not name localhost. The exact
-        // leaf DER is verified on each established channel before any HTTP data leaves it.
-        let tls = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .danger_accept_invalid_hostnames(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(Self {
-            port: base + 1,
-            authorization: creds.authorization,
-            cert_der: cert.to_der().map_err(|e| e.to_string())?,
-            tls,
-        })
-    }
-
-    fn request(&self, method: &str, path: &'static str, body: Value) -> Result<Value, String> {
-        let timeout = std::time::Duration::from_secs(if method == "POST" { 12 } else { 3 });
-        self.request_with_timeout(method, path, body, timeout)
-    }
-
-    fn request_with_timeout(
-        &self,
-        method: &str,
-        path: &'static str,
-        body: Value,
-        timeout: std::time::Duration,
-    ) -> Result<Value, String> {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-        use std::time::Duration;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        let stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2)))
-            .map_err(|e| e.to_string())?;
-        let timeout = Some(timeout);
-        stream
-            .set_read_timeout(timeout)
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(timeout)
-            .map_err(|e| e.to_string())?;
-        let mut stream = self
-            .tls
-            .connect("localhost", stream)
-            .map_err(|e| e.to_string())?;
-        let peer = stream
-            .peer_certificate()
-            .map_err(|e| e.to_string())?
-            .ok_or("本地引擎未提供证书")?;
-        if peer.to_der().map_err(|e| e.to_string())? != self.cert_der {
-            return Err("本地端口的证书与此 FlashLink 主机不符".to_string());
-        }
-        let body = if body.is_null() {
-            String::new()
-        } else {
-            body.to_string()
-        };
-        write!(stream,"{method} {path} HTTP/1.0\r\nHost: localhost:{}\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",self.port,self.authorization,body.len()).map_err(|e|e.to_string())?;
-        stream.flush().map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(stream.take(96 * 1024));
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        let status = line.split_whitespace().nth(1).unwrap_or("?");
-        if status != "200" {
-            return Err(format!("本机 Sunshine 管理接口返回 HTTP {status}"));
-        }
-        let mut length = None;
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-                return Err("管理接口响应中断".into());
-            }
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((key, value)) = line.split_once(':') {
-                if key.eq_ignore_ascii_case("Content-Length") {
-                    length = value.trim().parse::<usize>().ok();
-                }
-            }
-        }
-        let len = length
-            .filter(|v| *v <= 64 * 1024)
-            .ok_or("管理接口响应长度异常")?;
-        let mut json = vec![0; len];
-        reader.read_exact(&mut json).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&json).map_err(|e| e.to_string())
-    }
-
     pub fn pending(&self) -> Result<Vec<Pending>, String> {
         #[derive(serde::Deserialize)]
         struct Response {
@@ -285,6 +314,93 @@ impl Api {
             serde_json::from_value(self.request("GET", "/api/clients/list", Value::Null)?)
                 .map_err(|e| e.to_string())?;
         Ok(list.named_certs)
+    }
+
+    pub fn revoke(&self, uuid: &str) -> Result<(), String> {
+        // Disabling also terminates a live stream for this certificate. Unpairing alone
+        // need not terminate it when other devices are still paired.
+        if self.request(
+            "POST",
+            "/api/clients/update",
+            json!({"uuid":uuid,"enabled":false}),
+        )?["status"]
+            != true
+        {
+            return Err("设备已变更，请重新打开设备列表。".into());
+        }
+        if self.request("POST", "/api/clients/unpair", json!({"uuid":uuid}))?["status"] != true {
+            return Err("设备已禁用，请刷新列表后重试移除。".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Api {
+    pub fn new(base: u16, cert_path: &Path, creds: Credentials) -> Result<Self, String> {
+        let pem = fs::read(cert_path).map_err(|e| format!("读取本机证书失败：{e}"))?;
+        let cert = native_tls::Certificate::from_pem(&pem).map_err(|e| e.to_string())?;
+        // Sunshine's self-signed GameStream certificate does not name localhost. The exact
+        // leaf DER is verified on each established channel before any HTTP data leaves it.
+        let tls = native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            port: base + 1,
+            authorization: creds.authorization,
+            cert_der: cert.to_der().map_err(|e| e.to_string())?,
+            tls,
+        })
+    }
+
+    fn request(&self, method: &str, path: &'static str, body: Value) -> Result<Value, String> {
+        let timeout = std::time::Duration::from_secs(if method == "POST" { 12 } else { 3 });
+        self.request_with_timeout(method, path, body, timeout)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &'static str,
+        body: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        use std::io::Write;
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        use std::time::Duration;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2)))
+            .map_err(|e| e.to_string())?;
+        let timeout = Some(timeout);
+        stream
+            .set_read_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        let mut stream = self
+            .tls
+            .connect("localhost", stream)
+            .map_err(|e| e.to_string())?;
+        let peer = stream
+            .peer_certificate()
+            .map_err(|e| e.to_string())?
+            .ok_or("本地引擎未提供证书")?;
+        if peer.to_der().map_err(|e| e.to_string())? != self.cert_der {
+            return Err("本地端口的证书与此 FlashLink 主机不符".to_string());
+        }
+        write_request(
+            &mut stream,
+            method,
+            path,
+            self.port,
+            &self.authorization,
+            body,
+        )?;
+        stream.flush().map_err(|e| e.to_string())?;
+        read_json_response(stream)
     }
 
     pub fn media_sessions(&self) -> Result<Vec<MediaSession>, String> {
@@ -345,23 +461,71 @@ impl Api {
         let list: CaptureDisplays = serde_json::from_value(result).map_err(|e| e.to_string())?;
         list.wire()
     }
+}
 
-    pub fn revoke(&self, uuid: &str) -> Result<(), String> {
-        // Disabling also terminates a live stream for this certificate. Unpairing alone
-        // need not terminate it when other devices are still paired.
-        if self.request(
-            "POST",
-            "/api/clients/update",
-            json!({"uuid":uuid,"enabled":false}),
-        )?["status"]
-            != true
-        {
-            return Err("设备已变更，请重新打开设备列表。".into());
+#[cfg(target_os = "macos")]
+impl Api {
+    pub fn new(base: u16, cert_path: &Path, creds: Credentials) -> Result<Self, String> {
+        let pem = fs::read(cert_path).map_err(|e| format!("读取本机证书失败：{e}"))?;
+        let cert = CertificateDer::from_pem_slice(&pem).map_err(|e| e.to_string())?;
+        // Sunshine's self-signed GameStream certificate does not name localhost. Pin the exact
+        // leaf DER so no HTTP data leaves a channel to any other local certificate.
+        let tls = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier(cert.as_ref().to_vec())))
+            .with_no_client_auth();
+        Ok(Self {
+            port: base + 1,
+            authorization: creds.authorization,
+            tls: Arc::new(tls),
+        })
+    }
+
+    fn request(&self, method: &str, path: &'static str, body: Value) -> Result<Value, String> {
+        let timeout = std::time::Duration::from_secs(if method == "POST" { 12 } else { 3 });
+        self.request_with_timeout(method, path, body, timeout)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &'static str,
+        body: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        use std::io::Write;
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        use std::time::Duration;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2)))
+            .map_err(|e| e.to_string())?;
+        let timeout = Some(timeout);
+        stream
+            .set_read_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(timeout)
+            .map_err(|e| e.to_string())?;
+        let name = ServerName::try_from("localhost").map_err(|e| e.to_string())?;
+        let conn = rustls::ClientConnection::new(self.tls.clone(), name)
+            .map_err(|e| e.to_string())?;
+        let mut stream = rustls::StreamOwned::new(conn, stream);
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| e.to_string())?;
         }
-        if self.request("POST", "/api/clients/unpair", json!({"uuid":uuid}))?["status"] != true {
-            return Err("设备已禁用，请刷新列表后重试移除。".into());
-        }
-        Ok(())
+        write_request(
+            &mut stream,
+            method,
+            path,
+            self.port,
+            &self.authorization,
+            body,
+        )?;
+        stream.flush().map_err(|e| e.to_string())?;
+        read_json_response(stream)
     }
 }
 
@@ -396,5 +560,24 @@ mod tests {
             sunshine_hash("ab", "c"),
             "AD1500F261FF10B49C7A1796A36103B02322AE5DDE404141EACF018FBF1678BA"
         );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn pinned_verifier_accepts_only_the_exact_leaf_certificate() {
+        let leaf = CertificateDer::from(vec![1, 2, 3]);
+        let other = CertificateDer::from(vec![4, 5, 6]);
+        let verifier = PinnedCertVerifier(leaf.as_ref().to_vec());
+        let name = ServerName::try_from("localhost").unwrap();
+        assert!(verifier
+            .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+            .is_ok());
+        let error = verifier
+            .verify_server_cert(&other, &[], &name, &[], UnixTime::now())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidCertificate(CertificateError::UnknownIssuer)
+        ));
     }
 }

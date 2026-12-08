@@ -1,5 +1,7 @@
 fn main() {
-    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+    let windows = std::env::var_os("CARGO_CFG_WINDOWS").is_some();
+    let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    if windows || macos {
         let config = std::env::var_os("FLASHLINK_WAN_BUILD_CONFIG")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| "../../release/wan-service.json".into())
@@ -11,6 +13,8 @@ fn main() {
             "cargo:rustc-env=FLASHLINK_EMBEDDED_WAN_CONFIG={}",
             config.display()
         );
+    }
+    if windows {
         let version = flashlink_update::WINDOWS_VERSION;
         let build = flashlink_update::WINDOWS_BUILD;
         let number = version

@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(any(windows, test))]
 mod audio;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod profile;
 #[cfg(windows)]
 mod windows_job;
@@ -14,13 +14,15 @@ mod desktop_icons;
 mod gui;
 #[cfg(windows)]
 mod host_update;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod lan;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod lease;
-#[cfg(any(windows, test))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(windows, target_os = "macos", test))]
 mod management;
 #[cfg(windows)]
 mod privacy;
@@ -42,37 +44,43 @@ mod privacy_vdd_service;
 mod service;
 #[cfg(windows)]
 mod ui_bridge;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod wallpaper;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod wan;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod wan_http;
+#[cfg(windows)]
+use std::env;
 use std::ffi::OsString;
 #[cfg(any(test, windows))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::{
-    env,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     time::Duration,
 };
-const HELP: &str = "FlashLink.exe [--sunshine PATH] [--state-dir DIR] [--port PORT]
+const HELP: &str = "FlashLink [--sunshine PATH] [--state-dir DIR] [--port PORT]
+           [--wan-bridge PATH] [--no-dialog]
 
-打开 Windows 主机窗口，允许同一局域网内的手机或平板连接这台电脑。
---sunshine PATH  手动指定兼容的串流引擎（开发调试）
---state-dir DIR  指定 FlashLink 配对和日志目录
---port PORT      首选串流端口（默认 47989）";
+允许同一局域网内的手机或平板连接这台电脑。
+--sunshine PATH   手动指定兼容的串流引擎（开发调试）
+--state-dir DIR   指定 FlashLink 配对和日志目录
+--port PORT       首选串流端口（默认 47989）
+--wan-bridge PATH 手动指定跨网直连组件
+--no-dialog       配对时只使用终端确认，不弹出系统对话框";
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 struct Options {
     sunshine: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     port: Option<u16>,
+    wan_bridge: Option<PathBuf>,
+    no_dialog: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
@@ -82,7 +90,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
         let key = key.to_str().ok_or("invalid argument")?;
         match key {
             "-h" | "--help" => return Ok(None),
-            "--sunshine" | "--state-dir" | "--port" => {
+            "--no-dialog" => options.no_dialog = true,
+            "--sunshine" | "--state-dir" | "--port" | "--wan-bridge" => {
                 let value = args
                     .next()
                     .ok_or_else(|| format!("missing value for {key}"))?;
@@ -92,6 +101,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
                 match key {
                     "--sunshine" => options.sunshine = Some(value.into()),
                     "--state-dir" => options.state_dir = Some(value.into()),
+                    "--wan-bridge" => options.wan_bridge = Some(value.into()),
                     _ => {
                         let port = value
                             .to_str()
@@ -108,10 +118,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
     Ok(Some(options))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const AUTOMATIC_PORTS: &[u16] = &[47989, 49000, 49100, 49200];
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn select_port(
     requested: Option<u16>,
     check: impl Fn(u16) -> Result<(), String>,
@@ -133,7 +143,7 @@ fn select_port(
     ))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn check_ports(base: u16) -> Result<(), String> {
     let message = |protocol: &str, port, e: io::Error| format!("无法绑定 {protocol} {port}：{e}");
     for port in [base - 8, base - 5, base, base + 1, base + 21] {
@@ -148,7 +158,7 @@ fn check_ports(base: u16) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn local_connection(port: u16) -> io::Result<TcpStream> {
     TcpStream::connect_timeout(
         &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
@@ -156,7 +166,7 @@ fn local_connection(port: u16) -> io::Result<TcpStream> {
     )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn ready(base: u16) -> io::Result<bool> {
     let mut stream = local_connection(base)?;
     stream.set_read_timeout(Some(Duration::from_millis(300)))?;
@@ -268,10 +278,14 @@ fn main() -> ExitCode {
         gui::notice(&error);
         return ExitCode::FAILURE;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return macos::run(options);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = options;
-        eprintln!("请在 Windows 10/11 x64 电脑上启动被控端。");
+        eprintln!("请在 Windows 10/11 x64 或 macOS 电脑上启动被控端。");
         ExitCode::FAILURE
     }
     #[cfg(windows)]
@@ -299,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn occupied_ports_fall_back_only_when_the_port_was_automatic() {
         let occupied = |base| Err(format!("TCP {base}"));
         let free_at_49000 = |base| {
@@ -334,5 +348,21 @@ mod tests {
         for invalid in ["0", "1028", "65515", "x"] {
             assert!(parse_args(["--port", invalid].map(OsString::from)).is_err());
         }
+    }
+
+    #[test]
+    fn parses_macos_wan_and_dialog_options() {
+        let opts = parse_args(
+            ["--wan-bridge", "build/wan/wan_bridge", "--no-dialog"].map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            opts.wan_bridge,
+            Some(PathBuf::from("build/wan/wan_bridge"))
+        );
+        assert!(opts.no_dialog);
+        assert!(parse_args(["--wan-bridge"].map(OsString::from)).is_err());
+        assert!(parse_args(["--no-dialog", "--port", "0"].map(OsString::from)).is_err());
     }
 }
