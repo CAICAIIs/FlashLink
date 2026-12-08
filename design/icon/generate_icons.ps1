@@ -24,7 +24,7 @@ function New-RoundedRectPath([float]$x, [float]$y, [float]$w, [float]$h, [float]
 function Render-H1Bitmap {
     param(
         [int]$Size,
-        [ValidateSet('tile', 'tray', 'adaptive-fg')]
+        [ValidateSet('tile', 'tray', 'adaptive-fg', 'glyph')]
         [string]$Kind
     )
 
@@ -282,6 +282,84 @@ function Write-PngFile {
     Write-Host "Wrote PNG: $Path (${Size}x${Size})"
 }
 
+function Write-BannerFile {
+    param(
+        [string]$Path,
+        [int]$Width = 320,
+        [int]$Height = 180
+    )
+
+    # Android TV banner: brand plate, the H1 glyph and the FlashLink wordmark.
+    $super = 4
+    $hi = New-Object System.Drawing.Bitmap(($Width * $super), ($Height * $super), [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($hi)
+    $fonts = New-Object System.Drawing.Text.PrivateFontCollection
+    try {
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+
+        $bgBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+            (New-Object System.Drawing.PointF(0, 0)),
+            (New-Object System.Drawing.PointF($hi.Width, $hi.Height)),
+            [System.Drawing.ColorTranslator]::FromHtml('#FFF9FC'),
+            [System.Drawing.ColorTranslator]::FromHtml('#F6FAFF')
+        )
+        $g.FillRectangle($bgBrush, 0, 0, $hi.Width, $hi.Height)
+        $bgBrush.Dispose()
+
+        $glyphSize = 104 * $super
+        $glyph = Render-H1Bitmap -Size $glyphSize -Kind 'glyph'
+        try {
+            $g.DrawImage($glyph, [int](($hi.Width - $glyphSize) / 2), (18 * $super), $glyphSize, $glyphSize)
+        } finally {
+            $glyph.Dispose()
+        }
+
+        $fonts.AddFontFile((Join-Path $Root 'apps\flashlink\fonts\IBMPlexSansSC-SemiBold.otf'))
+        $font = New-Object System.Drawing.Font($fonts.Families[0], [float](30 * $super),
+            [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+        $ink = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#232429'))
+        $format = New-Object System.Drawing.StringFormat
+        try {
+            $format.Alignment = [System.Drawing.StringAlignment]::Center
+            $format.LineAlignment = [System.Drawing.StringAlignment]::Center
+            $g.DrawString('FlashLink', $font, $ink,
+                (New-Object System.Drawing.RectangleF(0, (126 * $super), $hi.Width, (40 * $super))), $format)
+        } finally {
+            $format.Dispose()
+            $ink.Dispose()
+            $font.Dispose()
+        }
+    } finally {
+        $g.Dispose()
+        $fonts.Dispose()
+    }
+
+    $dir = Split-Path -Parent $Path
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $out = New-Object System.Drawing.Bitmap($Width, $Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $og = [System.Drawing.Graphics]::FromImage($out)
+    try {
+        $og.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $og.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $og.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $og.Clear([System.Drawing.Color]::Transparent)
+        $og.DrawImage($hi, (New-Object System.Drawing.Rectangle(0, 0, $Width, $Height)))
+    } finally {
+        $og.Dispose()
+        $hi.Dispose()
+    }
+    try {
+        $out.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally {
+        $out.Dispose()
+    }
+    Write-Host "Wrote PNG: $Path ($Width x $Height)"
+}
+
 # 1. Master high-res preview PNG
 Write-PngFile -Path (Join-Path $Root 'design\icon\flashlink-icon-1024.png') -Size 1024 -Kind 'tile'
 
@@ -309,5 +387,8 @@ $densities = @(
 foreach ($d in $densities) {
     Write-PngFile -Path (Join-Path $androidRes "mipmap-$($d.Name)\fl_launcher.png") -Size $d.Legacy -Kind 'tile'
 }
+
+# 4. Android TV banner referenced by android:banner in the patched Moonlight manifest
+Write-BannerFile -Path (Join-Path $androidRes 'drawable-xhdpi\fl_banner.png')
 
 Write-Host 'All FlashLink icon assets generated successfully.'

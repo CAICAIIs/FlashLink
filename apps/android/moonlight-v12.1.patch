@@ -82,7 +82,7 @@ index 9d13f4b..d04243e 100644
      implementation 'org.bouncycastle:bcpkix-jdk15on:1.70'
      implementation 'org.jcodec:jcodec:0.2.3'
 diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
-index 7be9a20..bf00bb5 100644
+index 7be9a20..97fce02 100644
 --- a/app/src/main/AndroidManifest.xml
 +++ b/app/src/main/AndroidManifest.xml
 @@ -2,6 +2,7 @@
@@ -93,16 +93,20 @@ index 7be9a20..bf00bb5 100644
      <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
      <uses-permission android:name="android.permission.VIBRATE" />
      <uses-permission android:name="android.permission.WAKE_LOCK" />
-@@ -49,7 +50,7 @@
+@@ -47,9 +48,10 @@
+         android:dataExtractionRules="@xml/backup_rules_s"
+         android:networkSecurityConfig="@xml/network_security_config"
          android:isGame="true"
-         android:banner="@drawable/atv_banner"
+-        android:banner="@drawable/atv_banner"
++        android:banner="@drawable/fl_banner"
          android:appCategory="game"
 -        android:icon="@mipmap/ic_launcher"
 +        android:icon="@mipmap/fl_launcher"
++        android:roundIcon="@mipmap/fl_launcher"
          android:installLocation="auto"
          android:gwpAsanMode="always"
          android:localeConfig="@xml/locales_config"
-@@ -82,12 +83,38 @@
+@@ -82,12 +84,38 @@
              android:name="android.game_mode_config"
              android:resource="@xml/game_mode_config" />
  
@@ -142,7 +146,7 @@ index 7be9a20..bf00bb5 100644
              android:resizeableActivity="true"
              android:enableOnBackInvokedCallback="true"
              android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection">
-@@ -95,14 +122,7 @@
+@@ -95,14 +123,7 @@
              <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
              <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
  
@@ -157,7 +161,7 @@ index 7be9a20..bf00bb5 100644
          </activity>
          <!-- Small hack to support launcher shortcuts without relaunching over and over again when the back button is pressed -->
          <activity
-@@ -127,8 +147,9 @@
+@@ -127,8 +148,9 @@
              android:name=".preferences.StreamSettings"
              android:resizeableActivity="true"
              android:enableOnBackInvokedCallback="true"
@@ -168,7 +172,7 @@ index 7be9a20..bf00bb5 100644
              <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
              <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
          </activity>
-@@ -142,6 +163,30 @@
+@@ -142,6 +164,30 @@
              <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
              <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
          </activity>
@@ -1790,4 +1794,299 @@ diff --git a/app/src/main/res/xml/backup_rules_s.xml b/app/src/main/res/xml/back
      <exclude domain="sharedpref" path="."/>
    </device-transfer>
  </data-extraction-rules>
+\ No newline at end of file
+diff --git a/app/src/main/java/com/limelight/utils/ShortcutHelper.java b/app/src/main/java/com/limelight/utils/ShortcutHelper.java
+index 0799584..35aff26 100644
+--- a/app/src/main/java/com/limelight/utils/ShortcutHelper.java
++++ b/app/src/main/java/com/limelight/utils/ShortcutHelper.java
+@@ -101,7 +101,7 @@ public class ShortcutHelper {
+                     .setIntent(ServerHelper.createPcShortcutIntent(context, computer))
+                     .setShortLabel(computer.name)
+                     .setLongLabel(computer.name)
+-                    .setIcon(Icon.createWithResource(context, R.mipmap.ic_pc_scut))
++                    .setIcon(Icon.createWithResource(context, R.mipmap.fl_launcher))
+                     .build();
+ 
+             ShortcutInfo existingSinfo = getInfoForId(computer.uuid);
+@@ -156,7 +156,7 @@ public class ShortcutHelper {
+             if (iconBits != null) {
+                 appIcon = Icon.createWithAdaptiveBitmap(iconBits);
+             } else {
+-                appIcon = Icon.createWithResource(context, R.mipmap.ic_pc_scut);
++                appIcon = Icon.createWithResource(context, R.mipmap.fl_launcher);
+             }
+ 
+             ShortcutInfo sInfo = new ShortcutInfo.Builder(context, getShortcutIdForGame(computer, app))
+diff --git a/app/src/main/java/com/limelight/utils/TvChannelHelper.java b/app/src/main/java/com/limelight/utils/TvChannelHelper.java
+index 0a144b2..2d38ffc 100644
+--- a/app/src/main/java/com/limelight/utils/TvChannelHelper.java
++++ b/app/src/main/java/com/limelight/utils/TvChannelHelper.java
+@@ -78,6 +78,9 @@ public class TvChannelHelper {
+             if (channelId != null) {
+                 context.getContentResolver().update(TvContract.buildChannelUri(channelId),
+                         builder.toContentValues(), null, null);
++                // The system provider still holds the logo written by the version that created
++                // the channel, so refresh it for existing channels too.
++                updateChannelIcon(channelId);
+                 return;
+             }
+ 
+@@ -102,7 +105,7 @@ public class TvChannelHelper {
+ 
+     @TargetApi(Build.VERSION_CODES.O)
+     private void updateChannelIcon(long channelId) {
+-        Bitmap logo = drawableToBitmap(context.getResources().getDrawable(R.drawable.ic_channel));
++        Bitmap logo = drawableToBitmap(context.getResources().getDrawable(R.mipmap.fl_launcher));
+         try {
+             Uri localUri = TvContract.buildChannelLogoUri(channelId);
+             try (OutputStream outputStream = context.getContentResolver().openOutputStream(localUri)) {
+diff --git a/app/src/main/res/drawable-xhdpi/atv_banner.png b/app/src/main/res/drawable-xhdpi/atv_banner.png
+deleted file mode 100644
+index 2e15225df90825ba76dcafd615d50de1271b7537..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/drawable-xhdpi/ouya_icon.png b/app/src/main/res/drawable-xhdpi/ouya_icon.png
+deleted file mode 100644
+index cda722c6f22559598658d9d1d6955adcf01b6665..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/drawable/app_icon.png b/app/src/main/res/drawable/app_icon.png
+deleted file mode 100644
+index b8021d2f9651dddce5d77df870cbdfb3ab23973d..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/drawable/ic_channel.xml b/app/src/main/res/drawable/ic_channel.xml
+deleted file mode 100644
+index 4dada9a..0000000
+--- a/app/src/main/res/drawable/ic_channel.xml
++++ /dev/null
+@@ -1,10 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+-    <item android:drawable="@color/ic_launcher_background"/>
+-    <item android:drawable="@drawable/ic_lime_layer"
+-          android:bottom="10dp"
+-          android:left="10dp"
+-          android:right="10dp"
+-          android:top="10dp"
+-        />
+-</layer-list>
+diff --git a/app/src/main/res/drawable/ic_lime_layer.xml b/app/src/main/res/drawable/ic_lime_layer.xml
+deleted file mode 100644
+index 74ce061..0000000
+--- a/app/src/main/res/drawable/ic_lime_layer.xml
++++ /dev/null
+@@ -1,19 +0,0 @@
+-<vector android:height="24dp" android:viewportHeight="546.15576"
+-    android:viewportWidth="546.08374" android:width="24dp" xmlns:android="http://schemas.android.com/apk/res/android">
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M252.584,0.356c-58.2,4.8 -112.3,27.1 -156.8,64.6l-8.4,7 86.9,86.9c47.7,47.7 87.1,86.8 87.6,86.8 0.4,-0 0.6,-55.2 0.5,-122.8l-0.3,-122.7 -2.5,-0.1c-1.4,-0 -4.5,0.1 -7,0.3z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M284.284,0.356c-1,0.9 -0.9,245.3 0.1,245.3 0.4,-0 39.8,-39.1 87.5,-86.8l86.9,-86.9 -8.4,-7c-34.4,-29 -74.9,-49.2 -117.8,-58.7 -16.6,-3.6 -46.9,-7.4 -48.3,-5.9z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M64.884,95.856c-24.1,28.5 -41.2,59.5 -52.6,95.3 -6.3,19.6 -11.1,45.8 -11.9,64l-0.3,7 122.8,0.3c67.5,0.1 122.7,-0.1 122.7,-0.5 0,-0.5 -39.1,-39.9 -86.8,-87.6l-86.9,-86.9 -7,8.4z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M387.384,174.356c-47.8,47.7 -86.8,87.1 -86.8,87.6 0,0.4 55.2,0.6 122.8,0.5l122.7,-0.3 -0.3,-7c-1.4,-32.6 -12.4,-72.9 -28.7,-105.5 -9.1,-18.2 -25.9,-43 -38.7,-57.3l-4.3,-4.8 -86.7,86.8z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M0.184,284.556c-0.7,1.1 1,19.8 3,32.1 7.6,48.6 29.1,95.2 61.7,133.8l7,8.4 86.9,-86.9c47.7,-47.7 86.8,-87.1 86.8,-87.5 0,-1.1 -244.8,-1 -245.4,0.1z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M300.584,284.356c0,0.5 39.1,39.9 86.8,87.6l86.9,86.9 7,-8.4c24.1,-28.5 41.2,-59.5 52.6,-95.3 6.3,-19.6 11.1,-45.8 11.9,-64l0.3,-7 -122.7,-0.3c-67.6,-0.1 -122.8,0.1 -122.8,0.5z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M174.284,387.456l-86.9,86.9 8.4,7c28.5,24.1 59.5,41.2 95.3,52.6 19.6,6.3 45.8,11.1 64,11.9l7,0.3 0.3,-122.8c0.1,-67.5 -0.1,-122.7 -0.5,-122.7 -0.5,-0 -39.9,39.1 -87.6,86.8z" android:strokeColor="#00000000"/>
+-    <path android:fillColor="#ffffff"
+-        android:pathData="M283.784,423.356l0.3,122.8 7,-0.3c18.2,-0.8 44.4,-5.6 64,-11.9 35.8,-11.4 66.8,-28.5 95.3,-52.6l8.4,-7 -86.9,-86.9c-47.7,-47.7 -87.1,-86.8 -87.6,-86.8 -0.4,-0 -0.6,55.2 -0.5,122.7z" android:strokeColor="#00000000"/>
+-</vector>
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+deleted file mode 100644
+index 65291b9..0000000
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
++++ /dev/null
+@@ -1,6 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@color/ic_launcher_background"/>
+-    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+-    <monochrome android:drawable="@mipmap/ic_launcher_foreground"/>
+-</adaptive-icon>
+\ No newline at end of file
+diff --git a/app/src/main/res/mipmap-anydpi-v26/ic_pc_scut.xml b/app/src/main/res/mipmap-anydpi-v26/ic_pc_scut.xml
+deleted file mode 100644
+index aeaef8e..0000000
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_pc_scut.xml
++++ /dev/null
+@@ -1,6 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@color/ic_pc_scut_background"/>
+-    <foreground android:drawable="@mipmap/ic_pc_scut_foreground"/>
+-    <monochrome android:drawable="@mipmap/ic_pc_scut_foreground"/>
+-</adaptive-icon>
+\ No newline at end of file
+diff --git a/app/src/main/res/mipmap-hdpi/ic_launcher.png b/app/src/main/res/mipmap-hdpi/ic_launcher.png
+deleted file mode 100644
+index ee146e882e4e25bee21a0a3bc12c82b0ce532f0d..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png b/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png
+deleted file mode 100644
+index bccd189b2d6c214293e39ab65f75e8856425a350..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-hdpi/ic_pc_scut.png b/app/src/main/res/mipmap-hdpi/ic_pc_scut.png
+deleted file mode 100644
+index 493b3aed0c7de2f0e244c626e9da299cd710ed91..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-hdpi/ic_pc_scut_foreground.png b/app/src/main/res/mipmap-hdpi/ic_pc_scut_foreground.png
+deleted file mode 100644
+index 2bd42f43bff6d04fab1aaa1678da31edaaef6dc8..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-mdpi/ic_launcher.png b/app/src/main/res/mipmap-mdpi/ic_launcher.png
+deleted file mode 100644
+index 4b93e1a5624dedb3e3cf613ffb674dd2613149ee..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png b/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png
+deleted file mode 100644
+index ee3c095880de2d2b96bb937b7a9c1ef05ea7eab8..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-mdpi/ic_pc_scut.png b/app/src/main/res/mipmap-mdpi/ic_pc_scut.png
+deleted file mode 100644
+index 6d9283869c48b3810a6c62e8e41ca229b357f060..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-mdpi/ic_pc_scut_foreground.png b/app/src/main/res/mipmap-mdpi/ic_pc_scut_foreground.png
+deleted file mode 100644
+index 41386fa3bb747500605fc52143e3d3ee6479fb9a..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xhdpi/ic_launcher.png b/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+deleted file mode 100644
+index b8021d2f9651dddce5d77df870cbdfb3ab23973d..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png b/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png
+deleted file mode 100644
+index 51396546037792e96be13ec6c7456bbff6a9bed7..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xhdpi/ic_pc_scut.png b/app/src/main/res/mipmap-xhdpi/ic_pc_scut.png
+deleted file mode 100644
+index 4fb91ec12bb9dead50fcf775f03b18a4bd3f97d8..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xhdpi/ic_pc_scut_foreground.png b/app/src/main/res/mipmap-xhdpi/ic_pc_scut_foreground.png
+deleted file mode 100644
+index f8c7b59befad3c15faaf4fb12f2445fcec82b0b7..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxhdpi/ic_launcher.png b/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+deleted file mode 100644
+index 08082e3a16c30c8fd643de8a348ec1dd3300bef3..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png b/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png
+deleted file mode 100644
+index 678ae036c88968041ef7c9947ad0e7deb0bd07b0..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxhdpi/ic_pc_scut.png b/app/src/main/res/mipmap-xxhdpi/ic_pc_scut.png
+deleted file mode 100644
+index cb8d59728d0e9cf03f90be2814f76e063b774780..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxhdpi/ic_pc_scut_foreground.png b/app/src/main/res/mipmap-xxhdpi/ic_pc_scut_foreground.png
+deleted file mode 100644
+index 05d2f65939e05ff349eae59336aaefefea02f353..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png b/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+deleted file mode 100644
+index dd60674ae5f5cb50850567ca29231c4581ae6574..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png b/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+deleted file mode 100644
+index eb6180ef4968c3740ef153866473da1b404e217a..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxxhdpi/ic_pc_scut.png b/app/src/main/res/mipmap-xxxhdpi/ic_pc_scut.png
+deleted file mode 100644
+index eb91fc3e6a3406e0ca53c3d5f693caa85355f9b8..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/mipmap-xxxhdpi/ic_pc_scut_foreground.png b/app/src/main/res/mipmap-xxxhdpi/ic_pc_scut_foreground.png
+deleted file mode 100644
+index 6ff87b7d876db599e5967bb575d02328574ab3ea..0000000000000000000000000000000000000000
+GIT binary patch
+literal 0
+HcmV?d00001
+
+diff --git a/app/src/main/res/values/ic_launcher_background.xml b/app/src/main/res/values/ic_launcher_background.xml
+deleted file mode 100644
+index edbfd3a..0000000
+--- a/app/src/main/res/values/ic_launcher_background.xml
++++ /dev/null
+@@ -1,4 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<resources>
+-  <color name="ic_launcher_background">#565C64</color>
+-</resources>
+\ No newline at end of file
+diff --git a/app/src/main/res/values/ic_pc_scut_background.xml b/app/src/main/res/values/ic_pc_scut_background.xml
+deleted file mode 100644
+index ed89f07..0000000
+--- a/app/src/main/res/values/ic_pc_scut_background.xml
++++ /dev/null
+@@ -1,4 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<resources>
+-  <color name="ic_pc_scut_background">#FFFFFF</color>
+-</resources>
 \ No newline at end of file

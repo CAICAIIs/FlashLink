@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,105 @@ def check_flutter_payload(compiler, aar, apk, abi):
     print(f"Flutter AAR/APK build ID: {ids[0]}")
 
 
+RES_TABLE_PACKAGE = 0x0200
+RES_TABLE_TYPE = 0x0201
+BRAND_RESOURCE_TYPES = frozenset({"color", "drawable", "mipmap"})
+MOONLIGHT_BRAND_RESOURCES = frozenset({
+    "app_icon", "atv_banner", "ic_channel", "ic_launcher", "ic_launcher_background",
+    "ic_launcher_foreground", "ic_lime_layer", "ic_pc_scut", "ic_pc_scut_background",
+    "ic_pc_scut_foreground", "ouya_icon",
+})
+
+
+def string_pool(table, offset, header):
+    """Decode every string of one RES_STRING_POOL_TYPE chunk."""
+    count, _styles, flags, start, _styles_start = struct.unpack_from("<IIIII", table, offset + 8)
+    strings = []
+    for index in range(count):
+        position = offset + start + struct.unpack_from("<I", table, offset + header + 4 * index)[0]
+        if flags & 0x100:  # UTF-8 strings carry a UTF-16 length prefix first
+            position += 1 if table[position] < 0x80 else 2
+            length = table[position]
+            position += 1
+            if length & 0x80:
+                length = ((length & 0x7F) << 8) | table[position]
+                position += 1
+            strings.append(table[position:position + length].decode("utf-8", "replace"))
+        else:
+            length = struct.unpack_from("<H", table, position)[0]
+            position += 2
+            if length & 0x8000:
+                length = ((length & 0x7FFF) << 16) | struct.unpack_from("<H", table, position)[0]
+                position += 2
+            strings.append(table[position:position + 2 * length].decode("utf-16-le", "replace"))
+    return strings
+
+
+def entry_positions(table, chunk, header, flags, count, entries):
+    """Yield the offset of every present entry in one RES_TABLE_TYPE_TYPE chunk."""
+    base = chunk + entries
+    if flags & 0x01:  # sparse entries store (entry index, offset in 4 byte units) pairs
+        for index in range(count):
+            _entry, offset = struct.unpack_from("<HH", table, chunk + header + 4 * index)
+            yield base + 4 * offset
+    elif flags & 0x02:  # 16 bit offsets in 4 byte units
+        for index in range(count):
+            (offset,) = struct.unpack_from("<H", table, chunk + header + 2 * index)
+            if offset != 0xFFFF:
+                yield base + 4 * offset
+    else:
+        for index in range(count):
+            (offset,) = struct.unpack_from("<I", table, chunk + header + 4 * index)
+            if offset != 0xFFFFFFFF:
+                yield base + offset
+
+
+def package_resources(table, offset, header, size):
+    """Return the entry names of every resource type in one RES_TABLE_PACKAGE_TYPE chunk."""
+    # ResTable_package: chunk header, id, a 256 byte UTF-16 name, then the pool offsets.
+    type_pool = offset + struct.unpack_from("<I", table, offset + 268)[0]
+    key_pool = offset + struct.unpack_from("<I", table, offset + 276)[0]
+    types = string_pool(table, type_pool, struct.unpack_from("<H", table, type_pool + 2)[0])
+    keys = string_pool(table, key_pool, struct.unpack_from("<H", table, key_pool + 2)[0])
+    resources = {}
+    chunk = offset + header
+    while chunk + 8 <= offset + size:
+        kind, chunk_header, chunk_size = struct.unpack_from("<HHI", table, chunk)
+        if chunk_size < 8 or chunk + chunk_size > offset + size:
+            break
+        if kind == RES_TABLE_TYPE:
+            type_id, flags, _reserved, count, entries = struct.unpack_from("<BBHII", table, chunk + 8)
+            if 0 < type_id <= len(types):
+                names = resources.setdefault(types[type_id - 1], set())
+                for position in entry_positions(table, chunk, chunk_header, flags, count, entries):
+                    first, entry_flags = struct.unpack_from("<HH", table, position)
+                    # Compact entries keep the key index where the entry size would be.
+                    key = first if entry_flags & 0x0008 else struct.unpack_from("<I", table, position + 4)[0]
+                    if key >= len(keys):
+                        raise ValueError("Unsupported resources.arsc entry layout")
+                    names.add(keys[key])
+        chunk += chunk_size
+    return resources
+
+
+def moonlight_brand_resources(table):
+    """Return the Moonlight brand resources a resources.arsc table still declares."""
+    if len(table) < 12:
+        raise ValueError("Truncated resources.arsc table")
+    found = set()
+    offset = struct.unpack_from("<H", table, 2)[0]
+    while offset + 8 <= len(table):
+        kind, header, size = struct.unpack_from("<HHI", table, offset)
+        if size < 8 or offset + size > len(table):
+            break
+        if kind == RES_TABLE_PACKAGE:
+            for type_name, names in package_resources(table, offset, header, size).items():
+                if type_name in BRAND_RESOURCE_TYPES:
+                    found |= MOONLIGHT_BRAND_RESOURCES & names
+        offset += size
+    return found
+
+
 def copy_apk(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
@@ -234,6 +334,11 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
         font_notice = f"assets/licenses/{PLEX_LICENSE.name}"
         if font_notice not in package.namelist() or package.read(font_notice) != PLEX_LICENSE.read_bytes():
             raise ValueError("APK is missing the complete IBM Plex copyright and font license")
+        if "resources.arsc" not in package.namelist():
+            raise ValueError("APK is missing its resource table")
+        leftovers = moonlight_brand_resources(package.read("resources.arsc"))
+        if leftovers:
+            raise ValueError("APK still packages Moonlight brand resources: " + ", ".join(sorted(leftovers)))
         check_flutter_payload(compiler, aar, package, abi)
     destination = output / f"flashlink-{suffix_arch}-{variant}.apk"
     if signing_config:
