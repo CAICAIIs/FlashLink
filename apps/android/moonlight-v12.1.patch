@@ -529,20 +529,38 @@ index 15de902..5c82cb0 100644
  zipStoreBase=GRADLE_USER_HOME
  zipStorePath=wrapper/dists
 diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
-index 42bc0c7..fef1473 100644
+index 42bc0c7..56b57fd 100644
 --- a/app/src/main/java/com/limelight/Game.java
 +++ b/app/src/main/java/com/limelight/Game.java
-@@ -96,7 +96,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
-
+@@ -61,6 +61,7 @@ import android.os.Bundle;
+ import android.os.Handler;
+ import android.os.IBinder;
+ import android.util.Rational;
++import android.util.SparseArray;
+ import android.view.Display;
+ import android.view.InputDevice;
+ import android.view.KeyCharacterMap;
+@@ -85,7 +86,9 @@ import java.lang.reflect.Method;
+ import java.security.cert.CertificateException;
+ import java.security.cert.CertificateFactory;
+ import java.security.cert.X509Certificate;
++import java.util.HashSet;
+ import java.util.Locale;
++import java.util.Set;
+ 
+ 
+ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -96,7 +99,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
      // Only 2 touches are supported
      private final TouchContext[] touchContextMap = new TouchContext[2];
 -    private long threeFingerDownTime = 0;
 +    private long threeFingerDownTime = -1;
 +    private boolean waitForFingerDown = true;
-
+ 
      private static final int REFERENCE_HORIZ_RES = 1280;
      private static final int REFERENCE_VERT_RES = 720;
-@@ -119,6 +120,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -119,6 +123,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
      private NvConnection conn;
      private SpinnerDialog spinner;
      private boolean displayedFailureDialog = false;
@@ -551,8 +569,20 @@ index 42bc0c7..fef1473 100644
      private boolean connecting = false;
      private boolean connected = false;
      private boolean autoEnterPip = false;
-@@ -219,6 +222,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
-
+@@ -134,6 +140,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     private int modifierFlags = 0;
+     private boolean grabbedInput = true;
+     private boolean cursorVisible = false;
++    private boolean warnedUncapturedMouse = false;
++    // Devices that were seen reporting relative mouse motion, so their coordinate mode stays
++    // stable while the mouse rests.
++    private final SparseArray<InputDevice> relativeMouseDevices = new SparseArray<>();
++    private final Set<Integer> unmappedKeysLogged = new HashSet<>();
+     private boolean waitingForAllModifiersUp = false;
+     private int specialKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+     private StreamView streamView;
+@@ -219,6 +230,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
          // Read the stream preferences
          prefConfig = PreferenceConfiguration.readPreferences(this);
 +        FlashLinkQuality override = FlashLinkQuality.fromArray(getIntent().getIntArrayExtra(FlashLinkQuality.EXTRA));
@@ -563,9 +593,9 @@ index 42bc0c7..fef1473 100644
 +            prefConfig.bitrate = override.bitrateKbps;
 +        }
          tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
-
+ 
          // Enter landscape unless we're on a square screen
-@@ -457,6 +467,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -457,6 +475,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
                      LimeLog.info("Bogus refresh rate: " + roundedRefreshRate);
                  }
@@ -576,7 +606,7 @@ index 42bc0c7..fef1473 100644
                  else {
                      chosenFrameRate = roundedRefreshRate - 1;
                      LimeLog.info("Adjusting FPS target for screen to " + chosenFrameRate);
-@@ -471,7 +485,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -471,7 +493,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                  .setApp(app)
                  .setBitrate(prefConfig.bitrate)
                  .setEnableSops(prefConfig.enableSops)
@@ -585,10 +615,10 @@ index 42bc0c7..fef1473 100644
                  .setMaxPacketSize(1392)
                  .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
                  .setSupportedVideoFormats(supportedVideoFormats)
-@@ -494,17 +508,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -494,17 +516,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
          inputManager.registerInputDeviceListener(keyboardTranslator, null);
-
+ 
 -        // Initialize touch contexts
 -        for (int i = 0; i < touchContextMap.length; i++) {
 -            if (!prefConfig.touchscreenTrackpad) {
@@ -601,13 +631,13 @@ index 42bc0c7..fef1473 100644
 -            }
 -        }
 +        setTouchscreenTrackpad(prefConfig.touchscreenTrackpad);
-
+ 
          if (prefConfig.onscreenController) {
              // create virtual onscreen controller
-@@ -527,6 +531,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -527,6 +539,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                  spinner = null;
              }
-
+ 
 +            if (override != null) {
 +                // onCreate() must finish initializing the activity's quality transition first.
 +                streamView.post(() -> stageFailed("H.264 硬件解码器不可用", 0, 0));
@@ -617,18 +647,35 @@ index 42bc0c7..fef1473 100644
              // If we can't find an AVC decoder, we can't proceed
              Dialog.displayDialog(this, getResources().getString(R.string.conn_error_title),
                      "This device or ROM doesn't support hardware accelerated H.264 playback.", true);
-@@ -1186,6 +1196,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -1186,6 +1204,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
              }
          }
          else {
 +            cancelTouchscreenInput();
++            releaseMouseButtons();
++            releaseGamepads();
              inputCaptureProvider.disableCapture();
          }
-
-@@ -1502,6 +1513,49 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+@@ -1401,6 +1422,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                     return true;
+                 }
+ 
++                // Nothing can be sent for this key. Log it once per key code so keys the
++                // client can't map (media keys, vendor keys) show up in the log instead of
++                // looking like dropped input.
++                if (unmappedKeysLogged.add(event.getKeyCode())) {
++                    LimeLog.warning("Unmapped key code dropped: "+event.getKeyCode()+
++                            " (device "+event.getDeviceId()+")");
++                }
++
+                 return false;
+             }
+ 
+@@ -1502,6 +1531,49 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          return true;
      }
-
+ 
 +    protected final FlashLinkTrackpadMotion trackpadMotion = new FlashLinkTrackpadMotion();
 +
 +    protected final boolean isTouchscreenTrackpad() {
@@ -675,7 +722,7 @@ index 42bc0c7..fef1473 100644
      private TouchContext getTouchContext(int actionIndex)
      {
          if (actionIndex < touchContextMap.length) {
-@@ -1567,8 +1621,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -1567,8 +1639,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          // For the containing background view, we must subtract the origin
          // of the StreamView to get video-relative coordinates.
          if (view != streamView) {
@@ -684,12 +731,73 @@ index 42bc0c7..fef1473 100644
 +            normalizedX = (normalizedX - streamView.getX()) / streamView.getScaleX();
 +            normalizedY = (normalizedY - streamView.getY()) / streamView.getScaleY();
          }
-
+ 
          normalizedX = Math.max(normalizedX, 0.0f);
-@@ -2015,6 +2069,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -1810,7 +1882,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                 return true;
+             }
+         }
+-        else if ((deviceSources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 && controllerHandler.tryHandleTouchpadEvent(event)) {
++        else if (((deviceSources & InputDevice.SOURCE_CLASS_JOYSTICK) != 0 ||
++                (deviceSources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) &&
++                controllerHandler.tryHandleTouchpadEvent(event)) {
+             return true;
+         }
+         else if ((eventSource & InputDevice.SOURCE_CLASS_POINTER) != 0 ||
+@@ -1849,21 +1923,28 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                     changedButtons = buttonState ^ lastButtonState;
+                 }
+ 
+-                // Ignore mouse input if we're not capturing from our input source
+-                if (!inputCaptureProvider.isCapturingActive()) {
+-                    // We return true here because otherwise the events may end up causing
+-                    // Android to synthesize d-pad events.
+-                    return true;
++                // Mouse input has to keep working when pointer capture is unavailable.
++                // Capture fails while a dialog or overlay owns window focus, and some
++                // devices never qualify for it at all. We still consume the event so
++                // Android doesn't synthesize d-pad input from it.
++                if (!inputCaptureProvider.isCapturingActive() && !warnedUncapturedMouse) {
++                    warnedUncapturedMouse = true;
++                    LimeLog.warning("Mouse input without pointer capture; the local pointer stays visible");
+                 }
+ 
+                 // Always update the position before sending any button events. If we're
+                 // dealing with a stylus without hover support, our position might be
+                 // significantly different than before.
+-                if (inputCaptureProvider.eventHasRelativeMouseAxes(event)) {
++                boolean providerRelative = inputCaptureProvider.eventHasRelativeMouseAxes(event);
++                if (providerRelative || deviceReportsRelativeMouseAxes(event)) {
+                     // Send the deltas straight from the motion event
+-                    short deltaX = (short)inputCaptureProvider.getRelativeAxisX(event);
+-                    short deltaY = (short)inputCaptureProvider.getRelativeAxisY(event);
++                    short deltaX = (short)(providerRelative ? inputCaptureProvider.getRelativeAxisX(event)
++                            : relativeAxisValue(event, MotionEvent.AXIS_RELATIVE_X));
++                    short deltaY = (short)(providerRelative ? inputCaptureProvider.getRelativeAxisY(event)
++                            : relativeAxisValue(event, MotionEvent.AXIS_RELATIVE_Y));
+ 
++                    // A resting mouse reports no displacement: send nothing, so a click or a
++                    // scroll cannot move the remote cursor before it lands.
+                     if (deltaX != 0 || deltaY != 0) {
+                         if (prefConfig.absoluteMouseMode) {
+                             // NB: view may be null, but we can unconditionally use streamView because we don't need to adjust
+@@ -1909,6 +1990,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                     // Otherwise send absolute position based on the view for SOURCE_CLASS_POINTER
+                     updateMousePosition(view, event);
+                 }
++                else if (event.getPointerCount() >= 1) {
++                    // An overlay or dialog can keep the event away from the stream view.
++                    // Activity level events carry window coordinates, so map them onto
++                    // the video area instead of dropping the movement.
++                    updateMousePositionFromWindow(event);
++                }
+ 
+                 if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+                     // Send the vertical scroll packet
+@@ -2015,6 +2102,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      return true;
                  }
-
+ 
 +                int action = event.getActionMasked();
 +                if (action == MotionEvent.ACTION_DOWN) {
 +                    waitForFingerDown = false;
@@ -725,10 +833,10 @@ index 42bc0c7..fef1473 100644
                  // If this is the parent view, we'll offset our coordinates to appear as if they
                  // are relative to the StreamView like our StreamView touch events are.
                  float xOffset, yOffset;
-@@ -2029,23 +2115,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
-
+@@ -2029,23 +2148,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
                  int actionIndex = event.getActionIndex();
-
+ 
 -                int eventX = (int)(event.getX(actionIndex) + xOffset);
 -                int eventY = (int)(event.getY(actionIndex) + yOffset);
 -
@@ -748,10 +856,10 @@ index 42bc0c7..fef1473 100644
 -                }
 +                float eventX = event.getX(actionIndex) + xOffset;
 +                float eventY = event.getY(actionIndex) + yOffset;
-
+ 
                  // TODO: Re-enable native touch when have a better solution for handling
                  // cancelled touches from Android gestures and 3 finger taps to activate
-@@ -2072,16 +2143,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2072,16 +2176,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      break;
                  case MotionEvent.ACTION_POINTER_UP:
                  case MotionEvent.ACTION_UP:
@@ -768,7 +876,7 @@ index 42bc0c7..fef1473 100644
                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
                          context.cancelTouch();
                      }
-@@ -2095,8 +2156,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2095,8 +2189,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      if (actionIndex == 0 && event.getPointerCount() > 1 && !context.isCancelled()) {
                          // The original secondary touch now becomes primary
                          context.touchDownEvent(
@@ -779,7 +887,7 @@ index 42bc0c7..fef1473 100644
                                  event.getEventTime(), false);
                      }
                      break;
-@@ -2110,8 +2171,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2110,8 +2204,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                              if (aTouchContextMap.getActionIndex() < event.getPointerCount())
                              {
                                  aTouchContextMap.touchMoveEvent(
@@ -790,7 +898,7 @@ index 42bc0c7..fef1473 100644
                                          event.getHistoricalEventTime(i));
                              }
                          }
-@@ -2122,8 +2183,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2122,8 +2216,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                          if (aTouchContextMap.getActionIndex() < event.getPointerCount())
                          {
                              aTouchContextMap.touchMoveEvent(
@@ -801,7 +909,116 @@ index 42bc0c7..fef1473 100644
                                      event.getEventTime());
                          }
                      }
-@@ -2165,8 +2226,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2153,6 +2247,108 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     }
+ 
++    private static float relativeAxisValue(MotionEvent event, int axis) {
++        float value = event.getAxisValue(axis);
++        for (int i = 0; i < event.getHistorySize(); i++) {
++            value += event.getHistoricalAxisValue(axis, i);
++        }
++        return value;
++    }
++
++    // Some devices report relative axes without pointer capture being active.
++    private static boolean hasRelativeMouseAxes(MotionEvent event) {
++        return relativeAxisValue(event, MotionEvent.AXIS_RELATIVE_X) != 0 ||
++                relativeAxisValue(event, MotionEvent.AXIS_RELATIVE_Y) != 0;
++    }
++
++    /**
++     * Decides the coordinate mode per device instead of per event. A resting mouse reports zero
++     * displacement, so testing the event alone would send one absolute position before a click or
++     * a scroll and move the remote cursor away from the target.
++     */
++    private boolean deviceReportsRelativeMouseAxes(MotionEvent event) {
++        InputDevice device = event.getDevice();
++        if (device == null) {
++            return hasRelativeMouseAxes(event);
++        }
++        if (relativeMouseDevices.get(device.getId()) == device) {
++            return true;
++        }
++        if (hasRelativeMouseAxes(event) ||
++                device.getMotionRange(MotionEvent.AXIS_RELATIVE_X) != null ||
++                device.getMotionRange(MotionEvent.AXIS_RELATIVE_Y) != null) {
++            relativeMouseDevices.put(device.getId(), device);
++            return true;
++        }
++        return false;
++    }
++
++    private void updateMousePositionFromWindow(MotionEvent event) {
++        int[] location = new int[2];
++        streamView.getLocationInWindow(location);
++        float x = (event.getX(0) - location[0]) / streamView.getScaleX();
++        float y = (event.getY(0) - location[1]) / streamView.getScaleY();
++        x = Math.min(Math.max(x, 0), streamView.getWidth());
++        y = Math.min(Math.max(y, 0), streamView.getHeight());
++        conn.sendMousePosition((short)x, (short)y, (short)streamView.getWidth(), (short)streamView.getHeight());
++    }
++
++    /** Releases every mouse button the host still believes is held. */
++    protected final void releaseMouseButtons() {
++        int buttons = lastButtonState;
++        lastButtonState = 0;
++        if (conn == null || buttons == 0) {
++            return;
++        }
++        if ((buttons & MotionEvent.BUTTON_PRIMARY) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
++        }
++        if ((buttons & (MotionEvent.BUTTON_SECONDARY | MotionEvent.BUTTON_STYLUS_PRIMARY)) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
++        }
++        if ((buttons & (MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE);
++        }
++        if (prefConfig.mouseNavButtons) {
++            if ((buttons & MotionEvent.BUTTON_BACK) != 0) {
++                conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X1);
++            }
++            if ((buttons & MotionEvent.BUTTON_FORWARD) != 0) {
++                conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_X2);
++            }
++        }
++    }
++
++    /** Sends a neutral state for every attached gamepad so nothing stays pressed. */
++    protected final void releaseGamepads() {
++        if (controllerHandler != null) {
++            controllerHandler.releaseAll();
++        }
++    }
++
++    /**
++     * Pauses or resumes USB gamepad forwarding. Those devices report from their own thread, so
++     * they have to be stopped explicitly while the window cannot receive input.
++     */
++    protected final void setUsbGamepadForwarding(boolean enabled) {
++        if (controllerHandler != null) {
++            controllerHandler.setUsbGamepadForwarding(enabled);
++        }
++    }
++
++    /** Gives the stream view keyboard focus again and re-arms pointer capture. */
++    protected final void restoreStreamFocus() {
++        if (streamView == null || isFinishing() || isDestroyed()) {
++            return;
++        }
++        if (!streamView.isFocused()) {
++            streamView.requestFocus();
++        }
++        if (grabbedInput && !cursorVisible && !inputCaptureProvider.isCapturingActive()) {
++            inputCaptureProvider.enableCapture();
++        }
++    }
++
+     private void updateMousePosition(View touchedView, MotionEvent event) {
+         // X and Y are already relative to the provided view object
+         float eventX, eventY;
+@@ -2165,8 +2361,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          else {
              // For the containing background view, we must subtract the origin
              // of the StreamView to get video-relative coordinates.
@@ -810,12 +1027,12 @@ index 42bc0c7..fef1473 100644
 +            eventX = (event.getX(0) - streamView.getX()) / streamView.getScaleX();
 +            eventY = (event.getY(0) - streamView.getY()) / streamView.getScaleY();
          }
-
+ 
          if (event.getPointerCount() == 1 && event.getActionIndex() == 0 &&
-@@ -2226,13 +2287,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2226,13 +2422,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          return handleMotionEvent(view, event);
      }
-
+ 
 +    protected String stageProgressMessage(String stage) {
 +        return getResources().getString(R.string.conn_starting) + " " + stage;
 +    }
@@ -831,10 +1048,10 @@ index 42bc0c7..fef1473 100644
                  }
              }
          });
-@@ -2242,8 +2307,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2242,8 +2442,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
      public void stageComplete(String stage) {
      }
-
+ 
 +    @Override public void onFirstFrameSubmitted(int width, int height, int fps) {
 +        FlashLinkQuality active = new FlashLinkQuality(width, height, fps, prefConfig.bitrate);
 +        runOnUiThread(() -> {
@@ -860,8 +1077,8 @@ index 42bc0c7..fef1473 100644
 +            stopInProgress = true;
              connecting = connected = false;
              updatePipAutoEnter();
-
-@@ -2260,9 +2346,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+@@ -2260,9 +2481,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
              new Thread() {
                  public void run() {
                      conn.stop();
@@ -882,20 +1099,20 @@ index 42bc0c7..fef1473 100644
 +        afterStop = null;
 +        if (callback != null) callback.run();
      }
-
+ 
      @Override
-@@ -2428,6 +2527,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2428,6 +2662,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      spinner = null;
                  }
-
+ 
 +                if (!connecting || isFinishing()) return;
                  connected = true;
                  connecting = false;
                  updatePipAutoEnter();
-@@ -2519,6 +2619,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2519,6 +2754,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          controllerHandler.handleSetControllerLED(controllerNumber, r, g, b);
      }
-
+ 
 +    protected boolean playAudioOnHost() {
 +        return prefConfig.playHostAudio;
 +    }
@@ -907,25 +1124,25 @@ index 42bc0c7..fef1473 100644
      @Override
      public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
          if (!surfaceCreated) {
-@@ -2527,12 +2635,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
-
+@@ -2527,12 +2770,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
          if (!attemptedConnection) {
              attemptedConnection = true;
 +            connecting = true;
-
+ 
              // Update GameManager state to indicate we're "loading" while connecting
              UiHelper.notifyStreamConnecting(Game.this);
-
+ 
              decoderRenderer.setRenderTarget(holder);
 -            conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
 +            conn.start(createAudioRenderer(),
                      decoderRenderer, Game.this);
          }
      }
-@@ -2638,6 +2747,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2638,6 +2882,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          conn.sendMouseHScroll(amount);
      }
-
+ 
 +    protected final void sendStreamKey(short keyMap, byte action, byte modifiers) {
 +        conn.sendKeyboardInput(keyMap, action, modifiers, (byte) 0);
 +    }
@@ -933,6 +1150,471 @@ index 42bc0c7..fef1473 100644
      @Override
      public void keyboardEvent(boolean buttonDown, short keyCode) {
          short keyMap = keyboardTranslator.translate(keyCode, -1);
+diff --git a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
+index afe989f..21df314 100644
+--- a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
++++ b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
+@@ -108,6 +108,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+ 
+     private final SparseArray<InputDeviceContext> inputDeviceContexts = new SparseArray<>();
+     private final SparseArray<UsbDeviceContext> usbDeviceContexts = new SparseArray<>();
++    // USB gamepads report their full state from the driver's own thread, so window focus changes
++    // never reach them and forwarding has to be paused explicitly. Reports, the pause and the
++    // neutral packet share one lock: a callback that already passed the check must not be able to
++    // send its old state after the pause and the neutral packet went out.
++    private final Object usbGamepadLock = new Object();
++    private boolean usbGamepadForwarding = true;
+ 
+     private final NvConnection conn;
+     private final Activity activityContext;
+@@ -265,27 +271,29 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+     }
+ 
+     public void stop() {
+-        if (stopped) {
+-            return;
+-        }
++        synchronized (usbGamepadLock) {
++            if (stopped) {
++                return;
++            }
+ 
+-        // Stop new device contexts from being created or used
+-        stopped = true;
++            // Stop new device contexts from being created or used
++            stopped = true;
+ 
+-        // Unregister our input device callbacks
+-        inputManager.unregisterInputDeviceListener(this);
++            // Unregister our input device callbacks
++            inputManager.unregisterInputDeviceListener(this);
+ 
+-        for (int i = 0; i < inputDeviceContexts.size(); i++) {
+-            InputDeviceContext deviceContext = inputDeviceContexts.valueAt(i);
+-            deviceContext.destroy();
+-        }
++            for (int i = 0; i < inputDeviceContexts.size(); i++) {
++                InputDeviceContext deviceContext = inputDeviceContexts.valueAt(i);
++                deviceContext.destroy();
++            }
+ 
+-        for (int i = 0; i < usbDeviceContexts.size(); i++) {
+-            UsbDeviceContext deviceContext = usbDeviceContexts.valueAt(i);
+-            deviceContext.destroy();
+-        }
++            for (int i = 0; i < usbDeviceContexts.size(); i++) {
++                UsbDeviceContext deviceContext = usbDeviceContexts.valueAt(i);
++                deviceContext.destroy();
++            }
+ 
+-        deviceVibrator.cancel();
++            deviceVibrator.cancel();
++        }
+     }
+ 
+     public void destroy() {
+@@ -325,9 +333,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+         return (device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+     }
+ 
++    // Bluetooth and USB keyboards don't always report an alphabetic keyboard type.
++    // Anything that can actually type has to reach the keyboard handler.
++    private static boolean hasTypingKeys(InputDevice device) {
++        boolean[] keys = device.hasKeys(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_Z, KeyEvent.KEYCODE_0,
++                KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_ENTER);
++        for (boolean key : keys) {
++            if (key) {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
+     public static boolean isGameControllerDevice(InputDevice device) {
+         if (device == null) {
+-            return true;
++            // Without a device we can't tell a gamepad from a keyboard, and the
++            // controller handler would consume the event without sending anything.
++            return false;
+         }
+ 
+         if (hasJoystickAxes(device) || hasGamepadButtons(device)) {
+@@ -357,8 +381,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+             }
+         }
+ 
+-        // Otherwise, we'll try anything that claims to be a non-alphabetic keyboard
+-        return device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC;
++        if (device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
++            return false;
++        }
++
++        // Otherwise, we'll try anything that claims to be a non-alphabetic keyboard,
++        // unless it can type. A keyboard with a non-alphabetic layout is still a keyboard.
++        return !hasTypingKeys(device);
+     }
+ 
+     public static short getAttachedControllerMask(Context context) {
+@@ -423,6 +452,107 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+         }
+     }
+ 
++    private static boolean hasControllerState(GenericControllerContext context) {
++        if (context.inputMap != 0 || context.leftTrigger != 0 || context.rightTrigger != 0 ||
++                context.leftStickX != 0 || context.leftStickY != 0 ||
++                context.rightStickX != 0 || context.rightStickY != 0) {
++            return true;
++        }
++
++        if (context instanceof InputDeviceContext) {
++            return ((InputDeviceContext) context).emulatingButtonFlags != 0;
++        }
++
++        return false;
++    }
++
++    private void releaseEmulatedMouseButtons(GenericControllerContext context) {
++        // A and B send left/right mouse buttons while mouse emulation is on. Clearing the bitmap
++        // first would leave the remote mouse button pressed, because releasing the physical
++        // button would no longer produce a change to report.
++        int pressed = context.mouseEmulationLastInputMap;
++        if ((pressed & ControllerPacket.A_FLAG) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT);
++        }
++        if ((pressed & ControllerPacket.B_FLAG) != 0) {
++            conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
++        }
++    }
++
++    private static void clearControllerState(GenericControllerContext context) {
++        context.inputMap = 0;
++        context.leftTrigger = 0;
++        context.rightTrigger = 0;
++        context.leftStickX = 0;
++        context.leftStickY = 0;
++        context.rightStickX = 0;
++        context.rightStickY = 0;
++        context.mouseEmulationLastInputMap = 0;
++
++        if (context instanceof InputDeviceContext) {
++            ((InputDeviceContext) context).emulatingButtonFlags = 0;
++        }
++    }
++
++    /**
++     * Pauses or resumes USB gamepad forwarding. Those devices report from their own thread, so the
++     * neutral packet from releaseAll() is overwritten as soon as the stick moves; nothing may be
++     * forwarded while the window cannot receive input. The pause takes the same lock as the
++     * reports, so a report can never overtake it.
++     */
++    public void setUsbGamepadForwarding(boolean enabled) {
++        synchronized (usbGamepadLock) {
++            usbGamepadForwarding = enabled;
++        }
++    }
++
++    /**
++     * Sends a neutral state for every gamepad we have reported to the host, so nothing stays
++     * pressed after input focus is lost, the stream is backgrounded, or an overlay takes over.
++     * Controllers that are already neutral aren't resent, which keeps the host from seeing
++     * gamepads that were never announced to it.
++     */
++    public void releaseAll() {
++        synchronized (usbGamepadLock) {
++            if (stopped) {
++                return;
++            }
++
++            int releasedNumbers = 0;
++            for (int i = 0; i < inputDeviceContexts.size(); i++) {
++                InputDeviceContext context = inputDeviceContexts.valueAt(i);
++                if (context.assignedControllerNumber && hasControllerState(context)) {
++                    releasedNumbers |= 1 << context.controllerNumber;
++                }
++                releaseEmulatedMouseButtons(context);
++                clearControllerState(context);
++            }
++            for (int i = 0; i < usbDeviceContexts.size(); i++) {
++                UsbDeviceContext context = usbDeviceContexts.valueAt(i);
++                if (context.assignedControllerNumber && hasControllerState(context)) {
++                    releasedNumbers |= 1 << context.controllerNumber;
++                }
++                releaseEmulatedMouseButtons(context);
++                clearControllerState(context);
++            }
++            if (defaultContext.assignedControllerNumber && hasControllerState(defaultContext)) {
++                releasedNumbers |= 1 << defaultContext.controllerNumber;
++            }
++            releaseEmulatedMouseButtons(defaultContext);
++            clearControllerState(defaultContext);
++
++            for (short controllerNumber = 0; controllerNumber < MAX_GAMEPADS; controllerNumber++) {
++                if ((releasedNumbers & (1 << controllerNumber)) != 0) {
++                    conn.sendControllerInput(controllerNumber, getActiveControllerMask(),
++                            (short) 0,
++                            (byte) 0, (byte) 0,
++                            (short) 0, (short) 0,
++                            (short) 0, (short) 0);
++                }
++            }
++        }
++    }
++
+     private boolean isAssociatedJoystick(InputDevice originalDevice, InputDevice possibleAssociatedJoystick) {
+         if (possibleAssociatedJoystick == null) {
+             return false;
+@@ -2835,59 +2965,65 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+                                       float leftStickX, float leftStickY,
+                                       float rightStickX, float rightStickY,
+                                       float leftTrigger, float rightTrigger) {
+-        GenericControllerContext context = usbDeviceContexts.get(controllerId);
+-        if (context == null) {
+-            return;
+-        }
++        synchronized (usbGamepadLock) {
++            GenericControllerContext context = usbDeviceContexts.get(controllerId);
++            if (context == null || !usbGamepadForwarding) {
++                return;
++            }
+ 
+-        Vector2d leftStickVector = populateCachedVector(leftStickX, leftStickY);
++            Vector2d leftStickVector = populateCachedVector(leftStickX, leftStickY);
+ 
+-        handleDeadZone(leftStickVector, context.leftStickDeadzoneRadius);
++            handleDeadZone(leftStickVector, context.leftStickDeadzoneRadius);
+ 
+-        context.leftStickX = (short) (leftStickVector.getX() * 0x7FFE);
+-        context.leftStickY = (short) (-leftStickVector.getY() * 0x7FFE);
++            context.leftStickX = (short) (leftStickVector.getX() * 0x7FFE);
++            context.leftStickY = (short) (-leftStickVector.getY() * 0x7FFE);
+ 
+-        Vector2d rightStickVector = populateCachedVector(rightStickX, rightStickY);
++            Vector2d rightStickVector = populateCachedVector(rightStickX, rightStickY);
+ 
+-        handleDeadZone(rightStickVector, context.rightStickDeadzoneRadius);
++            handleDeadZone(rightStickVector, context.rightStickDeadzoneRadius);
+ 
+-        context.rightStickX = (short) (rightStickVector.getX() * 0x7FFE);
+-        context.rightStickY = (short) (-rightStickVector.getY() * 0x7FFE);
++            context.rightStickX = (short) (rightStickVector.getX() * 0x7FFE);
++            context.rightStickY = (short) (-rightStickVector.getY() * 0x7FFE);
+ 
+-        if (leftTrigger <= context.triggerDeadzone) {
+-            leftTrigger = 0;
+-        }
+-        if (rightTrigger <= context.triggerDeadzone) {
+-            rightTrigger = 0;
+-        }
++            if (leftTrigger <= context.triggerDeadzone) {
++                leftTrigger = 0;
++            }
++            if (rightTrigger <= context.triggerDeadzone) {
++                rightTrigger = 0;
++            }
+ 
+-        context.leftTrigger = (byte)(leftTrigger * 0xFF);
+-        context.rightTrigger = (byte)(rightTrigger * 0xFF);
++            context.leftTrigger = (byte)(leftTrigger * 0xFF);
++            context.rightTrigger = (byte)(rightTrigger * 0xFF);
+ 
+-        context.inputMap = buttonFlags;
++            context.inputMap = buttonFlags;
+ 
+-        sendControllerInputPacket(context);
++            sendControllerInputPacket(context);
++        }
+     }
+ 
+     @Override
+     public void deviceRemoved(AbstractController controller) {
+-        UsbDeviceContext context = usbDeviceContexts.get(controller.getControllerId());
+-        if (context != null) {
+-            LimeLog.info("Removed controller: "+controller.getControllerId());
+-            releaseControllerNumber(context);
+-            context.destroy();
+-            usbDeviceContexts.remove(controller.getControllerId());
++        synchronized (usbGamepadLock) {
++            UsbDeviceContext context = usbDeviceContexts.get(controller.getControllerId());
++            if (context != null) {
++                LimeLog.info("Removed controller: "+controller.getControllerId());
++                releaseControllerNumber(context);
++                context.destroy();
++                usbDeviceContexts.remove(controller.getControllerId());
++            }
+         }
+     }
+ 
+     @Override
+     public void deviceAdded(AbstractController controller) {
+-        if (stopped) {
+-            return;
+-        }
++        synchronized (usbGamepadLock) {
++            if (stopped) {
++                return;
++            }
+ 
+-        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
+-        usbDeviceContexts.put(controller.getControllerId(), context);
++            UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
++            usbDeviceContexts.put(controller.getControllerId(), context);
++        }
+     }
+ 
+     class GenericControllerContext {
+diff --git a/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java b/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
+index 589f413..147c235 100644
+--- a/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
++++ b/app/src/main/java/com/limelight/binding/input/capture/AndroidNativePointerCaptureProvider.java
+@@ -4,19 +4,33 @@ import android.annotation.TargetApi;
+ import android.app.Activity;
+ import android.hardware.input.InputManager;
+ import android.os.Build;
+-import android.os.Handler;
+ import android.view.InputDevice;
+ import android.view.MotionEvent;
+ import android.view.View;
+ 
++import com.limelight.LimeLog;
++
+ 
+ // We extend AndroidPointerIconCaptureProvider because we want to also get the
+ // pointer icon hiding behavior over our stream view just in case pointer capture
+ // is unavailable on this system (ex: DeX, ChromeOS)
+ @TargetApi(Build.VERSION_CODES.O)
+ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptureProvider implements InputManager.InputDeviceListener {
++    // requestPointerCapture() is rejected while a dialog or overlay owns window focus,
++    // so a single attempt is not enough to get the mouse back after focus changes.
++    private static final int MAX_CAPTURE_ATTEMPTS = 4;
++    private static final long CAPTURE_RETRY_DELAY_MS = 500;
++
+     private final InputManager inputManager;
+     private final View targetView;
++    private int captureAttempts;
++
++    private final Runnable retryCapture = new Runnable() {
++        @Override
++        public void run() {
++            requestCaptureWithRetries();
++        }
++    };
+ 
+     public AndroidNativePointerCaptureProvider(Activity activity, View targetView) {
+         super(activity, targetView);
+@@ -47,7 +61,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+             // Only skip on non ChromeOS devices cause the ChromeOS pointer else
+             // gets disabled removing relative mouse capabilities
+             // on Chromebooks with touchscreens
+-            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
++            //
++            // External devices are never skipped: a Bluetooth or USB keyboard with a
++            // trackpad, or a mouse that also reports a touchscreen, is exactly the
++            // device we need to capture.
++            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !device.isExternal() &&
++                    !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
+                 continue;
+             }
+ 
+@@ -61,6 +80,44 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+         return false;
+     }
+ 
++    private void requestCaptureWithRetries() {
++        targetView.removeCallbacks(retryCapture);
++
++        if (!isCapturing || isCursorVisible) {
++            captureAttempts = 0;
++            return;
++        }
++
++        if (targetView.hasPointerCapture()) {
++            // An earlier request was granted.
++            captureAttempts = 0;
++            return;
++        }
++
++        if (!hasCaptureCompatibleInputDevice()) {
++            return;
++        }
++
++        if (captureAttempts >= MAX_CAPTURE_ATTEMPTS) {
++            LimeLog.warning("Pointer capture was not granted after "+MAX_CAPTURE_ATTEMPTS+" attempts");
++            return;
++        }
++
++        // requestPointerCapture() returns void, and the request is rejected while a dialog or
++        // overlay owns window focus, so the outcome is only known from hasPointerCapture() on a
++        // later pass.
++        captureAttempts++;
++        targetView.requestPointerCapture();
++        targetView.postDelayed(retryCapture, CAPTURE_RETRY_DELAY_MS);
++    }
++
++    @Override
++    public boolean isCapturingActive() {
++        // Requesting capture can fail while a dialog or overlay owns window focus, so only
++        // claim to be capturing when the view really holds the pointer.
++        return isCapturing && targetView.hasPointerCapture();
++    }
++
+     @Override
+     public void showCursor() {
+         super.showCursor();
+@@ -69,6 +126,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+         // because releasing pointer capture can cause an onInputDeviceChanged() callback
+         // for devices with a touchpad (like a DS4 controller).
+         inputManager.unregisterInputDeviceListener(this);
++        targetView.removeCallbacks(retryCapture);
++        captureAttempts = 0;
+         targetView.releasePointerCapture();
+     }
+ 
+@@ -77,12 +136,12 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+         super.hideCursor();
+ 
+         // Listen for device events to enable/disable capture
++        inputManager.unregisterInputDeviceListener(this);
+         inputManager.registerInputDeviceListener(this, null);
+ 
+         // Capture now if we have a capture-capable device
+-        if (hasCaptureCompatibleInputDevice()) {
+-            targetView.requestPointerCapture();
+-        }
++        captureAttempts = 0;
++        requestCaptureWithRetries();
+     }
+ 
+     @Override
+@@ -98,15 +157,9 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+         // we have to delay a bit before requesting capture because otherwise
+         // we'll hit the "requestPointerCapture called for a window that has no focus"
+         // error and it will not actually capture the cursor.
+-        Handler h = new Handler();
+-        h.postDelayed(new Runnable() {
+-            @Override
+-            public void run() {
+-                if (hasCaptureCompatibleInputDevice()) {
+-                    targetView.requestPointerCapture();
+-                }
+-            }
+-        }, 500);
++        captureAttempts = 0;
++        targetView.removeCallbacks(retryCapture);
++        targetView.postDelayed(retryCapture, CAPTURE_RETRY_DELAY_MS);
+     }
+ 
+     @Override
+@@ -145,7 +198,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
+     public void onInputDeviceAdded(int deviceId) {
+         // Check if we've added a capture-compatible device
+         if (!targetView.hasPointerCapture() && hasCaptureCompatibleInputDevice()) {
+-            targetView.requestPointerCapture();
++            captureAttempts = 0;
++            requestCaptureWithRetries();
+         }
+     }
+ 
 diff --git a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java b/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java
 index 7ed8f09..f365ee7 100644
 --- a/app/src/main/java/com/limelight/binding/input/touch/RelativeTouchContext.java

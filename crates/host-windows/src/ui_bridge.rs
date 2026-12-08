@@ -5,7 +5,7 @@
 use crate::{
     host_update::{Client as Updater, Notice, Prompt},
     privacy_time::Desktop,
-    service::{Action, Event, PrivacyControl},
+    service::{Action, Event, GamepadControl, PrivacyControl},
     windows_job::KillOnClose,
     Options,
 };
@@ -45,6 +45,7 @@ pub enum ClientMsg {
     RevokeDevice { id: String },
     RespondConsent { id: String, allow: bool },
     TogglePrivacy,
+    InstallGamepadDriver,
     RestoreDisplay,
     ConfigureFirewall,
     ImportSignaling { profile: String, activate: bool },
@@ -156,6 +157,22 @@ pub struct PrivacyInfo {
     pub message: String,
 }
 
+/// What the gamepad control would do next; `busy` means it cannot be pressed now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamepadKind {
+    Ready,
+    Install,
+    Busy,
+}
+
+/// Virtual gamepad driver status shown by the control panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadInfo {
+    pub control: GamepadKind,
+    pub message: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateState {
@@ -200,6 +217,7 @@ pub struct Snapshot {
     pub port: Option<u16>,
     pub consent: Option<ConsentRequest>,
     pub privacy: PrivacyInfo,
+    pub gamepad: GamepadInfo,
     pub devices: Option<Vec<DeviceInfo>>,
     pub update: UpdateInfo,
     pub firewall_available: bool,
@@ -218,6 +236,7 @@ pub struct State {
     exe: Option<PathBuf>,
     consent: Option<ConsentRequest>,
     privacy: PrivacyInfo,
+    gamepad: GamepadInfo,
     devices: Option<Vec<DeviceInfo>>,
     update: UpdateInfo,
     firewall_busy: bool,
@@ -238,6 +257,13 @@ fn busy_privacy(message: &str) -> PrivacyInfo {
     PrivacyInfo {
         control: ControlKind::Busy,
         active: false,
+        message: message.into(),
+    }
+}
+
+fn busy_gamepad(message: &str) -> GamepadInfo {
+    GamepadInfo {
+        control: GamepadKind::Busy,
         message: message.into(),
     }
 }
@@ -266,6 +292,7 @@ impl State {
             exe: None,
             consent: None,
             privacy: busy_privacy("防窥模式默认关闭。开启后，桌面只在已连接的远程设备上显示。"),
+            gamepad: busy_gamepad("正在检查虚拟手柄驱动…"),
             devices: None,
             update: idle_update(),
             firewall_busy: false,
@@ -285,6 +312,7 @@ impl State {
             port: self.port,
             consent: self.consent.clone(),
             privacy: self.privacy.clone(),
+            gamepad: self.gamepad.clone(),
             devices: self.devices.clone(),
             update: self.update.clone(),
             firewall_available: self.exe.is_some(),
@@ -346,6 +374,7 @@ impl State {
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("正在准备内置防窥功能。");
+        self.gamepad = busy_gamepad("正在检查虚拟手柄驱动…");
         self.dirty = true;
     }
 
@@ -360,6 +389,7 @@ impl State {
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("串流引擎已停止，防窥模式不可用。");
+        self.gamepad = busy_gamepad("串流引擎已停止，手柄转发不可用。");
         self.dirty = true;
     }
 
@@ -402,6 +432,16 @@ impl State {
                         PrivacyControl::Busy => ControlKind::Busy,
                     },
                     active: *control == PrivacyControl::Disable,
+                    message: text.clone(),
+                };
+            }
+            Event::Gamepad(control, text) => {
+                self.gamepad = GamepadInfo {
+                    control: match control {
+                        GamepadControl::Ready => GamepadKind::Ready,
+                        GamepadControl::Install => GamepadKind::Install,
+                        GamepadControl::Busy => GamepadKind::Busy,
+                    },
                     message: text.clone(),
                 };
             }
@@ -454,6 +494,7 @@ impl State {
                 self.port = None;
                 self.consent = None;
                 self.privacy = busy_privacy("主机未就绪。请先重新启动串流引擎。");
+                self.gamepad = busy_gamepad("主机未就绪。请先重新启动串流引擎。");
             }
         }
         self.dirty = true;
@@ -1107,6 +1148,9 @@ impl Session {
                 }
             }
             ClientMsg::TogglePrivacy => self.toggle_privacy(),
+            ClientMsg::InstallGamepadDriver => {
+                let _ = self.commands.send(Action::InstallGamepad);
+            }
             ClientMsg::RestoreDisplay => self.restore_display(),
             ClientMsg::ConfigureFirewall => self.configure_firewall(),
             ClientMsg::ImportSignaling { profile, activate } => {
@@ -1589,6 +1633,24 @@ mod tests {
         assert_eq!(snapshot.engine.state, EngineState::Stopped);
         assert_eq!(snapshot.privacy.control, ControlKind::Busy);
         assert!(snapshot.port.is_none());
+    }
+
+    #[test]
+    fn gamepad_events_map_to_the_control_the_panel_shows() {
+        let mut state = State::new("PC".into());
+        assert_eq!(state.snapshot().gamepad.control, GamepadKind::Busy);
+        state.apply(&Event::Gamepad(GamepadControl::Install, "missing".into()));
+        let gamepad = state.snapshot().gamepad;
+        assert_eq!(gamepad.control, GamepadKind::Install);
+        assert_eq!(gamepad.message, "missing");
+        state.apply(&Event::Gamepad(GamepadControl::Ready, "ready".into()));
+        assert_eq!(state.snapshot().gamepad.control, GamepadKind::Ready);
+        state.apply(&Event::Failed("port busy".into()));
+        assert_eq!(state.snapshot().gamepad.control, GamepadKind::Busy);
+        assert_eq!(
+            decode(r#"{"type":"install_gamepad_driver"}"#).unwrap(),
+            ClientMsg::InstallGamepadDriver
+        );
     }
 
     #[test]

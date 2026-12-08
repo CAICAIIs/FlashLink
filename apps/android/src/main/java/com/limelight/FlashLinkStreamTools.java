@@ -12,6 +12,7 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -88,7 +89,10 @@ final class FlashLinkStreamTools {
     }
 
     private void open(Page page) {
-        game.cancelTouchscreenInput();
+        // The panel opens inside the same window, so a key that is already down keeps driving
+        // the game while the panel is up.
+        game.releasePhysicalKeys();
+        game.releaseControls();
         stopRecording();
         customOverlay.setEditing(false);
         clearDraftViews();
@@ -119,6 +123,7 @@ final class FlashLinkStreamTools {
         }
         else if (page == Page.CUSTOM) customPanel();
         else keyPanel();
+        keepStreamFocus();
         boolean fresh = sheet.getVisibility() != View.VISIBLE;
         layer.setPanelOpen(true);
         if (fresh) animateOpen();
@@ -157,7 +162,24 @@ final class FlashLinkStreamTools {
         displayChoices = null;
         layer.setPanelOpen(false);
         game.controlMenuChanged();
+        game.restoreStreamFocus();
         return true;
+    }
+
+    /** Physical keyboard and mouse input has to keep reaching the stream, not this overlay. */
+    private void keepStreamFocus() {
+        unfocusable(panel, recordField);
+        unfocusable(sheet, recordField);
+    }
+
+    private static void unfocusable(View view, View keep) {
+        if (view == keep || view instanceof EditText) return;
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) unfocusable(group.getChildAt(i), keep);
+        }
+        view.setFocusable(false);
+        view.setFocusableInTouchMode(false);
     }
 
     void setVisible(boolean visible) {
@@ -275,6 +297,7 @@ final class FlashLinkStreamTools {
         if (!control.pending() && (reply == null || reply.status != FlashLinkDisplayControl.Status.LEGACY)) {
             displayChoices.addView(button("刷新", control::refresh), new LinearLayout.LayoutParams(MATCH, dp(48)));
         }
+        keepStreamFocus();
     }
 
     private ColorStateList controlTint() {
@@ -322,7 +345,7 @@ final class FlashLinkStreamTools {
         tile.setGravity(Gravity.CENTER_VERTICAL);
         tile.setPadding(dp(10), dp(6), dp(6), dp(6));
         tile.setBackground(tileBackground(palette.soft));
-        tile.setFocusable(true);
+        tile.setFocusable(false);
         tile.setContentDescription(title + "，" + value);
         tile.setOnClickListener(v -> action.run());
         TextView name = label(title, 13, palette.muted);
@@ -701,7 +724,7 @@ final class FlashLinkStreamTools {
         view.setGravity(Gravity.CENTER);
         view.setBackground(tileBackground(palette.surface));
         view.setOnClickListener(v -> action.run());
-        view.setFocusable(true);
+        view.setFocusable(false);
         return view;
     }
 

@@ -1,5 +1,5 @@
 use super::{
-    service::{self, Action, Event, PrivacyControl},
+    service::{self, Action, Event, GamepadControl, PrivacyControl},
     ui_bridge, Options,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -40,6 +40,7 @@ const LOG: usize = 1003;
 const LICENSES: usize = 1006;
 const YES: usize = 1004;
 const NO: usize = 1005;
+const GAMEPAD: usize = 1007;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -226,7 +227,7 @@ fn button_spec(id: usize) -> (ButtonKind, u32) {
     match id {
         YES => (ButtonKind::Primary, PAPER),
         RETRY | desktop_menu::PRIVACY => (ButtonKind::Primary, WHITE),
-        FIREWALL => (ButtonKind::Tinted, WHITE),
+        FIREWALL | GAMEPAD => (ButtonKind::Tinted, WHITE),
         NO | desktop_menu::HOST_MENU => (ButtonKind::Secondary, PAPER),
         desktop_menu::DEVICES | desktop_menu::REPORT | LOG | LICENSES | desktop_menu::UPDATE => {
             (ButtonKind::Sidebar, RAIL)
@@ -463,6 +464,13 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
             (198, 300, bounds.right - 18, 455),
             16,
         );
+        bordered_tile(
+            dc,
+            WHITE,
+            CARD_BORDER,
+            (198, 467, bounds.right - 18, 606),
+            16,
+        );
     } else {
         bordered_tile(dc, WHITE, CARD_BORDER, (14, 14, bounds.right - 14, 232), 14);
         tile(dc, SELECTION, (28, 162, bounds.right - 28, 219), 12);
@@ -657,6 +665,14 @@ fn privacy_control(window: HWND, button: HWND, control: PrivacyControl) {
     enable(button, enabled);
     desktop_menu::set_privacy(window, label, enabled);
 }
+fn gamepad_control(button: HWND, control: GamepadControl) {
+    let label = match control {
+        GamepadControl::Install => "安装手柄驱动",
+        GamepadControl::Ready | GamepadControl::Busy => "手柄转发",
+    };
+    set_text(button, label);
+    enable(button, control == GamepadControl::Install);
+}
 pub(crate) fn start(
     options: Options,
     events: mpsc::Sender<Event>,
@@ -700,7 +716,7 @@ pub fn window(options: Options) -> Result<(), String> {
     if unsafe { RegisterClassW(&wc) } == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    let main = window_handle("FlashLink · Windows 主机", ptr::null_mut(), 758, 516);
+    let main = window_handle("FlashLink · Windows 主机", ptr::null_mut(), 758, 652);
     if main.is_null() {
         return Err(format!(
             "无法打开 Windows 窗口：{}",
@@ -849,6 +865,30 @@ pub fn window(options: Options) -> Result<(), String> {
         (216, 413, 156, 34),
         &button_bold,
     );
+    child(
+        main,
+        "STATIC",
+        "手柄转发",
+        PANEL_TITLE as _,
+        (217, 481, 486, 31),
+        &title,
+    );
+    let gamepad_note = child(
+        main,
+        "STATIC",
+        "正在检查虚拟手柄驱动…",
+        PANEL_TEXT as _,
+        (217, 513, 486, 52),
+        &normal,
+    );
+    let gamepad_button = child(
+        main,
+        "BUTTON",
+        "手柄转发",
+        GAMEPAD,
+        (216, 566, 156, 34),
+        &button_font,
+    );
     visible(retry, false);
     enable(firewall, false);
     let consent = window_handle("FlashLink · 连接请求", main, 515, 336);
@@ -913,6 +953,8 @@ pub fn window(options: Options) -> Result<(), String> {
     );
     let mut privacy = PrivacyControl::Busy;
     privacy_control(main, privacy_button, privacy);
+    let mut gamepad = GamepadControl::Busy;
+    gamepad_control(gamepad_button, gamepad);
     let mut tray = desktop_menu::Tray::install(main);
     SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
     visible(main, true);
@@ -970,6 +1012,9 @@ pub fn window(options: Options) -> Result<(), String> {
                     visible(retry, false);
                     privacy = PrivacyControl::Busy;
                     privacy_control(main, privacy_button, privacy);
+                    gamepad = GamepadControl::Busy;
+                    gamepad_control(gamepad_button, gamepad);
+                    set_text(gamepad_note, "请在本机解锁 Windows 后再检查虚拟手柄驱动。");
                     let (heading, explanation)=match state {
                         Desktop::Recovering=>("正在恢复显示","恢复原显示配置后，主机会在桌面可用时自动上线。如果 Windows 暂时拒绝恢复，可在本机解锁后通过“主机 → 本机恢复显示…”确认。"),
                         Desktop::Locked=>("等待本机解锁","Windows 已锁定。请在电脑上解锁，手机和平板随后即可重新发现并直连。"),
@@ -1001,6 +1046,11 @@ pub fn window(options: Options) -> Result<(), String> {
                     privacy = control;
                     privacy_control(main, privacy_button, privacy);
                     set_text(note, &text);
+                }
+                Event::Gamepad(control, text) => {
+                    gamepad = control;
+                    gamepad_control(gamepad_button, gamepad);
+                    set_text(gamepad_note, &text);
                 }
                 Event::Status(text) => set_text(phase, &text),
                 Event::Ask {
@@ -1038,6 +1088,9 @@ pub fn window(options: Options) -> Result<(), String> {
                     privacy = PrivacyControl::Busy;
                     privacy_control(main, privacy_button, privacy);
                     set_text(note, "主机未就绪。请先重新启动串流引擎。");
+                    gamepad = GamepadControl::Busy;
+                    gamepad_control(gamepad_button, gamepad);
+                    set_text(gamepad_note, "主机未就绪。请先重新启动串流引擎。");
                     enable(firewall, false);
                     pending = None;
                     visible(consent, false);
@@ -1142,6 +1195,12 @@ pub fn window(options: Options) -> Result<(), String> {
                     {
                         privacy = PrivacyControl::Busy;
                         privacy_control(main, privacy_button, privacy);
+                    }
+                }
+                Input::Button(GAMEPAD) if gamepad == GamepadControl::Install => {
+                    if commands.send(Action::InstallGamepad).is_ok() {
+                        gamepad = GamepadControl::Busy;
+                        gamepad_control(gamepad_button, gamepad);
                     }
                 }
                 Input::Button(desktop_menu::RESTORE) => {

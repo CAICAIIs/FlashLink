@@ -43,3 +43,13 @@ Virtual Display Driver · MttVDD
   from VirtualDisplayDriver-x86.Driver.Only.zip (release 25.7.23).
   Upstream archive SHA-256: e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a
   https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23
+
+ViGEmBus (downloaded on demand, not bundled)
+  Copyright (c) Nefarius and contributors; BSD 3-Clause license.
+  The FlashLink host does not embed or redistribute ViGEmBus. When the user
+  asks for gamepad forwarding, the host downloads the official installer from
+  the release below, verifies its size and SHA-256, and runs it with
+  administrator approval.
+  Installer: ViGEmBus_1.22.0_x64_x86_arm64.exe (6,278,576 bytes)
+  SHA-256: 89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a
+  https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0

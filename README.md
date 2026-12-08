@@ -94,6 +94,22 @@
 
 ***
 
+### ⌨️🖱️ 外接键盘与鼠标
+
+* **蓝牙 / USB 键盘即插即用**：打字、组合键与功能键直接转发到 Windows；报告为非字母布局的蓝牙键盘也按键盘处理，不会被当成手柄。
+* **鼠标移动、按键、滚轮与侧键**：指针捕获可用时按相对位移转发；捕获被连接遮罩或对话框占用时自动改用相对轴或窗口坐标，不会出现鼠标完全没反应。
+* **失焦不卡键**：打开控制中心、弹出对话框、切换后台或断开时，控制端会释放仍按住的键盘按键、鼠标按键与手柄状态；面板收起或对话框关闭后输入焦点回到串流画面。[键鼠说明](docs/usage.md#外接键盘与鼠标)
+
+***
+
+### 🎮 手柄转发与震动回传
+
+* **外接手柄完整映射**：手机或平板通过蓝牙 / USB 接上手柄后，按键、摇杆、扳机与震动都会转发到 Windows，电脑上的游戏会看到 Xbox 360 或 DualShock 4 虚拟手柄。
+* **驱动按需安装，不打扰普通串流**：主机只在虚拟手柄驱动运行时才让串流引擎接受手柄；未安装时键鼠、触控与声音照常可用，不会弹窗或要求管理员授权。在主机「设置 → 常规设置」点「安装手柄驱动」，主机会下载官方 ViGEmBus 1.22.0、校验 SHA-256 后提权静默安装。
+* **断开不留卡键**：连接中断或会话结束时，主机会把虚拟手柄的按键与摇杆状态归零。[手柄说明](docs/usage.md#手柄转发)
+
+***
+
 ## 📋 支持平台
 
 | 平台 | 角色 | 状态 |
@@ -121,10 +137,14 @@
 * [x] 直接触控、全屏触控板（灵敏度可调）、75% 内置 PC 键盘与自定义快捷按键浮层
 * [x] 多显示器切换、全桌面音频路由、一键防窥黑屏、壁纸封面与应用内签名更新
 
+### 🧪 开发中（尚未发布）
+
+* [x] 外设映射：控制端蓝牙 / USB 键盘、鼠标与手柄映射到 Windows，手柄支持震动回传，主机按需安装虚拟手柄驱动
+
 ### 🚧 后续规划
 
 * [ ] iPadOS / iOS 控制端、Windows 控制端、macOS / Linux 被控端
-* [ ] 文件传输、剪贴板同步与虚拟游戏手柄
+* [ ] 文件传输与剪贴板同步
 * [ ] 完整 HDR / 10-bit 优化与更多编码器实时调参
 
 ***
@@ -147,6 +167,7 @@ FlashLink 的实现离不开以下开源项目与组件：
 * **[libdatachannel](https://github.com/paullouisageneau/libdatachannel)**（MPL-2.0，含 `libjuice` / `usrsctp` / `Mbed TLS`）：跨网 ICE / DTLS 加密直连与中继桥接传输
 * **[coturn](https://github.com/coturn/coturn)**（BSD-3-Clause）：可选自建 STUN 地址发现与个人 TURN 中继服务
 * **[Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver)**（MIT）：Windows 虚拟显示驱动，支撑防窥黑屏输出
+* **[ViGEmBus](https://github.com/nefarius/ViGEmBus)**（BSD-3-Clause）：Windows 虚拟手柄驱动，由主机在你点击安装时从官方发布页下载并校验
 * **[Flutter](https://github.com/flutter/flutter)**（BSD-3-Clause）：Android 与 Windows 控制面板跨端 UI 框架
 * **[Rust](https://www.rust-lang.org/)**（MIT / Apache-2.0）：主机服务编排、发现授权、信令协调、防窥守护、安全更新与客户端核心
 * **[IBM Plex](https://github.com/IBM/plex)**（SIL OFL 1.1）：内置 `IBM Plex Sans SC` 与 `IBM Plex Mono` 字体

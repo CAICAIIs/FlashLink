@@ -88,6 +88,10 @@ Snapshot sampleSnapshot({
     active: false,
     message: '防窥模式默认关闭。',
   ),
+  GamepadInfo gamepad = const GamepadInfo(
+    control: GamepadControl.ready,
+    message: '手柄转发已就绪。',
+  ),
   bool firewallAvailable = true,
   bool firewallBusy = false,
   bool reportBusy = false,
@@ -102,6 +106,7 @@ Snapshot sampleSnapshot({
       ),
       privacy: privacy,
       update: update,
+      gamepad: gamepad,
       address: address,
       port: port,
       consent: consent,

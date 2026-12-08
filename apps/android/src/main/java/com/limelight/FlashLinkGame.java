@@ -377,6 +377,8 @@ public final class FlashLinkGame extends Game {
                 getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         startupDiagnostic = null;
         dismissConnectionProgress();
+        // The connecting screen owned window focus, so pointer capture has to be re-armed.
+        restoreStreamFocus();
         streamStatus = new FlashLinkStreamStatus(this);
         streamStatus.setPoorConnection(poorConnection);
         refreshStatusOverlay();
@@ -868,15 +870,21 @@ public final class FlashLinkGame extends Game {
         if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
     }
 
-    private void releaseControls() {
+    /** Releases everything the host may still believe is held. Also used by the control center. */
+    void releaseControls() {
         cancelTouchscreenInput();
+        // The host keeps whatever we last sent, so held buttons, sticks and triggers
+        // have to be released explicitly when an overlay or another window takes over.
+        releaseMouseButtons();
+        releaseGamepads();
         stopKeyRecording();
         if (tools != null) tools.cancelKeyRecording();
         if (tools != null) tools.clearModeHint();
         if (virtualKeyboard != null) virtualKeyboard.releaseAll();
     }
 
-    private void releasePhysicalKeys() {
+    /** Also used by the control center, which opens without taking window focus. */
+    void releasePhysicalKeys() {
         // A matching physical UP may go to another window after focus loss.
         for (KeyEvent press : streamKeyPresses.values()) {
             super.handleKeyUp(KeyEvent.changeAction(press, KeyEvent.ACTION_UP));
@@ -916,16 +924,23 @@ public final class FlashLinkGame extends Game {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        setUsbGamepadForwarding(hasWindowFocus());
         if (returnInterruptedPlayback()) return;
         controlMenuChanged();
         refreshStatusOverlay();
         prepareSurface();
+        restoreStreamFocus();
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
+        // USB gamepads report from their own thread, so they need an explicit pause.
+        setUsbGamepadForwarding(focus);
         if (!focus) {
             releasePhysicalKeys();
             releaseControls();
+        } else if (keyRecording == null) {
+            // A dialog or the IME handed focus back; the stream view has to own it again.
+            restoreStreamFocus();
         }
     }
     @Override protected void onPause() {
@@ -934,6 +949,7 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
         if (pendingSurface != null) closeLease(false);
         releasePhysicalKeys();
+        setUsbGamepadForwarding(false);
         releaseControls();
         super.onPause();
     }
@@ -943,7 +959,10 @@ public final class FlashLinkGame extends Game {
     }
     @Override public void onPictureInPictureModeChanged(boolean active, Configuration config) {
         super.onPictureInPictureModeChanged(active, config);
-        if (active) releaseControls();
+        if (active) {
+            releaseControls();
+            setUsbGamepadForwarding(false);
+        }
         if (virtualKeyboard != null && Build.VERSION.SDK_INT >= 26) virtualKeyboard.setLayerVisible(!active);
         if (tools != null && Build.VERSION.SDK_INT >= 26) tools.setVisible(!active);
         refreshStatusOverlay();

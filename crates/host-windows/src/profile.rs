@@ -61,7 +61,9 @@ impl Profile {
         }
     }
 
-    pub fn prepare(directory: &Path, port: u16) -> io::Result<Self> {
+    /// `gamepad` reflects whether Windows can currently attach a virtual gamepad; Sunshine
+    /// otherwise keeps accepting keyboard and mouse input and ignores client gamepads.
+    pub fn prepare(directory: &Path, port: u16, gamepad: bool) -> io::Result<Self> {
         let directory = std::path::absolute(directory)?;
         let root = directory.to_str().ok_or_else(|| invalid_path(&directory))?;
         // Sunshine treats '#' as a comment, and '=' in its config filename as a CLI setting.
@@ -94,7 +96,13 @@ impl Profile {
             "wan_encryption_mode=2".to_string(),
             "upnp=disabled".to_string(),
             "install_steam_audio_drivers=disabled".to_string(),
-            "controller=disabled".to_string(),
+            if gamepad {
+                "controller=enabled".to_string()
+            } else {
+                "controller=disabled".to_string()
+            },
+            // ViGEmBus needs no license and hides Virtual HID Driver prompts; it is also the
+            // only backend the host can prepare, so keep the engine pinned to it.
             "gamepad_driver=vigembus".to_string(),
             "dd_configuration_option=disabled".to_string(),
             // Sunshine otherwise adjusts the machine's NVIDIA OpenGL/Vulkan swapchain policy.
@@ -147,7 +155,7 @@ mod tests {
     fn restart_retains_last_stream_diagnostics_without_overwriting_with_idle_startup() {
         let dir =
             std::env::temp_dir().join(format!("flashlink-log-restart-{}", std::process::id()));
-        let profile = Profile::prepare(&dir, 47989).unwrap();
+        let profile = Profile::prepare(&dir, 47989, false).unwrap();
         let sample = b"[time]: Info: CLIENT CONNECTED\n[time]: Info: Opus initialized: 48 kHz\n";
         fs::write(&profile.log, sample).unwrap();
         profile.remember_stream_log();
@@ -171,8 +179,10 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let profile = Profile::prepare(&root, 47989).unwrap();
+        let profile = Profile::prepare(&root, 47989, true).unwrap();
         assert!(profile.config.is_file());
+        assert!(profile.overrides.contains(&"controller=enabled".to_owned()));
+        assert!(profile.overrides.contains(&"gamepad_driver=vigembus".to_owned()));
         assert!(profile
             .overrides
             .contains(&format!("credentials_file={}", profile.auth.display())));
@@ -187,7 +197,7 @@ mod tests {
             "file_state={}",
             root.join("flashlink-state.json").display()
         )));
-        assert!(Profile::prepare(&root, 49000).is_err());
+        assert!(Profile::prepare(&root, 49000, false).is_err());
         assert!(Profile::record_host_error(&root, "other instance").is_err());
         fs::write(root.join("flashlink-state.json"), b"paired-device").unwrap();
         drop(profile);
@@ -195,7 +205,7 @@ mod tests {
         assert!(fs::read_to_string(root.join("flashlink-sunshine.log"))
             .unwrap()
             .contains("TCP 49000"));
-        drop(Profile::prepare(&root, 47989).unwrap());
+        drop(Profile::prepare(&root, 47989, false).unwrap());
         assert_eq!(
             fs::read(root.join("flashlink-state.json")).unwrap(),
             b"paired-device"

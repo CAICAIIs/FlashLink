@@ -35,6 +35,21 @@ void main() {
     expect(controller.consent?.code, '482913');
   });
 
+  test('the gamepad driver install request reaches the host', () async {
+    final bridge = FakeHostBridge();
+    final controller = HostUiController(bridge: bridge);
+    addTearDown(controller.dispose);
+
+    await controller.start();
+    bridge.emit(welcome(sampleSnapshot()));
+    await pumpEventQueue();
+    bridge.commands.clear();
+
+    await controller.installGamepadDriver();
+    expect(bridge.commands.single.type, 'install_gamepad_driver');
+    expect(controller.snapshot?.gamepad.control, GamepadControl.ready);
+  });
+
   test('consent answers are sent once and reset when the host dismisses',
       () async {
     final bridge = FakeHostBridge();
