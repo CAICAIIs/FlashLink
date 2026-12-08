@@ -47,12 +47,19 @@ final class FlashLinkPairedConnection {
     interface Reader<T> { T read(InputStream input) throws IOException; }
 
     static <T> T exchange(SSLContext tls, String host, int base, String message, Reader<T> reply) throws IOException {
-        return exchange(tls, host, base, message, reply, CONNECT_TIMEOUT_MS);
+        return exchange(tls, host, base, message, reply, CONNECT_TIMEOUT_MS, null);
     }
 
     static <T> T exchange(SSLContext tls, String host, int base, String message,
                           Reader<T> reply, int readTimeoutMs) throws IOException {
+        return exchange(tls, host, base, message, reply, readTimeoutMs, null);
+    }
+
+    static <T> T exchange(SSLContext tls, String host, int base, String message,
+                          Reader<T> reply, int readTimeoutMs,
+                          FlashLinkDiscovery.RouteBinding binding) throws IOException {
         try (Socket raw = new Socket()) {
+            if (binding != null) binding.bind(raw);
             raw.connect(new InetSocketAddress(host, base - 8), CONNECT_TIMEOUT_MS);
             raw.setSoTimeout(CONNECT_TIMEOUT_MS);
             try (SSLSocket stream = (SSLSocket) tls.getSocketFactory().createSocket(raw, host, base - 8, true)) {

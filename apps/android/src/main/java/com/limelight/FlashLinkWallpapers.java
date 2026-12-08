@@ -118,12 +118,13 @@ final class FlashLinkWallpapers {
         try {
             SSLContext tls = FlashLinkPairedConnection.authenticatedTls(app, pc.serverCert.getEncoded());
             int base = address.getPort() < 0 ? 47989 : address.getPort();
+            FlashLinkHotspot.LocalRoute route = FlashLinkDiscovery.routeFor(id, address.getHost());
             FlashLinkCoverReply reply = null;
             try {
-                reply = request(tls, address.getHost(), base, have);
+                reply = request(app, tls, address.getHost(), base, have, route);
                 if (reply.pending && have.poster.equals("-") && foreground.getAsBoolean()) {
                     Thread.sleep(1000);
-                    if (foreground.getAsBoolean()) reply = request(tls, address.getHost(), base, have);
+                    if (foreground.getAsBoolean()) reply = request(app, tls, address.getHost(), base, have, route);
                 }
             } catch (SSLException e) {
                 // Revocation at the host can reject the TLS handshake before
@@ -154,11 +155,13 @@ final class FlashLinkWallpapers {
         }
     }
 
-    private static FlashLinkCoverReply request(SSLContext tls, String host, int base,
-                                               FlashLinkCoverCache.Cover have) throws IOException {
+    private static FlashLinkCoverReply request(Context app, SSLContext tls, String host, int base,
+                                               FlashLinkCoverCache.Cover have,
+                                               FlashLinkHotspot.LocalRoute route) throws IOException {
         return FlashLinkPairedConnection.exchange(tls, host, base,
                 "FLASHLINK_COVER/1 " + have.poster + " " + have.motion,
-                input -> FlashLinkCoverReply.read(input, have.poster, have.motion), 4000);
+                input -> FlashLinkCoverReply.read(input, have.poster, have.motion), 4000,
+                FlashLinkDiscovery.resolveBinding(app, route, host));
     }
 
     private static boolean decodable(byte[] bytes) {

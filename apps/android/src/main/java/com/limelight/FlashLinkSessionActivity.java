@@ -534,6 +534,13 @@ public final class FlashLinkSessionActivity extends Activity {
             String digest = getIntent().getStringExtra(FlashLinkActivity.ID);
             String host = getIntent().getStringExtra(FlashLinkActivity.HOST);
             int port = getIntent().getIntExtra(FlashLinkActivity.PORT, NvHTTP.DEFAULT_HTTP_PORT);
+            FlashLinkHotspot.LocalRoute discoveredRoute = FlashLinkHotspot.parseRoute(
+                    getIntent().getStringExtra(FlashLinkActivity.ROUTE_INTERFACE),
+                    getIntent().getStringExtra(FlashLinkActivity.ROUTE_LOCAL),
+                    getIntent().getBooleanExtra(FlashLinkActivity.ROUTE_HOTSPOT, false));
+            if (discoveredRoute == null) {
+                discoveredRoute = FlashLinkDiscovery.routeFor(digest, host);
+            }
             setStage(stage);
             // Read credentials and route preference together before attempting any LAN or public address.
             FlashLinkTurn turn;
@@ -545,11 +552,12 @@ public final class FlashLinkSessionActivity extends Activity {
             boolean tryKnownAddresses = FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
             if (recovery.attempts > 1 && tryKnownAddresses) {
                 try {
-                    for (java.util.Map<String, String> nearby : FlashLinkDiscovery.scan(this)) {
+                    for (java.util.Map<String, String> nearby : FlashLinkDiscovery.scan(this, null, digest)) {
                         if (digest.equals(nearby.get("id"))) {
                             java.net.URI updated = FlashLinkActivity.parseAddress(nearby.get("host"));
                             host = updated.getHost();
                             port = updated.getPort();
+                            discoveredRoute = FlashLinkDiscovery.routeFromMap(nearby);
                             break;
                         }
                     }
@@ -577,6 +585,7 @@ public final class FlashLinkSessionActivity extends Activity {
             boolean bridged = false;
             boolean rememberAddress = true;
             String route = "局域网直连";
+            FlashLinkHotspot.LocalRoute activeRoute = null;
             int verifiedCapability = -1;
             if (saved != null) {
                 stage = "验证已配对的电脑";
@@ -593,7 +602,10 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (!tryKnownAddresses) candidates.clear();
                 boolean revoked = false;
                 for (ComputerDetails.AddressTuple candidate : candidates) {
-                    boolean localLink = FlashLinkDiscovery.onLocalLink(this, candidate.address);
+                    FlashLinkHotspot.LocalRoute candidateRoute = address.equals(candidate)
+                            ? discoveredRoute
+                            : FlashLinkDiscovery.routeFor(digest, candidate.address);
+                    boolean localLink = FlashLinkDiscovery.onLocalLink(this, candidate.address, candidate.port, candidateRoute);
                     boolean custom = candidate.equals(manual);
                     setStage(custom ? "验证指定的公网地址" : "尝试已知地址直连");
                     http = client(candidate, candidate.port - 5, uid, trusted);
@@ -605,7 +617,7 @@ public final class FlashLinkSessionActivity extends Activity {
                         if (custom || !localLink) {
                             if (checked.pairState != PairingManager.PairState.PAIRED) continue;
                             int caps = FlashLinkPrivacyLease.audioCapability(this, candidate.address,
-                                    candidate.port, trusted.getEncoded());
+                                    candidate.port, trusted.getEncoded(), custom ? null : candidateRoute);
                             if (caps < 1) continue;
                             verifiedCapability = caps;
                         }
@@ -619,6 +631,7 @@ public final class FlashLinkSessionActivity extends Activity {
                         continue; // Every subsequent route is pinned to the same host.
                     }
                     route = custom ? "指定地址直连" : localLink ? "局域网直连" : "公网地址直连";
+                    activeRoute = custom ? null : candidateRoute;
                     rememberAddress = address.equals(candidate);
                     address = candidate;
                     break;
@@ -629,6 +642,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     FlashLinkWanRoute attempt = newWanRoute(trusted);
                     address = attempt.open(turn);
                     bridged = true;
+                    activeRoute = null;
                     route = attempt.selectedRoute();
                     rememberAddress = false;
                     http = client(address, address.port - 5, uid, trusted);
@@ -655,18 +669,26 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
                 // A cached address alone cannot initiate pairing away from the original LAN.
                 boolean local = false;
+                FlashLinkHotspot.LocalRoute pairingRoute = null;
                 try {
-                    for (java.util.Map<String, String> pc : FlashLinkDiscovery.scan(this, host)) {
-                        if (digest.equals(pc.get("id"))) local = true;
+                    for (java.util.Map<String, String> pc : FlashLinkDiscovery.scan(this, host, digest)) {
+                        if (digest.equals(pc.get("id"))) {
+                            local = true;
+                            pairingRoute = FlashLinkDiscovery.routeFromMap(pc);
+                            break;
+                        }
                     }
                 } catch (IOException | IllegalArgumentException ignored) { }
                 if (!local) throw new UserVisibleError("请让两端连接同一局域网后完成配对。");
+                if (pairingRoute != null) {
+                    activeRoute = pairingRoute;
+                }
                 consent = new FlashLinkConsent(digest);
                 if (stopped) return;
                 handler.postDelayed(timeout, 90000);
                 stage = "发送加密授权请求";
                 setStage(stage);
-                X509Certificate leaf = consent.queue(host, port);
+                X509Certificate leaf = consent.queue(this, host, port, activeRoute);
                 http = client(address, port - 5, uid, null);
                 stage = "读取电脑串流信息";
                 setStage(stage);
@@ -728,6 +750,11 @@ public final class FlashLinkSessionActivity extends Activity {
             game.putExtra(FlashLinkWanSettings.ROUTE, route);
             game.putExtra(FlashLinkGame.PUBLIC_DIRECT, verifiedCapability >= 0);
             game.putExtra(Game.EXTRA_HTTPS_PORT, port - 5);
+            if (!bridged && activeRoute != null) {
+                game.putExtra(FlashLinkActivity.ROUTE_INTERFACE, activeRoute.interfaceName);
+                game.putExtra(FlashLinkActivity.ROUTE_LOCAL, activeRoute.localAddress);
+                game.putExtra(FlashLinkActivity.ROUTE_HOTSPOT, activeRoute.hotspot);
+            }
             game.setClass(this, FlashLinkGame.class);
             game.putExtra(FlashLinkGame.DEADLINE, recovery.deadline);
             stage = "连接电脑声音控制通道";
@@ -735,7 +762,8 @@ public final class FlashLinkSessionActivity extends Activity {
             int capability;
             try {
                 capability = verifiedCapability >= 0 ? verifiedCapability :
-                        FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port, trusted.getEncoded());
+                        FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port,
+                                trusted.getEncoded(), activeRoute);
             } catch (javax.net.ssl.SSLException identityError) {
                 throw identityError;
             } catch (IOException unavailable) {
