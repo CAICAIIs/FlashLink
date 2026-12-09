@@ -1,6 +1,9 @@
 //! Nearby discovery is public. A device becomes trusted only through Sunshine's
-//! pairing exchange after the local Windows user approves the matching request.
+//! pairing exchange after the local host user approves the matching request.
+pub use crate::audio_wire;
+use crate::audio_wire::{Phase, PlaybackTarget, Report, Streams};
 use crate::lease::ClientAuth;
+use crate::wallpaper::{wire as wallpaper_wire, NoopWallpaperProvider, WallpaperProvider};
 use if_addrs::IfAddr;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -13,13 +16,6 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-#[path = "audio_wire.rs"]
-pub mod audio_wire;
-use audio_wire::{Phase, PlaybackTarget, Report, Streams};
-#[path = "wallpaper_wire.rs"]
-mod wallpaper_wire;
-use crate::wallpaper::WallpaperCache;
 
 pub const DISCOVERY_PORT: u16 = 47980;
 const LIFETIME: Duration = Duration::from_secs(90);
@@ -170,8 +166,19 @@ fn token_ok(token: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub(super) fn display_name(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(64).collect::<String>().trim().to_owned()
+pub fn display_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn discover_nonce(query: &[u8]) -> Option<&str> {
@@ -297,38 +304,43 @@ fn receive(
     let mut audio_route_in_use = false;
     let mut live = false;
     let accepted = if line == b"FLASHLINK_AUDIO_CAPS/1\n" || line == b"FLASHLINK_AUDIO_CAPS/2\n" {
-        owner.is_some()
+        session.audio_control && owner.is_some()
     } else if line == b"FLASHLINK_STREAM/1\n" || line == b"FLASHLINK_STREAM/3\n" {
         live = true;
         owner.is_some_and(|id| {
             session.streams.lock().is_ok_and(|mut s| {
                 let now = Instant::now();
                 s.privacy_beat(id, received_at);
-                s.legacy(id, now);
+                if session.audio_control {
+                    s.legacy(id, now);
+                }
                 true
             })
         })
     } else if let Some(report) = Report::parse(&line) {
-        owner.is_some_and(|id| {
-            let Ok(mut state) = session.streams.lock() else {
-                return false;
-            };
-            let now = Instant::now();
-            live = report.phase == Phase::Live;
-            if live {
-                state.privacy_beat(id, received_at);
-            }
-            if state.route_conflict(id, &report, now) {
-                audio_route_in_use = true;
-                return false;
-            }
-            if report.phase != Phase::Prepare {
-                return state.update(id, report, received_at);
-            }
-            let reply = state.prepare(id, report, now);
-            drop(state);
-            reply.is_some_and(|reply| reply.recv_timeout(Duration::from_millis(1500)) == Ok(true))
-        })
+        session.audio_control
+            && owner.is_some_and(|id| {
+                let Ok(mut state) = session.streams.lock() else {
+                    return false;
+                };
+                let now = Instant::now();
+                live = report.phase == Phase::Live;
+                if live {
+                    state.privacy_beat(id, received_at);
+                }
+                if state.route_conflict(id, &report, now) {
+                    audio_route_in_use = true;
+                    return false;
+                }
+                if report.phase != Phase::Prepare {
+                    return state.update(id, report, received_at);
+                }
+                let reply = state.prepare(id, report, now);
+                drop(state);
+                reply.is_some_and(|reply| {
+                    reply.recv_timeout(Duration::from_millis(1500)) == Ok(true)
+                })
+            })
     } else {
         pairing.is_some_and(|(inbox, host_code)| {
             parse_pair(&line, peer, host_code)
@@ -337,11 +349,7 @@ fn receive(
     };
     let report_desktop = live && line.starts_with(b"FLASHLINK_STREAM/3") && owner.is_some();
     if report_desktop {
-        #[cfg(windows)]
-        let restricted =
-            !session.secure_desktop_available && super::privacy::input_desktop_restricted();
-        #[cfg(not(windows))]
-        let restricted = false;
+        let restricted = (session.desktop_restricted)();
         encrypted.write_all(if restricted {
             b"RESTRICTED "
         } else {
@@ -373,15 +381,17 @@ struct ControlCertificates {
     paired_devices: PathBuf,
 }
 
+pub type DesktopRestrictedCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SessionControls {
     cert: ControlCertificates,
     key: PathBuf,
     streams: Arc<Mutex<Streams>>,
     controls: SyncSender<StreamRequest>,
-    wallpapers: WallpaperCache,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    secure_desktop_available: bool,
+    wallpapers: Arc<dyn WallpaperProvider>,
+    desktop_restricted: DesktopRestrictedCheck,
+    audio_control: bool,
 }
 
 fn control_tls(
@@ -391,7 +401,7 @@ fn control_tls(
 ) -> io::Result<Arc<ServerConfig>> {
     let key = PrivateKeyDer::from_pem_file(key_path).map_err(io::Error::other)?;
     let mut config = ServerConfig::builder()
-        .with_client_cert_verifier(Arc::new(super::lease::PairedClients(
+        .with_client_cert_verifier(Arc::new(crate::lease::PairedClients(
             cert.paired_devices.clone(),
             auth,
         )))
@@ -412,8 +422,8 @@ pub struct SessionListener {
 }
 
 impl SessionControls {
-    pub(crate) fn paired_clients(&self) -> super::lease::PairedClients {
-        super::lease::PairedClients(self.cert.paired_devices.clone(), ClientAuth::Paired)
+    pub fn paired_clients(&self) -> crate::lease::PairedClients {
+        crate::lease::PairedClients(self.cert.paired_devices.clone(), ClientAuth::Paired)
     }
 
     pub fn listen(&self, owner: [u8; 32]) -> io::Result<SessionListener> {
@@ -454,7 +464,7 @@ impl SessionListener {
     }
 }
 
-pub(crate) fn dual_stack_socket() -> io::Result<socket2::Socket> {
+pub fn dual_stack_socket() -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::STREAM,
@@ -467,6 +477,8 @@ pub(crate) fn dual_stack_socket() -> io::Result<socket2::Socket> {
 fn control_listener(address: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
     if address.is_unspecified() {
         if let Ok(socket) = dual_stack_socket() {
+            #[cfg(unix)]
+            socket.set_reuse_address(true)?;
             socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
             socket.listen(128)?;
             return Ok(socket.into());
@@ -476,13 +488,41 @@ fn control_listener(address: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
 }
 
 impl Nearby {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         base: u16,
         name: &str,
+        default_name: &str,
         cert_path: &Path,
         key_path: &Path,
         paired_devices: &Path,
-        secure_desktop_available: bool,
+        wallpapers: Arc<dyn WallpaperProvider>,
+        desktop_restricted: DesktopRestrictedCheck,
+    ) -> io::Result<Self> {
+        Self::start_with_audio_control(
+            base,
+            name,
+            default_name,
+            cert_path,
+            key_path,
+            paired_devices,
+            wallpapers,
+            desktop_restricted,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_audio_control(
+        base: u16,
+        name: &str,
+        default_name: &str,
+        cert_path: &Path,
+        key_path: &Path,
+        paired_devices: &Path,
+        wallpapers: Arc<dyn WallpaperProvider>,
+        desktop_restricted: DesktopRestrictedCheck,
+        audio_control: bool,
     ) -> io::Result<Self> {
         let discovery_port = DISCOVERY_PORT;
         #[cfg(test)]
@@ -490,19 +530,23 @@ impl Nearby {
             .ok()
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(discovery_port);
-        Self::listen(
+        Self::listen_with_options(
             Ipv4Addr::UNSPECIFIED,
             base,
             discovery_port,
             name,
+            default_name,
             cert_path,
             key_path,
             paired_devices,
-            secure_desktop_available,
+            wallpapers,
+            desktop_restricted,
+            audio_control,
         )
     }
 
-    pub(crate) fn listen(
+    #[allow(clippy::too_many_arguments)]
+    pub fn listen(
         bind_address: Ipv4Addr,
         base: u16,
         discovery_port: u16,
@@ -510,7 +554,36 @@ impl Nearby {
         cert_path: &Path,
         key_path: &Path,
         paired_devices: &Path,
-        secure_desktop_available: bool,
+        desktop_restricted: DesktopRestrictedCheck,
+    ) -> io::Result<Self> {
+        Self::listen_with_options(
+            bind_address,
+            base,
+            discovery_port,
+            name,
+            "FlashLink Host",
+            cert_path,
+            key_path,
+            paired_devices,
+            Arc::new(NoopWallpaperProvider),
+            desktop_restricted,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn listen_with_options(
+        bind_address: Ipv4Addr,
+        base: u16,
+        discovery_port: u16,
+        name: &str,
+        default_name: &str,
+        cert_path: &Path,
+        key_path: &Path,
+        paired_devices: &Path,
+        wallpapers: Arc<dyn WallpaperProvider>,
+        desktop_restricted: DesktopRestrictedCheck,
+        audio_control: bool,
     ) -> io::Result<Self> {
         let consent = base
             .checked_sub(8)
@@ -536,7 +609,7 @@ impl Nearby {
         let mut networks = Subnets::local()?;
         let name = display_name(name);
         let name = if name.is_empty() {
-            "Windows 电脑"
+            default_name
         } else {
             &name
         };
@@ -544,14 +617,14 @@ impl Nearby {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (queue, signal) = (inbox.clone(), stop.clone());
-        let wallpapers = WallpaperCache::new(cert_path.parent().unwrap_or(Path::new(".")).into());
         let session_controls = SessionControls {
             cert,
             key: key_path.into(),
             streams: streams.clone(),
             controls: control_tx,
             wallpapers,
-            secure_desktop_available,
+            desktop_restricted,
+            audio_control,
         };
         let lan_controls = session_controls.clone();
         let worker = thread::Builder::new()
@@ -632,7 +705,6 @@ impl Nearby {
         self.controls.try_iter()
     }
 
-    #[cfg(windows)]
     pub fn may_resume(&self) -> bool {
         self.streams
             .lock()
@@ -823,5 +895,27 @@ mod tests {
         assert!(subnets.contains("192.168.4.19".parse().unwrap()));
         assert!(!subnets.contains("192.168.5.19".parse().unwrap()));
         assert!(!subnets.contains("0.0.0.0".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_listener_rebinds_while_previous_connection_is_in_time_wait() {
+        let listener = control_listener(Ipv4Addr::UNSPECIFIED, 0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // Close the server side first so the OS retains a TIME_WAIT entry on this port.
+        drop(server);
+        drop(listener);
+        let mut eof = [0u8; 1];
+        assert_eq!(client.read(&mut eof).unwrap(), 0);
+        drop(client);
+
+        let rebound = control_listener(Ipv4Addr::UNSPECIFIED, port);
+        assert!(
+            rebound.is_ok(),
+            "control_listener failed to rebind port {port} during TIME_WAIT: {:?}",
+            rebound.err()
+        );
     }
 }

@@ -3,13 +3,13 @@ use std::io::{self, Write};
 
 /// The client supplies the two digests it actually has on disk. The response describes one
 /// consistent cover, followed by just the assets that changed (poster first).
-pub(super) struct Request<'a> {
+pub struct Request<'a> {
     poster: &'a str,
     motion: &'a str,
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn parse(line: &'a [u8]) -> Option<Self> {
+    pub fn parse(line: &'a [u8]) -> Option<Self> {
         let line = std::str::from_utf8(line).ok()?;
         let (poster, motion) = line
             .strip_prefix("FLASHLINK_COVER/1 ")?
@@ -25,7 +25,7 @@ impl<'a> Request<'a> {
         (valid(poster) && valid(motion)).then_some(Self { poster, motion })
     }
 
-    pub(super) fn respond(
+    pub fn respond(
         self,
         out: &mut impl Write,
         paired: bool,

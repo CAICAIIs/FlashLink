@@ -1,0 +1,20 @@
+[package]
+name = "flashlink-host-macos"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license.workspace = true
+publish = false
+
+[dependencies]
+flashlink-host-core = { path = "../host-core" }
+flashlink-update = { path = "../update" }
+getrandom = "0.3.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"

@@ -617,10 +617,22 @@ fn run_engine(
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "FlashLink PC".into());
-    let nearby =
-        Nearby::start(base, &name, &cert, &key, &roster, runtime.is_some()).map_err(|e| {
-            format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
-        })?;
+    let secure_desktop_available = runtime.is_some();
+    let nearby = Nearby::start(
+        base,
+        &name,
+        "Windows 电脑",
+        &cert,
+        &key,
+        &roster,
+        std::sync::Arc::new(crate::wallpaper::WallpaperCache::new(dir.to_owned())),
+        std::sync::Arc::new(move || {
+            !secure_desktop_available && crate::privacy::input_desktop_restricted()
+        }),
+    )
+    .map_err(|e| {
+        format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
+    })?;
     let mut audio =
         crate::audio::Playback::new(&nearby, &api, ui, engine_pid, base, dir, capture_event);
     let _ = ui.send(Event::Online {

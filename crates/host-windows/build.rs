@@ -1,16 +1,5 @@
 fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        let config = std::env::var_os("FLASHLINK_WAN_BUILD_CONFIG")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "../../release/wan-service.json".into())
-            .canonicalize()
-            .expect("WAN service configuration is unavailable");
-        println!("cargo:rerun-if-env-changed=FLASHLINK_WAN_BUILD_CONFIG");
-        println!("cargo:rerun-if-changed={}", config.display());
-        println!(
-            "cargo:rustc-env=FLASHLINK_EMBEDDED_WAN_CONFIG={}",
-            config.display()
-        );
         let version = flashlink_update::WINDOWS_VERSION;
         let build = flashlink_update::WINDOWS_BUILD;
         let number = version

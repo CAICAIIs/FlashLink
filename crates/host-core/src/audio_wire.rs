@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 const OWNER_GRACE: Duration = Duration::from_secs(5);
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(18);
-pub(crate) type OnlineAudio = Vec<([u8; 32], Instant)>;
+pub type OnlineAudio = Vec<([u8; 32], Instant)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioOutput {
@@ -39,7 +39,7 @@ pub struct AudioSession {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Phase {
+pub(crate) enum Phase {
     Prepare,
     Cancel,
     Live,
@@ -47,15 +47,15 @@ pub(super) enum Phase {
     Handoff,
 }
 
-pub(super) struct Report {
+pub(crate) struct Report {
     id: u64,
     seq: u64,
-    pub(super) phase: Phase,
+    pub(crate) phase: Phase,
     sample: AudioSample,
 }
 
 impl Report {
-    pub(super) fn parse(line: &[u8]) -> Option<Self> {
+    pub(crate) fn parse(line: &[u8]) -> Option<Self> {
         let line = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
         let fields = line
             .strip_prefix("FLASHLINK_STREAM/2 ")
@@ -148,7 +148,7 @@ fn same_route(a: AudioOutput, b: AudioOutput) -> bool {
     (a == AudioOutput::Controller) == (b == AudioOutput::Controller)
 }
 
-pub(crate) enum PlaybackTarget {
+pub enum PlaybackTarget {
     Prepare,
     Session(Option<AudioSession>),
 }
@@ -161,11 +161,11 @@ struct LegacyBeats {
 }
 
 #[derive(Default)]
-pub(super) struct Streams {
+pub(crate) struct Streams {
     // The Windows audio endpoint has one policy owner, but all active displays need independent leases.
-    pub(super) privacy_beats: HashMap<[u8; 32], Instant>,
-    pub(super) heartbeat: Option<([u8; 32], Instant)>,
-    pub(super) audio: Option<AudioSession>,
+    pub(crate) privacy_beats: HashMap<[u8; 32], Instant>,
+    pub(crate) heartbeat: Option<([u8; 32], Instant)>,
+    pub(crate) audio: Option<AudioSession>,
     sequence: u64,
     preparing: Option<Preparation>,
     viewers: Vec<Viewer>,
@@ -177,7 +177,7 @@ pub(super) struct Streams {
 }
 
 impl Streams {
-    pub(super) fn privacy_beat(&mut self, owner: [u8; 32], now: Instant) {
+    pub(crate) fn privacy_beat(&mut self, owner: [u8; 32], now: Instant) {
         self.privacy_beats
             .retain(|_, last| now.saturating_duration_since(*last) < OWNER_GRACE);
         self.privacy_beats
@@ -185,8 +185,7 @@ impl Streams {
             .and_modify(|last| *last = (*last).max(now))
             .or_insert(now);
     }
-    #[cfg(windows)]
-    pub(super) fn may_resume(&self, now: Instant) -> bool {
+    pub(crate) fn may_resume(&self, now: Instant) -> bool {
         let grace = Duration::from_secs(20);
         self.preparing
             .as_ref()
@@ -198,7 +197,7 @@ impl Streams {
                 .heartbeat
                 .is_some_and(|(_, seen)| now.duration_since(seen) < grace)
     }
-    pub(super) fn legacy(&mut self, owner: [u8; 32], now: Instant) {
+    pub(crate) fn legacy(&mut self, owner: [u8; 32], now: Instant) {
         // A v1 heartbeat carries no audio policy and cannot finalize a v2 session.
         if self
             .preparing
@@ -239,7 +238,7 @@ impl Streams {
         (owns || handing_over).then_some(s)
     }
 
-    pub(super) fn route_conflict(&self, owner: [u8; 32], report: &Report, now: Instant) -> bool {
+    pub(crate) fn route_conflict(&self, owner: [u8; 32], report: &Report, now: Instant) -> bool {
         match report.phase {
             Phase::Prepare | Phase::Live => {
                 self.other_policy(owner, now)
@@ -333,7 +332,7 @@ impl Streams {
 
     // Keep the previous session intact until media connects. Cancel or expiry can
     // then undo just our temporary mute and continue its original disconnect policy.
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         owner: [u8; 32],
         report: Report,
@@ -382,7 +381,7 @@ impl Streams {
 
     /// Select a successor before applying a disconnect. A paired heartbeat alone
     /// cannot inherit playback policy; Sunshine must see that viewer's media.
-    pub(super) fn apply_shared(
+    pub(crate) fn apply_shared(
         &mut self,
         now: Instant,
         stopping: bool,
@@ -481,7 +480,7 @@ impl Streams {
         self.apply(now, stopping, media_active, apply)
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &mut self,
         now: Instant,
         stopping: bool,
@@ -567,7 +566,7 @@ impl Streams {
         apply(PlaybackTarget::Session(self.audio))
     }
 
-    pub(super) fn update(&mut self, owner: [u8; 32], report: Report, now: Instant) -> bool {
+    pub(crate) fn update(&mut self, owner: [u8; 32], report: Report, now: Instant) -> bool {
         if self.viewers.iter().any(|v| v.session.owner == owner)
             || (report.phase == Phase::Live && self.other_policy(owner, now).is_some())
         {

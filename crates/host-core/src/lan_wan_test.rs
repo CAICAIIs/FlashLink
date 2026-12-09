@@ -74,7 +74,7 @@ fn direct_control_authenticates_paired_clients_and_refuses_remote_enrollment() {
         &cert,
         &key,
         &paired_devices,
-        true,
+        Arc::new(|| false),
     )
     .unwrap();
     let request =
