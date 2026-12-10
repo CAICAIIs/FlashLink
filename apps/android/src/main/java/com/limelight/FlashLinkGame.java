@@ -966,6 +966,7 @@ public final class FlashLinkGame extends Game {
     @Override public void onConfigurationChanged(Configuration config) {
         releaseControls();
         super.onConfigurationChanged(config);
+        if (tools != null) tools.reconfigureCustomDialog();
     }
     @Override public void onPictureInPictureModeChanged(boolean active, Configuration config) {
         super.onPictureInPictureModeChanged(active, config);
@@ -988,6 +989,7 @@ public final class FlashLinkGame extends Game {
 
     @Override protected void onStop() {
         dismissConnectionProgress();
+        if (tools != null) tools.dismissCustomDialog();
         closeLiveSettings();
         closeLease(true);
         super.onStop();
@@ -995,6 +997,7 @@ public final class FlashLinkGame extends Game {
 
     @Override protected void onDestroy() {
         dismissConnectionProgress();
+        if (tools != null) tools.dismissCustomDialog();
         PreferenceManager.getDefaultSharedPreferences(this)
                 .unregisterOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         closeLiveSettings();

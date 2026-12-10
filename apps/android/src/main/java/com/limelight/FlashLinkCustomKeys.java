@@ -58,6 +58,37 @@ final class FlashLinkCustomKeys {
         }
     }
 
+    /** A one-tap modifier+key preset shown in the common tab. */
+    static final class Preset {
+        final int vk;
+        final byte modifiers;
+        final String label;
+
+        Preset(int vk, byte modifiers) {
+            this.vk = vk;
+            this.modifiers = modifiers;
+            this.label = FlashLinkCustomKeys.label(vk, modifiers);
+        }
+    }
+
+    /** Editor tabs. All tabs except COMMON partition {@link #catalog()} without overlap. */
+    enum Category {
+        COMMON("常用"),
+        LETTERS("字母"),
+        DIGITS("数字"),
+        FUNCTION("功能"),
+        CONTROL("导航"),
+        SYMBOLS("符号");
+
+        final String label;
+
+        Category(String label) {
+            this.label = label;
+        }
+    }
+
+    static final int QWERTY_MIN_WIDTH_DP = 420;
+
     // Modifier order used for both labels and press order.
     private static final int[] MOD_BITS = {
             FlashLinkVirtualKeyboardLayout.MOD_CTRL,
@@ -82,12 +113,204 @@ final class FlashLinkCustomKeys {
     private static final int MODIFIER_MASK = 0x0F;
 
     private static final List<Choice> CATALOG = buildCatalog();
+    private static final List<Preset> PRESETS = buildPresets();
+    private static final List<Choice> COMMON_CHOICES = pickByVks(new int[]{
+            FlashLinkVirtualKeyboardLayout.VK_ESCAPE,
+            FlashLinkVirtualKeyboardLayout.VK_SPACE,
+            FlashLinkVirtualKeyboardLayout.VK_RETURN,
+            FlashLinkVirtualKeyboardLayout.VK_TAB,
+            FlashLinkVirtualKeyboardLayout.VK_BACK,
+            FlashLinkVirtualKeyboardLayout.VK_DELETE,
+            FlashLinkVirtualKeyboardLayout.VK_PRIOR,
+            FlashLinkVirtualKeyboardLayout.VK_NEXT,
+            FlashLinkVirtualKeyboardLayout.VK_UP,
+            FlashLinkVirtualKeyboardLayout.VK_DOWN,
+            FlashLinkVirtualKeyboardLayout.VK_LEFT,
+            FlashLinkVirtualKeyboardLayout.VK_RIGHT,
+            FlashLinkVirtualKeyboardLayout.VK_F1 + 4,  // F5
+            FlashLinkVirtualKeyboardLayout.VK_F1 + 10, // F11
+            FlashLinkVirtualKeyboardLayout.VK_F1 + 11, // F12
+    });
+    private static final List<Choice> LETTER_CHOICES = filterCategory(Category.LETTERS);
+    private static final List<Choice> DIGIT_CHOICES = filterCategory(Category.DIGITS);
+    private static final List<Choice> FUNCTION_CHOICES = filterCategory(Category.FUNCTION);
+    private static final List<Choice> CONTROL_CHOICES = orderControlChoices();
+    private static final List<Choice> SYMBOL_CHOICES = filterCategory(Category.SYMBOLS);
+    private static final List<List<Choice>> QWERTY_LETTER_ROWS = buildQwertyRows();
 
     private FlashLinkCustomKeys() {}
 
     /** Selectable main keys, in keyboard order, without modifiers or utility slots. */
     static List<Choice> catalog() {
         return CATALOG;
+    }
+
+    /** Curated desktop shortcut combinations offered in the common tab. */
+    static List<Preset> presets() {
+        return PRESETS;
+    }
+
+    /** Keys displayed under one editor tab. */
+    static List<Choice> choices(Category category) {
+        switch (category) {
+            case COMMON: return COMMON_CHOICES;
+            case LETTERS: return LETTER_CHOICES;
+            case DIGITS: return DIGIT_CHOICES;
+            case FUNCTION: return FUNCTION_CHOICES;
+            case CONTROL: return CONTROL_CHOICES;
+            case SYMBOLS: return SYMBOL_CHOICES;
+            default: throw new AssertionError(category);
+        }
+    }
+
+    /** Three QWERTY rows for wide editors (10 / 9 / 7 letters). */
+    static List<List<Choice>> qwertyLetterRows() {
+        return QWERTY_LETTER_ROWS;
+    }
+
+    /** Canonical non-COMMON category containing {@code vk}, or null if not in {@link #catalog()}. */
+    static Category categoryOf(int vk) {
+        boolean inCatalog = false;
+        for (Choice choice : CATALOG) {
+            if (choice.vk == vk) {
+                inCatalog = true;
+                break;
+            }
+        }
+        if (!inCatalog) return null;
+        if (vk >= 'A' && vk <= 'Z') return Category.LETTERS;
+        if (vk >= '0' && vk <= '9') return Category.DIGITS;
+        if (vk >= FlashLinkVirtualKeyboardLayout.VK_F1 && vk <= FlashLinkVirtualKeyboardLayout.VK_F1 + 11) {
+            return Category.FUNCTION;
+        }
+        switch (vk) {
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_1:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_PLUS:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_COMMA:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_MINUS:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_PERIOD:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_2:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_3:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_4:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_5:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_6:
+            case FlashLinkVirtualKeyboardLayout.VK_OEM_7:
+                return Category.SYMBOLS;
+            default:
+                return Category.CONTROL;
+        }
+    }
+
+    /** Whether {@code vk} appears in {@code category}'s selectable keys. */
+    static boolean inCategory(Category category, int vk) {
+        for (Choice choice : choices(category)) {
+            if (choice.vk == vk) return true;
+        }
+        return false;
+    }
+
+    /** Column count for one-tap combo presets given the editor's inner width in dp. */
+    static int presetColumns(int widthDp) {
+        if (widthDp >= 420) return 4;
+        if (widthDp >= 290) return 3;
+        return 2;
+    }
+
+    /** Column count for a category's key grid given the editor's inner width in dp. */
+    static int columnsFor(Category category, int widthDp) {
+        switch (category) {
+            case LETTERS:
+                return widthDp >= 320 ? 7 : 6;
+            case DIGITS:
+                return widthDp >= 400 ? 10 : 5;
+            case FUNCTION:
+            case SYMBOLS:
+                return widthDp >= 420 ? 6 : 4;
+            case COMMON:
+            case CONTROL:
+            default:
+                if (widthDp >= 440) return 5;
+                if (widthDp >= 320) return 4;
+                return 3;
+        }
+    }
+
+    private static List<Preset> buildPresets() {
+        List<Preset> list = new ArrayList<>(8);
+        list.add(new Preset('C', FlashLinkVirtualKeyboardLayout.MOD_CTRL));
+        list.add(new Preset('V', FlashLinkVirtualKeyboardLayout.MOD_CTRL));
+        list.add(new Preset('Z', FlashLinkVirtualKeyboardLayout.MOD_CTRL));
+        list.add(new Preset('S', FlashLinkVirtualKeyboardLayout.MOD_CTRL));
+        list.add(new Preset('A', FlashLinkVirtualKeyboardLayout.MOD_CTRL));
+        list.add(new Preset(FlashLinkVirtualKeyboardLayout.VK_TAB, FlashLinkVirtualKeyboardLayout.MOD_ALT));
+        list.add(new Preset(FlashLinkVirtualKeyboardLayout.VK_F1 + 3, FlashLinkVirtualKeyboardLayout.MOD_ALT));
+        list.add(new Preset('D', FlashLinkVirtualKeyboardLayout.MOD_META));
+        return Collections.unmodifiableList(list);
+    }
+
+    private static List<Choice> pickByVks(int[] vks) {
+        List<Choice> picked = new ArrayList<>(vks.length);
+        for (int vk : vks) {
+            for (Choice choice : CATALOG) {
+                if (choice.vk == vk) {
+                    picked.add(choice);
+                    break;
+                }
+            }
+        }
+        return Collections.unmodifiableList(picked);
+    }
+
+    private static List<Choice> filterCategory(Category category) {
+        List<Choice> result = new ArrayList<>();
+        for (Choice choice : CATALOG) {
+            if (categoryOf(choice.vk) == category) {
+                result.add(choice);
+            }
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    private static List<Choice> orderControlChoices() {
+        int[] preferred = {
+                FlashLinkVirtualKeyboardLayout.VK_ESCAPE,
+                FlashLinkVirtualKeyboardLayout.VK_TAB,
+                FlashLinkVirtualKeyboardLayout.VK_RETURN,
+                FlashLinkVirtualKeyboardLayout.VK_SPACE,
+                FlashLinkVirtualKeyboardLayout.VK_BACK,
+                FlashLinkVirtualKeyboardLayout.VK_DELETE,
+                FlashLinkVirtualKeyboardLayout.VK_UP,
+                FlashLinkVirtualKeyboardLayout.VK_DOWN,
+                FlashLinkVirtualKeyboardLayout.VK_LEFT,
+                FlashLinkVirtualKeyboardLayout.VK_RIGHT,
+                FlashLinkVirtualKeyboardLayout.VK_PRIOR,
+                FlashLinkVirtualKeyboardLayout.VK_NEXT,
+                FlashLinkVirtualKeyboardLayout.VK_HOME,
+                FlashLinkVirtualKeyboardLayout.VK_END,
+                FlashLinkVirtualKeyboardLayout.VK_INSERT,
+                FlashLinkVirtualKeyboardLayout.VK_CAPITAL,
+                FlashLinkVirtualKeyboardLayout.VK_SNAPSHOT,
+                FlashLinkVirtualKeyboardLayout.VK_PAUSE,
+                FlashLinkVirtualKeyboardLayout.VK_APPS,
+        };
+        List<Choice> ordered = new ArrayList<>(pickByVks(preferred));
+        for (Choice choice : filterCategory(Category.CONTROL)) {
+            if (!ordered.contains(choice)) ordered.add(choice);
+        }
+        return Collections.unmodifiableList(ordered);
+    }
+
+    private static List<List<Choice>> buildQwertyRows() {
+        String[] rows = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+        List<List<Choice>> out = new ArrayList<>(rows.length);
+        for (String row : rows) {
+            int[] vks = new int[row.length()];
+            for (int i = 0; i < row.length(); i++) {
+                vks[i] = row.charAt(i);
+            }
+            out.add(pickByVks(vks));
+        }
+        return Collections.unmodifiableList(out);
     }
 
     private static List<Choice> buildCatalog() {

@@ -15,7 +15,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
-import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
@@ -31,7 +30,7 @@ import java.util.List;
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
     private final FlashLinkDesign.Palette palette;
-    private enum Page { HOME, KEYS, CUSTOM, DISPLAYS }
+    private enum Page { HOME, KEYS, DISPLAYS }
     private final FlashLinkGame game;
     private final FlashLinkControlDock layer;
     private final FlashLinkCustomKeysStore customKeys;
@@ -39,12 +38,7 @@ final class FlashLinkStreamTools {
     private final LinearLayout panel;
     private final ScrollView sheet;
     private TextView resetButton;
-    private boolean recording;
-    private int draftVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
-    private byte draftModifiers;
-    private TextView[] draftToggles;
-    private TextView draftPreview, draftHint, draftSave, recordButton;
-    private EditText recordField;
+    private FlashLinkCustomKeyDialog customDialog;
     private Page page;
     private Switch cursorSwitch;
     private Switch privacySwitch;
@@ -93,9 +87,7 @@ final class FlashLinkStreamTools {
         // the game while the panel is up.
         game.releasePhysicalKeys();
         game.releaseControls();
-        stopRecording();
         customOverlay.setEditing(false);
-        clearDraftViews();
         layer.clearModeHint();
         this.page = page;
         panel.removeAllViews();
@@ -110,7 +102,7 @@ final class FlashLinkStreamTools {
             back.setContentDescription("返回控制中心");
             header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
-        TextView title = label(page == Page.KEYS ? "快捷键" : page == Page.CUSTOM ? "自定义按键" :
+        TextView title = label(page == Page.KEYS ? "快捷键" :
                 page == Page.DISPLAYS ? "切换显示器" : "控制中心", 18, palette.ink);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setPadding(dp(6), 0, 0, 0);
@@ -121,7 +113,6 @@ final class FlashLinkStreamTools {
             displayChoices.setOrientation(LinearLayout.VERTICAL);
             panel.addView(displayChoices);
         }
-        else if (page == Page.CUSTOM) customPanel();
         else keyPanel();
         keepStreamFocus();
         boolean fresh = sheet.getVisibility() != View.VISIBLE;
@@ -154,7 +145,6 @@ final class FlashLinkStreamTools {
 
     boolean collapse() {
         if (sheet.getVisibility() != View.VISIBLE) return false;
-        stopRecording();
         layer.clearModeHint();
         page = null;
         cursorSwitch = null;
@@ -168,15 +158,15 @@ final class FlashLinkStreamTools {
 
     /** Physical keyboard and mouse input has to keep reaching the stream, not this overlay. */
     private void keepStreamFocus() {
-        unfocusable(panel, recordField);
-        unfocusable(sheet, recordField);
+        unfocusable(panel);
+        unfocusable(sheet);
     }
 
-    private static void unfocusable(View view, View keep) {
-        if (view == keep || view instanceof EditText) return;
+    private static void unfocusable(View view) {
+        if (view instanceof EditText) return;
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) unfocusable(group.getChildAt(i), keep);
+            for (int i = 0; i < group.getChildCount(); i++) unfocusable(group.getChildAt(i));
         }
         view.setFocusable(false);
         view.setFocusableInTouchMode(false);
@@ -185,7 +175,7 @@ final class FlashLinkStreamTools {
     void setVisible(boolean visible) {
         if (!visible) {
             collapse();
-            stopRecording();
+            dismissCustomDialog();
         }
         layer.setVisibility(visible ? View.VISIBLE : View.GONE);
         customOverlay.setLayerVisible(visible);
@@ -413,7 +403,7 @@ final class FlashLinkStreamTools {
             customRow(entry, refreshPinControls);
         }
 
-        TextView add = button("＋ 添加自定义按键", () -> open(Page.CUSTOM));
+        TextView add = button("＋ 添加自定义按键", this::openCustomKeyDialog);
         add.setEnabled(!customKeys.full());
         add.setAlpha(customKeys.full() ? 0.45f : 1f);
         panel.addView(add, new LinearLayout.LayoutParams(MATCH, dp(48)));
@@ -462,185 +452,46 @@ final class FlashLinkStreamTools {
         line.addView(remove, new LinearLayout.LayoutParams(dp(44), dp(48)));
     }
 
-    private void customPanel() {
-        draftVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
-        draftModifiers = 0;
-        int[] bits = modifierBits();
-        String[] names = {"Ctrl", "Alt", "Shift", "Win"};
-        LinearLayout mods = row();
-        draftToggles = new TextView[bits.length];
-        for (int i = 0; i < bits.length; i++) {
-            final int bit = bits[i];
-            TextView toggle = button(names[i], () -> {
-                draftModifiers ^= bit;
-                refreshDraft();
-            });
-            draftToggles[i] = toggle;
-            addCell(mods, toggle, 44);
-        }
-
-        draftPreview = label("", 16, palette.accent);
-        draftPreview.setPadding(dp(6), dp(6), dp(6), dp(2));
-        panel.addView(draftPreview);
-
-        recordButton = button("录制按键", this::toggleRecording);
-        panel.addView(recordButton, new LinearLayout.LayoutParams(MATCH, dp(48)));
-
-        recordField = new EditText(game) {
-            @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
-                return game.routeRecordingKey(event) || super.onKeyPreIme(keyCode, event);
+    private void openCustomKeyDialog() {
+        if (customKeys.full()) return;
+        collapse();
+        dismissCustomDialog();
+        FlashLinkCustomKeyDialog.Host host = new FlashLinkCustomKeyDialog.Host() {
+            @Override public android.app.Activity activity() { return game; }
+            @Override public void startKeyRecording(FlashLinkCustomKeyDialog.RecordingListener listener) {
+                game.startKeyRecording(new FlashLinkGame.KeyRecordingListener() {
+                    @Override public void recorded(int vk, byte modifiers) { listener.recorded(vk, modifiers); }
+                    @Override public void unsupported() { listener.unsupported(); }
+                });
             }
+            @Override public void stopKeyRecording() { game.stopKeyRecording(); }
+            @Override public boolean routeRecordingKey(KeyEvent event) { return game.routeRecordingKey(event); }
         };
-        recordField.setHint("录制时点此调出系统键盘，按下要录制的按键或组合键");
-        recordField.setTextColor(palette.ink);
-        recordField.setHintTextColor(palette.muted);
-        recordField.setSingleLine(true);
-        recordField.addTextChangedListener(new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override public void afterTextChanged(android.text.Editable s) {
-                if (s.length() == 0) return;
-                s.clear();
-                if (recording) {
-                    draftMessage("输入法只发送了文本，无法录出键位。请改用物理键盘、蓝牙键盘或下方预设按键。");
-                }
-            }
+        customDialog = new FlashLinkCustomKeyDialog(host, customKeys, () -> {
+            customDialog = null;
+            if (!game.isFinishing() && !game.isDestroyed()) open(Page.KEYS);
         });
-        panel.addView(recordField, new LinearLayout.LayoutParams(MATCH, dp(48)));
-
-        draftHint = label("可选下方预设按键，再用 Ctrl / Alt / Shift / Win 组合；也可以直接录制。", 12, palette.muted);
-        draftHint.setPadding(dp(6), dp(2), dp(6), dp(6));
-        panel.addView(draftHint);
-
-        LinearLayout grid = row();
-        int count = 0;
-        for (FlashLinkCustomKeys.Choice choice : FlashLinkCustomKeys.catalog()) {
-            TextView key = button(choice.label, () -> {
-                draftVk = choice.vk;
-                refreshDraft();
-            });
-            key.setTextSize(13);
-            key.setSingleLine(true);
-            addCell(grid, key, 44);
-            if (++count % 3 == 0) grid = row();
-        }
-
-        LinearLayout actions = row();
-        addCell(actions, button("取消", () -> open(Page.KEYS)), 48);
-        draftSave = button("保存", this::saveDraft);
-        addCell(actions, draftSave, 48);
-        refreshDraft();
-        refreshRecording();
+        customDialog.show();
     }
 
-    private static int[] modifierBits() {
-        return new int[]{FlashLinkVirtualKeyboardLayout.MOD_CTRL, FlashLinkVirtualKeyboardLayout.MOD_ALT,
-                FlashLinkVirtualKeyboardLayout.MOD_SHIFT, FlashLinkVirtualKeyboardLayout.MOD_META};
-    }
-
-    private void refreshDraft() {
-        if (draftToggles != null) {
-            int[] bits = modifierBits();
-            for (int i = 0; i < draftToggles.length; i++) {
-                boolean on = (draftModifiers & bits[i]) != 0;
-                draftToggles[i].setSelected(on);
-                draftToggles[i].setTextColor(on ? palette.accent : palette.ink);
-            }
-        }
-        if (draftPreview != null) {
-            draftPreview.setText(FlashLinkCustomKeys.supported(draftVk)
-                    ? FlashLinkCustomKeys.label(draftVk, draftModifiers) : "请选择按键");
-        }
-        if (draftSave != null) {
-            boolean ready = FlashLinkCustomKeys.supported(draftVk);
-            draftSave.setEnabled(ready);
-            draftSave.setAlpha(ready ? 1f : 0.45f);
+    void dismissCustomDialog() {
+        if (customDialog != null) {
+            customDialog.dismissForSystem();
+            customDialog = null;
         }
     }
 
-    private void draftMessage(String message) {
-        if (draftHint != null) draftHint.setText(message);
-    }
-
-    private void saveDraft() {
-        if (!FlashLinkCustomKeys.supported(draftVk)) return;
-        if (customKeys.add(draftVk, draftModifiers)) {
-            open(Page.KEYS);
-            return;
-        }
-        draftMessage(customKeys.full()
-                ? "已达到 " + FlashLinkCustomKeys.MAX_ENTRIES + " 个上限，请先删除不用的按键。"
-                : "这个按键已经在列表里了。");
-    }
-
-    private void toggleRecording() {
-        if (recording) {
-            stopRecording();
-            return;
-        }
-        recording = true;
-        game.startKeyRecording(new FlashLinkGame.KeyRecordingListener() {
-            @Override public void recorded(int vk, byte modifiers) {
-                draftVk = vk;
-                draftModifiers = modifiers;
-                stopRecording();
-                refreshDraft();
-            }
-
-            @Override public void unsupported() {
-                draftMessage("输入法只发送了文本，无法录出键位。请改用物理键盘、蓝牙键盘或下方预设按键。");
-            }
-        });
-        if (recordField != null) {
-            recordField.requestFocus();
-            InputMethodManager input = (InputMethodManager) game.getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (input != null) input.showSoftInput(recordField, InputMethodManager.SHOW_IMPLICIT);
-        }
-        refreshRecording();
-    }
-
-    private void stopRecording() {
-        if (!recording) return;
-        recording = false;
-        game.stopKeyRecording();
-        hideKeyboard();
-        refreshRecording();
+    void reconfigureCustomDialog() {
+        if (customDialog != null) customDialog.reconfigure();
     }
 
     /** The game already stopped recording (focus loss, pause); drop the editor state only. */
     void cancelKeyRecording() {
-        if (!recording) return;
-        recording = false;
-        hideKeyboard();
-        refreshRecording();
+        if (customDialog != null) customDialog.cancelRecording();
     }
 
-    private void hideKeyboard() {
-        if (recordField == null) return;
-        InputMethodManager input = (InputMethodManager) game.getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (input != null) input.hideSoftInputFromWindow(recordField.getWindowToken(), 0);
-        recordField.clearFocus();
-    }
-
-    private void refreshRecording() {
-        if (recordButton != null) recordButton.setText(recording ? "停止录制" : "录制按键");
-    }
-
-    private void clearDraftViews() {
-        draftToggles = null;
-        draftPreview = null;
-        draftHint = null;
-        draftSave = null;
-        recordButton = null;
-        recordField = null;
-    }
-
-    /** Back key: stops recording first, then leaves the position-editing mode. */
+    /** Back key: leaves the position-editing mode when active. */
     boolean handleCustomKeysBack() {
-        if (recording) {
-            stopRecording();
-            return true;
-        }
         return customOverlay.exitEditing();
     }
 
