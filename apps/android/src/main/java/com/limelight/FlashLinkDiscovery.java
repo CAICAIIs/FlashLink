@@ -127,8 +127,7 @@ final class FlashLinkDiscovery {
         if (!(address instanceof Inet4Address)) {
             Network network = cm.getActiveNetwork();
             NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-            if (caps == null || !(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            if (!isLanCapabilities(caps)) {
                 return false;
             }
             LinkProperties link = cm.getLinkProperties(network);
@@ -147,6 +146,17 @@ final class FlashLinkDiscovery {
         List<FlashLinkHotspot.InterfaceTarget> candidates = activeLocalInterfaces(cm);
         Inet4Address routedLocal = FlashLinkHotspot.probeRouteLocalAddress(v4, port);
         return FlashLinkHotspot.confirmLocalRoute(v4, candidates, route, routedLocal);
+    }
+
+    static boolean matchesPairingRoute(Context context, String host, int port, FlashLinkHotspot.LocalRoute route) {
+        if (route == null) return true;
+        if (context == null || host == null) return false;
+        Inet4Address v4 = FlashLinkHotspot.parseIpv4(host);
+        if (v4 == null) return false;
+        ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        List<FlashLinkHotspot.InterfaceTarget> candidates = activeLocalInterfaces(cm);
+        Inet4Address routedLocal = FlashLinkHotspot.probeRouteLocalAddress(v4, port);
+        return FlashLinkHotspot.confirmPairingRoute(v4, candidates, route, routedLocal);
     }
 
     static List<Map<String, String>> scan(Context context) throws IOException {
@@ -189,12 +199,12 @@ final class FlashLinkDiscovery {
                 if (target == null) {
                     try {
                         Set<InetAddress> destinations = broadcastTargets(link);
-                        probes.add(new UdpProbe(ifaceName, network, null, destinations, null, route));
+                        probes.add(new UdpProbe(ifaceName, network, null, (short) 0, destinations, null, route));
                     } catch (IOException e) {
                         prepError = e;
                     }
                 } else if (matchesLanTarget(link, target)) {
-                    probes.add(new UdpProbe(ifaceName, network, null, Collections.singleton(target), target, route));
+                    probes.add(new UdpProbe(ifaceName, network, null, (short) 0, Collections.singleton(target), target, route));
                 }
             }
         }
@@ -205,17 +215,14 @@ final class FlashLinkDiscovery {
             FlashLinkHotspot.LocalRoute route = new FlashLinkHotspot.LocalRoute(
                     iface.name, iface.local.getHostAddress(), true);
             if (target == null) {
-                try {
-                    Set<InetAddress> destinations = new LinkedHashSet<>();
-                    destinations.add(iface.broadcast);
-                    destinations.add(InetAddress.getByName("255.255.255.255"));
-                    probes.add(new UdpProbe(iface.name, null, iface.local, destinations, null, route));
-                } catch (IOException e) {
-                    prepError = e;
-                }
+                // Only send subnet-directed broadcast on hotspot sockets: limited broadcast
+                // (255.255.255.255) on an unbound-network socket follows the default route.
+                probes.add(new UdpProbe(iface.name, null, iface.local, iface.prefixLength,
+                        Collections.singleton(iface.broadcast), null, route));
             } else if (target instanceof Inet4Address
                     && FlashLinkHotspot.inSubnet(iface.local, iface.prefixLength, (Inet4Address) target)) {
-                probes.add(new UdpProbe(iface.name, null, iface.local, Collections.singleton(target), target, route));
+                probes.add(new UdpProbe(iface.name, null, iface.local, iface.prefixLength,
+                        Collections.singleton(target), target, route));
             }
         }
 
@@ -238,6 +245,13 @@ final class FlashLinkDiscovery {
         return results;
     }
 
+    private static boolean isLanCapabilities(NetworkCapabilities capabilities) {
+        return capabilities != null
+                && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                && (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+    }
+
     private static List<Network> lanNetworks(ConnectivityManager cm) {
         Set<Network> ordered = new LinkedHashSet<>();
         Network active = cm.getActiveNetwork();
@@ -245,9 +259,7 @@ final class FlashLinkDiscovery {
         Collections.addAll(ordered, cm.getAllNetworks());
         List<Network> lan = new ArrayList<>();
         for (Network network : ordered) {
-            NetworkCapabilities capabilities = cm.getNetworkCapabilities(network);
-            if (capabilities != null && (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            if (isLanCapabilities(cm.getNetworkCapabilities(network))) {
                 lan.add(network);
             }
         }
@@ -281,9 +293,7 @@ final class FlashLinkDiscovery {
         Set<String> excluded = new HashSet<>();
         if (cm == null) return excluded;
         for (Network network : cm.getAllNetworks()) {
-            NetworkCapabilities capabilities = cm.getNetworkCapabilities(network);
-            if (capabilities != null && (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))) {
+            if (isLanCapabilities(cm.getNetworkCapabilities(network))) {
                 continue;
             }
             LinkProperties link = cm.getLinkProperties(network);
@@ -353,7 +363,10 @@ final class FlashLinkDiscovery {
         NetworkInterface nic = NetworkInterface.getByName(link.getInterfaceName());
         if (nic != null) {
             for (InterfaceAddress addr : nic.getInterfaceAddresses()) {
-                if (addr.getBroadcast() != null) destinations.add(addr.getBroadcast());
+                InetAddress broadcast = addr.getBroadcast();
+                if (broadcast instanceof Inet4Address && !broadcast.isAnyLocalAddress()) {
+                    destinations.add(broadcast);
+                }
             }
         }
         destinations.add(InetAddress.getByName("255.255.255.255"));
@@ -370,16 +383,18 @@ final class FlashLinkDiscovery {
         private final String label;
         private final Network network;
         private final Inet4Address bindAddress;
+        private final short bindPrefixLength;
         private final Set<InetAddress> destinations;
         private final InetAddress target;
         private final FlashLinkHotspot.LocalRoute route;
 
-        UdpProbe(String label, Network network, Inet4Address bindAddress,
+        UdpProbe(String label, Network network, Inet4Address bindAddress, short bindPrefixLength,
                  Set<InetAddress> destinations, InetAddress target,
                  FlashLinkHotspot.LocalRoute route) {
             this.label = label;
             this.network = network;
             this.bindAddress = bindAddress;
+            this.bindPrefixLength = bindPrefixLength;
             this.destinations = destinations;
             this.target = target;
             this.route = route;
@@ -432,6 +447,8 @@ final class FlashLinkDiscovery {
                         }
                         if (!(packet.getAddress() instanceof Inet4Address) || packet.getPort() != PORT
                                 || (target != null && !target.equals(packet.getAddress()))
+                                || (bindAddress != null && bindPrefixLength > 0
+                                && !FlashLinkHotspot.inSubnet(bindAddress, bindPrefixLength, (Inet4Address) packet.getAddress()))
                                 || packet.getLength() >= buffer.length) continue;
                         String line = new String(buffer, 0, packet.getLength(), StandardCharsets.UTF_8);
                         if (!line.endsWith("\n")) continue;

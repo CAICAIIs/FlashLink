@@ -20,6 +20,7 @@ public final class FlashLinkHotspotTest {
         testSubnetAndInterfaceFiltering();
         testRouteParsingAndCache();
         testConfirmLocalRoute();
+        testConfirmPairingRoute();
         testParallelSharedDeadlineAndMultiInterfaceDiscovery();
         testManualIpAmbiguityAcrossOverlappingInterfaces();
         testTargetedPairingIgnoresWrongFingerprintAndCancelsSiblings();
@@ -49,7 +50,10 @@ public final class FlashLinkHotspotTest {
         }
 
         // Cellular, VPN, loopback, and excluded interfaces are rejected
-        for (String name : new String[]{"lo", "rmnet_data0", "ccmni0", "tun0", "ppp0", "v4-rmnet_data0", "dummy0", ""}) {
+        for (String name : new String[]{
+                "lo", "rmnet_data0", "r_rmnet_data0", "ccmni0", "seth_lte0", "epdg0", "iwlan0",
+                "tun0", "wg0", "utun0", "tailscale0", "ppp0", "v4-rmnet_data0", "dummy0", ""
+        }) {
             assert !FlashLinkHotspot.isLocalCandidate(
                     name, true, false, false, false, apIp, (short) 24, apBroadcast, Collections.emptySet())
                     : "Expected non-hotspot interface to be rejected: " + name;
@@ -72,10 +76,13 @@ public final class FlashLinkHotspotTest {
         assert !FlashLinkHotspot.isLocalCandidate(
                 "ap0", true, false, false, false, apIp, (short) 31, apBroadcast, Collections.emptySet());
 
-        // Null reported broadcast is derived from local IP + prefix length for ROMs that omit it
+        // Null, 0.0.0.0, or out-of-subnet reported broadcast is derived from local IP + prefix length
         assert FlashLinkHotspot.isLocalCandidate(
                 "ap0", true, false, false, false, apIp, (short) 24, null, Collections.emptySet());
         assert apBroadcast.equals(FlashLinkHotspot.resolveBroadcast(apIp, (short) 24, null));
+        assert apBroadcast.equals(FlashLinkHotspot.resolveBroadcast(apIp, (short) 24, v4("0.0.0.0")));
+        assert apBroadcast.equals(FlashLinkHotspot.resolveBroadcast(apIp, (short) 24, v4("255.255.255.255")));
+        assert apBroadcast.equals(FlashLinkHotspot.resolveBroadcast(apIp, (short) 24, v4("192.168.181.255")));
         assert v4("172.20.10.15").equals(
                 FlashLinkHotspot.resolveBroadcast(v4("172.20.10.1"), (short) 28, null));
         assert FlashLinkHotspot.resolveBroadcast(apIp, (short) 31, null) == null;
@@ -149,6 +156,40 @@ public final class FlashLinkHotspotTest {
         // Rejected when discovered route is stale (old local IP)
         FlashLinkHotspot.LocalRoute staleRoute = new FlashLinkHotspot.LocalRoute("ap0", "192.168.43.99", true);
         assert !FlashLinkHotspot.confirmLocalRoute(v4("192.168.43.10"), overlap, staleRoute, v4("192.168.43.1"));
+    }
+
+    private static void testConfirmPairingRoute() throws Exception {
+        FlashLinkHotspot.InterfaceTarget wifi = new FlashLinkHotspot.InterfaceTarget(
+                "wlan0", v4("192.168.1.25"), (short) 24, v4("192.168.1.255"), false);
+        FlashLinkHotspot.InterfaceTarget hotspot = new FlashLinkHotspot.InterfaceTarget(
+                "ap0", v4("192.168.180.1"), (short) 24, v4("192.168.180.255"), true);
+        List<FlashLinkHotspot.InterfaceTarget> disjoint = Arrays.asList(wifi, hotspot);
+        FlashLinkHotspot.LocalRoute wifiRoute = new FlashLinkHotspot.LocalRoute("wlan0", "192.168.1.25", false);
+        FlashLinkHotspot.LocalRoute hotspotRoute = new FlashLinkHotspot.LocalRoute("ap0", "192.168.180.1", true);
+
+        // Normal Wi-Fi, hotspot, and routed corporate LAN (target in 192.168.2.0/24 routed via wlan0)
+        assert FlashLinkHotspot.confirmPairingRoute(v4("192.168.1.10"), disjoint, wifiRoute, v4("192.168.1.25"));
+        assert FlashLinkHotspot.confirmPairingRoute(v4("192.168.180.152"), disjoint, hotspotRoute, v4("192.168.180.1"));
+        assert FlashLinkHotspot.confirmPairingRoute(v4("192.168.2.10"), disjoint, wifiRoute, v4("192.168.1.25"));
+        // VPN or cellular hijack rejects pairing before sending consent
+        assert !FlashLinkHotspot.confirmPairingRoute(v4("192.168.180.152"), disjoint, hotspotRoute, v4("10.8.0.2"));
+        assert !FlashLinkHotspot.confirmPairingRoute(v4("192.168.2.10"), disjoint, wifiRoute, v4("10.8.0.2"));
+
+        // Overlapping Wi-Fi + hotspot on 192.168.43.0/24
+        FlashLinkHotspot.InterfaceTarget wifiOverlap = new FlashLinkHotspot.InterfaceTarget(
+                "wlan0", v4("192.168.43.25"), (short) 24, v4("192.168.43.255"), false);
+        FlashLinkHotspot.InterfaceTarget apOverlap = new FlashLinkHotspot.InterfaceTarget(
+                "ap0", v4("192.168.43.1"), (short) 24, v4("192.168.43.255"), true);
+        List<FlashLinkHotspot.InterfaceTarget> overlap = Arrays.asList(wifiOverlap, apOverlap);
+        FlashLinkHotspot.LocalRoute wifiOverlapRoute = new FlashLinkHotspot.LocalRoute("wlan0", "192.168.43.25", false);
+        FlashLinkHotspot.LocalRoute apOverlapRoute = new FlashLinkHotspot.LocalRoute("ap0", "192.168.43.1", true);
+
+        assert FlashLinkHotspot.confirmPairingRoute(v4("192.168.43.10"), overlap, apOverlapRoute, v4("192.168.43.1"));
+        assert !FlashLinkHotspot.confirmPairingRoute(v4("192.168.43.10"), overlap, wifiOverlapRoute, v4("192.168.43.1"));
+        assert !FlashLinkHotspot.confirmPairingRoute(v4("192.168.43.10"), overlap, apOverlapRoute, null);
+        // Stale route on active subnet is rejected even if routedLocal happens to match
+        FlashLinkHotspot.LocalRoute staleRoute = new FlashLinkHotspot.LocalRoute("ap0", "192.168.43.99", true);
+        assert !FlashLinkHotspot.confirmPairingRoute(v4("192.168.43.10"), overlap, staleRoute, v4("192.168.43.99"));
     }
 
     private static void testParallelSharedDeadlineAndMultiInterfaceDiscovery() throws Exception {

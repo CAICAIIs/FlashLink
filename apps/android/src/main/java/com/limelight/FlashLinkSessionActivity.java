@@ -617,7 +617,7 @@ public final class FlashLinkSessionActivity extends Activity {
                         if (custom || !localLink) {
                             if (checked.pairState != PairingManager.PairState.PAIRED) continue;
                             int caps = FlashLinkPrivacyLease.audioCapability(this, candidate.address,
-                                    candidate.port, trusted.getEncoded(), custom ? null : candidateRoute);
+                                    candidate.port, trusted.getEncoded(), null);
                             if (caps < 1) continue;
                             verifiedCapability = caps;
                         }
@@ -631,7 +631,7 @@ public final class FlashLinkSessionActivity extends Activity {
                         continue; // Every subsequent route is pinned to the same host.
                     }
                     route = custom ? "指定地址直连" : localLink ? "局域网直连" : "公网地址直连";
-                    activeRoute = custom ? null : candidateRoute;
+                    activeRoute = (custom || !localLink) ? null : candidateRoute;
                     rememberAddress = address.equals(candidate);
                     address = candidate;
                     break;
@@ -680,9 +680,10 @@ public final class FlashLinkSessionActivity extends Activity {
                     }
                 } catch (IOException | IllegalArgumentException ignored) { }
                 if (!local) throw new UserVisibleError("请让两端连接同一局域网后完成配对。");
-                if (pairingRoute != null) {
-                    activeRoute = pairingRoute;
+                if (pairingRoute != null && !FlashLinkDiscovery.matchesPairingRoute(this, host, port, pairingRoute)) {
+                    throw new UserVisibleError("当前网络路由与发现该电脑的网卡不一致（可能与 Wi-Fi、热点网段冲突或受 VPN 影响），请关闭冲突网络或 VPN 后重试配对。");
                 }
+                activeRoute = pairingRoute;
                 consent = new FlashLinkConsent(digest);
                 if (stopped) return;
                 handler.postDelayed(timeout, 90000);

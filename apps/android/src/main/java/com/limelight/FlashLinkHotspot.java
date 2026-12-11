@@ -25,9 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Pure Java helpers for hotspot/LAN subnet routing, route verification, and parallel discovery. */
 final class FlashLinkHotspot {
     private static final String[] EXCLUDED_PREFIXES = {
-            "rmnet", "ccmni", "pdp", "wwan", "ril",
-            "tun", "tap", "ppp", "dummy", "v4-", "clat",
-            "ipsec", "sit", "gre", "ip6tnl"
+            "rmnet", "r_rmnet", "ccmni", "pdp", "wwan", "ril", "seth_lte",
+            "epdg", "iwlan", "tun", "tap", "wg", "utun", "tailscale",
+            "ppp", "dummy", "v4-", "clat", "ipsec", "sit", "gre", "ip6tnl"
     };
 
     static final class InterfaceTarget {
@@ -347,6 +347,40 @@ final class FlashLinkHotspot {
         return !only.hotspot;
     }
 
+    /**
+     * Confirm that unbound OS routing during first-time pairing agrees with the interface that
+     * answered discovery, so consent (bound) and NvHTTP/streaming (unbound) reach the same peer.
+     * Supports routed LAN targets whose subnet is not directly attached as long as OS egress matches.
+     */
+    static boolean confirmPairingRoute(Inet4Address target,
+                                       List<InterfaceTarget> candidates,
+                                       LocalRoute expected,
+                                       Inet4Address routedLocal) {
+        if (expected == null) return true;
+        if (target == null) return false;
+        List<InterfaceTarget> matching = new ArrayList<>();
+        boolean expectedInMatching = false;
+        if (candidates != null) {
+            for (InterfaceTarget candidate : candidates) {
+                if (candidate != null && inSubnet(candidate.local, candidate.prefixLength, target)) {
+                    matching.add(candidate);
+                    if (candidate.hotspot == expected.hotspot
+                            && candidate.name.equals(expected.interfaceName)
+                            && candidate.local.getHostAddress().equals(expected.localAddress)) {
+                        expectedInMatching = true;
+                    }
+                }
+            }
+        }
+        if (!matching.isEmpty() && !expectedInMatching) {
+            return false;
+        }
+        if (routedLocal != null) {
+            return routedLocal.getHostAddress().equals(expected.localAddress);
+        }
+        return matching.size() <= 1;
+    }
+
     static boolean isExcludedName(String name) {
         if (name == null || name.isEmpty()) return true;
         String lower = name.toLowerCase(Locale.ROOT);
@@ -359,7 +393,10 @@ final class FlashLinkHotspot {
 
     static Inet4Address resolveBroadcast(Inet4Address local, short prefixLength, InetAddress reported) {
         if (local == null || prefixLength < 1 || prefixLength > 30) return null;
-        if (reported instanceof Inet4Address && !reported.equals(local)) {
+        if (reported instanceof Inet4Address && !reported.equals(local)
+                && !reported.isAnyLocalAddress() && !reported.isLoopbackAddress()
+                && !reported.isMulticastAddress()
+                && inSubnet(local, prefixLength, (Inet4Address) reported)) {
             return (Inet4Address) reported;
         }
         int mask = ~0 << (32 - prefixLength);
