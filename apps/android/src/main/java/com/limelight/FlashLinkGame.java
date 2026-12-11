@@ -736,9 +736,14 @@ public final class FlashLinkGame extends Game {
     }
 
     private FlashLinkPrivacyLease startLease(FlashLinkPrivacyLease.Preflight preflight) {
-        return FlashLinkPrivacyLease.start(this, getIntent().getStringExtra(EXTRA_HOST),
-                getIntent().getIntExtra(EXTRA_PORT, com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT),
-                getIntent().getByteArrayExtra(EXTRA_SERVER_CERT), managedAudio(), preflight,
+        Intent intent = getIntent();
+        FlashLinkHotspot.LocalRoute route = FlashLinkHotspot.parseRoute(
+                intent.getStringExtra(FlashLinkActivity.ROUTE_INTERFACE),
+                intent.getStringExtra(FlashLinkActivity.ROUTE_LOCAL),
+                intent.getBooleanExtra(FlashLinkActivity.ROUTE_HOTSPOT, false));
+        return FlashLinkPrivacyLease.start(this, intent.getStringExtra(EXTRA_HOST),
+                intent.getIntExtra(EXTRA_PORT, com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT),
+                intent.getByteArrayExtra(EXTRA_SERVER_CERT), route, managedAudio(), preflight,
                 (lease, restricted) -> runOnUiThread(() -> {
                     if (privacyLease != lease || isFinishing() || isDestroyed()) return;
                     desktopRestricted = restricted;

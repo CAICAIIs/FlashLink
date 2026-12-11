@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import android.content.Context;
 import android.os.Build;
 
 import java.io.IOException;
@@ -63,6 +64,11 @@ final class FlashLinkConsent {
     }
 
     X509Certificate queue(String host, int port) throws Exception {
+        return queue(null, host, port, null);
+    }
+
+    X509Certificate queue(Context appContext, String host, int port,
+                          FlashLinkHotspot.LocalRoute route) throws Exception {
         X509TrustManager verifier = new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
             public void checkClientTrusted(X509Certificate[] chain, String type) throws CertificateException {
@@ -77,6 +83,9 @@ final class FlashLinkConsent {
         };
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(null, new TrustManager[]{verifier}, null);
+        FlashLinkDiscovery.RouteBinding binding = appContext == null ? null
+                : FlashLinkDiscovery.resolveBinding(appContext, route, host);
+        if (binding != null) binding.bind(transport);
         transport.connect(new InetSocketAddress(host, port - 8), 4000);
         transport.setSoTimeout(5000);
         try (SSLSocket tls = (SSLSocket)context.getSocketFactory().createSocket(transport, host, port - 8, true)) {

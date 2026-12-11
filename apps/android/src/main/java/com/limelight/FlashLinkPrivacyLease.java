@@ -20,6 +20,7 @@ final class FlashLinkPrivacyLease {
     private final String host;
     private final int base;
     private final byte[] serverCert;
+    private final FlashLinkHotspot.LocalRoute route;
     private SSLContext tls;
     private final boolean managed;
     private final FlashLinkAudioControl.Session session;
@@ -41,7 +42,14 @@ final class FlashLinkPrivacyLease {
 
     static FlashLinkPrivacyLease start(Activity activity, String host, int base, byte[] serverCert,
                                        boolean managed, Preflight preflight, DesktopListener desktopListener) {
-        return new FlashLinkPrivacyLease(activity.getApplicationContext(), host, base, serverCert, managed, preflight, desktopListener);
+        return start(activity, host, base, serverCert, null, managed, preflight, desktopListener);
+    }
+
+    static FlashLinkPrivacyLease start(Activity activity, String host, int base, byte[] serverCert,
+                                       FlashLinkHotspot.LocalRoute route,
+                                       boolean managed, Preflight preflight, DesktopListener desktopListener) {
+        return new FlashLinkPrivacyLease(activity.getApplicationContext(), host, base, serverCert,
+                route, managed, preflight, desktopListener);
     }
 
     // The host can discard a late final report from an Activity replaced by a newer stream.
@@ -53,6 +61,7 @@ final class FlashLinkPrivacyLease {
     }
 
     private FlashLinkPrivacyLease(Context context, String host, int base, byte[] serverCert,
+                                  FlashLinkHotspot.LocalRoute route,
                                   boolean managed, Preflight preflight, DesktopListener desktopListener) {
         this.preflight = preflight;
         this.desktopListener = desktopListener;
@@ -60,6 +69,7 @@ final class FlashLinkPrivacyLease {
         this.host = host;
         this.base = base;
         this.serverCert = serverCert;
+        this.route = route;
         this.managed = managed;
         this.session = new FlashLinkAudioControl.Session(managed ? nextSession(context) : 0, preflight != null);
         Thread worker = new Thread(this::run, "FlashLink stream state");
@@ -106,8 +116,15 @@ final class FlashLinkPrivacyLease {
 
     // Called from the session's connection worker after the host and client are paired.
     static int audioCapability(Context context, String host, int base, byte[] serverCert) throws Exception {
+        return audioCapability(context, host, base, serverCert, null);
+    }
+
+    static int audioCapability(Context context, String host, int base, byte[] serverCert,
+                               FlashLinkHotspot.LocalRoute route) throws Exception {
         SSLContext tls = authenticatedTls(context, serverCert);
-        return FlashLinkAudioControl.capability(message -> exchange(tls, host, base, message, FlashLinkAudioControl::readReply));
+        return FlashLinkAudioControl.capability(message -> exchange(
+                tls, host, base, message, FlashLinkAudioControl::readReply,
+                FlashLinkDiscovery.resolveBinding(context, route, host)));
     }
 
     private synchronized SSLContext tls() throws Exception {
@@ -116,18 +133,22 @@ final class FlashLinkPrivacyLease {
     }
 
     FlashLinkPrivacyControl.Reply privacy(FlashLinkPrivacyControl.Action action) throws Exception {
-        return exchange(tls(), host, base, "FLASHLINK_PRIVACY/1 " + action.value, FlashLinkPrivacyControl::readReply);
+        return exchange(tls(), host, base, "FLASHLINK_PRIVACY/1 " + action.value,
+                FlashLinkPrivacyControl::readReply,
+                FlashLinkDiscovery.resolveBinding(app, route, host));
     }
 
     FlashLinkDisplayControl.Reply displays(String id) throws Exception {
         String request = id == null ? "list" : "select " + id;
         return exchange(tls(), host, base, "FLASHLINK_DISPLAYS/1 " + request,
-                FlashLinkDisplayControl::readReply, 5500);
+                FlashLinkDisplayControl::readReply, 5500,
+                FlashLinkDiscovery.resolveBinding(app, route, host));
     }
 
     FlashLinkGamepadStatus.Reply gamepadStatus() throws Exception {
         return exchange(tls(), host, base, "FLASHLINK_GAMEPAD/1 query",
-                FlashLinkGamepadStatus::readReply, 2500);
+                FlashLinkGamepadStatus::readReply, 2500,
+                FlashLinkDiscovery.resolveBinding(app, route, host));
     }
 
     private String sample() {
@@ -152,8 +173,12 @@ final class FlashLinkPrivacyLease {
         FlashLinkAudioControl.LiveHeartbeat heartbeat = new FlashLinkAudioControl.LiveHeartbeat();
         try {
             SSLContext tls = tls();
-            FlashLinkAudioControl.WireRequest liveRequest = message -> exchange(tls, host, base, message, FlashLinkAudioControl::readLine);
-            FlashLinkAudioControl.Request request = message -> exchange(tls, host, base, message, FlashLinkAudioControl::readReply);
+            FlashLinkAudioControl.WireRequest liveRequest = message -> exchange(
+                    tls, host, base, message, FlashLinkAudioControl::readLine,
+                    FlashLinkDiscovery.resolveBinding(app, route, host));
+            FlashLinkAudioControl.Request request = message -> exchange(
+                    tls, host, base, message, FlashLinkAudioControl::readReply,
+                    FlashLinkDiscovery.resolveBinding(app, route, host));
             while (true) {
                 final String phase;
                 final String message;

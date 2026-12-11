@@ -25,6 +25,9 @@ public final class FlashLinkActivity extends FlutterActivity {
     static final String PORT = "dev.flashlink.port";
     static final String ID = "dev.flashlink.peerId";
     static final String NAME = "dev.flashlink.peerName";
+    static final String ROUTE_INTERFACE = "dev.flashlink.routeInterface";
+    static final String ROUTE_LOCAL = "dev.flashlink.routeLocal";
+    static final String ROUTE_HOTSPOT = "dev.flashlink.routeHotspot";
     private static final int PLAYER_REQUEST = 43;
     private static final String SAVED_ATTEMPT = "dev.flashlink.attempt";
     private static final String SAVED_PROCESS = "dev.flashlink.process";
@@ -195,6 +198,12 @@ public final class FlashLinkActivity extends FlutterActivity {
                 intent.putExtra(ID, id);
                 intent.putExtra(NAME, name);
                 intent.putExtra(PORT, address.getPort() < 0 ? 47989 : address.getPort());
+                FlashLinkHotspot.LocalRoute route = FlashLinkDiscovery.routeFor(id, address.getHost());
+                if (route != null) {
+                    intent.putExtra(ROUTE_INTERFACE, route.interfaceName);
+                    intent.putExtra(ROUTE_LOCAL, route.localAddress);
+                    intent.putExtra(ROUTE_HOTSPOT, route.hotspot);
+                }
                 pendingLaunch = result;
                 attemptId = attempt.longValue();
                 startActivityForResult(intent, PLAYER_REQUEST);
