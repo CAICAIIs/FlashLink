@@ -2,6 +2,8 @@
 //! plans, normalizing CCD path fields, and formatting privacy display diagnostics.
 
 pub const MODE_IDX_INVALID: u32 = u32::MAX;
+pub const OUTPUT_TECH_INDIRECT_WIRED: i32 = 16;
+pub const OUTPUT_TECH_INDIRECT_VIRTUAL: i32 = 17;
 const ROTATION_IDENTITY: i32 = 1;
 const ROTATION_MAX: i32 = 4;
 const SCALING_PREFERRED: i32 = 128;
@@ -338,6 +340,155 @@ pub fn format_available_target_log(
     )
 }
 
+/// True when a PnP hardware ID identifies FlashLink's bundled MttVDD driver.
+pub fn is_mttvdd_hardware_id(id: &str) -> bool {
+    id.eq_ignore_ascii_case(r"Root\MttVDD") || id.eq_ignore_ascii_case("MttVDD")
+}
+
+/// True when a CCD `monitorDevicePath` has the exact PnP monitor hardware segment
+/// `DISPLAY#MTT1337#` (MikeTheTech Virtual Display Driver's EDID PnP ID), independent of
+/// friendly monitor names or connector types.
+pub fn is_mtt1337_monitor_path(monitor_device_path: &str) -> bool {
+    let trimmed = strip_device_path_prefix(monitor_device_path);
+    let mut parts = trimmed.split('#');
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(enumerator), Some(model))
+            if enumerator.eq_ignore_ascii_case("DISPLAY")
+                && model.eq_ignore_ascii_case("MTT1337")
+    )
+}
+
+fn strip_device_path_prefix(device_path: &str) -> &str {
+    device_path
+        .strip_prefix(r"\\?\")
+        .or_else(|| device_path.strip_prefix(r"\\.\"))
+        .unwrap_or(device_path)
+}
+
+/// Sanitized bus/enumerator token for diagnostic logs (safe for `Export-FlashLinkReport.ps1`
+/// and free of hardware IDs or serial numbers).
+pub fn classify_device_bus(device_path: &str) -> &'static str {
+    let trimmed = strip_device_path_prefix(device_path);
+    if trimmed.is_empty() {
+        return "empty";
+    }
+    let enumerator = trimmed.split(['#', '\\']).next().unwrap_or("");
+    if enumerator.eq_ignore_ascii_case("PCI") {
+        "pci"
+    } else if enumerator.eq_ignore_ascii_case("ROOT") {
+        "root"
+    } else if enumerator.eq_ignore_ascii_case("USB") {
+        "usb"
+    } else if enumerator.eq_ignore_ascii_case("SWD") {
+        "swd"
+    } else if enumerator.eq_ignore_ascii_case("ACPI") {
+        "acpi"
+    } else if enumerator.eq_ignore_ascii_case("DISPLAY") {
+        "display"
+    } else {
+        "other"
+    }
+}
+
+/// Sanitized tag for a CCD `monitorDevicePath` without exposing physical monitor model IDs or
+/// serial numbers.
+pub fn classify_monitor_path_tag(monitor_device_path: &str) -> &'static str {
+    let trimmed = strip_device_path_prefix(monitor_device_path);
+    if trimmed.is_empty() {
+        return "empty";
+    }
+    if is_mtt1337_monitor_path(monitor_device_path) {
+        return "mtt1337";
+    }
+    let enumerator = trimmed.split(['#', '\\']).next().unwrap_or("");
+    if enumerator.eq_ignore_ascii_case("DISPLAY") {
+        "display"
+    } else {
+        "other"
+    }
+}
+
+/// Combine adapter-level and target-level MttVDD identity checks while preserving the
+/// three-state contract (`Some(true)` = confirmed MttVDD, `Some(false)` = confirmed non-MttVDD,
+/// `None` = unreadable/unknown).
+pub fn combine_mttvdd_identity(adapter: Option<bool>, target: Option<bool>) -> Option<bool> {
+    match (adapter, target) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a `QDC_ALL_PATHS` entry is relevant for `vdd_wait` timeout diagnostics.
+pub fn should_log_vdd_diagnostic_path(
+    output_technology: i32,
+    target_available: bool,
+    active: bool,
+) -> bool {
+    target_available
+        || active
+        || output_technology == OUTPUT_TECH_INDIRECT_WIRED
+        || output_technology == OUTPUT_TECH_INDIRECT_VIRTUAL
+}
+
+pub fn format_identity_state(state: Option<bool>) -> &'static str {
+    match state {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VddDiagnosticPathLogInfo {
+    pub src_adapter_high: i32,
+    pub src_adapter_low: u32,
+    pub tgt_adapter_high: i32,
+    pub tgt_adapter_low: u32,
+    pub source_id: u32,
+    pub target_id: u32,
+    pub output_technology: i32,
+    pub target_available: bool,
+    pub active: bool,
+    pub status_flags: u32,
+    pub adapter_name_status: i32,
+    pub adapter_bus: &'static str,
+    pub adapter_identity: Option<bool>,
+    pub target_name_status: i32,
+    pub target_tag: &'static str,
+    pub target_parent: &'static str,
+    pub identity: Option<bool>,
+}
+
+pub fn format_vdd_diagnostic_path_log(
+    secs: u64,
+    phase: &str,
+    index: usize,
+    info: &VddDiagnosticPathLogInfo,
+) -> String {
+    format!(
+        "{secs} phase={phase} index={index} src_adapter={}:0x{:08x} tgt_adapter={}:0x{:08x} src={} tgt={} tech={} avail={} active={} status_flags=0x{:08x} adapter_status={} adapter_bus={} adapter_id={} target_status={} target_tag={} target_parent={} identity={}",
+        info.src_adapter_high,
+        info.src_adapter_low,
+        info.tgt_adapter_high,
+        info.tgt_adapter_low,
+        info.source_id,
+        info.target_id,
+        info.output_technology,
+        if info.target_available { 1 } else { 0 },
+        if info.active { 1 } else { 0 },
+        info.status_flags,
+        info.adapter_name_status,
+        info.adapter_bus,
+        format_identity_state(info.adapter_identity),
+        info.target_name_status,
+        info.target_tag,
+        info.target_parent,
+        format_identity_state(info.identity),
+    )
+}
+
 pub fn format_indexed_path_log(secs: u64, phase: &str, index: usize, path: &PathLogInfo) -> String {
     format!(
         "{secs} phase={phase} index={index} {}",
@@ -575,5 +726,155 @@ mod tests {
         assert_eq!(relative_dpi_for_percent(0, 4, 175), Some(3));
         // Clamped when target exceeds adapter max.
         assert_eq!(relative_dpi_for_percent(0, 2, 175), Some(2));
+    }
+
+    #[test]
+    fn recognizes_mttvdd_hardware_ids_and_monitor_paths() {
+        assert!(is_mttvdd_hardware_id(r"Root\MttVDD"));
+        assert!(is_mttvdd_hardware_id(r"root\mttvdd"));
+        assert!(is_mttvdd_hardware_id("MttVDD"));
+        assert!(is_mttvdd_hardware_id("mttvdd"));
+        assert!(!is_mttvdd_hardware_id(r"PCI\VEN_1002&DEV_1681"));
+        assert!(!is_mttvdd_hardware_id(r"Root\MttVDD2"));
+        assert!(!is_mttvdd_hardware_id(r"Root\ViGEmBus"));
+        assert!(!is_mttvdd_hardware_id(""));
+
+        let mtt_path =
+            r"\\?\DISPLAY#MTT1337#1&8713bca&0&UID256#{e6f07b5f-4656-4c36-9f67-86a42b6254a9}";
+        assert!(is_mtt1337_monitor_path(mtt_path));
+        assert_eq!(classify_monitor_path_tag(mtt_path), "mtt1337");
+
+        let mtt_lower = r"\\?\display#mtt1337#5&1234&0&UID0#{e6f07b5f-4656-4c36-9f67-86a42b6254a9}";
+        assert!(is_mtt1337_monitor_path(mtt_lower));
+        assert_eq!(classify_monitor_path_tag(mtt_lower), "mtt1337");
+
+        let physical_path =
+            r"\\?\DISPLAY#BOE0893#4&1a2b3c&0&UID256#{e6f07b5f-4656-4c36-9f67-86a42b6254a9}";
+        assert!(!is_mtt1337_monitor_path(physical_path));
+        assert_eq!(classify_monitor_path_tag(physical_path), "display");
+
+        // Exact model token only: never match prefixes or non-DISPLAY USB paths.
+        assert!(!is_mtt1337_monitor_path(
+            r"\\?\DISPLAY#MTT13370#4&1a2b3c&0&UID256#{e6f07b5f-4656-4c36-9f67-86a42b6254a9}"
+        ));
+        let usb_spoof = r"\\?\USB#VID_17E9&PID_0123#MTT1337#{e6f07b5f-4656-4c36-9f67-86a42b6254a9}";
+        assert!(!is_mtt1337_monitor_path(usb_spoof));
+        assert_eq!(classify_monitor_path_tag(usb_spoof), "other");
+        assert!(!is_mtt1337_monitor_path(""));
+        assert_eq!(classify_monitor_path_tag(""), "empty");
+    }
+
+    #[test]
+    fn classifies_device_bus_without_leaking_ids() {
+        assert_eq!(
+            classify_device_bus(
+                r"\\?\PCI#VEN_1002&DEV_1681&SUBSYS_12345678#4&1a2b3c&0&0041#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"
+            ),
+            "pci"
+        );
+        assert_eq!(
+            classify_device_bus(r"\\?\ROOT#DISPLAY#0000#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"),
+            "root"
+        );
+        assert_eq!(
+            classify_device_bus(r"\\?\USB#VID_17E9&PID_0123#0001"),
+            "usb"
+        );
+        assert_eq!(classify_device_bus(r"\\?\SWD#DISPLAY#0000"), "swd");
+        assert_eq!(classify_device_bus(r"\\?\ACPI#PNP0000#0"), "acpi");
+        assert_eq!(classify_device_bus(r"\\?\DISPLAY#BOE0893#0"), "display");
+        assert_eq!(classify_device_bus(r"\\?\CUSTOMBUS#FOO#0"), "other");
+        assert_eq!(classify_device_bus(""), "empty");
+    }
+
+    #[test]
+    fn combines_adapter_and_target_identities_with_three_state_semantics() {
+        // Either layer confirming MttVDD wins (supports both standalone Root\MttVDD adapter
+        // and AMD iGPU adapter + MTT1337 / Root\MttVDD-parented target).
+        assert_eq!(combine_mttvdd_identity(Some(true), Some(true)), Some(true));
+        assert_eq!(combine_mttvdd_identity(Some(true), Some(false)), Some(true));
+        assert_eq!(combine_mttvdd_identity(Some(true), None), Some(true));
+        assert_eq!(combine_mttvdd_identity(Some(false), Some(true)), Some(true));
+        assert_eq!(combine_mttvdd_identity(None, Some(true)), Some(true));
+
+        // Confirmed non-MttVDD only when both layers confirm it is not MttVDD.
+        assert_eq!(
+            combine_mttvdd_identity(Some(false), Some(false)),
+            Some(false)
+        );
+
+        // Unreadable layers must remain unknown (None) so recovery never mistakes them for off.
+        assert_eq!(combine_mttvdd_identity(Some(false), None), None);
+        assert_eq!(combine_mttvdd_identity(None, Some(false)), None);
+        assert_eq!(combine_mttvdd_identity(None, None), None);
+    }
+
+    #[test]
+    fn selects_and_formats_vdd_diagnostic_paths_for_report_export() {
+        assert!(should_log_vdd_diagnostic_path(5, true, false));
+        assert!(should_log_vdd_diagnostic_path(5, false, true));
+        assert!(should_log_vdd_diagnostic_path(
+            OUTPUT_TECH_INDIRECT_WIRED,
+            false,
+            false
+        ));
+        assert!(should_log_vdd_diagnostic_path(
+            OUTPUT_TECH_INDIRECT_VIRTUAL,
+            false,
+            false
+        ));
+        assert!(!should_log_vdd_diagnostic_path(5, false, false));
+
+        let info = VddDiagnosticPathLogInfo {
+            src_adapter_high: 0,
+            src_adapter_low: 0x0001_1df5,
+            tgt_adapter_high: 0,
+            tgt_adapter_low: 0x0001_1df5,
+            source_id: 0,
+            target_id: 0x0500_0100,
+            output_technology: i32::MIN,
+            target_available: true,
+            active: true,
+            status_flags: 1,
+            adapter_name_status: 0,
+            adapter_bus: "pci",
+            adapter_identity: Some(false),
+            target_name_status: 0,
+            target_tag: "mtt1337",
+            target_parent: "mttvdd",
+            identity: Some(true),
+        };
+        let line = format_vdd_diagnostic_path_log(1795604162, "vdd_wait_path", 1, &info);
+        assert_eq!(
+            line,
+            "1795604162 phase=vdd_wait_path index=1 src_adapter=0:0x00011df5 tgt_adapter=0:0x00011df5 src=0 tgt=83886336 tech=-2147483648 avail=1 active=1 status_flags=0x00000001 adapter_status=0 adapter_bus=pci adapter_id=false target_status=0 target_tag=mtt1337 target_parent=mttvdd identity=true"
+        );
+        // Verify strict compatibility with Export-FlashLinkReport.ps1's whitelist regex:
+        // ^\d{1,12}\s+phase=[a-z_]+(?:\s+[a-z_]+=[-0-9a-zA-Z_,/:]+)+$
+        let mut tokens = line.split(' ');
+        let ts = tokens.next().unwrap();
+        assert!((1..=12).contains(&ts.len()) && ts.chars().all(|c| c.is_ascii_digit()));
+        let phase = tokens.next().unwrap();
+        let phase_val = phase.strip_prefix("phase=").unwrap();
+        assert!(
+            !phase_val.is_empty()
+                && phase_val
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_')
+        );
+        for kv in tokens {
+            let (k, v) = kv.split_once('=').unwrap();
+            assert!(
+                !k.is_empty() && k.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "invalid key: {k}"
+            );
+            assert!(
+                !v.is_empty()
+                    && v.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ',' | '/' | ':')
+                    }),
+                "invalid value: {v}"
+            );
+        }
     }
 }

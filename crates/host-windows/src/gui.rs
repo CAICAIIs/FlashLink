@@ -1615,7 +1615,8 @@ mod tests {
 
         let line1 = "1795604162 phase=apply strategy=supplied_source_only flags=0x000002a0 status=0 paths=1 modes=1 adapter=0:0x5f4139e9 src=0 tgt=256";
         let line2 = "1795604162 phase=dpi_sync status=unchanged cur_pct=175 target_pct=175";
-        let display_contents = format!("{line1}\nnot a matching line\n{line2}\n");
+        let line3 = "1795604162 phase=vdd_wait_path index=0 src_adapter=0:0x00011df5 tgt_adapter=0:0x00011df5 src=0 tgt=83886336 tech=-2147483648 avail=1 active=1 status_flags=0x00000001 adapter_status=0 adapter_bus=pci adapter_id=false target_status=0 target_tag=mtt1337 target_parent=mttvdd identity=true";
+        let display_contents = format!("{line1}\nnot a matching line\n{line2}\n{line3}\n");
         let events_contents = "1795604162 private\n1795604176 display_reapplied\n";
         let host_log = "[time]: Info: CLIENT CONNECTED\n[time]: Warning: display topology\n";
         fs::write(state_dir.join("privacy-display.log"), display_contents).unwrap();
@@ -1650,7 +1651,7 @@ mod tests {
             .iter()
             .map(|entry| entry.as_str().expect("display log must be plain strings"))
             .collect();
-        assert_eq!(strings, vec![line1, line2]);
+        assert_eq!(strings, vec![line1, line2, line3]);
 
         let events = parsed["privacy_events"]
             .as_array()
