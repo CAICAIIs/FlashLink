@@ -20,26 +20,34 @@ pub struct PairedClients(pub PathBuf, pub ClientAuth);
 impl PairedClients {
     pub fn enabled(&self) -> io::Result<Vec<CertificateDer<'static>>> {
         let data: serde_json::Value = serde_json::from_slice(&fs::read(&self.0)?)?;
-        let mut certs = Vec::new();
+        // Sunshine requires a unique enabled device for a certificate. A second
+        // UUID carrying the same certificate makes that identity ambiguous,
+        // including when either of the two records has already been disabled.
+        let mut eligibility = std::collections::HashMap::new();
         if let Some(devices) = data
             .pointer("/root/named_devices")
             .and_then(|v| v.as_array())
         {
-            for d in devices {
-                if let Some(enabled) = d.get("enabled") {
-                    if enabled != true && enabled != "true" {
-                        continue;
-                    }
-                }
-                let pem = d["cert"]
-                    .as_str()
-                    .ok_or_else(|| io::Error::other("缺少设备证书"))?;
-                certs.push(
-                    CertificateDer::from_pem_slice(pem.as_bytes()).map_err(io::Error::other)?,
-                );
+            for device in devices {
+                let enabled = device
+                    .get("enabled")
+                    .is_none_or(|v| v == true || v == "true");
+                let pem = device["cert"].as_str().unwrap_or("");
+                let cert = match CertificateDer::from_pem_slice(pem.as_bytes()) {
+                    Ok(cert) => cert,
+                    Err(_) if !enabled => continue,
+                    Err(error) => return Err(io::Error::other(error)),
+                };
+                eligibility
+                    .entry(cert)
+                    .and_modify(|allowed| *allowed = false)
+                    .or_insert(enabled);
             }
         }
-        Ok(certs)
+        Ok(eligibility
+            .into_iter()
+            .filter_map(|(cert, enabled)| enabled.then_some(cert))
+            .collect())
     }
 }
 impl ClientCertVerifier for PairedClients {
@@ -165,6 +173,21 @@ mod tests {
         assert!(verifier
             .verify_client_cert(&other, &[], UnixTime::now())
             .is_err());
+        for duplicate_enabled in [true, false] {
+            let duplicate = json!({"uuid":"dev-3","cert":a,"enabled":duplicate_enabled});
+            for devices in [
+                json!([first, duplicate, second]),
+                json!([duplicate, first, second]),
+            ] {
+                write(devices);
+                assert!(verifier
+                    .verify_client_cert(&leaf, &[], UnixTime::now())
+                    .is_err());
+                assert!(session
+                    .verify_client_cert(&leaf, &[], UnixTime::now())
+                    .is_err());
+            }
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

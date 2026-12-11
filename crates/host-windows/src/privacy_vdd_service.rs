@@ -11,7 +11,7 @@
 //!   and rejects all remote clients (`PIPE_REJECT_REMOTE_CLIENTS`).
 
 use super::{
-    bundle, privacy_driver,
+    bundle, privacy_driver, privacy_shutdown,
     privacy_vdd_protocol::{
         apply_service_update, format_request, format_response, is_helper_current, parse_request,
         parse_response, service_command_line, LeaseAction, LeaseTracker, RecoveryAction,
@@ -64,6 +64,9 @@ use windows_sys::Win32::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
 };
+use windows_sys::Win32::{
+    System::RemoteDesktop::WTSSESSION_NOTIFICATION, UI::WindowsAndMessaging::WTS_SESSION_LOGOFF,
+};
 
 const CONFIGFLAG_DISABLED: u32 = 0x0000_0001;
 const SERVICE_ALL_ACCESS_MASK: u32 = 0x000F_01FF;
@@ -74,6 +77,11 @@ const CLIENT_OPEN_ACCESS: u32 =
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static STOP_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Logoff sessions the kernel announced since the recovery worker last looked. The control
+/// callback only records them: applying them to the lease needs the lock a slow display
+/// driver may hold, and Windows cannot deliver its remaining stop or shutdown notifications
+/// until that callback returns.
+static SESSION_LOGOFFS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -99,10 +107,12 @@ impl Drop for ServiceHandle {
     }
 }
 
-fn is_dev_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> bool {
+/// `CONFIGFLAG_DISABLED` of a device node. A failed read stays an error, so a caller that
+/// must never mistake an unknown state for "disabled" can keep it.
+fn device_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
     let mut flags: u32 = 0;
     let mut size: u32 = 0;
-    let ok = unsafe {
+    if unsafe {
         SetupDiGetDeviceRegistryPropertyW(
             set,
             dev,
@@ -112,8 +122,118 @@ fn is_dev_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> bool {
             size_of::<u32>() as u32,
             &mut size,
         )
-    };
-    ok != 0 && (flags & CONFIGFLAG_DISABLED != 0)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & CONFIGFLAG_DISABLED != 0)
+}
+
+/// Device instance ID of a node, such as `ROOT\DISPLAY\0003`.
+fn device_instance_id(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<String> {
+    let mut buffer = [0u16; 512];
+    let mut required = 0;
+    if unsafe {
+        SetupDiGetDeviceInstanceIdW(
+            set,
+            dev,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut required,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Ok(String::from_utf16_lossy(&buffer[..len]))
+}
+
+/// Hardware IDs of a node.
+fn device_hardware_ids(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<Vec<String>> {
+    let mut buffer = [0u16; 2048];
+    let mut size = 0;
+    if unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            set,
+            dev,
+            SPDRP_HARDWAREID,
+            ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let len = (size as usize / 2).min(buffer.len());
+    Ok(buffer[..len]
+        .split(|&c| c == 0)
+        .filter(|part| !part.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect())
+}
+
+/// Whether this display-class node is FlashLink's virtual display.
+///
+/// Candidates are located by device instance ID: the virtual display is root-enumerated, so a
+/// PCI or USB adapter is ruled out even when its hardware ID cannot be read. On a candidate a
+/// failed query stays an error instead of skipping the node, because skipping a node whose
+/// hardware ID is unreadable would report a still-enabled virtual display as disabled.
+fn is_mttvdd_node(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
+    let instance = device_instance_id(set, dev)?;
+    let root_enumerated = instance
+        .split('\\')
+        .next()
+        .is_some_and(|enumerator| enumerator.eq_ignore_ascii_case("ROOT"));
+    match device_hardware_ids(set, dev) {
+        Ok(ids) => Ok(ids.iter().any(|id| id.eq_ignore_ascii_case(r"Root\MttVDD"))),
+        Err(e) if root_enumerated => Err(io::Error::new(
+            e.kind(),
+            format!("读取设备实例 {instance} 的硬件 ID 失败：{e}"),
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
+/// True while any `Root\MttVDD` device node is still enabled. Unlike a display-path query
+/// this never depends on identifying every adapter, so a monitor whose hardware ID cannot be
+/// read can never keep a recovery from confirming that the virtual display is gone. A failed
+/// enumeration stays an error: an unknown state must never count as disabled.
+pub fn mttvdd_device_enabled() -> io::Result<bool> {
+    unsafe {
+        let set = DeviceSet(SetupDiGetClassDevsW(
+            &GUID_DEVCLASS_DISPLAY,
+            ptr::null(),
+            ptr::null_mut(),
+            DIGCF_PRESENT,
+        ));
+        if set.0 == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        for i in 0.. {
+            let mut dev = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(set.0, i, &mut dev) == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
+                    break;
+                }
+                return Err(err);
+            }
+            if !is_mttvdd_node(set.0, &dev)? {
+                continue;
+            }
+            // An unreadable state must never look disabled.
+            if !device_disabled(set.0, &dev)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Enable or disable FlashLink's managed `Root\MttVDD` display device(s).
@@ -147,28 +267,14 @@ pub fn set_mttvdd_enabled(enable: bool) -> io::Result<bool> {
                 }
                 return Err(err);
             }
-            let mut ids = [0u16; 2048];
-            let mut size = 0;
-            if SetupDiGetDeviceRegistryPropertyW(
-                set.0,
-                &dev,
-                SPDRP_HARDWAREID,
-                ptr::null_mut(),
-                ids.as_mut_ptr().cast(),
-                size_of_val(&ids) as u32,
-                &mut size,
-            ) == 0
-            {
-                continue;
-            }
-            let matches = ids[..(size as usize / 2).min(ids.len())]
-                .split(|&c| c == 0)
-                .any(|part| String::from_utf16_lossy(part).eq_ignore_ascii_case(r"Root\MttVDD"));
-            if !matches {
+            // Never skip a node that could be the virtual display: an identity that cannot be
+            // read would leave it enabled while the caller believes it was disabled.
+            if !is_mttvdd_node(set.0, &dev)? {
                 continue;
             }
             found = true;
-            let disabled = is_dev_disabled(set.0, &dev);
+            // An unreadable state counts as enabled, the safe direction for both directions.
+            let disabled = device_disabled(set.0, &dev).unwrap_or(false);
             if enable && !disabled || !enable && disabled {
                 continue;
             }
@@ -204,7 +310,7 @@ fn report_service_status(state: u32, exit_code: u32, wait_hint: u32) {
         return;
     }
     let controls = if state == SERVICE_RUNNING {
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
     } else {
         0
     };
@@ -224,17 +330,38 @@ fn report_service_status(state: u32, exit_code: u32, wait_hint: u32) {
 
 unsafe extern "system" fn service_ctrl_handler(
     control: u32,
-    _event_type: u32,
-    _event_data: *mut c_void,
+    event_type: u32,
+    event_data: *mut c_void,
     _context: *mut c_void,
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            // A system shutdown ends the owner's desktop with the system: never disconnect
+            // a session Windows is already closing.
+            if control == SERVICE_CONTROL_SHUTDOWN {
+                privacy_shutdown::mark_ending();
+            }
             STOPPING.store(true, Ordering::Release);
             report_service_status(SERVICE_STOP_PENDING, NO_ERROR, 5000);
             let ev = STOP_EVENT_RAW.load(Ordering::Acquire);
             if ev != 0 {
                 SetEvent(ev as HANDLE);
+            }
+            NO_ERROR
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            // The owner's own logoff ends its desktop, so stop protecting it. A different
+            // session's logoff must not weaken the owner's protection.
+            let session = if event_data.is_null() {
+                u32::MAX
+            } else {
+                (*event_data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId
+            };
+            if event_type == WTS_SESSION_LOGOFF {
+                SESSION_LOGOFFS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(session);
             }
             NO_ERROR
         }
@@ -445,7 +572,11 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
         return Err(Response::Unmanaged);
     }
     let owner = recovery::owner(raw).map_err(|e| Response::Err(e.to_string()))?;
-    match tracker.acquire(owner) {
+    // Bind the lease to the process the kernel identified on this connection, so a notice
+    // arriving on a separate connection can be verified against it.
+    let image = recovery::pipe_image(raw).map_err(|e| Response::Err(e.to_string()))?;
+    let action = tracker.acquire(owner, &image);
+    match action {
         Some(LeaseAction::Enable) => {
             if let Err(e) = recovery::save(owner) {
                 tracker.release(true);
@@ -468,18 +599,53 @@ fn acquire_display(raw: HANDLE, tracker: &mut LeaseTracker) -> Result<(), Respon
     }
 }
 
+/// Windows ending the owner's session makes a disconnect pointless and harmful: it
+/// interrupts a shutdown and leaves the PC running behind the lock screen. Wait for the
+/// session to disappear instead, which releases the display through `hidden`.
+fn recovery_action(
+    watch: &mut RecoveryWatch,
+    generation: u64,
+    now: Instant,
+    hidden: Option<bool>,
+    ending: bool,
+) -> RecoveryAction {
+    match watch.poll(generation, now, hidden) {
+        RecoveryAction::Disconnect if ending => RecoveryAction::Wait,
+        action => action,
+    }
+}
+
 fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<()>) {
     let mut watch = RecoveryWatch::default();
     while !STOPPING.load(Ordering::Acquire) {
+        // Apply the logoffs the control callback recorded, here under the lease lock instead
+        // of in that callback.
+        let announced = {
+            let mut pending = SESSION_LOGOFFS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pending)
+        };
         let mut leases = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        for session in announced {
+            leases.note_session_ending(session);
+        }
         let Some(owner) = leases.pending() else {
             drop(leases);
-            if changes.recv().is_err() {
+            if matches!(
+                changes.recv_timeout(Duration::from_millis(500)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ) {
                 break;
             }
             continue;
         };
-        match watch.poll(leases.generation, Instant::now(), recovery::hidden(owner)) {
+        match recovery_action(
+            &mut watch,
+            leases.generation,
+            Instant::now(),
+            recovery::hidden(owner),
+            // The lease's own confirmed notice and the system's own shutdown notice apply.
+            leases.ending() || privacy_shutdown::ending(),
+        ) {
             RecoveryAction::Disable => {
                 let _ = disable_and_clear(&mut leases);
             }
@@ -506,10 +672,40 @@ fn recover_abandoned(tracker: Arc<Mutex<LeaseTracker>>, changes: mpsc::Receiver<
     }
 }
 
-fn requested_release(pipe: HANDLE, stop: HANDLE) -> bool {
+/// What a lease holder asked for while it held the lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct LeaseRequests {
+    /// An explicit RELEASE arrived, so the display can be disabled now.
+    released: bool,
+    /// The holder confirmed Windows is ending its session, so a lease lost before its
+    /// release must never disconnect that session.
+    ending: bool,
+}
+
+fn requested_release(
+    pipe: HANDLE,
+    stop: HANDLE,
+    tracker: &Arc<Mutex<LeaseTracker>>,
+) -> LeaseRequests {
+    let mut requests = LeaseRequests::default();
     while !STOPPING.load(Ordering::Acquire) {
         match read_line_overlapped(pipe, stop) {
-            Ok(Some(line)) if parse_request(&line) == Some(Request::Release) => return true,
+            Ok(Some(line)) if parse_request(&line) == Some(Request::Release) => {
+                requests.released = true;
+                return requests;
+            }
+            Ok(Some(line)) if parse_request(&line) == Some(Request::Ending) => {
+                // The holder confirmed Windows is ending its session over the lease it holds.
+                // Record it before replying: the lease may be lost before its release arrives.
+                tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .note_lease_ending();
+                requests.ending = true;
+                if write_all_overlapped(pipe, b"OK\n", stop).is_err() {
+                    break;
+                }
+            }
             Ok(Some(_)) => {
                 if write_all_overlapped(pipe, b"ERR bad command\n", stop).is_err() {
                     break;
@@ -518,7 +714,7 @@ fn requested_release(pipe: HANDLE, stop: HANDLE) -> bool {
             Ok(None) | Err(_) => break,
         }
     }
-    false
+    requests
 }
 
 fn handle_client(
@@ -582,7 +778,7 @@ fn handle_client(
                             stop_raw,
                         )
                         .is_ok()
-                            && requested_release(raw, stop_raw)
+                            && requested_release(raw, stop_raw, &tracker).released
                         {
                             let resp = match lease_guard.release() {
                                 Ok(()) => Response::Ok,
@@ -600,6 +796,24 @@ fn handle_client(
                             write_all_overlapped(raw, format_response(&resp).as_bytes(), stop_raw);
                     }
                 }
+            }
+            Some(Request::Ending) => {
+                // A guard that already exited cannot notice its lease pipe. Its host reports
+                // the confirmed session end here instead, and only the process that holds the
+                // lease may say so: any other program in the owner's session must not weaken
+                // the protection a lost lease still owes that desktop.
+                let resp = match (recovery::pipe_session(raw), recovery::pipe_image(raw)) {
+                    (Ok(session), Ok(image)) => {
+                        let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.note_ending(session, &image) {
+                            Response::Ok
+                        } else {
+                            Response::Busy
+                        }
+                    }
+                    _ => Response::Busy,
+                };
+                let _ = write_all_overlapped(raw, format_response(&resp).as_bytes(), stop_raw);
             }
             Some(Request::Release) | None => {
                 let _ = write_all_overlapped(
@@ -1010,6 +1224,19 @@ impl VddLease {
         }
     }
 
+    /// Tell `FlashLinkVddHelper` that Windows is ending this session, so a lease lost before
+    /// its release never disconnects a session Windows is already closing.
+    pub fn ending(&mut self) -> io::Result<()> {
+        let raw = self.pipe.as_raw_handle();
+        write_sync(raw, format_request(Request::Ending).as_bytes())?;
+        let line = read_line_sync(raw)?;
+        match parse_response(&line) {
+            Some(Response::Ok) => Ok(()),
+            Some(Response::Err(msg)) => Err(io::Error::other(msg)),
+            _ => Err(io::Error::other("unexpected ending response")),
+        }
+    }
+
     /// Explicitly release the lease and wait for `FlashLinkVddHelper` to finish
     /// disabling `Root\MttVDD` before restoring physical displays.
     pub fn release(self) -> io::Result<()> {
@@ -1044,25 +1271,45 @@ fn is_ready_named(pipe_name: &str) -> bool {
     is_helper_current(resp.as_ref())
 }
 
+/// Best-effort notice for `FlashLinkVddHelper`: Windows is ending this session, so a lease
+/// whose guard already exited must never disconnect a session Windows is closing. The
+/// service honours it only from the session that owns the lease.
+pub fn notify_ending() {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let delivered = open_client_pipe().ok().flatten().is_some_and(|pipe| {
+            let raw = pipe.as_raw_handle();
+            write_sync(raw, format_request(Request::Ending).as_bytes()).is_ok()
+                && read_line_sync(raw).is_ok()
+        });
+        let _ = tx.send(delivered);
+    });
+    // A helper that stopped answering must not delay this host's own shutdown.
+    let _ = rx.recv_timeout(Duration::from_millis(500));
+}
+
 /// Best-effort recovery hook: if `FlashLinkVddHelper` is running and no active
-/// lease is held, ensure `Root\MttVDD` is disabled.
-pub fn ensure_disabled_if_managed(local_override: bool) {
-    if let Ok(Some(pipe)) = open_client_pipe() {
-        let raw = pipe.as_raw_handle();
-        let request = if local_override {
-            Request::RestoreLocal
-        } else {
-            Request::Disable
-        };
-        if write_sync(raw, format_request(request).as_bytes()).is_ok() {
-            let _ = read_line_sync(raw);
-        }
-    }
+/// lease is held, ensure `Root\MttVDD` is disabled. Returns the helper's answer, or `None`
+/// when no helper answered, so a caller can tell a refusal from a completed disable and
+/// retry a refusal instead of waiting forever for a device that never goes away.
+pub fn ensure_disabled_if_managed(local_override: bool) -> Option<Response> {
+    let pipe = open_client_pipe().ok().flatten()?;
+    let raw = pipe.as_raw_handle();
+    let request = if local_override {
+        Request::RestoreLocal
+    } else {
+        Request::Disable
+    };
+    write_sync(raw, format_request(request).as_bytes()).ok()?;
+    read_line_sync(raw)
+        .ok()
+        .and_then(|line| parse_response(&line))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::privacy_vdd_protocol::LeaseOwner;
     use windows_sys::Win32::{
         Foundation::{GENERIC_ALL, GENERIC_WRITE},
         Security::{
@@ -1152,13 +1399,13 @@ mod tests {
         assert!(found_iu, "PIPE_SDDL must contain an Interactive Users ACE");
     }
 
-    fn serve_test_connection(
+    fn serve_test_connection_owned(
         pipe_name: &str,
         sddl: &str,
-        connected_client: impl FnOnce(HANDLE, HANDLE) + Send + 'static,
+        connected_client: impl FnOnce(OwnedHandle, Arc<OwnedHandle>) + Send + 'static,
     ) -> thread::JoinHandle<()> {
         let server = create_pipe_instance_named(pipe_name, sddl, true).unwrap();
-        let stop_event = create_event(true).unwrap();
+        let stop_event = Arc::new(create_event(true).unwrap());
         thread::spawn(move || {
             let raw = server.as_raw_handle();
             let stop_raw = stop_event.as_raw_handle();
@@ -1174,9 +1421,19 @@ mod tests {
                     _ => false,
                 };
             assert!(connected);
-            connected_client(raw, stop_raw);
+            connected_client(server, stop_event);
+        })
+    }
+
+    fn serve_test_connection(
+        pipe_name: &str,
+        sddl: &str,
+        connected_client: impl FnOnce(HANDLE, HANDLE) + Send + 'static,
+    ) -> thread::JoinHandle<()> {
+        serve_test_connection_owned(pipe_name, sddl, move |pipe, stop| {
+            connected_client(pipe.as_raw_handle(), stop.as_raw_handle());
             unsafe {
-                DisconnectNamedPipe(raw);
+                DisconnectNamedPipe(pipe.as_raw_handle());
             }
         })
     }
@@ -1193,25 +1450,218 @@ mod tests {
         })
     }
 
+    const IMAGE: &str = r"C:\Program Files\FlashLink\flashlink_host.exe";
+
+    /// Session and image the kernel reports for this test process, which is also the client
+    /// of every pipe these tests open.
+    fn this_process() -> (u32, String) {
+        let mut session = 0;
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                    std::process::id(),
+                    &mut session,
+                )
+            },
+            0
+        );
+        (
+            session,
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn ending_over_a_separate_connection(
+        pipe_name: &str,
+        tracker: Arc<Mutex<LeaseTracker>>,
+    ) -> (Response, thread::JoinHandle<()>) {
+        let server = serve_test_connection_owned(pipe_name, PIPE_SDDL, move |pipe, stop| {
+            handle_client(pipe, tracker, stop, mpsc::channel().0);
+        });
+        let client = open_client_pipe_named(pipe_name).unwrap().unwrap();
+        write_sync(
+            client.as_raw_handle(),
+            format_request(Request::Ending).as_bytes(),
+        )
+        .unwrap();
+        let resp = parse_response(&read_line_sync(client.as_raw_handle()).unwrap()).unwrap();
+        (resp, server)
+    }
+
     #[test]
-    fn guard_pipe_eof_retains_display_until_confirmed_recovery() {
-        use crate::privacy_vdd_protocol::LeaseOwner;
+    fn a_separate_connection_may_end_only_the_lease_it_holds() {
+        let (session, image) = this_process();
+        let owner = LeaseOwner { session, logon: 7 };
+
+        // A lease granted to another program cannot be ended from this connection, even
+        // though it runs in the owner's own session.
+        let foreign = Arc::new(Mutex::new(LeaseTracker::default()));
+        foreign.lock().unwrap().acquire(owner, IMAGE).unwrap();
+        let (resp, server) = ending_over_a_separate_connection(
+            &format!(
+                r"\\.\pipe\FlashLinkEndingForeignTest-{}",
+                std::process::id()
+            ),
+            Arc::clone(&foreign),
+        );
+        assert_eq!(resp, Response::Busy);
+        assert!(!foreign.lock().unwrap().ending());
+        server.join().unwrap();
+
+        // The holder's own host may report the confirmed session end.
+        let own = Arc::new(Mutex::new(LeaseTracker::default()));
+        own.lock().unwrap().acquire(owner, &image).unwrap();
+        let (resp, server) = ending_over_a_separate_connection(
+            &format!(r"\\.\pipe\FlashLinkEndingHolderTest-{}", std::process::id()),
+            Arc::clone(&own),
+        );
+        assert_eq!(resp, Response::Ok);
+        assert!(own.lock().unwrap().ending());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_session_end_confirmed_over_the_lease_pipe_never_disconnects_the_owner() {
+        use std::time::{Duration, Instant};
         let owner = LeaseOwner {
             session: 42,
             logon: 7,
         };
         let tracker = Arc::new(Mutex::new(LeaseTracker::default()));
-        tracker.lock().unwrap().acquire(owner).unwrap();
-        let pipe_name = format!(r"\\.\pipe\FlashLinkGuardCrashTest-{}", std::process::id());
+        tracker.lock().unwrap().acquire(owner, IMAGE).unwrap();
+        let pipe_name = format!(r"\\.\pipe\FlashLinkGuardEndingTest-{}", std::process::id());
         let service = Arc::clone(&tracker);
         let server = serve_test_connection(&pipe_name, PIPE_SDDL, move |pipe, stop| {
             let _guard = ServerLeaseGuard {
-                tracker: service,
+                tracker: Arc::clone(&service),
                 wake: mpsc::channel().0,
                 active: true,
             };
             write_all_overlapped(pipe, b"OK\n", stop).unwrap();
-            assert!(!requested_release(pipe, stop));
+            // The notice arrives while the lease is still held, before the guard dies.
+            assert_eq!(
+                requested_release(pipe, stop, &service),
+                LeaseRequests {
+                    released: false,
+                    ending: true,
+                }
+            );
+        });
+        let pipe = open_client_pipe_named(&pipe_name).unwrap().unwrap();
+        assert_eq!(read_line_sync(pipe.as_raw_handle()).unwrap(), "OK");
+        write_sync(pipe.as_raw_handle(), b"ENDING\n").unwrap();
+        assert_eq!(read_line_sync(pipe.as_raw_handle()).unwrap(), "OK");
+        // The guard dies without releasing: the lost lease must never disconnect a session
+        // Windows is already closing.
+        drop(VddLease { pipe });
+        server.join().unwrap();
+        let tracker = tracker.lock().unwrap();
+        assert_eq!(tracker.pending(), Some(owner));
+        assert!(tracker.ending());
+        let mut watch = RecoveryWatch::default();
+        let start = Instant::now();
+        let ending = tracker.ending();
+        assert_eq!(
+            recovery_action(&mut watch, tracker.generation, start, Some(false), ending),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery_action(
+                &mut watch,
+                tracker.generation,
+                start + Duration::from_secs(5),
+                Some(false),
+                ending
+            ),
+            RecoveryAction::Wait
+        );
+        // Without the confirmed notice the same lost lease still protects the desktop.
+        let mut unconfirmed = RecoveryWatch::default();
+        assert_eq!(
+            recovery_action(
+                &mut unconfirmed,
+                tracker.generation,
+                start,
+                Some(false),
+                false
+            ),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery_action(
+                &mut unconfirmed,
+                tracker.generation,
+                start + Duration::from_secs(5),
+                Some(false),
+                false
+            ),
+            RecoveryAction::Disconnect
+        );
+    }
+
+    #[test]
+    fn a_session_windows_is_ending_is_never_disconnected() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        // An unconfirmed visible desktop is never disconnected while Windows ends the
+        // session, even after the usual three seconds.
+        let mut ending_watch = RecoveryWatch::default();
+        assert_eq!(
+            recovery_action(&mut ending_watch, 1, start, Some(false), true),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery_action(&mut ending_watch, 1, later, Some(false), true),
+            RecoveryAction::Wait
+        );
+        // Outside a shutdown the same desktop still gets its one disconnect request.
+        let mut watch = RecoveryWatch::default();
+        assert_eq!(
+            recovery_action(&mut watch, 1, start, Some(false), false),
+            RecoveryAction::Wait
+        );
+        assert_eq!(
+            recovery_action(&mut watch, 1, later, Some(false), false),
+            RecoveryAction::Disconnect
+        );
+        // A hidden desktop is still released during a shutdown.
+        assert_eq!(
+            recovery_action(
+                &mut watch,
+                1,
+                later + Duration::from_secs(1),
+                Some(true),
+                true
+            ),
+            RecoveryAction::Disable
+        );
+    }
+
+    #[test]
+    fn guard_pipe_eof_retains_display_until_confirmed_recovery() {
+        let owner = LeaseOwner {
+            session: 42,
+            logon: 7,
+        };
+        let tracker = Arc::new(Mutex::new(LeaseTracker::default()));
+        tracker.lock().unwrap().acquire(owner, IMAGE).unwrap();
+        let pipe_name = format!(r"\\.\pipe\FlashLinkGuardCrashTest-{}", std::process::id());
+        let service = Arc::clone(&tracker);
+        let server = serve_test_connection(&pipe_name, PIPE_SDDL, move |pipe, stop| {
+            let _guard = ServerLeaseGuard {
+                tracker: Arc::clone(&service),
+                wake: mpsc::channel().0,
+                active: true,
+            };
+            write_all_overlapped(pipe, b"OK\n", stop).unwrap();
+            assert_eq!(
+                requested_release(pipe, stop, &service),
+                LeaseRequests::default()
+            );
         });
         let pipe = open_client_pipe_named(&pipe_name).unwrap().unwrap();
         assert_eq!(read_line_sync(pipe.as_raw_handle()).unwrap(), "OK");
@@ -1222,7 +1672,8 @@ mod tests {
         server.join().unwrap();
         let mut tracker = tracker.lock().unwrap();
         assert_eq!(tracker.pending(), Some(owner));
-        assert_eq!(tracker.acquire(owner), None);
+        assert!(!tracker.ending());
+        assert_eq!(tracker.acquire(owner, IMAGE), None);
         let mut watch = RecoveryWatch::default();
         assert_eq!(
             watch.poll(tracker.generation, Instant::now(), Some(false)),

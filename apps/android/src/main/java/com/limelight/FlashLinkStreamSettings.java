@@ -137,6 +137,11 @@ public final class FlashLinkStreamSettings {
                 ((PreferenceCategory) uiCategory).removePreference(smallIcons);
             }
         }
+        // FlashLink manages virtual wheel and virtual gamepad from the in-stream Control Center.
+        Preference legacyOsc = screen.findPreference("category_onscreen_controls");
+        if (legacyOsc != null) {
+            screen.removePreference(legacyOsc);
+        }
         styleGroup(screen);
     }
 

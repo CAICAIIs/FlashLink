@@ -2,12 +2,14 @@
 mod service_privacy;
 use super::{
     check_legacy_recovery, check_ports,
+    gamepad::State as GamepadState,
     lan::Nearby,
     management::{Api, Credentials},
     privacy_driver::Readiness,
     privacy_time::{desktop_state, Desktop},
     profile::Profile,
     ready,
+    stream_runtime::{self, Runtime},
     windows_job::KillOnClose,
     Options,
 };
@@ -15,7 +17,10 @@ use service_privacy::PrivacySession;
 use std::{
     env, fs,
     net::UdpSocket,
-    os::windows::process::CommandExt,
+    os::windows::{
+        io::{AsHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -28,6 +33,7 @@ pub enum Event {
     StoppedForUpdate,
     Paused(Desktop),
     Privacy(PrivacyControl, String),
+    Gamepad(GamepadControl, String),
     Devices(Result<Vec<super::management::PairedDevice>, String>),
     Status(String),
     Online {
@@ -49,6 +55,7 @@ pub enum Action {
     CheckUpdateIdle,
     StopForUpdate,
     SetPrivacy(bool),
+    InstallGamepad,
     ListDevices,
     Revoke(String),
     Answer(String, bool),
@@ -140,6 +147,142 @@ impl PrivacySetup {
     }
 }
 
+/// What the host may do next about the virtual gamepad driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadControl {
+    Ready,
+    Install,
+    Busy,
+}
+
+/// Tracks the virtual gamepad driver without ever blocking the engine or a running stream.
+enum GamepadSetup {
+    New,
+    Installing(Receiver<Result<GamepadState, String>>),
+    Checked(Result<GamepadState, String>),
+}
+
+impl GamepadSetup {
+    fn install(&mut self, dir: &Path) {
+        if matches!(self, Self::Installing(..)) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::gamepad::install(&dir, std::ptr::null_mut()));
+        });
+        *self = Self::Installing(rx);
+    }
+
+    /// Starts a new engine session from the detection the engine itself was configured with, so an
+    /// answer left over from a previous session can never strand the card without a retry.
+    fn begin_session(&mut self, state: &Result<GamepadState, String>) {
+        if matches!(self, Self::Installing(..)) {
+            // A running install must keep its receiver, or its result would be lost.
+            return;
+        }
+        *self = Self::Checked(state.clone());
+    }
+
+    /// Returns the result of the install that just finished.
+    fn poll(&mut self) -> Option<Result<GamepadState, String>> {
+        let Self::Installing(rx) = self else {
+            return None;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("手柄驱动安装意外中断。".into()),
+        };
+        *self = Self::Checked(outcome.clone());
+        Some(outcome)
+    }
+
+    /// `engine_forwards_gamepads` is what the running engine was started with: a driver that only
+    /// became ready afterwards still needs a new engine instance before it can forward gamepads.
+    fn show(&self, ui: &Sender<Event>, engine_forwards_gamepads: bool) {
+        use GamepadControl::{Busy, Install, Ready};
+        // ViGEmBus is a known offender on machines that enforce memory integrity.
+        let warning = if super::gamepad::memory_integrity() {
+            "\r\n注意：这台电脑已开启内存完整性（核心隔离），ViGEmBus 在部分机器上可能不稳定。"
+        } else {
+            ""
+        };
+        let (control, message) = match self {
+            Self::New => (Busy, "正在检查虚拟手柄驱动…".to_owned()),
+            Self::Installing(_) => (
+                Busy,
+                "正在下载并安装虚拟手柄驱动。若 Windows 请求管理员授权，请确认。".to_owned(),
+            ),
+            Self::Checked(Ok(GamepadState::Ready)) if engine_forwards_gamepads => (
+                Ready,
+                format!("手柄转发已就绪：控制端连接的手柄会映射到这台电脑。{warning}"),
+            ),
+            Self::Checked(Ok(GamepadState::Ready)) => (
+                Busy,
+                "虚拟手柄驱动已就绪，等待重启串流引擎后启用手柄。".to_owned(),
+            ),
+            Self::Checked(Ok(GamepadState::RestartRequired)) => (
+                Busy,
+                "虚拟手柄驱动已安装，需要重启电脑后才能使用手柄。".to_owned(),
+            ),
+            Self::Checked(Ok(GamepadState::Missing)) => (
+                Install,
+                format!(
+                    "未安装虚拟手柄驱动。安装后控制端的手柄才能操控这台电脑；未安装时键鼠串流不受影响。{warning}"
+                ),
+            ),
+            Self::Checked(Ok(GamepadState::Starting)) => {
+                (Install, "虚拟手柄驱动正在启动，请稍后重试。".to_owned())
+            }
+            Self::Checked(Ok(GamepadState::Problem(problem))) => (
+                Install,
+                format!("虚拟手柄驱动状态异常（问题代码 {problem}）。可重新安装。{warning}"),
+            ),
+            Self::Checked(Err(error)) => (
+                Install,
+                format!("{error}未安装驱动时键鼠串流不受影响。"),
+            ),
+        };
+        let _ = ui.send(Event::Gamepad(control, message));
+    }
+}
+
+/// Keeps what the host is asked to do while the engine is still coming up. The native window
+/// disables its install button as soon as it sends the request, so a request that was merely
+/// dropped would leave the user without a prompt and without a way to ask again.
+#[derive(Default)]
+struct StartupCommands {
+    install_gamepad: bool,
+}
+
+impl StartupCommands {
+    /// Returns true when the host has to stop.
+    fn take(&mut self, command: Result<Action, RecvTimeoutError>) -> bool {
+        match command {
+            Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected) => true,
+            Ok(Action::InstallGamepad) => {
+                self.install_gamepad = true;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn install_requested(&self) -> bool {
+        self.install_gamepad
+    }
+}
+
+/// A driver that only became ready after the engine started takes effect on the next engine start.
+fn needs_gamepad_restart(
+    engine_forwards_gamepads: bool,
+    outcome: &Result<GamepadState, String>,
+) -> bool {
+    !engine_forwards_gamepads && matches!(outcome, Ok(GamepadState::Ready))
+}
+
 pub fn profile_dir(options: &Options) -> Result<PathBuf, String> {
     options
         .state_dir
@@ -185,14 +328,23 @@ pub fn serve(
         .map_err(|e| format!("准备串流引擎失败：{e}"))?;
     let dir = std::path::absolute(profile_dir(options)?).map_err(|e| e.to_string())?;
     let mut setup = PrivacySetup::New;
+    let mut gamepad = GamepadSetup::New;
     loop {
         if !wait_for_desktop(&dir, ui, commands)? {
             return Ok(());
         }
         let _ = ui.send(Event::Status("正在启动并验证串流引擎…".into()));
-        match run_engine(options, &engine, &dir, ui, commands, &mut setup)? {
+        match run_engine(
+            options,
+            &engine,
+            &dir,
+            ui,
+            commands,
+            &mut setup,
+            &mut gamepad,
+        )? {
             Exit::Stop => return Ok(()),
-            Exit::DesktopChanged => {}
+            Exit::DesktopChanged | Exit::Restart => {}
         }
     }
 }
@@ -200,6 +352,8 @@ pub fn serve(
 enum Exit {
     Stop,
     DesktopChanged,
+    /// Start a new engine instance on the same profile, e.g. after a driver became available.
+    Restart,
 }
 
 fn wait_for_desktop(
@@ -210,6 +364,11 @@ fn wait_for_desktop(
     let mut last = None;
     let mut recovery: Option<Child> = None;
     loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: never start a recovery it will terminate.
+            super::privacy_vdd_service::notify_ending();
+            return Ok(false);
+        }
         let pending = dir
             .join(super::privacy::MARKER)
             .try_exists()
@@ -244,13 +403,47 @@ fn wait_for_desktop(
     }
 }
 
-/// Finish tearing down the old instance before reusing its ports and profile on unlock.
-fn pause_engine(child: &mut Child) -> Result<Exit, String> {
-    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        child.kill().map_err(|e| e.to_string())?;
-        child.wait().map_err(|e| e.to_string())?;
+/// Finish tearing down the old instance before reusing its ports and profile.
+fn end_engine(handle: &OwnedHandle, exit: Exit) -> Result<Exit, String> {
+    stream_runtime::kill(handle).map_err(|e| e.to_string())?;
+    Ok(exit)
+}
+
+fn pause_engine(handle: &OwnedHandle) -> Result<Exit, String> {
+    end_engine(handle, Exit::DesktopChanged)
+}
+
+fn start_runtime(
+    runtime: &Runtime,
+    base: u16,
+    gamepad: bool,
+    commands: &Receiver<Action>,
+    startup: &mut StartupCommands,
+) -> Result<Option<(stream_runtime::Lease, Api, u32, OwnedHandle)>, String> {
+    let lease = runtime.start(base, gamepad)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        if super::privacy_shutdown::ending() {
+            super::privacy_vdd_service::notify_ending();
+            return Ok(None);
+        }
+        if super::privacy::locked() != Some(false) {
+            break;
+        }
+        if ready(base).unwrap_or(false) {
+            let api = runtime.api(base)?;
+            let pid = api.secure_desktop_process()?;
+            let handle = stream_runtime::process(pid).map_err(|e| e.to_string())?;
+            return Ok(Some((lease, api, pid, handle)));
+        }
+        if lease.stopped().map_err(|e| e.to_string())? {
+            return Err("Windows 已停止系统串流组件".into());
+        }
+        if startup.take(commands.recv_timeout(Duration::from_millis(150))) {
+            return Ok(None);
+        }
     }
-    Ok(Exit::DesktopChanged)
+    Err("系统串流引擎未就绪".into())
 }
 
 fn run_engine(
@@ -260,6 +453,7 @@ fn run_engine(
     ui: &Sender<Event>,
     commands: &Receiver<Action>,
     setup: &mut PrivacySetup,
+    gamepad: &mut GamepadSetup,
 ) -> Result<Exit, String> {
     let base = super::select_port(options.port, check_ports)?;
     let engine_dir = engine.path.parent().ok_or("引擎目录无效")?;
@@ -267,85 +461,183 @@ fn run_engine(
         let program_data = env::var_os("ProgramData").map(PathBuf::from);
         check_legacy_recovery(engine_dir, program_data.as_deref())?;
     }
-    let profile = Profile::prepare(dir, base)
+    // Sunshine forwards client gamepads only while Windows can attach a virtual gamepad, and only
+    // when this engine instance was started with them. The card reports the same detection.
+    let driver = super::gamepad::detect().map_err(|e| format!("无法检查虚拟手柄驱动：{e}"));
+    let engine_forwards_gamepads = matches!(driver, Ok(GamepadState::Ready));
+    let profile = Profile::prepare(dir, base, engine_forwards_gamepads)
         .map_err(|e| format!("无法打开主机配置。请确认 FlashLink 只运行了一次。\r\n{e}"))?;
     if matches!(setup, PrivacySetup::New) {
         setup.start(SetupAction::Startup);
         setup.show(ui);
     }
-    let cert = dir.join("flashlink-cert.pem");
-    let key = dir.join("flashlink-key.pem");
-    let creds = Credentials::create(&profile.auth)?;
+    gamepad.begin_session(&driver);
+    gamepad.show(ui, engine_forwards_gamepads);
+    let mut startup = StartupCommands::default();
+    let supports_runtime = options.sunshine.is_none() && options.state_dir.is_none();
+    let mut runtime = supports_runtime
+        .then(|| Runtime::prepare(&engine.path, dir))
+        .flatten();
+    if super::privacy_shutdown::ending() {
+        super::privacy_vdd_service::notify_ending();
+        return Ok(Exit::Stop);
+    }
+    runtime = runtime.filter(|runtime| runtime.matches_profile(dir));
+    let machine = match runtime.as_ref() {
+        Some(runtime) => match start_runtime(
+            runtime,
+            base,
+            engine_forwards_gamepads,
+            commands,
+            &mut startup,
+        ) {
+            Ok(Some(session)) => Some(session),
+            Ok(None) => return Ok(Exit::Stop),
+            Err(error) => {
+                super::privacy::record(dir, &format!("stream_runtime_start_failed {error}"));
+                let _ = ui.send(Event::Status(format!(
+                    "系统串流组件未就绪，正在启动普通串流：{error}"
+                )));
+                None
+            }
+        },
+        None => None,
+    };
+    if super::privacy_shutdown::ending() {
+        super::privacy_vdd_service::notify_ending();
+        return Ok(Exit::Stop);
+    }
+    if machine.is_none() && super::privacy::locked() != Some(false) {
+        return Ok(Exit::DesktopChanged);
+    }
+    let mut ordinary_job = None;
+    let mut machine_lease = None;
+    let cert;
+    let key;
+    let roster;
+    let engine_path;
+    let api;
+    let engine_pid;
+    let engine_handle;
+    let capture_event;
+    if let Some((lease, manager, pid, handle)) = machine {
+        let runtime = runtime.as_ref().unwrap();
+        machine_lease = Some(lease);
+        cert = runtime.dir.join("host.pem");
+        key = runtime.dir.join("host.key");
+        roster = runtime.dir.join("state.json");
+        engine_path = runtime.exe.clone();
+        api = manager;
+        engine_pid = pid;
+        engine_handle = handle;
+        capture_event = crate::audio::capture_event(pid).map_err(|e| e.to_string())?;
+        runtime.mirror_roster(dir);
+    } else {
+        cert = dir.join("flashlink-cert.pem");
+        key = dir.join("flashlink-key.pem");
+        roster = profile.paired_devices.clone();
+        engine_path = engine.path.clone();
+        let needs_identity = !cert.is_file();
+        let credentials = Credentials::create(&profile.auth)?;
+        let job = KillOnClose::new().map_err(|e| format!("创建进程管理器失败：{e}"))?;
+        profile.remember_stream_log();
+        let mut child = Command::new(&engine.path)
+            .current_dir(engine_dir)
+            .env("FLASHLINK_ENGINE_STATE_DIR", dir)
+            .arg(&profile.config)
+            .args(&profile.overrides)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
+        if let Err(e) = job.attach(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("无法管理串流进程：{e}"));
+        }
+        ordinary_job = Some(job);
+        engine_pid = child.id();
+        engine_handle = child
+            .as_handle()
+            .try_clone_to_owned()
+            .map_err(|e| e.to_string())?;
+        // Create the route event before advertising the engine to clients.
+        capture_event = crate::audio::capture_event(engine_pid)
+            .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        api = loop {
+            if super::privacy_shutdown::ending() {
+                super::privacy_vdd_service::notify_ending();
+                let _ = end_engine(&engine_handle, Exit::Stop);
+                return Ok(Exit::Stop);
+            }
+            if super::privacy::locked() != Some(false) {
+                return pause_engine(&engine_handle);
+            }
+            if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
+                    log_note(&profile.log)
+                ));
+            }
+            if startup.take(commands.recv_timeout(Duration::from_millis(210))) {
+                return Ok(Exit::Stop);
+            }
+            if ready(base).unwrap_or(false) {
+                let api = Api::new(base, &cert, credentials)?;
+                api.pending().map_err(|e| {
+                    format!(
+                        "引擎已监听，但本机管理验证失败：{e}\r\n{}",
+                        log_note(&profile.log)
+                    )
+                })?;
+                break api;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "等待串流引擎在端口 {base} 就绪超时。\r\n{}",
+                    log_note(&profile.log)
+                ));
+            }
+        };
+        if supports_runtime && needs_identity && Runtime::prepare(&engine.path, dir).is_some() {
+            return pause_engine(&engine_handle);
+        }
+        runtime = None;
+    }
+    let _ordinary_job = ordinary_job;
+    let _machine_lease = machine_lease;
+    if startup.install_requested() {
+        gamepad.install(dir);
+        gamepad.show(ui, engine_forwards_gamepads);
+    }
     let name = env::var("COMPUTERNAME")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "FlashLink PC".into());
-    let job = KillOnClose::new().map_err(|e| format!("创建进程管理器失败：{e}"))?;
-    profile.remember_stream_log();
-    let mut child = Command::new(&engine.path)
-        .current_dir(engine_dir)
-        .env("FLASHLINK_ENGINE_STATE_DIR", dir)
-        .arg(&profile.config)
-        .args(&profile.overrides)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn()
-        .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
-    if let Err(e) = job.attach(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("无法管理串流进程：{e}"));
-    }
-    // A paired client can reconnect as soon as the engine starts listening.
-    // Give its first capture object the route event before waiting for readiness.
-    let capture_event = crate::audio::capture_event(child.id())
-        .map_err(|e| format!("无法初始化串流声音路由：{e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let api = loop {
-        if super::privacy::locked() != Some(false) {
-            return pause_engine(&mut child);
-        }
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!(
-                "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
-                log_note(&profile.log)
-            ));
-        }
-        if matches!(
-            commands.recv_timeout(Duration::from_millis(210)),
-            Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected)
-        ) {
-            return Ok(Exit::Stop);
-        }
-        if ready(base).unwrap_or(false) {
-            // Authenticate against the private TLS certificate and freshly generated manager
-            // credentials before advertising the host or calling it ready.
-            let api = Api::new(base, &cert, creds)?;
-            api.pending().map_err(|e| {
-                format!(
-                    "引擎已监听，但本机管理验证失败：{e}\r\n{}",
-                    log_note(&profile.log)
-                )
-            })?;
-            break api;
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "等待串流引擎在端口 {base} 就绪超时。\r\n{}",
-                log_note(&profile.log)
-            ));
-        }
-    };
-    let nearby = Nearby::start(base, &name, &cert, &key).map_err(|e| {
+    let secure_desktop_available = runtime.is_some();
+    let nearby = Nearby::start(
+        base,
+        &name,
+        "Windows 电脑",
+        &cert,
+        &key,
+        &roster,
+        std::sync::Arc::new(crate::wallpaper::WallpaperCache::new(dir.to_owned())),
+        std::sync::Arc::new(move || {
+            !secure_desktop_available && crate::privacy::input_desktop_restricted()
+        }),
+    )
+    .map_err(|e| {
         format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\r\n{e}")
     })?;
     let mut audio =
-        crate::audio::Playback::new(&nearby, &api, ui, child.id(), base, dir, capture_event);
+        crate::audio::Playback::new(&nearby, &api, ui, engine_pid, base, dir, capture_event);
     let _ = ui.send(Event::Online {
         base,
-        exe: engine.path.clone(),
+        exe: engine_path,
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
     let start_wan =
@@ -357,12 +649,36 @@ fn run_engine(
     let mut next_audio_poll = next_poll;
     let mut next_deferred = Instant::now();
     let mut failures = 0;
-    let mut privacy = PrivacySession::new(dir, &nearby, &api, ui, child.id());
+    let mut privacy = PrivacySession::new(
+        dir,
+        &nearby,
+        &api,
+        ui,
+        engine_handle.try_clone().map_err(|e| e.to_string())?,
+    );
     let mut guard_outcome = None;
     let mut last_media = None;
+    let mut restart_for_gamepad = false;
+    let mut gamepad_deferred = false;
     loop {
+        if super::privacy_shutdown::ending() {
+            // Windows is ending this session: stop the guard from protecting the desktop
+            // and leave the engine to Windows instead of pausing or restarting it.
+            if let Some(g) = privacy.guard.as_mut() {
+                g.end_for_shutdown(dir);
+            }
+            // A guard that already exited cannot report this over its lease pipe.
+            super::privacy_vdd_service::notify_ending();
+            return Ok(Exit::Stop);
+        }
         if let Some(owner) = setup.poll(&mut privacy.requested_owner, ui) {
             privacy.setup_finished(owner, active.is_some());
+        }
+        if let Some(outcome) = gamepad.poll() {
+            if needs_gamepad_restart(engine_forwards_gamepads, &outcome) {
+                restart_for_gamepad = true;
+            }
+            gamepad.show(ui, engine_forwards_gamepads);
         }
         if let Some(g) = privacy.guard.as_mut() {
             let exited = g.exited();
@@ -414,10 +730,14 @@ fn run_engine(
                 .try_exists()
                 .map_err(|e| e.to_string())?;
             if ending
-                || (pending && (exited || child.try_wait().map_err(|e| e.to_string())?.is_some()))
+                || (pending
+                    && (exited
+                        || stream_runtime::exit_status(&engine_handle)
+                            .map_err(|e| e.to_string())?
+                            .is_some()))
             {
                 let _ = ui.send(Event::Paused(Desktop::Recovering));
-                return pause_engine(&mut child);
+                return pause_engine(&engine_handle);
             }
             if exited {
                 privacy.guard = None;
@@ -429,10 +749,13 @@ fn run_engine(
                 ));
             }
         }
-        if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+        if let Some(exit) =
+            stream_runtime::exit_status(&engine_handle).map_err(|e| e.to_string())?
+        {
             // The guard marks its own process exit. This also covers the race where the child
             // exits after try_wait above but before RECOVERING arrives on the guard's stdout pipe.
             if exit.code() == Some(super::privacy::ENGINE_EXIT as i32)
+                || super::privacy::locked() != Some(false)
                 || (privacy.guard.is_some() && dir.join(super::privacy::MARKER).exists())
             {
                 let _ = ui.send(Event::Paused(Desktop::Recovering));
@@ -455,6 +778,10 @@ fn run_engine(
                 wan = start_wan();
             }
             Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
+            Ok(Action::InstallGamepad) => {
+                gamepad.install(dir);
+                gamepad.show(ui, engine_forwards_gamepads);
+            }
             Ok(Action::ListDevices) => {
                 let _ = ui.send(Event::Devices(api.devices()));
             }
@@ -463,6 +790,9 @@ fn run_engine(
                     Ok(()) => "已移除设备，下次连接需要重新授权。".into(),
                     Err(error) => format!("移除设备时出错：{error}"),
                 };
+                if let Some(runtime) = &runtime {
+                    runtime.mirror_roster(dir);
+                }
                 let _ = ui.send(Event::Status(status));
             }
             Ok(Action::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
@@ -474,10 +804,16 @@ fn run_engine(
                 let (_, approval, deadline) = active.take().unwrap();
                 let _ = ui.send(Event::Dismiss);
                 let valid = Instant::now() < deadline;
-                let result = api.respond(
-                    &id,
-                    (allow && valid).then_some((approval.pin.as_str(), approval.name.as_str())),
-                );
+                let requested =
+                    (allow && valid).then_some((approval.pin.as_str(), approval.name.as_str()));
+                let result = match (&runtime, requested) {
+                    (Some(runtime), Some((pin, name))) => {
+                        let result = stream_runtime::approve_pair(base, &id, pin, name);
+                        runtime.mirror_roster(dir);
+                        result
+                    }
+                    _ => api.respond(&id, requested),
+                };
                 let status = match result {
                     Ok(true) if allow && valid => "设备已配对，可以开始串流。".into(),
                     Ok(_) if !allow || !valid => "连接请求已拒绝或过期。".into(),
@@ -489,7 +825,14 @@ fn run_engine(
             }
             _ => {}
         }
-        privacy.remote(setup, active.is_some());
+        let gamepad_reply = if engine_forwards_gamepads {
+            "GAMEPAD/1 READY\n"
+        } else if restart_for_gamepad {
+            "GAMEPAD/1 UNAVAILABLE 虚拟手柄驱动已安装，串流结束后将自动启用。\n"
+        } else {
+            "GAMEPAD/1 UNAVAILABLE 请先在电脑端「常规设置 → 手柄转发」安装虚拟手柄驱动。\n"
+        };
+        privacy.remote(setup, active.is_some(), gamepad_reply);
         if Instant::now() >= next_audio_poll || check_update {
             audio.poll();
             next_audio_poll = Instant::now() + audio.poll_interval();
@@ -502,7 +845,7 @@ fn run_engine(
             if let Some(g) = privacy.guard.as_mut() {
                 g.finish(dir, "guard_desktop_unavailable");
             }
-            return pause_engine(&mut child);
+            return pause_engine(&engine_handle);
         }
         privacy.heartbeat();
         if privacy.guard.is_none()
@@ -530,6 +873,29 @@ fn run_engine(
                 continue;
             }
         };
+        if restart_for_gamepad {
+            // A driver that became ready while the engine runs only takes effect on the next start.
+            let idle = active.is_none()
+                && pending.is_empty()
+                && privacy.guard.is_none()
+                && audio.media_idle()
+                && !nearby.may_resume();
+            if idle {
+                let _ = ui.send(Event::Gamepad(
+                    GamepadControl::Busy,
+                    "虚拟手柄驱动已就绪，正在重启串流引擎以启用手柄…".into(),
+                ));
+                return end_engine(&engine_handle, Exit::Restart);
+            }
+            if !gamepad_deferred {
+                gamepad_deferred = true;
+                let _ = ui.send(Event::Gamepad(
+                    GamepadControl::Busy,
+                    "虚拟手柄驱动已就绪。当前有设备正在串流，串流结束后会自动重启串流引擎以启用手柄。"
+                        .into(),
+                ));
+            }
+        }
         if check_update {
             let media_idle = audio.media_idle();
             if !media_idle {
@@ -631,6 +997,104 @@ mod tests {
             Ok(Event::Privacy(PrivacyControl::Enable, _))
         ));
         assert_eq!(setup.poll(&mut old_request, &ui), None);
+    }
+
+    #[test]
+    fn an_install_keeps_its_result_and_a_finished_one_stays_retryable() {
+        let (ui, events) = mpsc::channel();
+        let (done, task) = mpsc::channel();
+        let mut setup = GamepadSetup::Installing(task);
+        assert_eq!(setup.poll(), None);
+        done.send(Ok(GamepadState::Missing)).unwrap();
+        assert_eq!(setup.poll(), Some(Ok(GamepadState::Missing)));
+        assert_eq!(setup.poll(), None);
+        setup.show(&ui, false);
+        let Event::Gamepad(control, text) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Install);
+        assert!(text.contains("未安装"));
+        assert!(text.contains("键鼠串流不受影响"));
+    }
+
+    #[test]
+    fn a_running_driver_offers_nothing_and_a_failed_check_stays_retryable() {
+        let (ui, events) = mpsc::channel();
+        for (outcome, control) in [
+            (Ok(GamepadState::Ready), GamepadControl::Ready),
+            (Ok(GamepadState::RestartRequired), GamepadControl::Busy),
+            (Err("安装失败".to_owned()), GamepadControl::Install),
+        ] {
+            let setup = GamepadSetup::Checked(outcome);
+            setup.show(&ui, true);
+            let Event::Gamepad(shown, _) = events.recv().unwrap() else {
+                panic!("missing gamepad state");
+            };
+            assert_eq!(shown, control);
+        }
+    }
+
+    #[test]
+    fn a_new_engine_session_starts_from_the_detection_the_engine_used() {
+        let (ui, events) = mpsc::channel();
+        // The previous session ended with a running driver; this one starts without it, so the
+        // card has to offer the install again instead of waiting for a restart that cannot help.
+        let mut stale = GamepadSetup::Checked(Ok(GamepadState::Ready));
+        stale.begin_session(&Ok(GamepadState::Missing));
+        stale.show(&ui, false);
+        let Event::Gamepad(control, text) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Install);
+        assert!(text.contains("未安装"), "{text}");
+
+        // A driver that is ready again is reported as ready, not as waiting for a restart.
+        let mut ready = GamepadSetup::Checked(Ok(GamepadState::Missing));
+        ready.begin_session(&Ok(GamepadState::Ready));
+        ready.show(&ui, true);
+        let Event::Gamepad(control, _) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Ready);
+
+        // A running install keeps its receiver, so its result is never dropped.
+        let (done, task) = mpsc::channel();
+        let mut installing = GamepadSetup::Installing(task);
+        installing.begin_session(&Ok(GamepadState::Missing));
+        done.send(Err("安装失败".to_owned())).unwrap();
+        assert_eq!(installing.poll(), Some(Err("安装失败".to_owned())));
+    }
+
+    #[test]
+    fn an_install_request_survives_the_engine_startup_wait() {
+        let mut startup = StartupCommands::default();
+        assert!(!startup.take(Err(RecvTimeoutError::Timeout)));
+        assert!(!startup.install_requested());
+        // The window already disabled its button, so the request must not be dropped.
+        assert!(!startup.take(Ok(Action::InstallGamepad)));
+        assert!(startup.install_requested());
+        assert!(!startup.take(Err(RecvTimeoutError::Timeout)));
+        assert!(startup.install_requested());
+        // Anything else keeps waiting; a stop still ends the host.
+        assert!(!startup.take(Ok(Action::ListDevices)));
+        assert!(startup.take(Ok(Action::Stop)));
+        assert!(startup.take(Err(RecvTimeoutError::Disconnected)));
+    }
+
+    #[test]
+    fn a_driver_that_became_ready_later_cannot_forward_gamepads_yet() {
+        let (ui, events) = mpsc::channel();
+        GamepadSetup::Checked(Ok(GamepadState::Ready)).show(&ui, false);
+        let Event::Gamepad(control, text) = events.recv().unwrap() else {
+            panic!("missing gamepad state");
+        };
+        assert_eq!(control, GamepadControl::Busy);
+        assert!(text.contains("重启串流引擎"), "{text}");
+
+        assert!(needs_gamepad_restart(false, &Ok(GamepadState::Ready)));
+        assert!(!needs_gamepad_restart(true, &Ok(GamepadState::Ready)));
+        assert!(!needs_gamepad_restart(false, &Ok(GamepadState::Starting)));
+        assert!(!needs_gamepad_restart(false, &Err("检查失败".to_owned())));
     }
 
     #[test]

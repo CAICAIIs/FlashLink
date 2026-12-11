@@ -45,7 +45,11 @@ flowchart LR
 
 Flutter 呈现手机设备列表及平板的列表／详情双栏。串流打开后由 Android 原生播放器管理覆盖在画面上的鼠标和工具面板。重连逻辑监听实际媒体回调，使用单调时钟、退避间隔与 15 秒期限；只使用已配对身份，主动断开不触发重连。播放器将分时段的接收帧、提交至 Surface 的帧以及丢帧写入诊断计数。[原生播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [重连策略](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java)
 
-Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 中的主程序都嵌入了 MttVDD 驱动、签名目录和默认配置。启动时只检查本机防窥组件。用户在 Windows 主机上开启防窥且需要写入系统配置时，才会看到管理员授权提示。主窗口和 Sunshine 继续以用户权限运行。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
+Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 中的主程序都嵌入了 MttVDD 驱动、签名目录和默认配置。启动时检查本机防窥组件。用户在 Windows 主机上开启防窥且需要写入系统配置时，Windows 会请求管理员授权。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
+
+Windows 安装包自带 FlashLink Stream Runtime。用户首次批准安装后，主机会随启动请求系统服务在当前已解锁的本机控制台会话运行 DXGI 串流引擎。主机退出、会话锁定或登出时，服务结束引擎。系统引擎使用受保护的配置及配对记录，只有本机管理员能批准新增设备。主机通过本机 TLS 管理接口处理声音、显示器和防窥所需的会话状态。
+
+普通串流期间，Android 使用双向 TLS 发送 `FLASHLINK_STREAM/3` 心跳。已解锁会话切到其他输入桌面时，普通主机会在回复中附上 `RESTRICTED`。系统引擎可以直接捕获安全桌面。兼容旧主机时，Android 按原序号重发 v1 或 v2 心跳。[Windows 桌面状态](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw) · [串流中的权限提示](usage.md#windows-弹出管理员授权时)
 
 Android 通过同一条双向 TLS 控制通道查询和切换防窥。Windows 主机用客户端证书同时核对已启用的配对记录及 Sunshine 当前运行的串流。Sunshine 在 launch/resume 的 TLS 连接上取得客户端证书。多个控制端共享同一个显示守护进程，只有守护进程核实当前仅有 MttVDD 虚拟输出后才回报「已开启」。最后一台设备主动退出时按其选择恢复显示。所有会话失去心跳约 5 秒后进入 15 秒宽限期，超时后守护进程结束串流并等待 Windows 确认锁定，再释放虚拟显示器并恢复实体屏。已授权串流期间的持续显示故障仍使用原布局回退，并向用户报告防窥已退出。[显示拓扑](../crates/host-windows/src/privacy_display.rs) · [隐私守护进程](../crates/host-windows/src/privacy.rs) · [会话控制](../crates/host-windows/src/service_privacy.rs)
 
@@ -76,6 +80,34 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 串流引擎优先使用 Windows 进程回环采集引擎进程树以外的系统播放流。这条路径独立于物理输出，防窥模式使 HDMI 端点下线时可以继续采集。无法打开进程回环时，引擎分别打开可用播放端点的 WASAPI 回环，将音频转换为 48 kHz，按数据包的时间戳对齐并混音。此时各端点的实际采集电平仍取决于其驱动。切回「两端同时播放」或「仅电脑播放」后，引擎恢复原有的端点采集。[引擎补丁](../integrations/sunshine/live-settings.patch) · [微软进程回环说明](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)
 
 声音心跳超出宽限期时，主机检查 Sunshine 是否仍持有媒体音频端口。媒体仍在线时保留当前路由。会话结束时，「跟随」把控制端最后上报的音量和静音状态应用到 Windows 默认输出，其余设备撤销本次临时静音。「保持电脑静音」使仅手机播放时在用的输出继续静音，并保留各端点音量。[媒体端口检查](../crates/host-windows/src/media_transport.cpp) · [Windows Core Audio](../crates/host-windows/src/audio_endpoint.cpp)
+
+## 外设输入链路（Android 控制端）
+
+蓝牙 / USB 键盘、鼠标和手柄由内嵌的 Moonlight 播放器处理，FlashLink 在集成补丁里修正了三类问题。[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch)
+
+**鼠标。** `Game.handleMotionEvent` 原本在指针捕获未生效时直接吞掉所有鼠标事件，包括按键和滚轮。现在未捕获时只记录一次告警并继续处理：坐标模式按设备能力决定并记住，能上报相对轴的设备一律按相对位移转发，鼠标静止时只发按键和滚轮而不会先发一次绝对坐标；不能上报相对轴的设备依次尝试设备坐标范围、笔事件和视图坐标，Activity 级事件（`view == null`）改用窗口坐标映射到视频区域。`AndroidNativePointerCaptureProvider` 只跳过非外部的触屏设备，外部复合外设（例如带触控板的蓝牙键盘）可以正常捕获；`requestPointerCapture()` 被拒绝时记录日志并最多重试 4 次，`isCapturingActive()` 只在视图真正持有捕获时返回真。
+
+**键盘。** `ControllerHandler.isGameControllerDevice()` 原本把 `device == null` 和任何非字母布局的设备判成手柄：前者让按键在上下文缺失时被吞掉，后者会误伤报告为非字母布局的蓝牙键盘。现在无设备时按键盘处理，非字母布局但带打字键（A / Z / 0 / 9 / 空格 / 回车）的设备也交给键盘翻译器。
+
+**手柄与复位。** 新增 `ControllerHandler.releaseAll()`：对已上报给电脑的手柄清零按键、摇杆、扳机和组合键模拟状态，再发送一次归零报文；本来就是中性的手柄不会重复发送。`Game.setInputGrabState(false)`、失焦、暂停、打开控制中心和断开都会调用它，同时 `releaseMouseButtons()` 释放仍按住的鼠标按键。USB 手柄由驱动线程上报完整状态、不经窗口焦点分发，因此新增 `ControllerHandler.setUsbGamepadForwarding()`：失去输入焦点、进入后台或画中画时暂停上报，重新获得焦点后恢复。
+
+**焦点。** 控制中心、悬浮球和面板控件不再设置 `focusable`，物理键盘输入始终回到串流画面；面板收起、对话框关闭、首帧遮罩消失和 `onResume` 时显式调用 `restoreStreamFocus()`，把焦点交回 `StreamView` 并重新申请指针捕获。控制中心是同一窗口内的浮层，打开时不会触发失焦，所以 `open()` 先调用 `releasePhysicalKeys()` 释放已转发的物理按键，再按现有逻辑处理后续按下与松开。录制自定义按键和「输入文字」期间不抢输入框焦点。[播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [控制中心](../apps/android/src/main/java/com/limelight/FlashLinkStreamTools.java) · [悬浮球](../apps/android/src/main/java/com/limelight/FlashLinkControlDock.java)
+
+## 手柄转发
+
+控制端手柄输入由 Moonlight 原生通道上报，主机端由 Sunshine 写入虚拟手柄驱动。FlashLink 只负责让引擎在驱动可用时接受手柄，并在驱动缺失时保持普通串流可用。
+
+引擎配置在每次启动前决定。`profile.rs` 先用 `gamepad::detect()` 读取 ViGEmBus 设备节点状态，只有设备正在运行才写入 `controller=enabled`，否则写 `controller=disabled`。`gamepad_driver` 固定为 `vigembus`，避开 Virtual HID Driver 的许可与提示；`gamepad` 保持引擎默认的 `auto`，由控制端上报的类型决定虚拟手柄类型（PlayStation 风格、带陀螺仪或带触摸板 → DualShock 4，其余 → Xbox 360）。[引擎配置](../crates/host-windows/src/profile.rs) · [驱动检测](../crates/host-windows/src/gamepad.rs)
+
+检测是只读的。`gamepad.rs` 用 SetupDi 枚举当前设备，按硬件 ID 是否包含 `vigembus` 匹配（覆盖 `Root\ViGEmBus` 与 `Nefarius\ViGEmBus\Gen1`），再用 `CM_Get_DevNode_Status` 区分「正在运行」「正在启动」「需要重启」和「状态异常」。多台匹配设备同时存在时，正在运行的设备优先。
+
+安装只在用户点击后发生。主机用 `host_update::fetch`（沿用当前用户的系统代理）把官方 ViGEmBus v1.22.0 安装器下载到状态目录的 `gamepad/`，核对固定大小与 SHA-256 后，用 `ShellExecuteExW` 的 `runas` 提权启动自身的 `--install-gamepad-driver` 子命令；下载路径和目录名作为普通命令行参数传入，不拼进任何脚本源码。提权进程在 `%ProgramData%` 下新建一个无法猜测的目录，`CreateDirectoryW` 在同一次调用里带上完整安全描述符（所有者 Administrators，移除继承，只有 SYSTEM 与 Administrators 可访问），目录因此从未以继承权限存在过，其他账户连读取都不行；无法指定该所有者时整次创建失败，不会退回更弱的描述符。复制进该目录的内容最多为固定的安装包大小（`copy_pinned`），随后才校验大小与 SHA-256 并从该目录执行 `/quiet /norestart /log`，因此尚未通过校验的内容始终只有管理员可读。结束时只删除本次自己创建的副本和目录；副本删除之后，目录与 `install.log` 才单独开放读取（替换目录的列表不会作用于已存在的文件，所以日志另有自己的列表）。随后主机轮询设备状态最多 10 秒。取消授权、校验失败和安装器返回需要重启（3010）分别给出不同提示。
+
+`service.rs` 用 `GamepadSetup` 状态机在后台线程执行安装，主循环只轮询结果，不会阻塞引擎或正在进行的串流；每次启动引擎时，界面直接采用引擎配置所用的那一次 `gamepad::detect()` 结果，不会沿用上一轮会话的旧结论。引擎就绪等待期间收到的安装请求由 `StartupCommands` 保留，引擎就绪后立即执行——原生窗口发出请求后就禁用按钮，请求不能被静默丢弃。安装成功且没有活动会话、没有待授权请求、防窥未开启、媒体空闲时，主机结束并重启引擎，让 `controller=enabled` 生效；否则提示串流结束后自动重启。`ui_bridge.rs` 在快照里增加 `gamepad { control, message }`，并接受 `install_gamepad_driver` 命令。Flutter 控制面板在「常规设置」渲染手柄卡片，Win32 兜底窗口提供同一按钮。[主机状态机](../crates/host-windows/src/service.rs) · [界面桥接](../crates/host-windows/src/ui_bridge.rs) · [兜底窗口](../crates/host-windows/src/gui.rs) · [控制面板](../apps/flashlink_host/lib/pages/settings_page.dart)
+
+驱动就绪后，引擎为每个控制端手柄分配虚拟设备并注册震动通知，电脑端的震动与 DualShock 4 灯条颜色通过同一条加密控制通道回传。会话停止时引擎把键盘、鼠标和手柄状态一并归零，最后一个会话结束且没有运行应用时销毁虚拟手柄。这些行为来自固定版本的 Sunshine。[引擎构建](../crates/host-windows/build-sunshine.sh)
+
+ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机检测到系统开启内存完整性（HVCI）时只在界面提示风险，不阻止安装。
 
 ## 构建
 

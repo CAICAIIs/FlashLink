@@ -115,3 +115,24 @@ jobs:
         run: python -m unittest discover -s crates/host-windows -p test_bundle.py
       - name: Test Windows update and rollback
         run: python -m unittest discover -s release -p test_windows_install.py
+
+  macos:
+    name: macOS host
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            crates
+            release
+            tools/wan-probe
+      - name: Test the Rust workspace on macOS
+        run: cargo test --locked --workspace
+      - name: Build and test macOS wan_bridge router mapping
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+          bash crates/host-macos/build-wan-bridge.sh

@@ -2,14 +2,19 @@
 use super::{Event, PrivacyControl, PrivacySetup, SetupAction};
 use crate::{
     lan::{Nearby, PrivacyOp, StreamOp},
-    lease::{ClientAuth, PairedClients},
     management::{Api, MediaSession},
     privacy::{self, Guard},
     privacy_driver::Readiness,
     privacy_time::STALE,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, path::Path, sync::mpsc::Sender, time::Instant};
+use std::{
+    collections::HashSet,
+    os::windows::io::{AsHandle, OwnedHandle},
+    path::Path,
+    sync::mpsc::Sender,
+    time::Instant,
+};
 
 type Owner = [u8; 32];
 type SessionKey = (Owner, u32);
@@ -69,7 +74,7 @@ pub(super) struct PrivacySession<'a> {
     nearby: &'a Nearby,
     api: &'a Api,
     ui: &'a Sender<Event>,
-    pid: u32,
+    engine: OwnedHandle,
     viewers: Viewers,
     pub(super) guard: Option<Guard>,
     pub(super) requested_owner: Option<SessionKey>,
@@ -83,14 +88,14 @@ impl<'a> PrivacySession<'a> {
         nearby: &'a Nearby,
         api: &'a Api,
         ui: &'a Sender<Event>,
-        pid: u32,
+        engine: OwnedHandle,
     ) -> Self {
         Self {
             dir,
             nearby,
             api,
             ui,
-            pid,
+            engine,
             viewers: Viewers::default(),
             guard: None,
             requested_owner: None,
@@ -101,7 +106,10 @@ impl<'a> PrivacySession<'a> {
 
     fn running(&mut self) -> Result<Vec<MediaSession>, String> {
         let running = self.api.media_sessions()?;
-        let enabled = PairedClients(self.dir.join("flashlink-state.json"), ClientAuth::Paired)
+        let enabled = self
+            .nearby
+            .session_controls
+            .paired_clients()
             .enabled()
             .map_err(|_| "无法读取已授权设备列表。".to_owned())?
             .into_iter()
@@ -120,7 +128,7 @@ impl<'a> PrivacySession<'a> {
         if privacy::reconcile_deferred_restore(self.dir) {
             return Err("正在恢复原显示器布局，请稍后再开启防窥。".into());
         }
-        self.guard = Some(Guard::start(self.dir, self.pid, beat)?);
+        self.guard = Some(Guard::start(self.dir, self.engine.as_handle(), beat)?);
         self.confirmed = false;
         self.last_error = None;
         self.show(PrivacyControl::Busy, "正在切换到防窥模式…");
@@ -241,7 +249,7 @@ impl<'a> PrivacySession<'a> {
         Ok("OFF")
     }
 
-    pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool) {
+    pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool, gamepad_reply: &str) {
         // Use one authenticated engine snapshot for this batch of simultaneous viewers.
         // Reflect a LEAVE immediately in the rest of the batch, before RTSP teardown.
         let requests: Vec<_> = self.nearby.control_requests().take(8).collect();
@@ -261,6 +269,7 @@ impl<'a> PrivacySession<'a> {
                 let session = caller(online, request.owner, request.received_at)?;
                 let op = match &request.op {
                     StreamOp::Privacy(op) => *op,
+                    StreamOp::Gamepad => return Ok(gamepad_reply.to_owned()),
                     StreamOp::Displays(selection) => {
                         if self.guard.is_some()
                             || self.requested_owner.is_some()
@@ -304,6 +313,9 @@ impl<'a> PrivacySession<'a> {
                 .reply
                 .send(reply.unwrap_or_else(|e| match request.op {
                     StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n".to_owned(),
+                    StreamOp::Gamepad => {
+                        format!("GAMEPAD/1 UNAVAILABLE {}\n", e.replace(['\r', '\n'], " "))
+                    }
                     StreamOp::Privacy(_) => {
                         format!("PRIVACY/1 UNAVAILABLE {}\n", e.replace(['\r', '\n'], " "))
                     }

@@ -1,11 +1,16 @@
 use super::privacy_display_plan::{
-    candidate_sort_key, canonical_source_groups, dpi_scale_percent, format_available_target_log,
-    format_call_log, format_display_error, format_indexed_path_log, normalize_origin_positions,
-    normalize_rotation, normalize_scaling, refresh_rate_candidates, refresh_rate_equivalent,
-    relative_dpi_for_percent, rounded_refresh_hz, select_grouped_source_paths, ApplyPersistence,
-    AvailableTargetLogInfo, PathLogInfo, PlanStrategy, MODE_IDX_INVALID,
+    candidate_sort_key, canonical_source_groups, classify_device_bus, classify_monitor_path_tag,
+    combine_mttvdd_identity, dpi_scale_percent, format_available_target_log, format_call_log,
+    format_display_error, format_indexed_path_log, format_vdd_diagnostic_path_log,
+    is_mtt1337_monitor_path, is_mttvdd_hardware_id, normalize_origin_positions, normalize_rotation,
+    normalize_scaling, refresh_rate_candidates, refresh_rate_equivalent, relative_dpi_for_percent,
+    rounded_refresh_hz, select_grouped_source_paths, should_log_vdd_diagnostic_path,
+    ApplyPersistence, AvailableTargetLogInfo, PathLogInfo, PlanStrategy, VddDiagnosticPathLogInfo,
+    MODE_IDX_INVALID,
 };
 use std::{
+    cmp::Reverse,
+    collections::HashMap,
     fs::OpenOptions,
     io::{self, Write},
     mem::size_of,
@@ -380,7 +385,8 @@ impl VirtualPlan {
         if self.active.matches(&now) {
             return Ok(false);
         }
-        now.paths.retain(|p| !is_mttvdd(p.targetInfo.adapterId));
+        let mut cache = IdentityCache::default();
+        now.paths.retain(|p| !cache.is_mttvdd_path(p));
         if !now.paths.is_empty() {
             let targets = now.targets()?;
             if !targets
@@ -589,11 +595,20 @@ impl Topology {
         Self::query(QDC_ONLY_ACTIVE_PATHS)
     }
 
-    pub fn privacy_target_available() -> Result<bool> {
-        Ok(Self::query(QDC_ALL_PATHS)?
-            .paths
-            .iter()
-            .any(available_privacy_path))
+    /// `Some(true)` while a privacy target is available, `Some(false)` when every path is
+    /// definitely not one, and `None` when a path could not be identified. An unknown state
+    /// must never be read as "disabled".
+    pub fn privacy_target_available() -> Result<Option<bool>> {
+        let mut cache = IdentityCache::default();
+        let mut unknown = false;
+        for path in &Self::query(QDC_ALL_PATHS)?.paths {
+            match cache.available_privacy_path(path) {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        Ok(if unknown { None } else { Some(false) })
     }
 
     fn apply_config(
@@ -702,9 +717,10 @@ impl Topology {
     }
 
     pub fn physical_desktop_sizes(&self) -> Vec<(u32, u32)> {
+        let mut cache = IdentityCache::default();
         self.paths
             .iter()
-            .filter(|path| !is_mttvdd(path.targetInfo.adapterId))
+            .filter(|path| !cache.is_mttvdd_path(path))
             .filter_map(|path| path_log_info(path, &self.modes).source_rect)
             .map(|(_, _, width, height)| (width, height))
             .collect()
@@ -712,7 +728,7 @@ impl Topology {
 
     pub fn primary_is_physical(&self) -> bool {
         self.primary_path()
-            .is_some_and(|(path, _)| !is_mttvdd(path.targetInfo.adapterId))
+            .is_some_and(|(path, _)| !is_mttvdd_path(path))
     }
 
     pub fn path_count(&self) -> usize {
@@ -812,9 +828,8 @@ impl Topology {
     }
 
     pub fn has_physical_output(&self) -> bool {
-        self.paths
-            .iter()
-            .any(|p| !is_mttvdd(p.targetInfo.adapterId))
+        let mut cache = IdentityCache::default();
+        self.paths.iter().any(|p| !cache.is_mttvdd_path(p))
     }
 
     pub fn restore(&self, log_dir: Option<&Path>) -> Result<()> {
@@ -906,11 +921,14 @@ impl Topology {
 
     pub fn virtual_only_plan(log_dir: &Path, original: &Self) -> Result<VirtualPlan> {
         let all = Self::query(QDC_ALL_PATHS)?;
+        let mut cache = IdentityCache::default();
+        // A path whose identity could not be read must not be planned on: a privacy
+        // layout built on a misidentified output would leave the physical screen unprotected.
         let mut candidates: Vec<_> = all
             .paths
             .iter()
             .copied()
-            .filter(available_privacy_path)
+            .filter(|path| cache.available_privacy_path(path) == Some(true))
             .collect();
         candidates.sort_by_key(|p| {
             candidate_sort_key(
@@ -919,11 +937,11 @@ impl Topology {
                 p.sourceInfo.id,
             )
         });
+        let secs = now_secs();
         append_display_log(
             log_dir,
             &format!(
-                "{} phase=plan_start original_paths={} all_paths={} all_modes={} mttvdd_candidates={}",
-                now_secs(),
+                "{secs} phase=plan_start original_paths={} all_paths={} all_modes={} mttvdd_candidates={}",
                 original.paths.len(),
                 all.paths.len(),
                 all.modes.len(),
@@ -931,6 +949,7 @@ impl Topology {
             ),
         );
         if candidates.is_empty() {
+            log_vdd_diagnostic_paths_for_topology(log_dir, secs, "plan_no_candidate_path", &all);
             return Err(
                 "Windows 尚未提供防窥显示输出。请稍后再点“开启防窥模式”。如果 Windows 提示需要重启，请先重启电脑。".into(),
             );
@@ -1462,6 +1481,33 @@ mod tests {
     }
 
     #[test]
+    fn hardware_id_buffer_matches_nul_separated_mttvdd_ids() {
+        let mut buf: Vec<u16> = r"PCI\VEN_1002&DEV_1681".encode_utf16().collect();
+        buf.push(0);
+        buf.extend(r"Root\MttVDD".encode_utf16());
+        buf.extend([0, 0]);
+        assert!(hardware_id_buffer_is_mttvdd(&buf, buf.len() * 2));
+
+        let mut phys: Vec<u16> = r"PCI\VEN_1002&DEV_1681".encode_utf16().collect();
+        phys.extend([0, 0]);
+        assert!(!hardware_id_buffer_is_mttvdd(&phys, phys.len() * 2));
+    }
+
+    #[test]
+    #[ignore = "read-only live Windows CCD/SetupAPI probe on local displays"]
+    fn probe_local_display_paths_readonly() {
+        let dir = std::env::temp_dir().join(format!("flashlink-vdd-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let avail = Topology::privacy_target_available().unwrap();
+        log_vdd_diagnostic_paths(&dir, 1700000000, "vdd_wait_path");
+        let log = std::fs::read_to_string(dir.join(DISPLAY_LOG)).unwrap();
+        println!("privacy_target_available={avail:?}\n{log}");
+        assert!(log.contains("phase=vdd_wait_path"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows desktop and an installed MttVDD supporting the primary resolution"]
     fn validate_primary_resolution_on_local_virtual_display() {
         let original = Topology::active().unwrap();
@@ -1650,12 +1696,13 @@ pub fn restore_targets(log_dir: Option<&Path>, wanted: &[Target]) -> Result<bool
     if Topology::active().is_ok_and(|s| s.has_physical_output()) {
         return Ok(false);
     }
+    let mut cache = IdentityCache::default();
     let physical: Vec<(&Target, Vec<DISPLAYCONFIG_PATH_INFO>)> = matched
         .into_iter()
         .filter_map(|(t, paths)| {
             let phys: Vec<_> = paths
                 .into_iter()
-                .filter(|p| !is_mttvdd(p.targetInfo.adapterId))
+                .filter(|p| !cache.is_mttvdd_path(p))
                 .collect();
             (!phys.is_empty()).then_some((t, phys))
         })
@@ -1712,7 +1759,11 @@ pub fn wait_for_mttvdd_state(
 ) -> Result<()> {
     let start = Instant::now();
     loop {
-        if Topology::privacy_target_available().unwrap_or(false) == expected_available {
+        // A failed query proves nothing: an unknown state must never count as reached, or a
+        // virtual display that is still enabled would look disabled.
+        let reached = Topology::privacy_target_available()
+            .is_ok_and(|state| state == Some(expected_available));
+        if reached {
             append_display_log(
                 log_dir,
                 &format!(
@@ -1725,15 +1776,16 @@ pub fn wait_for_mttvdd_state(
             return Ok(());
         }
         if start.elapsed() >= timeout {
+            let secs = now_secs();
             append_display_log(
                 log_dir,
                 &format!(
-                    "{} phase=vdd_wait expected={} status=timeout elapsed_ms={}",
-                    now_secs(),
+                    "{secs} phase=vdd_wait expected={} status=timeout elapsed_ms={}",
                     if expected_available { 1 } else { 0 },
                     start.elapsed().as_millis()
                 ),
             );
+            log_vdd_diagnostic_paths(log_dir, secs, "vdd_wait_path");
             return Err(if expected_available {
                 "防窥显示启用后未能及时就绪，请重试。".into()
             } else {
@@ -1771,50 +1823,143 @@ impl Drop for Devices {
     }
 }
 
-fn available_privacy_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
-    path.targetInfo.targetAvailable != 0 && is_mttvdd(path.targetInfo.adapterId)
+#[derive(Clone, Copy)]
+struct AdapterProbe {
+    status: i32,
+    bus: &'static str,
+    identity: Option<bool>,
 }
 
-fn is_mttvdd(adapter: LUID) -> bool {
+#[derive(Clone, Copy)]
+struct TargetProbe {
+    status: i32,
+    tag: &'static str,
+    parent: &'static str,
+    identity: Option<bool>,
+}
+
+#[derive(Default)]
+struct IdentityCache {
+    adapters: HashMap<(i32, u32), AdapterProbe>,
+    targets: HashMap<(i32, u32, u32), TargetProbe>,
+}
+
+impl IdentityCache {
+    fn adapter_probe(&mut self, adapter: LUID) -> AdapterProbe {
+        *self
+            .adapters
+            .entry((adapter.HighPart, adapter.LowPart))
+            .or_insert_with(|| probe_adapter_mttvdd(adapter))
+    }
+
+    fn target_probe(&mut self, adapter: LUID, target_id: u32) -> TargetProbe {
+        *self
+            .targets
+            .entry((adapter.HighPart, adapter.LowPart, target_id))
+            .or_insert_with(|| probe_target_mttvdd(adapter, target_id))
+    }
+
+    /// `Some(true)` for FlashLink's virtual display path, `Some(false)` for anything else, and
+    /// `None` when neither adapter nor target identity can confirm or rule it out. An unreadable
+    /// identity must stay unknown: treating it as "not a virtual display" would let a recovery
+    /// retire its journal while the display is still enabled.
+    fn mttvdd_path_identity(&mut self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<bool> {
+        let adapter = self.adapter_probe(path.targetInfo.adapterId).identity;
+        if adapter == Some(true) {
+            return Some(true);
+        }
+        let target = self
+            .target_probe(path.targetInfo.adapterId, path.targetInfo.id)
+            .identity;
+        combine_mttvdd_identity(adapter, target)
+    }
+
+    /// `Some(true)` when this path is an available privacy target, `Some(false)` when it is
+    /// definitely not one, and `None` when the path behind it cannot be identified.
+    fn available_privacy_path(&mut self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<bool> {
+        if path.targetInfo.targetAvailable == 0 {
+            return Some(false);
+        }
+        self.mttvdd_path_identity(path)
+    }
+
+    fn is_mttvdd_path(&mut self, path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        self.mttvdd_path_identity(path) == Some(true)
+    }
+}
+
+fn is_mttvdd_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    IdentityCache::default().is_mttvdd_path(path)
+}
+
+fn wide_cstr_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn hardware_id_buffer_is_mttvdd(buf: &[u16], bytes: usize) -> bool {
+    buf[..(bytes / 2).min(buf.len())]
+        .split(|&c| c == 0)
+        .any(|part| !part.is_empty() && is_mttvdd_hardware_id(&String::from_utf16_lossy(part)))
+}
+
+unsafe fn open_device_interface_node(device_path: &[u16]) -> Option<(Devices, SP_DEVINFO_DATA)> {
+    if device_path.first().copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    let h = SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut());
+    if h == -1 {
+        return None;
+    }
+    let set = Devices(h);
+    let mut interface = SP_DEVICE_INTERFACE_DATA {
+        cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as _,
+        ..Default::default()
+    };
+    if SetupDiOpenDeviceInterfaceW(set.0, device_path.as_ptr(), 0, &mut interface) == 0 {
+        return None;
+    }
+    let mut node = SP_DEVINFO_DATA {
+        cbSize: size_of::<SP_DEVINFO_DATA>() as _,
+        ..Default::default()
+    };
+    let mut bytes = 0;
+    // As documented, this size query fills DeviceInfoData, even though detail is not requested.
+    SetupDiGetDeviceInterfaceDetailW(set.0, &interface, ptr::null_mut(), 0, &mut bytes, &mut node);
+    if node.DevInst == 0 {
+        return None;
+    }
+    Some((set, node))
+}
+
+fn probe_adapter_mttvdd(adapter: LUID) -> AdapterProbe {
     // INDIRECT_WIRED also describes actual USB monitors. Identify the PnP hardware ID behind
-    // the CCD adapter interface; neither monitor names nor the connector type identify a VDD.
+    // the CCD adapter interface first, then fall back to target-level verification when a GPU
+    // or WDDM stack exposes the virtual display under a non-MttVDD adapter LUID.
     let mut name = DISPLAYCONFIG_ADAPTER_NAME::default();
     name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
     name.header.size = size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as _;
     name.header.adapterId = adapter;
-    unsafe {
-        if DisplayConfigGetDeviceInfo(&mut name.header) != 0 {
-            return false;
-        }
-        let h = SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut());
-        if h == -1 {
-            return false;
-        }
-        let set = Devices(h);
-        let mut interface = SP_DEVICE_INTERFACE_DATA {
-            cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as _,
-            ..Default::default()
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) };
+    if status != 0 {
+        return AdapterProbe {
+            status,
+            bus: "err",
+            identity: None,
         };
-        if SetupDiOpenDeviceInterfaceW(set.0, name.adapterDevicePath.as_ptr(), 0, &mut interface)
-            == 0
-        {
-            return false;
-        }
-        let mut node = SP_DEVINFO_DATA {
-            cbSize: size_of::<SP_DEVINFO_DATA>() as _,
-            ..Default::default()
+    }
+    let path_str = wide_cstr_to_string(&name.adapterDevicePath);
+    let bus = classify_device_bus(&path_str);
+    let identity = unsafe {
+        let Some((set, node)) = open_device_interface_node(&name.adapterDevicePath) else {
+            return AdapterProbe {
+                status,
+                bus,
+                identity: None,
+            };
         };
+        let mut ids = [0u16; 2048];
         let mut bytes = 0;
-        // As documented, this size query fills DeviceInfoData, even though detail is not requested.
-        SetupDiGetDeviceInterfaceDetailW(
-            set.0,
-            &interface,
-            ptr::null_mut(),
-            0,
-            &mut bytes,
-            &mut node,
-        );
-        let mut ids = [0u16; 1024];
         if SetupDiGetDeviceRegistryPropertyW(
             set.0,
             &node,
@@ -1825,13 +1970,206 @@ fn is_mttvdd(adapter: LUID) -> bool {
             &mut bytes,
         ) == 0
         {
-            return false;
+            None
+        } else {
+            Some(hardware_id_buffer_is_mttvdd(&ids, bytes as usize))
         }
-        ids[..(bytes as usize / 2).min(ids.len())]
-            .split(|c| *c == 0)
-            .any(|part| {
-                let id = String::from_utf16_lossy(part);
-                id.eq_ignore_ascii_case(r"Root\MttVDD") || id.eq_ignore_ascii_case("MttVDD")
-            })
+    };
+    AdapterProbe {
+        status,
+        bus,
+        identity,
+    }
+}
+
+fn probe_target_parent_mttvdd(monitor_device_path: &[u16]) -> Option<bool> {
+    unsafe {
+        let (_set, node) = open_device_interface_node(monitor_device_path)?;
+        let mut parent = 0u32;
+        if CM_Get_Parent(&mut parent, node.DevInst, 0) != CR_SUCCESS || parent == 0 {
+            return None;
+        }
+        let mut reg_type = 0u32;
+        let mut ids = [0u16; 2048];
+        let mut bytes = size_of_val(&ids) as u32;
+        if CM_Get_DevNode_Registry_PropertyW(
+            parent,
+            CM_DRP_HARDWAREID,
+            &mut reg_type,
+            ids.as_mut_ptr().cast(),
+            &mut bytes,
+            0,
+        ) != CR_SUCCESS
+        {
+            return None;
+        }
+        Some(hardware_id_buffer_is_mttvdd(&ids, bytes as usize))
+    }
+}
+
+fn probe_target_mttvdd(adapter: LUID, target_id: u32) -> TargetProbe {
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    name.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as _;
+    name.header.adapterId = adapter;
+    name.header.id = target_id;
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) };
+    if status != 0 {
+        return TargetProbe {
+            status,
+            tag: "err",
+            parent: "unknown",
+            identity: None,
+        };
+    }
+    let path_str = wide_cstr_to_string(&name.monitorDevicePath);
+    if path_str.is_empty() {
+        return TargetProbe {
+            status,
+            tag: "empty",
+            parent: "empty",
+            // No monitor interface is attached to this target, so target-level cannot confirm
+            // MttVDD. An unreadable adapter still keeps the combined identity unknown.
+            identity: Some(false),
+        };
+    }
+    let tag = classify_monitor_path_tag(&path_str);
+    let parent_is_vdd = probe_target_parent_mttvdd(&name.monitorDevicePath);
+    let parent = match parent_is_vdd {
+        Some(true) => "mttvdd",
+        Some(false) => "other",
+        None => "unknown",
+    };
+    let identity = if parent_is_vdd == Some(true) || is_mtt1337_monitor_path(&path_str) {
+        Some(true)
+    } else {
+        parent_is_vdd
+    };
+    TargetProbe {
+        status,
+        tag,
+        parent,
+        identity,
+    }
+}
+
+fn log_vdd_diagnostic_paths(log_dir: &Path, secs: u64, phase: &str) {
+    match Topology::query(QDC_ALL_PATHS) {
+        Ok(all) => log_vdd_diagnostic_paths_for_topology(log_dir, secs, phase, &all),
+        Err(_) => {
+            append_display_log(
+                log_dir,
+                &format!("{secs} phase={phase} status=query_failed"),
+            );
+        }
+    }
+}
+
+fn log_vdd_diagnostic_paths_for_topology(log_dir: &Path, secs: u64, phase: &str, all: &Topology) {
+    let mut selected: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+    for &path in &all.paths {
+        let active = path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+        let available = path.targetInfo.targetAvailable != 0;
+        if !should_log_vdd_diagnostic_path(path.targetInfo.outputTechnology, available, active) {
+            continue;
+        }
+        let key = (
+            path.sourceInfo.adapterId.HighPart,
+            path.sourceInfo.adapterId.LowPart,
+            path.targetInfo.adapterId.HighPart,
+            path.targetInfo.adapterId.LowPart,
+            path.targetInfo.id,
+        );
+        if let Some(existing) = selected.iter_mut().find(|p| {
+            (
+                p.sourceInfo.adapterId.HighPart,
+                p.sourceInfo.adapterId.LowPart,
+                p.targetInfo.adapterId.HighPart,
+                p.targetInfo.adapterId.LowPart,
+                p.targetInfo.id,
+            ) == key
+        }) {
+            let existing_active = existing.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+            let existing_avail = existing.targetInfo.targetAvailable != 0;
+            if (active, available, Reverse(path.sourceInfo.id))
+                > (
+                    existing_active,
+                    existing_avail,
+                    Reverse(existing.sourceInfo.id),
+                )
+            {
+                *existing = path;
+            }
+        } else {
+            selected.push(path);
+        }
+    }
+    if selected.is_empty() {
+        append_display_log(
+            log_dir,
+            &format!(
+                "{secs} phase={phase} status=empty all_paths={}",
+                all.paths.len()
+            ),
+        );
+        return;
+    }
+    selected.sort_by_key(|p| {
+        let active = p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+        let available = p.targetInfo.targetAvailable != 0;
+        (
+            !active,
+            !available,
+            p.targetInfo.adapterId.HighPart,
+            p.targetInfo.adapterId.LowPart,
+            p.targetInfo.id,
+            p.sourceInfo.adapterId.HighPart,
+            p.sourceInfo.adapterId.LowPart,
+            p.sourceInfo.id,
+        )
+    });
+    // Always keep every active or available path; bound inactive indirect paths so drivers
+    // exposing dozens of idle indirect targets cannot crowd out the 256-line report tail.
+    const MAX_INACTIVE_INDIRECT: usize = 16;
+    let mut inactive_indirect = 0usize;
+    selected.retain(|p| {
+        let active = p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0;
+        let available = p.targetInfo.targetAvailable != 0;
+        if active || available {
+            true
+        } else {
+            inactive_indirect += 1;
+            inactive_indirect <= MAX_INACTIVE_INDIRECT
+        }
+    });
+    let mut cache = IdentityCache::default();
+    for (idx, path) in selected.iter().enumerate() {
+        let tgt_adapter = path.targetInfo.adapterId;
+        let adapter_probe = cache.adapter_probe(tgt_adapter);
+        let target_probe = cache.target_probe(tgt_adapter, path.targetInfo.id);
+        let identity = combine_mttvdd_identity(adapter_probe.identity, target_probe.identity);
+        let info = VddDiagnosticPathLogInfo {
+            src_adapter_high: path.sourceInfo.adapterId.HighPart,
+            src_adapter_low: path.sourceInfo.adapterId.LowPart,
+            tgt_adapter_high: tgt_adapter.HighPart,
+            tgt_adapter_low: tgt_adapter.LowPart,
+            source_id: path.sourceInfo.id,
+            target_id: path.targetInfo.id,
+            output_technology: path.targetInfo.outputTechnology,
+            target_available: path.targetInfo.targetAvailable != 0,
+            active: path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0,
+            status_flags: path.targetInfo.statusFlags,
+            adapter_name_status: adapter_probe.status,
+            adapter_bus: adapter_probe.bus,
+            adapter_identity: adapter_probe.identity,
+            target_name_status: target_probe.status,
+            target_tag: target_probe.tag,
+            target_parent: target_probe.parent,
+            identity,
+        };
+        append_display_log(
+            log_dir,
+            &format_vdd_diagnostic_path_log(secs, phase, idx, &info),
+        );
     }
 }

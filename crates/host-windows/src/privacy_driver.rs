@@ -48,10 +48,18 @@ enum Component {
 pub const SETUP_ARGUMENT: &str = "--prepare-privacy-display";
 
 fn launch(window: HWND) -> io::Result<Readiness> {
+    match launch_elevated(window, SETUP_ARGUMENT)? {
+        0 => Ok(Readiness::Ready),
+        ERROR_SUCCESS_REBOOT_REQUIRED => Ok(Readiness::RestartRequired),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+pub(crate) fn launch_elevated(window: HWND, argument: &str) -> io::Result<u32> {
     let exe = std::env::current_exe()?;
     let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
     let verb = wide("runas");
-    let parameter = wide(SETUP_ARGUMENT);
+    let parameter = wide(argument);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as _,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
@@ -89,11 +97,7 @@ fn launch(window: HWND) -> io::Result<Readiness> {
         {
             return Err(io::Error::last_os_error());
         }
-        match code {
-            0 => Ok(Readiness::Ready),
-            ERROR_SUCCESS_REBOOT_REQUIRED => Ok(Readiness::RestartRequired),
-            error => Err(io::Error::from_raw_os_error(error as i32)),
-        }
+        Ok(code)
     }
 }
 
@@ -203,13 +207,15 @@ fn device() -> io::Result<Device> {
     }
 }
 
-fn program_files() -> io::Result<PathBuf> {
+pub(crate) fn program_files() -> io::Result<PathBuf> {
+    known_folder(&FOLDERID_ProgramFiles)
+}
+
+pub(crate) fn known_folder(folder: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     unsafe {
         let mut path = ptr::null_mut();
-        if SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, ptr::null_mut(), &mut path) < 0
-            || path.is_null()
-        {
-            return Err(io::Error::other("无法定位 Program Files"));
+        if SHGetKnownFolderPath(folder, 0, ptr::null_mut(), &mut path) < 0 || path.is_null() {
+            return Err(io::Error::other("无法定位 Windows 系统目录"));
         }
         let mut n = 0;
         while *path.add(n) != 0 {
@@ -460,7 +466,8 @@ fn usable(state: Device, helper_ready: bool) -> io::Result<Option<Readiness>> {
         }
         Device::Running
             if super::privacy_display::Topology::privacy_target_available()
-                .map_err(io::Error::other)? =>
+                .map_err(io::Error::other)?
+                .unwrap_or(false) =>
         {
             Ok(Some(Readiness::Ready))
         }

@@ -94,6 +94,22 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
                                       UINT const message,
                                       WPARAM const wparam,
                                       LPARAM const lparam) noexcept {
+  // Windows ends a session with these two messages, not with WM_CLOSE. Never veto them.
+  // Windows can still cancel a queried shutdown, so the window only stops hiding itself
+  // to the host tray once WM_ENDSESSION confirms this app is closing.
+  if (message == WM_QUERYENDSESSION) {
+    return TRUE;
+  }
+  if (message == WM_ENDSESSION) {
+    // Restart Manager also closes a single app to replace its files, then sends WM_CLOSE.
+    // Exiting normally keeps the installer from timing out or killing this process while
+    // it still holds the files being replaced.
+    if (wparam) {
+      quitting_ = true;
+    }
+    return 0;
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

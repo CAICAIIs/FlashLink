@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "router_mapping.hpp"
 #include <plum/plum.h>
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+#include <cstring>
 #include <fstream>
 
 namespace {
 bool public_ipv4(const char *ip) {
     in_addr parsed{};
     if (inet_pton(AF_INET, ip, &parsed) != 1) return false;
-    const auto &octet = parsed.S_un.S_un_b;
-    if (octet.s_b1 == 0 || octet.s_b1 == 10 || octet.s_b1 == 127 || octet.s_b1 >= 224)
+    uint8_t b[4]{};
+    std::memcpy(b, &parsed.s_addr, sizeof(b));
+    if (b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224)
         return false;
-    return !(octet.s_b1 == 100 && octet.s_b2 >= 64 && octet.s_b2 <= 127) &&
-           !(octet.s_b1 == 169 && octet.s_b2 == 254) &&
-           !(octet.s_b1 == 172 && octet.s_b2 >= 16 && octet.s_b2 <= 31) &&
-           !(octet.s_b1 == 192 && (octet.s_b2 == 168 ||
-               (octet.s_b2 == 0 && (octet.s_b3 == 0 || octet.s_b3 == 2)))) &&
-           !(octet.s_b1 == 198 && (octet.s_b2 == 18 || octet.s_b2 == 19 ||
-               (octet.s_b2 == 51 && octet.s_b3 == 100))) &&
-           !(octet.s_b1 == 203 && octet.s_b2 == 0 && octet.s_b3 == 113);
+    return !(b[0] == 100 && b[1] >= 64 && b[1] <= 127) &&
+           !(b[0] == 169 && b[1] == 254) &&
+           !(b[0] == 172 && b[1] >= 16 && b[1] <= 31) &&
+           !(b[0] == 192 && (b[1] == 168 ||
+               (b[1] == 0 && (b[2] == 0 || b[2] == 2)))) &&
+           !(b[0] == 198 && (b[1] == 18 || b[1] == 19 ||
+               (b[1] == 51 && b[2] == 100))) &&
+           !(b[0] == 203 && b[1] == 0 && b[2] == 113);
 }
 }
 
@@ -30,8 +36,16 @@ void RouterMapping::status(const std::string &value) {
     std::ofstream file(temp, std::ios::binary);
     file << value;
     file.close();
+#ifdef _WIN32
     if (file && MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
         status_ = value;
+#else
+    std::error_code ec;
+    if (file) {
+        fs::rename(temp, target, ec);
+        if (!ec) status_ = value;
+    }
+#endif
 }
 
 RouterMapping::~RouterMapping() {

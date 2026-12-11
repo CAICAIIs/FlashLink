@@ -33,4 +33,5 @@
         <item name="android:textColorPrimary">@color/fl_ink</item>
         <item name="android:textColorSecondary">@color/fl_muted</item>
     </style>
+    <string name="fl_desktop_restricted">Windows switched desktops. If an administrator prompt is open, respond on the PC.</string>
 </resources>

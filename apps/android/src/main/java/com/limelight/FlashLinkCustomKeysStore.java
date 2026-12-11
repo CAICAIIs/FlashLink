@@ -51,13 +51,27 @@ final class FlashLinkCustomKeysStore {
         listeners.add(listener);
     }
 
+    boolean canPin() {
+        return FlashLinkCustomKeys.canPin(entries);
+    }
+
     /** Saves a new shortcut; false when it already exists, is unsupported or the list is full. */
     boolean add(int vk, byte modifiers) {
+        return add(vk, modifiers, false);
+    }
+
+    /** Saves a new shortcut and optionally pins it to the next open screen edge slot. */
+    boolean add(int vk, byte modifiers, boolean pin) {
         if (full() || !FlashLinkCustomKeys.supported(vk)) return false;
         if (FlashLinkCustomKeys.contains(entries, vk, modifiers)) return false;
         float[] spot = FlashLinkCustomKeys.defaultPosition(0);
-        entries.add(new FlashLinkCustomKeys.Entry(FlashLinkCustomKeys.nextId(entries), vk, modifiers,
-                false, spot[0], spot[1]));
+        FlashLinkCustomKeys.Entry entry = new FlashLinkCustomKeys.Entry(
+                FlashLinkCustomKeys.nextId(entries), vk, modifiers, false, spot[0], spot[1]);
+        if (pin && FlashLinkCustomKeys.canPin(entries)) {
+            FlashLinkCustomKeys.placeForPin(entries, entry);
+            entry.pinned = true;
+        }
+        entries.add(entry);
         save();
         return true;
     }

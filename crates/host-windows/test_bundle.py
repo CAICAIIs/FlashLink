@@ -3,12 +3,15 @@
 import importlib.util
 import hashlib
 import io
+import json
 import struct
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 import zipfile
+
+import service_runtime
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("host_bundle", HERE / "bundle.py")
@@ -26,6 +29,68 @@ RELEASE_FILES = {
     "data/icudtl.dat": b"icu",
     "data/flutter_assets/AssetManifest.bin": b"manifest",
 }
+
+
+class EngineLibraries(unittest.TestCase):
+    @staticmethod
+    def archive(files):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as package:
+            for name, contents in files.items():
+                package.writestr(name, contents)
+        return out.getvalue()
+
+    def test_pins_nested_dlls_from_final_archive(self):
+        files = {"Sunshine/zlib1.dll": b"zip", "Sunshine/tools/Extra.DLL": b"dependency",
+                 "Sunshine/FlashLinkStream.exe": b"engine"}
+        manifest = json.loads(bundle.runtime_libraries(self.archive(files)))
+        self.assertEqual(manifest, {"zlib1.dll": hashlib.sha256(b"zip").hexdigest(),
+                                    "tools/extra.dll": hashlib.sha256(b"dependency").hexdigest()})
+
+    def test_rejects_missing_duplicate_and_traversing_dlls(self):
+        for files in [{}, {"Sunshine/ZLIB1.DLL": b"x", "Sunshine/zlib1.dll": b"y"},
+                      {"Sunshine/zlib1.dll": b"x", "Sunshine/../external.dll": b"y"}]:
+            with self.subTest(files=files), self.assertRaises(ValueError):
+                bundle.runtime_libraries(self.archive(files))
+
+
+class ServiceRuntime(unittest.TestCase):
+    def test_rebuilt_runtime_has_an_upgrade_product_code(self):
+        version = "1.2.326"
+        original = {"sunshine.exe": b"engine", "tools/sunshinesvc.exe": b"service"}
+        rebuilt = {**original, "tools/sunshinesvc.exe": b"updated service"}
+        self.assertEqual(service_runtime.product_code(version, original),
+                         service_runtime.product_code(version, dict(reversed(list(original.items())))))
+        self.assertNotEqual(service_runtime.product_code(version, original),
+                            service_runtime.product_code(version, rebuilt))
+
+    def test_runner_resolves_the_patched_engine_without_packaging_the_ui_or_user_profile(self):
+        files = {
+            bundle.ENGINE_MEMBER: b"patched engine",
+            bundle.LEGACY_MEMBER: b"portable UI launcher",
+            "Sunshine/tools/sunshinesvc.exe": b"upstream service",
+            "Sunshine/zlib1.dll": b"zlib",
+            "Sunshine/assets/desktop.png": b"desktop image",
+            "Sunshine/assets/apps.json": b"upstream app launch commands",
+            "Sunshine/flashlink-config/sunshine.conf": b"user config",
+            "Sunshine/machine-stream.conf": b"prep_cmd = unwanted",
+            "Sunshine/wan_bridge.exe": b"user WAN bridge",
+        }
+        image = service_runtime.service_files(EngineLibraries.archive(files))
+        self.assertEqual(set(image), {"sunshine.exe", "tools/sunshinesvc.exe", "zlib1.dll",
+                                      "assets/desktop.png", "assets/apps.json", "machine-stream.conf"})
+        self.assertEqual(image["sunshine.exe"], b"patched engine")
+        settings = dict(line.split(" = ") for line in image["machine-stream.conf"].decode().splitlines()
+                        if line and not line.startswith("#"))
+        self.assertEqual(settings["file_apps"], "../assets/apps.json")
+        self.assertEqual(settings["capture"], "ddx")
+        self.assertEqual(settings["credentials_file"], "auth.json")
+        self.assertNotIn("prep_cmd", settings)
+        self.assertEqual(json.loads(image["assets/apps.json"]),
+                         {"env": {}, "apps": [{"name": "Desktop", "image-path": "desktop.png"}]})
+        del files[bundle.ENGINE_MEMBER]
+        with self.assertRaisesRegex(ValueError, "Missing service runtime member"):
+            service_runtime.service_files(EngineLibraries.archive(files))
 
 
 class BundledDriver(unittest.TestCase):

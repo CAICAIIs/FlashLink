@@ -51,6 +51,11 @@ final class FlashLinkPairedConnection {
     }
 
     static <T> T exchange(SSLContext tls, String host, int base, String message,
+                          Reader<T> reply, FlashLinkDiscovery.RouteBinding binding) throws IOException {
+        return exchange(tls, host, base, message, reply, CONNECT_TIMEOUT_MS, binding);
+    }
+
+    static <T> T exchange(SSLContext tls, String host, int base, String message,
                           Reader<T> reply, int readTimeoutMs) throws IOException {
         return exchange(tls, host, base, message, reply, readTimeoutMs, null);
     }

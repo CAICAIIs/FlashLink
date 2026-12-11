@@ -283,8 +283,73 @@ public final class FlashLinkCustomKeysTest {
         assert !recorder.consumeUp(c);
     }
 
+    private static void categoriesAndPresets() {
+        List<FlashLinkCustomKeys.Choice> catalog = FlashLinkCustomKeys.catalog();
+        Set<Integer> catalogVks = new HashSet<>();
+        for (FlashLinkCustomKeys.Choice choice : catalog) {
+            catalogVks.add(choice.vk);
+        }
+
+        // Non-COMMON categories partition the full catalog with zero duplicates or omissions.
+        Set<Integer> partitioned = new HashSet<>();
+        for (FlashLinkCustomKeys.Category category : FlashLinkCustomKeys.Category.values()) {
+            assert category.label != null && !category.label.isEmpty();
+            List<FlashLinkCustomKeys.Choice> list = FlashLinkCustomKeys.choices(category);
+            assert !list.isEmpty() : "empty category " + category;
+            Set<Integer> seenInTab = new HashSet<>();
+            for (FlashLinkCustomKeys.Choice choice : list) {
+                assert seenInTab.add(choice.vk) : "duplicate in " + category + ": " + choice.vk;
+                assert catalogVks.contains(choice.vk) : "key outside catalog: " + choice.vk;
+                assert FlashLinkCustomKeys.inCategory(category, choice.vk);
+                if (category != FlashLinkCustomKeys.Category.COMMON) {
+                    assert partitioned.add(choice.vk) : "overlapping category key: " + choice.vk;
+                    assert FlashLinkCustomKeys.categoryOf(choice.vk) == category;
+                }
+            }
+        }
+        assert partitioned.equals(catalogVks) : "category partition mismatch";
+        assert FlashLinkCustomKeys.categoryOf(0x60) == null;
+        assert FlashLinkCustomKeys.categoryOf(VK_NONE) == null;
+
+        // QWERTY rows cover all 26 letters in 10 / 9 / 7 layout.
+        List<List<FlashLinkCustomKeys.Choice>> qwerty = FlashLinkCustomKeys.qwertyLetterRows();
+        assert qwerty.size() == 3;
+        assert qwerty.get(0).size() == 10 && qwerty.get(1).size() == 9 && qwerty.get(2).size() == 7;
+        Set<Integer> letters = new HashSet<>();
+        for (List<FlashLinkCustomKeys.Choice> row : qwerty) {
+            for (FlashLinkCustomKeys.Choice choice : row) {
+                assert letters.add(choice.vk);
+                assert FlashLinkCustomKeys.categoryOf(choice.vk) == FlashLinkCustomKeys.Category.LETTERS;
+            }
+        }
+        assert letters.size() == 26;
+
+        // Quick combo presets are distinct, valid, and well-labeled.
+        List<FlashLinkCustomKeys.Preset> presets = FlashLinkCustomKeys.presets();
+        assert presets.size() >= 6;
+        Set<String> presetLabels = new HashSet<>();
+        for (FlashLinkCustomKeys.Preset preset : presets) {
+            assert FlashLinkCustomKeys.supported(preset.vk);
+            assert preset.modifiers != 0;
+            assert preset.label.equals(FlashLinkCustomKeys.label(preset.vk, preset.modifiers));
+            assert presetLabels.add(preset.label) : "duplicate preset " + preset.label;
+        }
+
+        // Responsive column counts stay positive and grow with wider viewports.
+        for (int width : new int[]{240, 320, 380, 440, 540}) {
+            assert FlashLinkCustomKeys.presetColumns(width) >= 2;
+            for (FlashLinkCustomKeys.Category category : FlashLinkCustomKeys.Category.values()) {
+                assert FlashLinkCustomKeys.columnsFor(category, width) >= 3;
+            }
+        }
+        assert FlashLinkCustomKeys.columnsFor(FlashLinkCustomKeys.Category.DIGITS, 440) == 10;
+        assert FlashLinkCustomKeys.columnsFor(FlashLinkCustomKeys.Category.DIGITS, 320) == 5;
+        assert FlashLinkCustomKeys.presetColumns(440) == 4;
+    }
+
     public static void main(String[] args) {
         catalog();
+        categoriesAndPresets();
         labels();
         sending();
         persistence();

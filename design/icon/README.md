@@ -37,6 +37,7 @@
 ## 各端落地规则
 
 - **Android 桌面图标**：`apps/android/src/main/res/` 下直接维护 `@mipmap/fl_launcher` 矢量 Adaptive Icon（`fl_launcher_foreground.xml` / `fl_launcher_background.xml` / `fl_launcher_monochrome.xml`）及 `mipmap-mdpi` 至 `xxxhdpi` 的 `fl_launcher.png` 光栅回退图。
+- **Android TV banner**：`apps/android/src/main/res/drawable-xhdpi/fl_banner.png`（`320×180`，极淡粉蓝微光底板 + 彩色粉蓝字形 + IBM Plex Sans SC SemiBold 字标），供补丁后 Manifest 的 `android:banner` 使用。
 - **Windows EXE 与控制面板**：`crates/host-windows/assets/app_icon.ico` 与 `apps/flashlink_host/windows/runner/resources/app_icon.ico` 均包含 `16 / 20 / 24 / 32 / 48 / 64 / 128 / 256px` 多分辨率帧（`<= 32px` 使用小尺寸光学加粗版）。
 - **Windows 系统托盘**：`crates/host-windows/assets/tray_icon.ico` 使用透明底彩色粉蓝字形（含 `16 / 20 / 24 / 32 / 48px` 多 DPI 帧），由 `crates/host-windows/build.rs` 嵌入资源 ID `2` 并在 `desktop_menu.rs` 按系统托盘 DPI 精准加载。
 - **应用内展示**：

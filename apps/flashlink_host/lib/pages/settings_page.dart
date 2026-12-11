@@ -239,7 +239,96 @@ class _GeneralSettingsTab extends StatelessWidget {
                 snapshot: snapshot,
               ),
             ),
+            const SizedBox(height: FlSpace.lg),
+            FlEntrance(
+              index: offer != null ? 4 : 3,
+              child: _GamepadCard(
+                controller: controller,
+                gamepad: snapshot.gamepad,
+              ),
+            ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Virtual gamepad driver status and the one action the host can take about it.
+class _GamepadCard extends StatelessWidget {
+  const _GamepadCard({required this.controller, required this.gamepad});
+
+  final HostUiController controller;
+  final GamepadInfo gamepad;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    final (label, icon) = switch (gamepad.control) {
+      GamepadControl.ready => ('手柄转发已就绪', Icons.sports_esports_rounded),
+      GamepadControl.install => ('未安装虚拟手柄驱动', Icons.sports_esports_outlined),
+      GamepadControl.busy => ('正在处理虚拟手柄驱动', Icons.sports_esports_outlined),
+    };
+    return FlCard(
+      padding: const EdgeInsets.all(22),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              FlIconBadge(icon, size: 46),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      gamepad.message.isEmpty
+                          ? '正在检查虚拟手柄驱动…'
+                          : gamepad.message,
+                      style: TextStyle(color: palette.muted, height: 1.45),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Tooltip(
+                message: gamepad.canInstall ? '下载官方驱动并安装' : '当前无需安装',
+                child: OutlinedButton.icon(
+                  key: const ValueKey<String>('install-gamepad-driver'),
+                  onPressed: gamepad.canInstall
+                      ? () => unawaited(controller.installGamepadDriver())
+                      : null,
+                  icon: const Icon(Icons.download_rounded, size: 18),
+                  label: const Text('安装手柄驱动'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Icon(Icons.info_outline_rounded, size: 15, color: palette.muted),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '手柄以 Xbox 360 / DualShock 4 模拟接入 Windows。驱动来自官方 ViGEmBus 1.22.0，'
+                  '主机下载后先校验 SHA-256 再安装，安装时需要管理员授权。',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: palette.muted,
+                    height: 1.45,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );

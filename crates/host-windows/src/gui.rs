@@ -1,5 +1,5 @@
 use super::{
-    service::{self, Action, Event, PrivacyControl},
+    service::{self, Action, Event, GamepadControl, PrivacyControl},
     ui_bridge, Options,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -40,6 +40,7 @@ const LOG: usize = 1003;
 const LICENSES: usize = 1006;
 const YES: usize = 1004;
 const NO: usize = 1005;
+const GAMEPAD: usize = 1007;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -50,6 +51,7 @@ enum Input {
     Close(HWND),
 }
 thread_local! {static INPUT:RefCell<Vec<Input>>=const{RefCell::new(Vec::new())};}
+thread_local! {static STATE_DIR:RefCell<Option<PathBuf>>=const{RefCell::new(None)};}
 thread_local! {static SHELL_RESTARTED:Cell<u32>=const{Cell::new(0)};}
 thread_local! {static BUTTON_PROC:Cell<WNDPROC>=const{Cell::new(None)};}
 thread_local! {static HOVER_BUTTON:Cell<HWND>=const{Cell::new(ptr::null_mut())};}
@@ -106,6 +108,21 @@ unsafe extern "system" fn button_wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPAR
         _ => {}
     }
     CallWindowProcW(BUTTON_PROC.with(Cell::get), w, msg, wp, lp)
+}
+
+/// `WM_ENDSESSION` also arrives when Restart Manager closes this app alone to replace its
+/// files. The user stays logged in then, so the privacy guard must keep protecting the
+/// desktop instead of restoring it in plain view.
+fn session_is_ending(wparam: WPARAM, lparam: LPARAM) -> bool {
+    wparam != 0 && (lparam & ENDSESSION_CLOSEAPP as isize) == 0
+}
+
+fn record_session_end(event: &str) {
+    STATE_DIR.with(|d| {
+        if let Some(dir) = d.borrow().as_deref() {
+            super::privacy::record(dir, event);
+        }
+    });
 }
 
 unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -169,6 +186,21 @@ unsafe extern "system" fn wndproc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             0
         }
+        WM_QUERYENDSESSION => {
+            // Never veto a Windows shutdown or logoff. Windows can still cancel it, so the
+            // session is only treated as ending once WM_ENDSESSION confirms it.
+            record_session_end("host_query_end_session");
+            1
+        }
+        WM_ENDSESSION => {
+            if session_is_ending(wp, lp) {
+                // The session is ending now: tell the worker and the privacy guard to stop
+                // protecting the desktop before Windows tears the session down.
+                super::privacy_shutdown::mark_ending();
+                record_session_end("host_end_session");
+            }
+            0
+        }
         WM_CLOSE => {
             INPUT.with(|q| q.borrow_mut().push(Input::Close(w)));
             0
@@ -226,7 +258,7 @@ fn button_spec(id: usize) -> (ButtonKind, u32) {
     match id {
         YES => (ButtonKind::Primary, PAPER),
         RETRY | desktop_menu::PRIVACY => (ButtonKind::Primary, WHITE),
-        FIREWALL => (ButtonKind::Tinted, WHITE),
+        FIREWALL | GAMEPAD => (ButtonKind::Tinted, WHITE),
         NO | desktop_menu::HOST_MENU => (ButtonKind::Secondary, PAPER),
         desktop_menu::DEVICES | desktop_menu::REPORT | LOG | LICENSES | desktop_menu::UPDATE => {
             (ButtonKind::Sidebar, RAIL)
@@ -463,6 +495,13 @@ unsafe fn paint_window(window: HWND, dc: HDC) {
             (198, 300, bounds.right - 18, 455),
             16,
         );
+        bordered_tile(
+            dc,
+            WHITE,
+            CARD_BORDER,
+            (198, 467, bounds.right - 18, 606),
+            16,
+        );
     } else {
         bordered_tile(dc, WHITE, CARD_BORDER, (14, 14, bounds.right - 14, 232), 14);
         tile(dc, SELECTION, (28, 162, bounds.right - 28, 219), 12);
@@ -657,6 +696,14 @@ fn privacy_control(window: HWND, button: HWND, control: PrivacyControl) {
     enable(button, enabled);
     desktop_menu::set_privacy(window, label, enabled);
 }
+fn gamepad_control(button: HWND, control: GamepadControl) {
+    let label = match control {
+        GamepadControl::Install => "安装手柄驱动",
+        GamepadControl::Ready | GamepadControl::Busy => "手柄转发",
+    };
+    set_text(button, label);
+    enable(button, control == GamepadControl::Install);
+}
 pub(crate) fn start(
     options: Options,
     events: mpsc::Sender<Event>,
@@ -676,9 +723,11 @@ pub(crate) fn start(
 pub fn window(options: Options) -> Result<(), String> {
     // Both download formats enter here. Explain Windows prompts before the UI bridge binds
     // a socket or the worker starts the engine and requests driver elevation.
+    let dir = service::profile_dir(&options)?;
+    STATE_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
     if options.sunshine.is_none()
         && !confirm_first_launch(
-            &service::profile_dir(&options)?,
+            &dir,
             std::env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
             explain_first_launch,
         )
@@ -700,7 +749,7 @@ pub fn window(options: Options) -> Result<(), String> {
     if unsafe { RegisterClassW(&wc) } == 0 {
         return Err(io::Error::last_os_error().to_string());
     }
-    let main = window_handle("FlashLink · Windows 主机", ptr::null_mut(), 758, 516);
+    let main = window_handle("FlashLink · Windows 主机", ptr::null_mut(), 758, 652);
     if main.is_null() {
         return Err(format!(
             "无法打开 Windows 窗口：{}",
@@ -849,6 +898,30 @@ pub fn window(options: Options) -> Result<(), String> {
         (216, 413, 156, 34),
         &button_bold,
     );
+    child(
+        main,
+        "STATIC",
+        "手柄转发",
+        PANEL_TITLE as _,
+        (217, 481, 486, 31),
+        &title,
+    );
+    let gamepad_note = child(
+        main,
+        "STATIC",
+        "正在检查虚拟手柄驱动…",
+        PANEL_TEXT as _,
+        (217, 513, 486, 52),
+        &normal,
+    );
+    let gamepad_button = child(
+        main,
+        "BUTTON",
+        "手柄转发",
+        GAMEPAD,
+        (216, 566, 156, 34),
+        &button_font,
+    );
     visible(retry, false);
     enable(firewall, false);
     let consent = window_handle("FlashLink · 连接请求", main, 515, 336);
@@ -913,6 +986,8 @@ pub fn window(options: Options) -> Result<(), String> {
     );
     let mut privacy = PrivacyControl::Busy;
     privacy_control(main, privacy_button, privacy);
+    let mut gamepad = GamepadControl::Busy;
+    gamepad_control(gamepad_button, gamepad);
     let mut tray = desktop_menu::Tray::install(main);
     SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
     visible(main, true);
@@ -970,6 +1045,9 @@ pub fn window(options: Options) -> Result<(), String> {
                     visible(retry, false);
                     privacy = PrivacyControl::Busy;
                     privacy_control(main, privacy_button, privacy);
+                    gamepad = GamepadControl::Busy;
+                    gamepad_control(gamepad_button, gamepad);
+                    set_text(gamepad_note, "请在本机解锁 Windows 后再检查虚拟手柄驱动。");
                     let (heading, explanation)=match state {
                         Desktop::Recovering=>("正在恢复显示","恢复原显示配置后，主机会在桌面可用时自动上线。如果 Windows 暂时拒绝恢复，可在本机解锁后通过“主机 → 本机恢复显示…”确认。"),
                         Desktop::Locked=>("等待本机解锁","Windows 已锁定。请在电脑上解锁，手机和平板随后即可重新发现并直连。"),
@@ -1001,6 +1079,11 @@ pub fn window(options: Options) -> Result<(), String> {
                     privacy = control;
                     privacy_control(main, privacy_button, privacy);
                     set_text(note, &text);
+                }
+                Event::Gamepad(control, text) => {
+                    gamepad = control;
+                    gamepad_control(gamepad_button, gamepad);
+                    set_text(gamepad_note, &text);
                 }
                 Event::Status(text) => set_text(phase, &text),
                 Event::Ask {
@@ -1038,6 +1121,9 @@ pub fn window(options: Options) -> Result<(), String> {
                     privacy = PrivacyControl::Busy;
                     privacy_control(main, privacy_button, privacy);
                     set_text(note, "主机未就绪。请先重新启动串流引擎。");
+                    gamepad = GamepadControl::Busy;
+                    gamepad_control(gamepad_button, gamepad);
+                    set_text(gamepad_note, "主机未就绪。请先重新启动串流引擎。");
                     enable(firewall, false);
                     pending = None;
                     visible(consent, false);
@@ -1142,6 +1228,12 @@ pub fn window(options: Options) -> Result<(), String> {
                     {
                         privacy = PrivacyControl::Busy;
                         privacy_control(main, privacy_button, privacy);
+                    }
+                }
+                Input::Button(GAMEPAD) if gamepad == GamepadControl::Install => {
+                    if commands.send(Action::InstallGamepad).is_ok() {
+                        gamepad = GamepadControl::Busy;
+                        gamepad_control(gamepad_button, gamepad);
                     }
                 }
                 Input::Button(desktop_menu::RESTORE) => {
@@ -1482,6 +1574,16 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn closing_one_app_for_an_update_is_not_a_session_end() {
+        assert!(session_is_ending(1, 0));
+        assert!(session_is_ending(1, ENDSESSION_LOGOFF as isize));
+        // Restart Manager closes a single app while the user stays logged in.
+        assert!(!session_is_ending(1, ENDSESSION_CLOSEAPP as isize));
+        // A cancelled shutdown never ends the session.
+        assert!(!session_is_ending(0, 0));
+    }
+
+    #[test]
     fn first_launch_is_acknowledged_once_and_skips_existing_profiles() {
         let root = std::env::temp_dir().join(format!("flashlink-intro-{}", std::process::id()));
         let fresh = root.join("new");
@@ -1513,7 +1615,8 @@ mod tests {
 
         let line1 = "1795604162 phase=apply strategy=supplied_source_only flags=0x000002a0 status=0 paths=1 modes=1 adapter=0:0x5f4139e9 src=0 tgt=256";
         let line2 = "1795604162 phase=dpi_sync status=unchanged cur_pct=175 target_pct=175";
-        let display_contents = format!("{line1}\nnot a matching line\n{line2}\n");
+        let line3 = "1795604162 phase=vdd_wait_path index=0 src_adapter=0:0x00011df5 tgt_adapter=0:0x00011df5 src=0 tgt=83886336 tech=-2147483648 avail=1 active=1 status_flags=0x00000001 adapter_status=0 adapter_bus=pci adapter_id=false target_status=0 target_tag=mtt1337 target_parent=mttvdd identity=true";
+        let display_contents = format!("{line1}\nnot a matching line\n{line2}\n{line3}\n");
         let events_contents = "1795604162 private\n1795604176 display_reapplied\n";
         let host_log = "[time]: Info: CLIENT CONNECTED\n[time]: Warning: display topology\n";
         fs::write(state_dir.join("privacy-display.log"), display_contents).unwrap();
@@ -1548,7 +1651,7 @@ mod tests {
             .iter()
             .map(|entry| entry.as_str().expect("display log must be plain strings"))
             .collect();
-        assert_eq!(strings, vec![line1, line2]);
+        assert_eq!(strings, vec![line1, line2, line3]);
 
         let events = parsed["privacy_events"]
             .as_array()

@@ -55,7 +55,7 @@ fn check_due() -> bool {
     !recent && fs::write(stamp, []).is_ok()
 }
 
-fn fetch(url: &str, max: u64, output: &mut impl Write) -> io::Result<u64> {
+pub(crate) fn fetch(url: &str, max: u64, output: &mut impl Write) -> io::Result<u64> {
     let mut child = powershell(FETCH_SCRIPT)?
         .env("FLASHLINK_FETCH_URL", url)
         .env(

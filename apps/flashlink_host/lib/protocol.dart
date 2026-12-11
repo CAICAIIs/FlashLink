@@ -200,6 +200,41 @@ class PrivacyInfo {
   bool get busy => control == PrivacyControl.busy;
 }
 
+/// What the host allows next for the virtual gamepad driver.
+enum GamepadControl {
+  ready,
+  install,
+  busy;
+
+  static GamepadControl parse(Object? value) => switch (value) {
+        'ready' => ready,
+        'install' => install,
+        _ => busy,
+      };
+}
+
+/// Virtual gamepad driver status.
+class GamepadInfo {
+  const GamepadInfo({required this.control, required this.message});
+
+  factory GamepadInfo.fromJson(Map<String, Object?>? json) {
+    final data = json ?? const <String, Object?>{};
+    return GamepadInfo(
+      control: GamepadControl.parse(data['control']),
+      message: _string(data['message']),
+    );
+  }
+
+  final GamepadControl control;
+  final String message;
+
+  /// The host is working on the driver and cannot take another request.
+  bool get busy => control == GamepadControl.busy;
+
+  /// Installing the driver is the next useful action.
+  bool get canInstall => control == GamepadControl.install;
+}
+
 /// Download progress in bytes.
 class UpdateProgress {
   const UpdateProgress({required this.done, required this.total});
@@ -299,6 +334,10 @@ class Snapshot {
     required this.engine,
     required this.privacy,
     required this.update,
+    this.gamepad = const GamepadInfo(
+      control: GamepadControl.busy,
+      message: '',
+    ),
     this.address,
     this.wan,
     this.signaling,
@@ -316,6 +355,7 @@ class Snapshot {
         engine: EngineInfo.fromJson(_map(json['engine'])),
         privacy: PrivacyInfo.fromJson(_map(json['privacy'])),
         update: UpdateInfo.fromJson(_map(json['update'])),
+        gamepad: GamepadInfo.fromJson(_map(json['gamepad'])),
         address: _string(json['address']).isEmpty ? null : _string(json['address']),
         wan: _map(json['wan']) == null ? null : WanInfo.fromJson(_map(json['wan'])!),
         signaling: _map(json['signaling']) == null
@@ -338,6 +378,7 @@ class Snapshot {
   final EngineInfo engine;
   final PrivacyInfo privacy;
   final UpdateInfo update;
+  final GamepadInfo gamepad;
   final String? address;
   final WanInfo? wan;
   final SignalSettings? signaling;
@@ -579,6 +620,8 @@ class HostCommand {
   static const HostCommand requestSnapshot = HostCommand('request_snapshot');
   static const HostCommand listDevices = HostCommand('list_devices');
   static const HostCommand togglePrivacy = HostCommand('toggle_privacy');
+  static const HostCommand installGamepadDriver =
+      HostCommand('install_gamepad_driver');
   static const HostCommand restoreDisplay = HostCommand('restore_display');
   static const HostCommand configureFirewall =
       HostCommand('configure_firewall');

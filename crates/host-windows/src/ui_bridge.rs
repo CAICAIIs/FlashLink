@@ -5,11 +5,10 @@
 use crate::{
     host_update::{Client as Updater, Notice, Prompt},
     privacy_time::Desktop,
-    service::{Action, Event, PrivacyControl},
+    service::{Action, Event, GamepadControl, PrivacyControl},
     windows_job::KillOnClose,
     Options,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
@@ -26,186 +25,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const PROTOCOL: u32 = 1;
-const ENV_FRONTEND: &str = "FLASHLINK_HOST_UI_EXE";
-const ENV_PORT: &str = "FLASHLINK_UI_PORT";
-const ENV_TOKEN: &str = "FLASHLINK_UI_TOKEN";
-const MAX_LINE: u64 = 64 * 1024;
+pub use flashlink_host_core::ui_protocol::{
+    ClientMsg, ConsentRequest, ControlKind, DeviceInfo, EngineInfo, EngineState, GamepadInfo,
+    GamepadKind, OfferInfo, PrivacyInfo, ServerMsg, Snapshot, UpdateInfo, UpdateProgress,
+    UpdateState, ENV_FRONTEND, ENV_PORT, ENV_TOKEN, MAX_LINE, PROTOCOL,
+};
 const LOG_TAIL: u64 = 256 * 1024;
 const NOTICE_LIMIT: u64 = 16 * 1024 * 1024; // Same upper bound as the bundle footer.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-
-/// UI -> backend commands.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientMsg {
-    Hello { token: String, protocol: u32 },
-    RequestSnapshot,
-    ListDevices,
-    RevokeDevice { id: String },
-    RespondConsent { id: String, allow: bool },
-    TogglePrivacy,
-    RestoreDisplay,
-    ConfigureFirewall,
-    ImportSignaling { profile: String, activate: bool },
-    RestoreSignaling,
-    ExportReport,
-    RequestLogs,
-    RequestLicenses,
-    CheckUpdate,
-    RespondUpdate { accept: bool },
-    RestartEngine,
-    StopEngine,
-    WindowVisibility { visible: bool },
-    QuitHost,
-}
-
-/// Backend -> UI messages.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMsg {
-    Welcome {
-        protocol: u32,
-        snapshot: Box<Snapshot>,
-    },
-    Snapshot {
-        snapshot: Box<Snapshot>,
-    },
-    Devices {
-        devices: Vec<DeviceInfo>,
-    },
-    Logs {
-        text: String,
-        truncated: bool,
-    },
-    Licenses {
-        text: String,
-    },
-    ReportResult {
-        ok: bool,
-        message: String,
-    },
-    FirewallResult {
-        message: String,
-    },
-    UpdateOffer {
-        from: String,
-        version: String,
-        notes: String,
-    },
-    UpdateNotice {
-        message: String,
-    },
-    Navigate {
-        page: String,
-    },
-    Error {
-        code: String,
-        message: String,
-    },
-    ShowWindow,
-    HideWindow,
-    Quit,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceInfo {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EngineState {
-    Starting,
-    Online,
-    Paused,
-    Failed,
-    Stopped,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineInfo {
-    pub state: EngineState,
-    pub title: String,
-    pub details: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsentRequest {
-    pub id: String,
-    pub name: String,
-    pub address: String,
-    pub code: String,
-}
-
-/// What the privacy button would do next; `busy` means it cannot be pressed now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlKind {
-    Enable,
-    Disable,
-    Busy,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrivacyInfo {
-    pub control: ControlKind,
-    pub active: bool,
-    pub message: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpdateState {
-    Idle,
-    Checking,
-    Available,
-    Downloading,
-    Ready,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateProgress {
-    pub done: u64,
-    pub total: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OfferInfo {
-    pub from: String,
-    pub version: String,
-    pub notes: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateInfo {
-    pub state: UpdateState,
-    pub text: String,
-    pub progress: Option<UpdateProgress>,
-    pub offer: Option<OfferInfo>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Snapshot {
-    #[serde(default)]
-    pub signaling: Option<crate::wan_http::SignalSettings>,
-    #[serde(default)]
-    pub wan: Option<crate::wan::Status>,
-    pub host_name: String,
-    pub host_version: String,
-    pub engine: EngineInfo,
-    pub address: Option<String>,
-    pub port: Option<u16>,
-    pub consent: Option<ConsentRequest>,
-    pub privacy: PrivacyInfo,
-    pub devices: Option<Vec<DeviceInfo>>,
-    pub update: UpdateInfo,
-    pub firewall_available: bool,
-    pub firewall_busy: bool,
-    pub report_busy: bool,
-}
 
 /// Backend view of the host, folded from service events and rendered as snapshots.
 pub struct State {
@@ -218,6 +45,7 @@ pub struct State {
     exe: Option<PathBuf>,
     consent: Option<ConsentRequest>,
     privacy: PrivacyInfo,
+    gamepad: GamepadInfo,
     devices: Option<Vec<DeviceInfo>>,
     update: UpdateInfo,
     firewall_busy: bool,
@@ -238,6 +66,13 @@ fn busy_privacy(message: &str) -> PrivacyInfo {
     PrivacyInfo {
         control: ControlKind::Busy,
         active: false,
+        message: message.into(),
+    }
+}
+
+fn busy_gamepad(message: &str) -> GamepadInfo {
+    GamepadInfo {
+        control: GamepadKind::Busy,
         message: message.into(),
     }
 }
@@ -266,6 +101,7 @@ impl State {
             exe: None,
             consent: None,
             privacy: busy_privacy("防窥模式默认关闭。开启后，桌面只在已连接的远程设备上显示。"),
+            gamepad: busy_gamepad("正在检查虚拟手柄驱动…"),
             devices: None,
             update: idle_update(),
             firewall_busy: false,
@@ -285,6 +121,7 @@ impl State {
             port: self.port,
             consent: self.consent.clone(),
             privacy: self.privacy.clone(),
+            gamepad: self.gamepad.clone(),
             devices: self.devices.clone(),
             update: self.update.clone(),
             firewall_available: self.exe.is_some(),
@@ -346,6 +183,7 @@ impl State {
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("正在准备内置防窥功能。");
+        self.gamepad = busy_gamepad("正在检查虚拟手柄驱动…");
         self.dirty = true;
     }
 
@@ -360,6 +198,7 @@ impl State {
         self.port = None;
         self.consent = None;
         self.privacy = busy_privacy("串流引擎已停止，防窥模式不可用。");
+        self.gamepad = busy_gamepad("串流引擎已停止，手柄转发不可用。");
         self.dirty = true;
     }
 
@@ -402,6 +241,16 @@ impl State {
                         PrivacyControl::Busy => ControlKind::Busy,
                     },
                     active: *control == PrivacyControl::Disable,
+                    message: text.clone(),
+                };
+            }
+            Event::Gamepad(control, text) => {
+                self.gamepad = GamepadInfo {
+                    control: match control {
+                        GamepadControl::Ready => GamepadKind::Ready,
+                        GamepadControl::Install => GamepadKind::Install,
+                        GamepadControl::Busy => GamepadKind::Busy,
+                    },
                     message: text.clone(),
                 };
             }
@@ -454,6 +303,7 @@ impl State {
                 self.port = None;
                 self.consent = None;
                 self.privacy = busy_privacy("主机未就绪。请先重新启动串流引擎。");
+                self.gamepad = busy_gamepad("主机未就绪。请先重新启动串流引擎。");
             }
         }
         self.dirty = true;
@@ -1107,6 +957,9 @@ impl Session {
                 }
             }
             ClientMsg::TogglePrivacy => self.toggle_privacy(),
+            ClientMsg::InstallGamepadDriver => {
+                let _ = self.commands.send(Action::InstallGamepad);
+            }
             ClientMsg::RestoreDisplay => self.restore_display(),
             ClientMsg::ConfigureFirewall => self.configure_firewall(),
             ClientMsg::ImportSignaling { profile, activate } => {
@@ -1589,6 +1442,24 @@ mod tests {
         assert_eq!(snapshot.engine.state, EngineState::Stopped);
         assert_eq!(snapshot.privacy.control, ControlKind::Busy);
         assert!(snapshot.port.is_none());
+    }
+
+    #[test]
+    fn gamepad_events_map_to_the_control_the_panel_shows() {
+        let mut state = State::new("PC".into());
+        assert_eq!(state.snapshot().gamepad.control, GamepadKind::Busy);
+        state.apply(&Event::Gamepad(GamepadControl::Install, "missing".into()));
+        let gamepad = state.snapshot().gamepad;
+        assert_eq!(gamepad.control, GamepadKind::Install);
+        assert_eq!(gamepad.message, "missing");
+        state.apply(&Event::Gamepad(GamepadControl::Ready, "ready".into()));
+        assert_eq!(state.snapshot().gamepad.control, GamepadKind::Ready);
+        state.apply(&Event::Failed("port busy".into()));
+        assert_eq!(state.snapshot().gamepad.control, GamepadKind::Busy);
+        assert_eq!(
+            decode(r#"{"type":"install_gamepad_driver"}"#).unwrap(),
+            ClientMsg::InstallGamepadDriver
+        );
     }
 
     #[test]

@@ -9,6 +9,37 @@ import javax.net.ssl.SSLHandshakeException;
 final class FlashLinkAudioControl {
     enum Reply { OK, NO, AUDIO_ROUTE_IN_USE }
 
+    interface WireRequest {
+        String send(String message) throws IOException;
+    }
+
+    /** Old hosts reject v3 before applying the report. Replay the same sequence once. */
+    static final class LiveHeartbeat {
+        private boolean legacy;
+        boolean restricted;
+
+        Reply send(WireRequest request, String message) throws IOException {
+            if (!legacy) {
+                int fields = message.indexOf(' ');
+                String extended = fields < 0 ? "FLASHLINK_STREAM/3" : "FLASHLINK_STREAM/3" + message.substring(fields);
+                String line = request.send(extended);
+                if (!line.equals("NO")) {
+                    int split = line.indexOf(' ');
+                    if (split < 0) throw new IOException("Incomplete desktop status");
+                    String desktop = line.substring(0, split);
+                    if (!desktop.equals("RESTRICTED") && !desktop.equals("READY")) {
+                        throw new IOException("Unknown desktop status");
+                    }
+                    Reply audio = parseReply(line.substring(split + 1));
+                    restricted = desktop.equals("RESTRICTED");
+                    return audio;
+                }
+                legacy = true;
+            }
+            return parseReply(request.send(message));
+        }
+    }
+
     /** State of one lease. Its owner serializes lifecycle events and report snapshots. */
     static final class Session {
         final long id;
@@ -55,17 +86,25 @@ final class FlashLinkAudioControl {
     }
 
     static Reply readReply(InputStream input) throws IOException {
+        return parseReply(readLine(input));
+    }
+
+    private static Reply parseReply(String value) throws IOException {
+        switch (value) {
+            case "OK": return Reply.OK;
+            case "NO": return Reply.NO;
+            case "AUDIO_ROUTE_IN_USE": return Reply.AUDIO_ROUTE_IN_USE;
+            default: throw new IOException("Unknown audio control reply");
+        }
+    }
+
+    static String readLine(InputStream input) throws IOException {
         byte[] line = new byte[32];
         for (int length = 0; length < line.length; length++) {
             int next = input.read();
             if (next == -1) break;
             if (next == '\n') {
-                switch (new String(line, 0, length, StandardCharsets.US_ASCII)) {
-                    case "OK": return Reply.OK;
-                    case "NO": return Reply.NO;
-                    case "AUDIO_ROUTE_IN_USE": return Reply.AUDIO_ROUTE_IN_USE;
-                    default: throw new IOException("Unknown audio control reply");
-                }
+                return new String(line, 0, length, StandardCharsets.US_ASCII);
             }
             line[length] = (byte) next;
         }

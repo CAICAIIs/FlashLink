@@ -48,8 +48,14 @@ final class FlashLinkControlDock extends FrameLayout {
         widthFraction = preferences.getFloat("width_fraction", preferences.getBoolean("right", true) ? 1f : 0f);
         heightFraction = preferences.getFloat("height_fraction", 0.35f);
 
+        // Keyboard focus has to stay on the stream view while the dock is attached.
+        setFocusable(false);
+        setFocusableInTouchMode(false);
+
         outside = new View(context);
         outside.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        outside.setFocusable(false);
+        outside.setFocusableInTouchMode(false);
         outside.setOnClickListener(v -> dismiss.run());
         outside.setVisibility(GONE);
         addView(outside, new LayoutParams(-1, -1));
@@ -80,6 +86,8 @@ final class FlashLinkControlDock extends FrameLayout {
         RippleDrawable ripple = new RippleDrawable(ColorStateList.valueOf(0x40ffffff), disc, null);
         orb.setBackground(new InsetDrawable(ripple, dp(7)));
         orb.setElevation(dp(3));
+        orb.setFocusable(false);
+        orb.setFocusableInTouchMode(false);
         orb.setOnClickListener(v -> toggle.run());
         orb.setOnTouchListener((v, event) -> touchOrb(event));
         addView(orb, new LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.LEFT));

@@ -176,6 +176,10 @@ class HostUiController extends ChangeNotifier {
 
   Future<void> togglePrivacy() => send(HostCommand.togglePrivacy);
 
+  /// Asks the host to download, verify and install the virtual gamepad driver.
+  Future<void> installGamepadDriver() =>
+      send(HostCommand.installGamepadDriver);
+
   Future<void> restoreDisplay() => send(HostCommand.restoreDisplay);
 
   Future<void> configureFirewall() => send(HostCommand.configureFirewall);

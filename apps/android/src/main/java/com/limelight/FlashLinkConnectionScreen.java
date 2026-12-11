@@ -93,8 +93,8 @@ final class FlashLinkConnectionScreen extends Dialog {
         getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
     }
 
-    void awaitFirstFrame() {
-        detail.setText("已连接，正在等待桌面画面…");
+    void awaitFirstFrame(boolean restricted) {
+        detail.setText(restricted ? getContext().getString(R.string.fl_desktop_restricted) : "已连接，正在等待桌面画面…");
     }
 
     static GradientDrawable backdrop(FlashLinkDesign.Palette palette) {

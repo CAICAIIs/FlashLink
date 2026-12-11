@@ -14,6 +14,8 @@
 #endif
 #ifdef _WIN32
 #include <shellapi.h>
+#endif
+#ifdef FLASHLINK_HAS_ROUTER_MAPPING
 #include "router_mapping.hpp"
 #endif
 
@@ -354,7 +356,7 @@ void run(const Settings &s) {
     rtc::PeerConnection peer(config);
     Channels channels;
     std::function<void(rtc::Description &)> prepare_local;
-#ifdef _WIN32
+#ifdef FLASHLINK_HAS_ROUTER_MAPPING
     RouterMapping router(s.directory);
     if (!s.client && !s.stun.empty() && mode != IceMode::RelayRequired) {
         prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
@@ -386,7 +388,7 @@ void run(const Settings &s) {
             if (fs::exists(s.directory / "stop")) break;
             next_stop_check = now + 100ms;
         }
-#ifdef _WIN32
+#ifdef FLASHLINK_HAS_ROUTER_MAPPING
         router.refresh(now);
 #endif
         auto state = peer.state();

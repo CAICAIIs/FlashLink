@@ -44,6 +44,10 @@ public final class FlashLinkTouchGestureTest {
             feedback.add((start ? "down " : "move ") + x + " " + y + " " + time);
         }
         public void clearFeedback() { feedback.clear(); }
+        public void claimTrackpad() { events.add("claim"); }
+        public void trackpadMove(float dx, float dy) {
+            if (dx != 0 || dy != 0) events.add("move " + dx + " " + dy);
+        }
         public long now() { return clock; }
         public void at(long time, Runnable task) { pending.put(task, time); }
         public void remove(Runnable task) { pending.remove(task); }
@@ -463,9 +467,127 @@ public final class FlashLinkTouchGestureTest {
         f.expect();
 
         f.touch.down(9, 400, 400, 300, true);
-        f.advance(1000); // Native trackpad owns all single-finger clicks and drags.
+        f.advance(1000); // A held finger claims the pointer and holds the left button.
+        f.expect("claim", "left down", "haptic");
         f.touch.up(9, 400, 400, 1000);
+        f.expect("left up");
+    }
+
+    private static void trackpadLongPressDrag() {
+        Fixture f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(499);
         f.expect();
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.move(7, 430, 410, 520);
+        f.expect("move 30.0 10.0");
+        f.touch.up(7, 440, 410, 540);
+        f.expect("move 10.0 0.0", "left up");
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 440, 400, 100); // Moving the pointer first keeps the native path.
+        f.advance(1000);
+        f.touch.up(7, 440, 400, 1000);
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 426, 400, 150); // 26 px leaves Moonlight's 20 px tap bounds.
+        f.advance(1000);
+        f.touch.up(7, 426, 400, 1000);
+        f.expect(); // A nudge before the hold must not press the button.
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 410, 400, 100);
+        f.touch.move(7, 400, 400, 150); // Back inside the bounds, but 20 px of travel.
+        f.touch.move(7, 408, 400, 200); // 28 px of travel cancels the native drag timer.
+        f.advance(1000);
+        f.touch.up(7, 408, 400, 1000);
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 412, 400, 100); // 12 px of travel stays inside both native limits.
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.up(7, 412, 400, 520);
+        f.expect("left up");
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 422, 400, 60); // 22 px: past the native bounds, inside the tap tolerance.
+        f.touch.secondDown(2, 422, 400, 600, 400);
+        f.touch.pointerUp(2);
+        f.touch.up(7, 422, 400, 160); // Both fingers lift within 160 ms.
+        f.expect("right down"); // The two-finger tap keeps its own 32 px tolerance.
+        f.advance(210);
+        f.expect("right up");
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.up(7, 400, 400, 120); // A tap still belongs to the native context.
+        f.advance(1000);
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.touch.move(7, 405, 400, 200);
+        f.clock = 600; // The final sample arrives before the queued timer.
+        f.touch.up(7, 410, 400, 600);
+        f.expect("claim", "left down", "haptic", "move 5.0 0.0", "left up");
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.cancel(); // Focus loss, display change or host disconnect.
+        f.expect("left up");
+        f.touch.up(7, 400, 400, 600);
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.secondDown(2, 400, 400, 600, 400); // A second finger ends the drag.
+        f.expect("left up");
+        f.touch.pointerUp(2);
+        f.touch.up(7, 400, 400, 600);
+        f.advance(1000);
+        f.expect(); // The sequence cannot become a two-finger right click.
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.secondDown(2, 400, 400, 600, 400); // The drag hands over to two fingers.
+        f.expect("left up");
+        f.touch.twoMove(7, 400, 480, 2, 600, 480); // Both fingers move down 80 px.
+        f.expect("wheel 90");
+        f.touch.cancel();
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.secondDown(2, 400, 400, 600, 400);
+        f.expect("left up");
+        f.touch.twoMove(7, 300, 400, 2, 700, 400); // Spreading still zooms after a drag.
+        if (!f.touch.isTransforming()) throw new AssertionError("Pinch lost after a drag");
+        f.touch.cancel();
+        f.expect();
+
+        f = new Fixture(8, 2);
+        f.touch.down(7, 400, 400, 0, true);
+        f.advance(500);
+        f.expect("claim", "left down", "haptic");
+        f.touch.down(8, 400, 400, 600, false); // Switching to direct touch releases the button.
+        f.expect("left up");
+
     }
 
     public static void main(String[] args) {
@@ -483,6 +605,7 @@ public final class FlashLinkTouchGestureTest {
         trackpadTap();
         trackpadGesturesDoNotClick();
         trackpadTapCancellation();
+        trackpadLongPressDrag();
         System.out.println("Touch gesture tests passed");
     }
 }

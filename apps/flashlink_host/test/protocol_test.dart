@@ -34,6 +34,10 @@ const Map<String, Object?> _welcomeJson = <String, Object?>{
       'active': true,
       'message': '防窥已开启',
     },
+    'gamepad': <String, Object?>{
+      'control': 'install',
+      'message': '未安装虚拟手柄驱动。',
+    },
     'devices': <Object?>[
       <String, Object?>{'id': 'dev-1', 'name': 'Pixel', 'enabled': true},
     ],
@@ -72,6 +76,9 @@ void main() {
     expect(snapshot.consent?.code, '482913');
     expect(snapshot.privacy.control, PrivacyControl.disable);
     expect(snapshot.privacy.active, isTrue);
+    expect(snapshot.gamepad.control, GamepadControl.install);
+    expect(snapshot.gamepad.canInstall, isTrue);
+    expect(snapshot.gamepad.message, '未安装虚拟手柄驱动。');
     expect(snapshot.devices, hasLength(1));
     expect(snapshot.devices!.single.id, 'dev-1');
     expect(snapshot.update.state, UpdateState.downloading);
@@ -102,6 +109,8 @@ void main() {
     expect(snapshot.wan, isNull);
     expect(snapshot.engine.state, EngineState.starting);
     expect(snapshot.privacy.control, PrivacyControl.busy);
+    expect(snapshot.gamepad.control, GamepadControl.busy);
+    expect(snapshot.gamepad.canInstall, isFalse);
     expect(snapshot.update.progress, isNull);
     expect(snapshot.update.offer, isNull);
   });
@@ -221,6 +230,7 @@ void main() {
       (HostCommand.requestSnapshot, 'request_snapshot'),
       (HostCommand.listDevices, 'list_devices'),
       (HostCommand.togglePrivacy, 'toggle_privacy'),
+      (HostCommand.installGamepadDriver, 'install_gamepad_driver'),
       (HostCommand.restoreDisplay, 'restore_display'),
       (HostCommand.configureFirewall, 'configure_firewall'),
       (HostCommand.exportReport, 'export_report'),

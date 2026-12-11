@@ -4,9 +4,15 @@ use crate::{privacy::session_details, privacy_vdd_protocol::LeaseOwner};
 use std::{io, ptr};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_CTX_WINSTATION_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
+        CloseHandle, ERROR_CTX_WINSTATION_NOT_FOUND, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+        HANDLE,
     },
-    System::{Pipes::GetNamedPipeClientSessionId, Registry::*, RemoteDesktop::*},
+    System::{
+        Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId},
+        Registry::*,
+        RemoteDesktop::*,
+        Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
+    },
 };
 
 // A service restart in the same boot must honor an outstanding lease. Windows
@@ -96,6 +102,29 @@ pub(super) fn pipe_session(raw: HANDLE) -> io::Result<u32> {
         return Err(io::Error::other("无效的桌面会话"));
     }
     Ok(id)
+}
+
+/// Full image path of the process on the other end of a pipe connection. The kernel supplies
+/// it, so it identifies a verified lease holder without trusting anything the client sent.
+pub(super) fn pipe_image(raw: HANDLE) -> io::Result<String> {
+    let mut pid = 0;
+    if unsafe { GetNamedPipeClientProcessId(raw, &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = [0u16; 512];
+    let mut len = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(process);
+    }
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
 pub(super) fn owner(raw: HANDLE) -> io::Result<LeaseOwner> {

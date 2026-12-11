@@ -59,6 +59,7 @@ public final class FlashLinkGame extends Game {
     private FlashLinkVirtualKeyboard virtualKeyboard;
     private volatile FlashLinkStreamStatus streamStatus;
     private boolean poorConnection;
+    private boolean desktopRestricted;
     private FlashLinkStreamTouch streamTouch;
     private final SharedPreferences.OnSharedPreferenceChangeListener trackpadPreferenceChanged = (prefs, key) -> {
         if (key == null || FlashLinkTrackpadPreferences.KEY.equals(key)) {
@@ -72,6 +73,10 @@ public final class FlashLinkGame extends Game {
     private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
     private Future<?> displayTask;
     private final Runnable displayPoll = () -> displays().poll();
+    private final ExecutorService gamepadSender = Executors.newSingleThreadExecutor();
+    private Future<?> gamepadStatusTask;
+    private FlashLinkGamepadStatus.Reply gamepadStatusReply =
+            new FlashLinkGamepadStatus.Reply(FlashLinkGamepadStatus.State.UNKNOWN, "");
     private final FlashLinkDisplayControl displays = new FlashLinkDisplayControl(new FlashLinkDisplayControl.Listener() {
         @Override public void request(long token, String id) { requestDisplays(token, id); }
         @Override public void changed() { if (tools != null) tools.refreshDisplays(); }
@@ -263,6 +268,7 @@ public final class FlashLinkGame extends Game {
         displays.menu(false);
         timer.removeCallbacks(displayPoll);
         displaySender.shutdownNow();
+        gamepadSender.shutdownNow();
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
@@ -336,7 +342,7 @@ public final class FlashLinkGame extends Game {
                 return;
             }
             timer.removeCallbacks(expire);
-            if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame();
+            if (connectingScreen != null && activeQuality == null) connectingScreen.awaitFirstFrame(desktopRestricted);
             Log.i(LOG, recoveryDeadline == 0 ? "STREAM_STARTED" : "STREAM_RESUMED");
             FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "stream_started");
             if (privacyLease == null) privacyLease = startLease(null);
@@ -377,20 +383,24 @@ public final class FlashLinkGame extends Game {
                 getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         startupDiagnostic = null;
         dismissConnectionProgress();
+        // The connecting screen owned window focus, so pointer capture has to be re-armed.
+        restoreStreamFocus();
         streamStatus = new FlashLinkStreamStatus(this);
         streamStatus.setPoorConnection(poorConnection);
         refreshStatusOverlay();
+        tools = new FlashLinkStreamTools(this);
+        tools.attachOverlays();
         virtualKeyboard = new FlashLinkVirtualKeyboard(this, this::sendVirtualKey);
         addContentView(virtualKeyboard, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
         virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
-        tools = new FlashLinkStreamTools(this);
-        tools.attach();
+        tools.attachDock();
         tools.setVisible(!isInPictureInPictureMode());
         refreshCursor();
         liveBitrate.probe();
         liveFps.probe();
         liveSize.probe();
+        refreshGamepadStatus();
     }
 
     FlashLinkQuality currentQuality() { return activeQuality; }
@@ -398,6 +408,46 @@ public final class FlashLinkGame extends Game {
     FlashLinkPrivacyControl privacy() { return privacy; }
 
     FlashLinkDisplayControl displays() { return displays; }
+
+    FlashLinkGamepadStatus.Reply gamepadStatus() { return gamepadStatusReply; }
+
+    void refreshGamepadStatus() {
+        FlashLinkPrivacyLease lease = privacyLease;
+        if (lease == null || gamepadSender.isShutdown()) return;
+        if (gamepadStatusTask != null && !gamepadStatusTask.isDone()) return;
+        gamepadStatusTask = gamepadSender.submit(() -> {
+            FlashLinkGamepadStatus.Reply reply = null;
+            try {
+                reply = lease.gamepadStatus();
+            } catch (Exception error) {
+                Log.d(LOG, "Gamepad status unavailable: " + error.getClass().getSimpleName());
+            }
+            if (reply == null) return;
+            FlashLinkGamepadStatus.Reply finalReply = reply;
+            timer.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                gamepadStatusReply = finalReply;
+                if (tools != null) tools.refreshGamepadStatus();
+            });
+        });
+    }
+
+    @Override protected boolean useBuiltinVirtualController() {
+        return false;
+    }
+
+    @Override protected boolean hasVirtualGamepadEnabled() {
+        return FlashLinkGamepadStore.hasSavedGamepadActive(this);
+    }
+
+    void sendOverlayGamepadState(int buttonFlags,
+                                 short leftStickX, short leftStickY,
+                                 short rightStickX, short rightStickY,
+                                 byte leftTrigger, byte rightTrigger) {
+        if (startedAt == 0 || isDestroyed()) return;
+        sendVirtualGamepadState(buttonFlags, leftStickX, leftStickY,
+                rightStickX, rightStickY, leftTrigger, rightTrigger);
+    }
 
     void controlMenuChanged() {
         privacy.menu(foreground && tools != null && tools.homeOpen());
@@ -489,7 +539,9 @@ public final class FlashLinkGame extends Game {
 
     private void refreshStatusOverlay() {
         if (streamStatus != null) {
-            streamStatus.setShown(foreground && !isInPictureInPictureMode() && isStatusOverlayEnabled());
+            boolean visible = foreground && !isInPictureInPictureMode();
+            streamStatus.setRestricted(visible && desktopRestricted);
+            streamStatus.setShown(visible && isStatusOverlayEnabled());
         }
     }
 
@@ -576,6 +628,7 @@ public final class FlashLinkGame extends Game {
                 return;
             }
             if (streamStatus != null) {
+                streamStatus.setRestricted(false);
                 streamStatus.setShown(false);
                 streamStatus = null;
             }
@@ -690,7 +743,13 @@ public final class FlashLinkGame extends Game {
                 intent.getBooleanExtra(FlashLinkActivity.ROUTE_HOTSPOT, false));
         return FlashLinkPrivacyLease.start(this, intent.getStringExtra(EXTRA_HOST),
                 intent.getIntExtra(EXTRA_PORT, com.limelight.nvstream.http.NvHTTP.DEFAULT_HTTP_PORT),
-                intent.getByteArrayExtra(EXTRA_SERVER_CERT), route, managedAudio(), preflight);
+                intent.getByteArrayExtra(EXTRA_SERVER_CERT), route, managedAudio(), preflight,
+                (lease, restricted) -> runOnUiThread(() -> {
+                    if (privacyLease != lease || isFinishing() || isDestroyed()) return;
+                    desktopRestricted = restricted;
+                    if (connectingScreen != null) connectingScreen.awaitFirstFrame(restricted);
+                    refreshStatusOverlay();
+                }));
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
@@ -773,6 +832,7 @@ public final class FlashLinkGame extends Game {
 
         @Override public boolean held(int vk) {
             if (virtualKeyboard != null && virtualKeyboard.holdsVirtualKey(vk)) return true;
+            if (tools != null && tools.holdsVirtualKey(vk)) return true;
             for (KeyEvent press : streamKeyPresses.values()) {
                 if (FlashLinkKeyCodes.vk(press.getKeyCode()) == vk) return true;
             }
@@ -873,15 +933,22 @@ public final class FlashLinkGame extends Game {
         if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
     }
 
-    private void releaseControls() {
+    /** Releases everything the host may still believe is held. Also used by the control center. */
+    void releaseControls() {
         cancelTouchscreenInput();
+        // The host keeps whatever we last sent, so held buttons, sticks and triggers
+        // have to be released explicitly when an overlay or another window takes over.
+        if (tools != null) tools.releaseGamepadControls();
+        releaseMouseButtons();
+        releaseGamepads();
         stopKeyRecording();
         if (tools != null) tools.cancelKeyRecording();
         if (tools != null) tools.clearModeHint();
         if (virtualKeyboard != null) virtualKeyboard.releaseAll();
     }
 
-    private void releasePhysicalKeys() {
+    /** Also used by the control center, which opens without taking window focus. */
+    void releasePhysicalKeys() {
         // A matching physical UP may go to another window after focus loss.
         for (KeyEvent press : streamKeyPresses.values()) {
             super.handleKeyUp(KeyEvent.changeAction(press, KeyEvent.ACTION_UP));
@@ -915,22 +982,30 @@ public final class FlashLinkGame extends Game {
     @Override public void onBackPressed() {
         if (tools != null && tools.collapse()) return;
         if (tools != null && tools.handleCustomKeysBack()) return;
+        if (tools != null && tools.handleGamepadBack()) return;
         if (virtualKeyboard != null && virtualKeyboard.handleBackPressed()) return;
         leaveStream();
     }
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        setUsbGamepadForwarding(hasWindowFocus());
         if (returnInterruptedPlayback()) return;
         controlMenuChanged();
         refreshStatusOverlay();
         prepareSurface();
+        restoreStreamFocus();
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
+        // USB gamepads report from their own thread, so they need an explicit pause.
+        setUsbGamepadForwarding(focus);
         if (!focus) {
             releasePhysicalKeys();
             releaseControls();
+        } else if (keyRecording == null) {
+            // A dialog or the IME handed focus back; the stream view has to own it again.
+            restoreStreamFocus();
         }
     }
     @Override protected void onPause() {
@@ -939,16 +1014,21 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
         if (pendingSurface != null) closeLease(false);
         releasePhysicalKeys();
+        setUsbGamepadForwarding(false);
         releaseControls();
         super.onPause();
     }
     @Override public void onConfigurationChanged(Configuration config) {
         releaseControls();
         super.onConfigurationChanged(config);
+        if (tools != null) tools.reconfigureCustomDialog();
     }
     @Override public void onPictureInPictureModeChanged(boolean active, Configuration config) {
         super.onPictureInPictureModeChanged(active, config);
-        if (active) releaseControls();
+        if (active) {
+            releaseControls();
+            setUsbGamepadForwarding(false);
+        }
         if (virtualKeyboard != null && Build.VERSION.SDK_INT >= 26) virtualKeyboard.setLayerVisible(!active);
         if (tools != null && Build.VERSION.SDK_INT >= 26) tools.setVisible(!active);
         refreshStatusOverlay();
@@ -957,11 +1037,14 @@ public final class FlashLinkGame extends Game {
         if (privacyLease != null) {
             privacyLease.close(ended);
             privacyLease = null;
+            desktopRestricted = false;
+            refreshStatusOverlay();
         }
     }
 
     @Override protected void onStop() {
         dismissConnectionProgress();
+        if (tools != null) tools.dismissCustomDialog();
         closeLiveSettings();
         closeLease(true);
         super.onStop();
@@ -969,6 +1052,7 @@ public final class FlashLinkGame extends Game {
 
     @Override protected void onDestroy() {
         dismissConnectionProgress();
+        if (tools != null) tools.dismissCustomDialog();
         PreferenceManager.getDefaultSharedPreferences(this)
                 .unregisterOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         closeLiveSettings();
