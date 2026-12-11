@@ -20,6 +20,7 @@ import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -30,11 +31,13 @@ import java.util.List;
 final class FlashLinkStreamTools {
     private static final int WRAP = -2, MATCH = -1;
     private final FlashLinkDesign.Palette palette;
-    private enum Page { HOME, KEYS, DISPLAYS }
+    private enum Page { HOME, KEYS, GAMEPAD, DISPLAYS }
     private final FlashLinkGame game;
     private final FlashLinkControlDock layer;
     private final FlashLinkCustomKeysStore customKeys;
     private final FlashLinkCustomKeysOverlay customOverlay;
+    private final FlashLinkGamepadStore gamepadStore;
+    private final FlashLinkGamepadOverlay gamepadOverlay;
     private final LinearLayout panel;
     private final ScrollView sheet;
     private TextView resetButton;
@@ -45,6 +48,7 @@ final class FlashLinkStreamTools {
     private LinearLayout displayChoices;
     private TextView privacyReason;
     private CheckBox lockOnExit;
+    private TextView gamepadStatusBanner;
     private boolean zoomed;
 
     FlashLinkStreamTools(FlashLinkGame game) {
@@ -66,11 +70,35 @@ final class FlashLinkStreamTools {
         }, this::collapse);
         customKeys = new FlashLinkCustomKeysStore(game);
         customOverlay = new FlashLinkCustomKeysOverlay(game, customKeys, game.shortcutSender);
+        gamepadStore = new FlashLinkGamepadStore(game);
+        gamepadOverlay = new FlashLinkGamepadOverlay(game, gamepadStore, new FlashLinkGamepadOverlay.HostSink() {
+            @Override public void sendVirtualKey(int vk, boolean down) {
+                game.sendVirtualKey(vk, down, FlashLinkVirtualKeyboardLayout.MOD_NONE);
+            }
+
+            @Override public void sendGamepadState(int buttonFlags,
+                                                   short leftStickX, short leftStickY,
+                                                   short rightStickX, short rightStickY,
+                                                   byte leftTrigger, byte rightTrigger) {
+                game.sendOverlayGamepadState(buttonFlags, leftStickX, leftStickY,
+                        rightStickX, rightStickY, leftTrigger, rightTrigger);
+            }
+        });
     }
 
-    void attach() {
-        // The pinned keys stay under the dock so the panel and its orb keep working above them.
+    void attachOverlays() {
+        // Mount each gamepad control directly into the touch-splitting FrameLayout alongside
+        // backgroundTouchView so holding a wheel/button never blocks another finger from rotating
+        // the camera or dragging the stream view.
+        View bg = game.findViewById(R.id.backgroundTouchView);
+        FrameLayout host = bg != null && bg.getParent() instanceof FrameLayout
+                ? (FrameLayout) bg.getParent()
+                : game.findViewById(android.R.id.content);
+        gamepadOverlay.attachTo(host);
         game.addContentView(customOverlay, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    void attachDock() {
         game.addContentView(layer, new FrameLayout.LayoutParams(MATCH, MATCH));
     }
 
@@ -88,6 +116,7 @@ final class FlashLinkStreamTools {
         game.releasePhysicalKeys();
         game.releaseControls();
         customOverlay.setEditing(false);
+        gamepadOverlay.setEditing(false);
         layer.clearModeHint();
         this.page = page;
         panel.removeAllViews();
@@ -95,6 +124,7 @@ final class FlashLinkStreamTools {
         cursorSwitch = null;
         privacySwitch = null;
         displayChoices = null;
+        gamepadStatusBanner = null;
         LinearLayout header = row();
         if (page != Page.HOME) {
             TextView back = button("‹", () -> open(Page.HOME));
@@ -103,11 +133,16 @@ final class FlashLinkStreamTools {
             header.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
         TextView title = label(page == Page.KEYS ? "快捷键" :
+                page == Page.GAMEPAD ? "虚拟操控" :
                 page == Page.DISPLAYS ? "切换显示器" : "控制中心", 18, palette.ink);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         title.setPadding(dp(6), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(WRAP, dp(48)));
         if (page == Page.HOME) homePanel();
+        else if (page == Page.GAMEPAD) {
+            gamepadPanel();
+            game.refreshGamepadStatus();
+        }
         else if (page == Page.DISPLAYS) {
             displayChoices = new LinearLayout(game);
             displayChoices.setOrientation(LinearLayout.VERTICAL);
@@ -150,6 +185,7 @@ final class FlashLinkStreamTools {
         cursorSwitch = null;
         privacySwitch = null;
         displayChoices = null;
+        gamepadStatusBanner = null;
         layer.setPanelOpen(false);
         game.controlMenuChanged();
         game.restoreStreamFocus();
@@ -179,6 +215,19 @@ final class FlashLinkStreamTools {
         }
         layer.setVisibility(visible ? View.VISIBLE : View.GONE);
         customOverlay.setLayerVisible(visible);
+        gamepadOverlay.setLayerVisible(visible);
+    }
+
+    boolean holdsVirtualKey(int vk) {
+        return gamepadOverlay.holdsVirtualKey(vk);
+    }
+
+    void releaseGamepadControls() {
+        gamepadOverlay.releaseAll();
+    }
+
+    boolean handleGamepadBack() {
+        return gamepadOverlay.exitEditing();
     }
 
     void clearModeHint() {
@@ -206,6 +255,41 @@ final class FlashLinkStreamTools {
         tool(actions, "切换显示器", R.drawable.fl_display, () -> open(Page.DISPLAYS));
         resetButton = tool(actions, "复位视图", R.drawable.fl_fit, () -> { game.resetViewport(); collapse(); });
         showViewReset(zoomed);
+
+        LinearLayout gamepadQuickRow = row();
+        LinearLayout gamepadCard = new LinearLayout(game);
+        gamepadCard.setOrientation(LinearLayout.HORIZONTAL);
+        gamepadCard.setGravity(Gravity.CENTER_VERTICAL);
+        gamepadCard.setPadding(dp(10), dp(4), dp(6), dp(4));
+        gamepadCard.setBackground(tileBackground(gamepadStore.overlayActive() ? palette.soft : palette.surface));
+        gamepadCard.setFocusable(false);
+        gamepadCard.setOnClickListener(v -> open(Page.GAMEPAD));
+
+        LinearLayout gamepadMeta = new LinearLayout(game);
+        gamepadMeta.setOrientation(LinearLayout.VERTICAL);
+        TextView gamepadTitle = label("虚拟操控", 13, palette.muted);
+        gamepadTitle.setCompoundDrawablesRelative(icon(R.drawable.fl_gamepad, 16, palette.accent), null, null, null);
+        gamepadTitle.setCompoundDrawablePadding(dp(5));
+        gamepadMeta.addView(gamepadTitle);
+        TextView gamepadStateLabel = label(gamepadStore.statusSummary(), 14,
+                gamepadStore.overlayActive() ? palette.accent : palette.ink);
+        gamepadStateLabel.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        gamepadMeta.addView(gamepadStateLabel);
+        gamepadCard.addView(gamepadMeta, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        Switch quickGamepad = new Switch(game);
+        styleSwitch(quickGamepad);
+        quickGamepad.setChecked(gamepadStore.overlayActive());
+        quickGamepad.setContentDescription("一键开关虚拟操控");
+        quickGamepad.setOnCheckedChangeListener((v, checked) -> {
+            gamepadStore.toggleOverlay(checked);
+            gamepadStateLabel.setText(gamepadStore.statusSummary());
+            gamepadStateLabel.setTextColor(gamepadStore.overlayActive() ? palette.accent : palette.ink);
+            gamepadCard.setBackground(tileBackground(gamepadStore.overlayActive() ? palette.soft : palette.surface));
+            if (checked) game.refreshGamepadStatus();
+        });
+        gamepadCard.addView(quickGamepad, new LinearLayout.LayoutParams(WRAP, dp(44)));
+        addCell(gamepadQuickRow, gamepadCard, 54);
 
         View divider = new View(game);
         divider.setBackgroundColor(palette.outline);
@@ -363,6 +447,178 @@ final class FlashLinkStreamTools {
         icon.setBounds(0, 0, dp(size), dp(size));
         icon.setTint(tint);
         return icon;
+    }
+
+    private void gamepadPanel() {
+        sectionLabel("操控预设");
+        LinearLayout presetRow1 = row();
+        addChoiceCell(presetRow1, FlashLinkGamepadLayout.Preset.OFF.label,
+                gamepadStore.preset() == FlashLinkGamepadLayout.Preset.OFF, () -> {
+                    gamepadStore.setPreset(FlashLinkGamepadLayout.Preset.OFF);
+                    open(Page.GAMEPAD);
+                });
+        addChoiceCell(presetRow1, FlashLinkGamepadLayout.Preset.WHEEL_ONLY.label,
+                gamepadStore.preset() == FlashLinkGamepadLayout.Preset.WHEEL_ONLY, () -> {
+                    gamepadStore.setPreset(FlashLinkGamepadLayout.Preset.WHEEL_ONLY);
+                    open(Page.GAMEPAD);
+                });
+        LinearLayout presetRow2 = row();
+        addChoiceCell(presetRow2, FlashLinkGamepadLayout.Preset.COMPACT.label,
+                gamepadStore.preset() == FlashLinkGamepadLayout.Preset.COMPACT, () -> {
+                    gamepadStore.setPreset(FlashLinkGamepadLayout.Preset.COMPACT);
+                    open(Page.GAMEPAD);
+                });
+        addChoiceCell(presetRow2, FlashLinkGamepadLayout.Preset.FULL.label,
+                gamepadStore.preset() == FlashLinkGamepadLayout.Preset.FULL, () -> {
+                    gamepadStore.setPreset(FlashLinkGamepadLayout.Preset.FULL);
+                    open(Page.GAMEPAD);
+                });
+
+        sectionLabel("虚拟轮盘映射");
+        LinearLayout modeRow = row();
+        for (FlashLinkVirtualWheelLogic.MappingMode mode : FlashLinkVirtualWheelLogic.MappingMode.values()) {
+            boolean selected = gamepadStore.wheelMode() == mode;
+            addChoiceCell(modeRow, mode.label, selected, () -> {
+                gamepadStore.setWheelMode(mode);
+                if (!gamepadStore.overlayActive()) {
+                    gamepadStore.setPreset(FlashLinkGamepadLayout.Preset.WHEEL_ONLY);
+                }
+                open(Page.GAMEPAD);
+            });
+        }
+
+        gamepadStatusBanner = label("", 12, palette.muted);
+        gamepadStatusBanner.setPadding(dp(6), dp(6), dp(6), dp(4));
+        panel.addView(gamepadStatusBanner);
+        refreshGamepadStatus();
+
+        sectionLabel("外观与手感");
+        panel.addView(gamepadSliderRow("透明度",
+                Math.round((gamepadStore.opacity() - FlashLinkGamepadLayout.MIN_OPACITY) * 100f),
+                Math.round((FlashLinkGamepadLayout.MAX_OPACITY - FlashLinkGamepadLayout.MIN_OPACITY) * 100f),
+                Math.round(gamepadStore.opacity() * 100f) + "%",
+                (progress, valueView) -> {
+                    float opacity = FlashLinkGamepadLayout.MIN_OPACITY + progress / 100f;
+                    gamepadStore.setOpacity(opacity);
+                    valueView.setText(Math.round(gamepadStore.opacity() * 100f) + "%");
+                }), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        panel.addView(gamepadSliderRow("整体尺寸",
+                Math.round((gamepadStore.globalScale() - FlashLinkGamepadLayout.MIN_GLOBAL_SCALE) * 100f),
+                Math.round((FlashLinkGamepadLayout.MAX_GLOBAL_SCALE - FlashLinkGamepadLayout.MIN_GLOBAL_SCALE) * 100f),
+                Math.round(gamepadStore.globalScale() * 100f) + "%",
+                (progress, valueView) -> {
+                    float scale = FlashLinkGamepadLayout.MIN_GLOBAL_SCALE + progress / 100f;
+                    gamepadStore.setGlobalScale(scale);
+                    valueView.setText(Math.round(gamepadStore.globalScale() * 100f) + "%");
+                }), new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        Switch haptic = new Switch(game);
+        haptic.setText("触感反馈");
+        styleSwitch(haptic);
+        haptic.setChecked(gamepadStore.hapticEnabled());
+        haptic.setOnCheckedChangeListener((v, checked) -> gamepadStore.setHapticEnabled(checked));
+        panel.addView(haptic, new LinearLayout.LayoutParams(MATCH, dp(48)));
+
+        boolean canEdit = gamepadStore.overlayActive();
+        TextView arrange = button("调整布局与单键尺寸", () -> {
+            if (!gamepadStore.overlayActive()) return;
+            collapse();
+            customOverlay.setEditing(false);
+            gamepadOverlay.setEditing(true);
+        });
+        arrange.setEnabled(canEdit);
+        arrange.setAlpha(canEdit ? 1f : 0.45f);
+        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(MATCH, dp(46));
+        actionParams.setMargins(dp(2), dp(4), dp(2), dp(2));
+        panel.addView(arrange, actionParams);
+
+        TextView reset = button("恢复默认布局", () -> {
+            gamepadStore.resetLayout();
+            open(Page.GAMEPAD);
+        });
+        panel.addView(reset, actionParams);
+
+        TextView tip = label("WASD / 方向键模式无需手柄驱动即可游玩键鼠游戏；手柄模式支持与右侧快捷键或画面触控多指并行操作。",
+                12, palette.muted);
+        tip.setPadding(dp(6), dp(4), dp(6), dp(6));
+        panel.addView(tip);
+    }
+
+    void refreshGamepadStatus() {
+        if (gamepadStatusBanner == null) return;
+        boolean needsDriver = gamepadStore.profile().usesHostGamepad();
+        if (!needsDriver) {
+            gamepadStatusBanner.setVisibility(View.GONE);
+            return;
+        }
+        FlashLinkGamepadStatus.Reply reply = game.gamepadStatus();
+        if (reply == null || reply.state == FlashLinkGamepadStatus.State.UNKNOWN
+                || reply.state == FlashLinkGamepadStatus.State.LEGACY) {
+            gamepadStatusBanner.setText("当前使用手柄映射，需电脑端安装并启用 ViGEmBus 虚拟手柄驱动（可在 Windows 主机「设置 → 常规设置」安装）。");
+            gamepadStatusBanner.setTextColor(palette.muted);
+            gamepadStatusBanner.setVisibility(View.VISIBLE);
+        } else if (reply.state == FlashLinkGamepadStatus.State.READY) {
+            gamepadStatusBanner.setText("✓ 电脑端虚拟手柄驱动已就绪。");
+            gamepadStatusBanner.setTextColor(palette.accent);
+            gamepadStatusBanner.setVisibility(View.VISIBLE);
+        } else {
+            gamepadStatusBanner.setText("⚠ " + reply.reason);
+            gamepadStatusBanner.setTextColor(palette.danger);
+            gamepadStatusBanner.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private interface SliderConsumer {
+        void onChanged(int progress, TextView valueView);
+    }
+
+    private LinearLayout gamepadSliderRow(String title, int initial, int max, String initialText,
+                                          SliderConsumer consumer) {
+        LinearLayout line = new LinearLayout(game);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(dp(4), dp(2), dp(4), dp(2));
+
+        TextView name = label(title, 13, palette.muted);
+        line.addView(name, new LinearLayout.LayoutParams(dp(58), WRAP));
+
+        SeekBar bar = new SeekBar(game);
+        bar.setMax(max);
+        bar.setProgress(Math.max(0, Math.min(max, initial)));
+        bar.setThumbTintList(ColorStateList.valueOf(palette.accent));
+        bar.setProgressTintList(ColorStateList.valueOf(palette.accent));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(palette.outline));
+        bar.setFocusable(false);
+
+        TextView value = label(initialText, 12, palette.ink);
+        value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                consumer.onChanged(progress, value);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+
+        line.addView(bar, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        line.addView(value, new LinearLayout.LayoutParams(dp(42), WRAP));
+        return line;
+    }
+
+    private void addChoiceCell(LinearLayout row, String text, boolean selected, Runnable action) {
+        TextView view = button(text, action);
+        view.setTextSize(13);
+        view.setSingleLine(true);
+        view.setSelected(selected);
+        if (selected) {
+            view.setTextColor(palette.accent);
+            view.setBackground(FlashLinkDesign.pressable(palette.soft, palette.accent,
+                    FlashLinkDesign.RADIUS_SM, FlashLinkDesign.alpha(palette.accent, 0.26f), game));
+        }
+        addCell(row, view, 42);
     }
 
     private void keyPanel() {

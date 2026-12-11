@@ -125,6 +125,11 @@ final class FlashLinkPrivacyLease {
                 FlashLinkDisplayControl::readReply, 5500);
     }
 
+    FlashLinkGamepadStatus.Reply gamepadStatus() throws Exception {
+        return exchange(tls(), host, base, "FLASHLINK_GAMEPAD/1 query",
+                FlashLinkGamepadStatus::readReply, 2500);
+    }
+
     private String sample() {
         AudioManager audio = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
         int music = AudioManager.STREAM_MUSIC;

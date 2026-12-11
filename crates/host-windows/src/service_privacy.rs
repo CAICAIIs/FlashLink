@@ -249,7 +249,7 @@ impl<'a> PrivacySession<'a> {
         Ok("OFF")
     }
 
-    pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool) {
+    pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool, gamepad_reply: &str) {
         // Use one authenticated engine snapshot for this batch of simultaneous viewers.
         // Reflect a LEAVE immediately in the rest of the batch, before RTSP teardown.
         let requests: Vec<_> = self.nearby.control_requests().take(8).collect();
@@ -269,6 +269,7 @@ impl<'a> PrivacySession<'a> {
                 let session = caller(online, request.owner, request.received_at)?;
                 let op = match &request.op {
                     StreamOp::Privacy(op) => *op,
+                    StreamOp::Gamepad => return Ok(gamepad_reply.to_owned()),
                     StreamOp::Displays(selection) => {
                         if self.guard.is_some()
                             || self.requested_owner.is_some()
@@ -312,6 +313,9 @@ impl<'a> PrivacySession<'a> {
                 .reply
                 .send(reply.unwrap_or_else(|e| match request.op {
                     StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n".to_owned(),
+                    StreamOp::Gamepad => {
+                        format!("GAMEPAD/1 UNAVAILABLE {}\n", e.replace(['\r', '\n'], " "))
+                    }
                     StreamOp::Privacy(_) => {
                         format!("PRIVACY/1 UNAVAILABLE {}\n", e.replace(['\r', '\n'], " "))
                     }

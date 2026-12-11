@@ -529,7 +529,7 @@ index 15de902..5c82cb0 100644
  zipStoreBase=GRADLE_USER_HOME
  zipStorePath=wrapper/dists
 diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
-index 42bc0c7..56b57fd 100644
+index 42bc0c7..4f92170 100644
 --- a/app/src/main/java/com/limelight/Game.java
 +++ b/app/src/main/java/com/limelight/Game.java
 @@ -61,6 +61,7 @@ import android.os.Bundle;
@@ -595,6 +595,15 @@ index 42bc0c7..56b57fd 100644
          tombstonePrefs = Game.this.getSharedPreferences("DecoderTombstone", 0);
  
          // Enter landscape unless we're on a square screen
+@@ -433,7 +451,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+             // of gamepads removed and replugged at runtime.
+             gamepadMask = 1;
+         }
+-        if (prefConfig.onscreenController) {
++        if (hasVirtualGamepadEnabled()) {
+             // If we're using OSC, always set at least gamepad 1.
+             gamepadMask |= 1;
+         }
 @@ -457,6 +475,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      prefConfig.framePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
                      LimeLog.info("Bogus refresh rate: " + roundedRefreshRate);
@@ -615,7 +624,7 @@ index 42bc0c7..56b57fd 100644
                  .setMaxPacketSize(1392)
                  .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
                  .setSupportedVideoFormats(supportedVideoFormats)
-@@ -494,17 +516,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -494,19 +516,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
          inputManager.registerInputDeviceListener(keyboardTranslator, null);
  
@@ -632,8 +641,11 @@ index 42bc0c7..56b57fd 100644
 -        }
 +        setTouchscreenTrackpad(prefConfig.touchscreenTrackpad);
  
-         if (prefConfig.onscreenController) {
+-        if (prefConfig.onscreenController) {
++        if (useBuiltinVirtualController() && prefConfig.onscreenController) {
              // create virtual onscreen controller
+             virtualController = new VirtualController(controllerHandler,
+                     (FrameLayout)streamView.getParent(),
 @@ -527,6 +539,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                  spinner = null;
              }
@@ -909,7 +921,7 @@ index 42bc0c7..56b57fd 100644
                                      event.getEventTime());
                          }
                      }
-@@ -2153,6 +2247,108 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2153,6 +2247,129 @@ public class Game extends Activity implements SurfaceHolder.Callback,
  
      }
  
@@ -992,6 +1004,27 @@ index 42bc0c7..56b57fd 100644
 +        }
 +    }
 +
++    protected boolean useBuiltinVirtualController() {
++        return true;
++    }
++
++    protected boolean hasVirtualGamepadEnabled() {
++        return prefConfig != null && prefConfig.onscreenController;
++    }
++
++    /** Forwards on-screen virtual gamepad state through Moonlight's default controller context. */
++    protected final void sendVirtualGamepadState(int buttonFlags,
++                                                 short leftStickX, short leftStickY,
++                                                 short rightStickX, short rightStickY,
++                                                 byte leftTrigger, byte rightTrigger) {
++        if (controllerHandler != null) {
++            controllerHandler.reportOscState(buttonFlags,
++                    leftStickX, leftStickY,
++                    rightStickX, rightStickY,
++                    leftTrigger, rightTrigger);
++        }
++    }
++
 +    /**
 +     * Pauses or resumes USB gamepad forwarding. Those devices report from their own thread, so
 +     * they have to be stopped explicitly while the window cannot receive input.
@@ -1018,7 +1051,7 @@ index 42bc0c7..56b57fd 100644
      private void updateMousePosition(View touchedView, MotionEvent event) {
          // X and Y are already relative to the provided view object
          float eventX, eventY;
-@@ -2165,8 +2361,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2165,8 +2382,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          else {
              // For the containing background view, we must subtract the origin
              // of the StreamView to get video-relative coordinates.
@@ -1029,7 +1062,7 @@ index 42bc0c7..56b57fd 100644
          }
  
          if (event.getPointerCount() == 1 && event.getActionIndex() == 0 &&
-@@ -2226,13 +2422,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2226,13 +2443,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          return handleMotionEvent(view, event);
      }
  
@@ -1048,7 +1081,7 @@ index 42bc0c7..56b57fd 100644
                  }
              }
          });
-@@ -2242,8 +2442,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2242,8 +2463,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
      public void stageComplete(String stage) {
      }
  
@@ -1078,7 +1111,7 @@ index 42bc0c7..56b57fd 100644
              connecting = connected = false;
              updatePipAutoEnter();
  
-@@ -2260,9 +2481,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2260,9 +2502,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
              new Thread() {
                  public void run() {
                      conn.stop();
@@ -1101,7 +1134,7 @@ index 42bc0c7..56b57fd 100644
      }
  
      @Override
-@@ -2428,6 +2662,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2428,6 +2683,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                      spinner = null;
                  }
  
@@ -1109,7 +1142,7 @@ index 42bc0c7..56b57fd 100644
                  connected = true;
                  connecting = false;
                  updatePipAutoEnter();
-@@ -2519,6 +2754,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2519,6 +2775,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          controllerHandler.handleSetControllerLED(controllerNumber, r, g, b);
      }
  
@@ -1124,7 +1157,7 @@ index 42bc0c7..56b57fd 100644
      @Override
      public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
          if (!surfaceCreated) {
-@@ -2527,12 +2770,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2527,12 +2791,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
  
          if (!attemptedConnection) {
              attemptedConnection = true;
@@ -1139,7 +1172,7 @@ index 42bc0c7..56b57fd 100644
                      decoderRenderer, Game.this);
          }
      }
-@@ -2638,6 +2882,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+@@ -2638,6 +2903,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
          conn.sendMouseHScroll(amount);
      }
  
@@ -1151,10 +1184,10 @@ index 42bc0c7..56b57fd 100644
      public void keyboardEvent(boolean buttonDown, short keyCode) {
          short keyMap = keyboardTranslator.translate(keyCode, -1);
 diff --git a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
-index afe989f..21df314 100644
+index afe989f..385c298 100644
 --- a/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
 +++ b/app/src/main/java/com/limelight/binding/input/ControllerHandler.java
-@@ -108,6 +108,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -108,6 +108,22 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
  
      private final SparseArray<InputDeviceContext> inputDeviceContexts = new SparseArray<>();
      private final SparseArray<UsbDeviceContext> usbDeviceContexts = new SparseArray<>();
@@ -1164,10 +1197,20 @@ index afe989f..21df314 100644
 +    // send its old state after the pause and the neutral packet went out.
 +    private final Object usbGamepadLock = new Object();
 +    private boolean usbGamepadForwarding = true;
++    private boolean oscActive;
++    private boolean oscArrivalSent;
++    private static final int OSC_SUPPORTED_BUTTONS =
++            ControllerPacket.A_FLAG | ControllerPacket.B_FLAG |
++            ControllerPacket.X_FLAG | ControllerPacket.Y_FLAG |
++            ControllerPacket.UP_FLAG | ControllerPacket.DOWN_FLAG |
++            ControllerPacket.LEFT_FLAG | ControllerPacket.RIGHT_FLAG |
++            ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG |
++            ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG |
++            ControllerPacket.LS_CLK_FLAG | ControllerPacket.RS_CLK_FLAG;
  
      private final NvConnection conn;
      private final Activity activityContext;
-@@ -265,27 +271,29 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -265,27 +281,31 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
      }
  
      public void stop() {
@@ -1183,6 +1226,8 @@ index afe989f..21df314 100644
 -        stopped = true;
 +            // Stop new device contexts from being created or used
 +            stopped = true;
++            oscActive = false;
++            oscArrivalSent = false;
  
 -        // Unregister our input device callbacks
 -        inputManager.unregisterInputDeviceListener(this);
@@ -1213,7 +1258,7 @@ index afe989f..21df314 100644
      }
  
      public void destroy() {
-@@ -325,9 +333,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -325,9 +345,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
          return (device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
      }
  
@@ -1240,7 +1285,7 @@ index afe989f..21df314 100644
          }
  
          if (hasJoystickAxes(device) || hasGamepadButtons(device)) {
-@@ -357,8 +381,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -357,8 +393,13 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
              }
          }
  
@@ -1256,7 +1301,7 @@ index afe989f..21df314 100644
      }
  
      public static short getAttachedControllerMask(Context context) {
-@@ -423,6 +452,107 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -423,6 +464,106 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
          }
      }
  
@@ -1325,7 +1370,6 @@ index afe989f..21df314 100644
 +            if (stopped) {
 +                return;
 +            }
-+
 +            int releasedNumbers = 0;
 +            for (int i = 0; i < inputDeviceContexts.size(); i++) {
 +                InputDeviceContext context = inputDeviceContexts.valueAt(i);
@@ -1364,7 +1408,74 @@ index afe989f..21df314 100644
      private boolean isAssociatedJoystick(InputDevice originalDevice, InputDevice possibleAssociatedJoystick) {
          if (possibleAssociatedJoystick == null) {
              return false;
-@@ -2835,59 +2965,65 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+@@ -1088,7 +1229,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+ 
+     private short getActiveControllerMask() {
+         if (prefConfig.multiController) {
+-            return (short)(currentControllers | initialControllers | (prefConfig.onscreenController ? 1 : 0));
++            return (short)(currentControllers | initialControllers | ((prefConfig.onscreenController || oscActive) ? 1 : 0));
+         }
+         else {
+             // Only Player 1 is active with multi-controller disabled
+@@ -2115,7 +2256,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+             // If we didn't find a matching device, it must be the on-screen
+             // controls that triggered the rumble. Vibrate the device if
+             // the user has requested that behavior.
+-            if (!foundMatchingDevice && prefConfig.onscreenController && !prefConfig.onlyL3R3 && prefConfig.vibrateOsc) {
++            if (!foundMatchingDevice && (prefConfig.onscreenController || oscActive) && !prefConfig.onlyL3R3 && prefConfig.vibrateOsc) {
+                 rumbleSingleVibrator(deviceVibrator, lowFreqMotor, highFreqMotor);
+             }
+             else if (foundMatchingDevice && !vibrated && prefConfig.vibrateFallbackToDevice) {
+@@ -2816,18 +2957,40 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
+                                short leftStickX, short leftStickY,
+                                short rightStickX, short rightStickY,
+                                byte leftTrigger, byte rightTrigger) {
+-        defaultContext.leftStickX = leftStickX;
+-        defaultContext.leftStickY = leftStickY;
++        synchronized (usbGamepadLock) {
++            if (stopped) {
++                return;
++            }
++
++            // Ensure Player 1 is present in activeGamepadMask even when Moonlight's built-in
++            // onscreenController pref is disabled (FlashLink drives virtual gamepad via its own overlay).
++            oscActive = true;
++            if (!oscArrivalSent) {
++                oscArrivalSent = true;
++                short capabilities = MoonBridge.LI_CCAP_ANALOG_TRIGGERS;
++                if (deviceVibrator != null && deviceVibrator.hasVibrator()) {
++                    capabilities |= MoonBridge.LI_CCAP_RUMBLE;
++                }
++                conn.sendControllerArrivalEvent((byte) defaultContext.controllerNumber,
++                        getActiveControllerMask(),
++                        MoonBridge.LI_CTYPE_XBOX,
++                        OSC_SUPPORTED_BUTTONS,
++                        capabilities);
++            }
++
++            defaultContext.leftStickX = leftStickX;
++            defaultContext.leftStickY = leftStickY;
+ 
+-        defaultContext.rightStickX = rightStickX;
+-        defaultContext.rightStickY = rightStickY;
++            defaultContext.rightStickX = rightStickX;
++            defaultContext.rightStickY = rightStickY;
+ 
+-        defaultContext.leftTrigger = leftTrigger;
+-        defaultContext.rightTrigger = rightTrigger;
++            defaultContext.leftTrigger = leftTrigger;
++            defaultContext.rightTrigger = rightTrigger;
+ 
+-        defaultContext.inputMap = buttonFlags;
++            defaultContext.inputMap = buttonFlags;
+ 
+-        sendControllerInputPacket(defaultContext);
++            sendControllerInputPacket(defaultContext);
++        }
+     }
+ 
+     @Override
+@@ -2835,59 +2998,64 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                                        float leftStickX, float leftStickY,
                                        float rightStickX, float rightStickY,
                                        float leftTrigger, float rightTrigger) {
@@ -1449,17 +1560,16 @@ index afe989f..21df314 100644
      public void deviceAdded(AbstractController controller) {
 -        if (stopped) {
 -            return;
--        }
 +        synchronized (usbGamepadLock) {
 +            if (stopped) {
 +                return;
 +            }
- 
--        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
--        usbDeviceContexts.put(controller.getControllerId(), context);
 +            UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
 +            usbDeviceContexts.put(controller.getControllerId(), context);
-+        }
+         }
+-
+-        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
+-        usbDeviceContexts.put(controller.getControllerId(), context);
      }
  
      class GenericControllerContext {

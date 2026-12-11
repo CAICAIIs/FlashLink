@@ -73,6 +73,10 @@ public final class FlashLinkGame extends Game {
     private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
     private Future<?> displayTask;
     private final Runnable displayPoll = () -> displays().poll();
+    private final ExecutorService gamepadSender = Executors.newSingleThreadExecutor();
+    private Future<?> gamepadStatusTask;
+    private FlashLinkGamepadStatus.Reply gamepadStatusReply =
+            new FlashLinkGamepadStatus.Reply(FlashLinkGamepadStatus.State.UNKNOWN, "");
     private final FlashLinkDisplayControl displays = new FlashLinkDisplayControl(new FlashLinkDisplayControl.Listener() {
         @Override public void request(long token, String id) { requestDisplays(token, id); }
         @Override public void changed() { if (tools != null) tools.refreshDisplays(); }
@@ -264,6 +268,7 @@ public final class FlashLinkGame extends Game {
         displays.menu(false);
         timer.removeCallbacks(displayPoll);
         displaySender.shutdownNow();
+        gamepadSender.shutdownNow();
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
@@ -383,17 +388,19 @@ public final class FlashLinkGame extends Game {
         streamStatus = new FlashLinkStreamStatus(this);
         streamStatus.setPoorConnection(poorConnection);
         refreshStatusOverlay();
+        tools = new FlashLinkStreamTools(this);
+        tools.attachOverlays();
         virtualKeyboard = new FlashLinkVirtualKeyboard(this, this::sendVirtualKey);
         addContentView(virtualKeyboard, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
         virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
-        tools = new FlashLinkStreamTools(this);
-        tools.attach();
+        tools.attachDock();
         tools.setVisible(!isInPictureInPictureMode());
         refreshCursor();
         liveBitrate.probe();
         liveFps.probe();
         liveSize.probe();
+        refreshGamepadStatus();
     }
 
     FlashLinkQuality currentQuality() { return activeQuality; }
@@ -401,6 +408,46 @@ public final class FlashLinkGame extends Game {
     FlashLinkPrivacyControl privacy() { return privacy; }
 
     FlashLinkDisplayControl displays() { return displays; }
+
+    FlashLinkGamepadStatus.Reply gamepadStatus() { return gamepadStatusReply; }
+
+    void refreshGamepadStatus() {
+        FlashLinkPrivacyLease lease = privacyLease;
+        if (lease == null || gamepadSender.isShutdown()) return;
+        if (gamepadStatusTask != null && !gamepadStatusTask.isDone()) return;
+        gamepadStatusTask = gamepadSender.submit(() -> {
+            FlashLinkGamepadStatus.Reply reply = null;
+            try {
+                reply = lease.gamepadStatus();
+            } catch (Exception error) {
+                Log.d(LOG, "Gamepad status unavailable: " + error.getClass().getSimpleName());
+            }
+            if (reply == null) return;
+            FlashLinkGamepadStatus.Reply finalReply = reply;
+            timer.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                gamepadStatusReply = finalReply;
+                if (tools != null) tools.refreshGamepadStatus();
+            });
+        });
+    }
+
+    @Override protected boolean useBuiltinVirtualController() {
+        return false;
+    }
+
+    @Override protected boolean hasVirtualGamepadEnabled() {
+        return FlashLinkGamepadStore.hasSavedGamepadActive(this);
+    }
+
+    void sendOverlayGamepadState(int buttonFlags,
+                                 short leftStickX, short leftStickY,
+                                 short rightStickX, short rightStickY,
+                                 byte leftTrigger, byte rightTrigger) {
+        if (startedAt == 0 || isDestroyed()) return;
+        sendVirtualGamepadState(buttonFlags, leftStickX, leftStickY,
+                rightStickX, rightStickY, leftTrigger, rightTrigger);
+    }
 
     void controlMenuChanged() {
         privacy.menu(foreground && tools != null && tools.homeOpen());
@@ -780,6 +827,7 @@ public final class FlashLinkGame extends Game {
 
         @Override public boolean held(int vk) {
             if (virtualKeyboard != null && virtualKeyboard.holdsVirtualKey(vk)) return true;
+            if (tools != null && tools.holdsVirtualKey(vk)) return true;
             for (KeyEvent press : streamKeyPresses.values()) {
                 if (FlashLinkKeyCodes.vk(press.getKeyCode()) == vk) return true;
             }
@@ -885,6 +933,7 @@ public final class FlashLinkGame extends Game {
         cancelTouchscreenInput();
         // The host keeps whatever we last sent, so held buttons, sticks and triggers
         // have to be released explicitly when an overlay or another window takes over.
+        if (tools != null) tools.releaseGamepadControls();
         releaseMouseButtons();
         releaseGamepads();
         stopKeyRecording();
@@ -928,6 +977,7 @@ public final class FlashLinkGame extends Game {
     @Override public void onBackPressed() {
         if (tools != null && tools.collapse()) return;
         if (tools != null && tools.handleCustomKeysBack()) return;
+        if (tools != null && tools.handleGamepadBack()) return;
         if (virtualKeyboard != null && virtualKeyboard.handleBackPressed()) return;
         leaveStream();
     }

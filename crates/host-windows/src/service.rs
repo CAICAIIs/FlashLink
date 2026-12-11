@@ -825,7 +825,14 @@ fn run_engine(
             }
             _ => {}
         }
-        privacy.remote(setup, active.is_some());
+        let gamepad_reply = if engine_forwards_gamepads {
+            "GAMEPAD/1 READY\n"
+        } else if restart_for_gamepad {
+            "GAMEPAD/1 UNAVAILABLE 虚拟手柄驱动已安装，串流结束后将自动启用。\n"
+        } else {
+            "GAMEPAD/1 UNAVAILABLE 请先在电脑端「常规设置 → 手柄转发」安装虚拟手柄驱动。\n"
+        };
+        privacy.remote(setup, active.is_some(), gamepad_reply);
         if Instant::now() >= next_audio_poll || check_update {
             audio.poll();
             next_audio_poll = Instant::now() + audio.poll_interval();

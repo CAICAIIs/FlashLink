@@ -47,12 +47,16 @@ impl PrivacyOp {
 pub enum StreamOp {
     Privacy(PrivacyOp),
     Displays(Option<String>),
+    Gamepad,
 }
 
 impl StreamOp {
     fn parse(line: &[u8]) -> Option<Self> {
         if let Some(op) = PrivacyOp::parse(line) {
             return Some(Self::Privacy(op));
+        }
+        if line == b"FLASHLINK_GAMEPAD/1 query\n" {
+            return Some(Self::Gamepad);
         }
         let command = line
             .strip_prefix(b"FLASHLINK_DISPLAYS/1 ")?
@@ -95,6 +99,7 @@ fn stream_response(
     let (budget, busy) = match op {
         StreamOp::Displays(_) => (4500, "DISPLAYS/1 UNAVAILABLE\n"),
         StreamOp::Privacy(_) => (1500, "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n"),
+        StreamOp::Gamepad => (1500, "GAMEPAD/1 UNAVAILABLE 主机忙，请稍后重试\n"),
     };
     let deadline = now + Duration::from_millis(budget);
     if queue
@@ -768,9 +773,19 @@ mod tests {
             );
         }
         assert_eq!(StreamOp::parse(b"FLASHLINK_DISPLAYS/1 list"), None);
+        assert_eq!(
+            StreamOp::parse(b"FLASHLINK_GAMEPAD/1 query\n"),
+            Some(StreamOp::Gamepad)
+        );
+        assert_eq!(StreamOp::parse(b"FLASHLINK_GAMEPAD/1 query"), None);
+        assert_eq!(StreamOp::parse(b"FLASHLINK_GAMEPAD/1 status\n"), None);
         let (tx, rx) = mpsc::sync_channel(1);
         assert_eq!(
             stream_response(None, StreamOp::Displays(None), Instant::now(), &tx),
+            "NO\n"
+        );
+        assert_eq!(
+            stream_response(None, StreamOp::Gamepad, Instant::now(), &tx),
             "NO\n"
         );
         assert!(rx.try_recv().is_err());

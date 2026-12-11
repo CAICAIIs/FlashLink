@@ -147,6 +147,9 @@ fn handle_stream_requests(nearby: &Nearby, api: &Api, active_sessions_supported:
             StreamOp::Privacy(_) => {
                 "PRIVACY/1 UNAVAILABLE macOS 端暂不启用防窥模式\n".to_owned()
             }
+            StreamOp::Gamepad => {
+                "GAMEPAD/1 UNAVAILABLE macOS 主机暂不支持虚拟手柄。\n".to_owned()
+            }
             StreamOp::Displays(selection) => {
                 if !*active_sessions_supported {
                     "DISPLAYS/1 UNAVAILABLE\n".into()
