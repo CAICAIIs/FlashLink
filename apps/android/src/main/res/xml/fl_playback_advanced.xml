@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+    <PreferenceCategory android:key="video" android:title="视频">
+        <ListPreference
+            android:key="video_format"
+            android:title="视频编码"
+            android:entries="@array/fl_video_formats"
+            android:entryValues="@array/video_format_values"
+            android:summary="%s"
+            android:defaultValue="auto" />
+        <CheckBoxPreference
+            android:key="checkbox_enable_hdr"
+            android:title="HDR 画面"
+            android:summary="需电脑已开启 HDR，且两端支持 10 位 HEVC 或 AV1"
+            android:defaultValue="false" />
+        <CheckBoxPreference
+            android:key="checkbox_full_range"
+            android:title="全范围色彩"
+            android:summary="请求使用完整亮度范围。若暗部或亮部细节丢失，请关闭"
+            android:defaultValue="false" />
+        <CheckBoxPreference
+            android:key="checkbox_stretch_video"
+            android:title="拉伸画面"
+            android:summary="铺满屏幕，两端宽高比不同时画面会变形"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:key="smoothness" android:title="帧率与流畅度">
+        <ListPreference
+            android:key="frame_pacing"
+            android:title="帧同步策略"
+            android:entries="@array/fl_frame_pacing"
+            android:entryValues="@array/video_frame_pacing_values"
+            android:summary="%s"
+            android:defaultValue="latency" />
+        <CheckBoxPreference
+            android:key="checkbox_reduce_refresh_rate"
+            android:title="均衡模式下节省电量"
+            android:summary="允许降低本机屏幕刷新率以匹配串流帧率"
+            android:defaultValue="false" />
+        <CheckBoxPreference
+            android:key="checkbox_unlock_fps"
+            android:title="显示更多帧率选项"
+            android:summary="允许选择超过屏幕刷新率的帧率，可能增加耗电和网络用量"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="声音">
+        <ListPreference
+            android:key="list_audio_config"
+            android:title="串流声道"
+            android:entries="@array/fl_audio_channels"
+            android:entryValues="@array/audio_config_values"
+            android:summary="%s · 环绕声需两端设备支持"
+            android:defaultValue="2" />
+        <CheckBoxPreference
+            android:key="checkbox_enable_audiofx"
+            android:title="允许系统音效"
+            android:summary="让本机均衡器等音效处理串流声音，可能增加播放延迟"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:key="playback" android:title="播放与状态">
+        <CheckBoxPreference
+            android:key="checkbox_enable_pip"
+            android:title="自动画中画"
+            android:summary="串流时返回手机桌面，继续用小窗播放"
+            android:defaultValue="false" />
+        <CheckBoxPreference
+            android:key="flashlink_stream_status"
+            android:title="串流状态"
+            android:summary="在画面顶部显示网络延迟和实际帧率，也可在控制中心切换"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+</PreferenceScreen>

@@ -314,6 +314,7 @@ void main() {
       expect(controller.phase, SessionPhase.idle);
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
+      expect(find.text('画面、声音、触控与外设'), findsOneWidget);
       await tester.tap(find.text('播放设置'));
       expect(player.settingsCount, 1);
       expect(tester.takeException(), isNull);

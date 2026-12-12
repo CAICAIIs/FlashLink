@@ -2,12 +2,20 @@
 package com.limelight;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Vibrator;
 import android.preference.CheckBoxPreference;
+import android.preference.DialogPreference;
+import android.preference.ListPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
+import android.preference.PreferenceFragment;
 import android.preference.PreferenceGroup;
-import android.preference.PreferenceScreen;
+import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -16,14 +24,193 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.ListView;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
-/** Applies the FlashLink pink-blue chrome, safe-area insets, and card styling to StreamSettings. */
-public final class FlashLinkStreamSettings {
+import com.limelight.preferences.PreferenceConfiguration;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Predicate;
+
+/** Playback defaults shared with the in-stream controls. Each page has its own back stack entry. */
+public final class FlashLinkStreamSettings extends Activity {
     private static final int MAX_LIST_WIDTH_DP = 760;
+    private static final String PAGE = "dev.flashlink.settingsPage";
 
-    private FlashLinkStreamSettings() {}
+    @Override protected void onCreate(Bundle state) {
+        FlashLinkDesign.applyAccent(this);
+        super.onCreate(state);
+        setContentView(R.layout.activity_stream_settings);
+        configureActivity(this);
+        if (state == null) {
+            getFragmentManager().beginTransaction().add(R.id.stream_settings, new Page()).commit();
+        }
+    }
 
-    public static void configureActivity(Activity activity) {
+    public static final class Page extends PreferenceFragment {
+        private AlertDialog qualityDialog;
+
+        @Override public void onCreate(Bundle state) {
+            super.onCreate(state);
+            Activity activity = getActivity();
+            // Run Moonlight's legacy value migrations before inflating any XML defaults.
+            PreferenceConfiguration config = PreferenceConfiguration.readPreferences(activity);
+            String page = activity.getIntent().getStringExtra(PAGE);
+            if ("peripherals".equals(page)) {
+                activity.setTitle(R.string.fl_peripherals);
+                addPreferencesFromResource(R.xml.fl_playback_peripherals);
+                configurePeripherals();
+            } else if ("advanced".equals(page)) {
+                activity.setTitle(R.string.fl_advanced);
+                addPreferencesFromResource(R.xml.fl_playback_advanced);
+                configureAdvanced();
+            } else {
+                activity.setTitle(R.string.fl_settings_title);
+                addPreferencesFromResource(R.xml.fl_playback);
+                configurePlayback(config);
+            }
+            styleGroup(getPreferenceScreen());
+        }
+
+        @Override public void onViewCreated(View view, Bundle state) {
+            super.onViewCreated(view, state);
+            TextView title = getActivity().findViewById(R.id.fl_settings_title);
+            title.setText(getActivity().getTitle());
+            styleList(view);
+        }
+
+        @Override public void onDestroyView() {
+            if (qualityDialog != null) {
+                qualityDialog.dismiss();
+                qualityDialog = null;
+            }
+            super.onDestroyView();
+        }
+
+        private void configurePlayback(PreferenceConfiguration config) {
+            Preference picture = findPreference("quality");
+            picture.setSummary(quality(config).playbackSummary());
+            picture.setOnPreferenceClickListener(pref -> {
+                Activity activity = getActivity();
+                FlashLinkQuality active = quality(PreferenceConfiguration.readPreferences(activity));
+                qualityDialog = new FlashLinkQualityDialog(activity, active, selected -> {
+                    PreferenceConfiguration.saveStreamQuality(activity, selected.width, selected.height,
+                            selected.fps, selected.bitrateKbps);
+                    pref.setSummary(selected.playbackSummary());
+                }).show();
+                qualityDialog.setOnDismissListener(dialog -> qualityDialog = null);
+                return true;
+            });
+            FlashLinkAudio.addPreferences((PreferenceCategory) findPreference("picture_and_sound"));
+            addSensitivity((PreferenceCategory) findPreference("touch"));
+            for (String key : new String[]{"peripherals", "advanced"}) {
+                findPreference(key).setOnPreferenceClickListener(pref -> {
+                    startActivity(new Intent(getActivity(), FlashLinkStreamSettings.class).putExtra(PAGE, pref.getKey()));
+                    return true;
+                });
+            }
+        }
+
+        private static FlashLinkQuality quality(PreferenceConfiguration config) {
+            return new FlashLinkQuality(config.width, config.height, config.fps, config.bitrate);
+        }
+
+        private void configureAdvanced() {
+            Activity activity = getActivity();
+            PackageManager pm = activity.getPackageManager();
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                    !pm.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) ||
+                    pm.hasSystemFeature("com.amazon.software.fireos")) {
+                remove("playback", "checkbox_enable_pip");
+            }
+
+            Display display = activity.getWindowManager().getDefaultDisplay();
+            FlashLinkVideoCapabilities codecs = FlashLinkVideoCapabilities.read();
+            configureFormats((ListPreference) findPreference("video_format"), codecs);
+            if ((codecs.hevcHdr || codecs.av1Hdr) && supportsHdr10(display) &&
+                    !PreferenceConfiguration.isShieldAtvFirmwareWithBrokenHdr()) {
+                enableFor("video_format", "checkbox_enable_hdr", codecs::supportsHdr);
+            } else {
+                remove("video", "checkbox_enable_hdr");
+            }
+            enableFor("frame_pacing", "checkbox_reduce_refresh_rate", "balanced"::equals);
+            if (!FlashLinkQuality.hasExtraRates(getResources().getStringArray(R.array.fps_values),
+                    FlashLinkQualityDialog.maxRefreshRate(display))) {
+                remove("smoothness", "checkbox_unlock_fps");
+            }
+        }
+
+        private static void configureFormats(ListPreference formats, FlashLinkVideoCapabilities codecs) {
+            List<CharSequence> entries = new ArrayList<>();
+            List<CharSequence> values = new ArrayList<>();
+            for (int i = 0; i < formats.getEntryValues().length; i++) {
+                String value = formats.getEntryValues()[i].toString();
+                boolean available = !("forceav1".equals(value) && !codecs.av1 ||
+                        "forceh265".equals(value) && !codecs.hevc);
+                // Preserve a saved choice from another device and make its fallback explicit.
+                if (!available && !value.equals(formats.getValue())) continue;
+                entries.add(formats.getEntries()[i] + (available ? "" : "（本机不支持，将回退）"));
+                values.add(value);
+            }
+            formats.setEntries(entries.toArray(new CharSequence[0]));
+            formats.setEntryValues(values.toArray(new CharSequence[0]));
+        }
+
+        private static boolean supportsHdr10(Display display) {
+            Display.HdrCapabilities caps = display.getHdrCapabilities();
+            if (caps == null) return false;
+            for (int type : caps.getSupportedHdrTypes()) {
+                if (type == Display.HdrCapabilities.HDR_TYPE_HDR10) return true;
+            }
+            return false;
+        }
+
+        private void enableFor(String listKey, String dependentKey, Predicate<String> enabled) {
+            ListPreference list = (ListPreference) findPreference(listKey);
+            Preference dependent = findPreference(dependentKey);
+            dependent.setEnabled(enabled.test(list.getValue()));
+            list.setOnPreferenceChangeListener((pref, next) -> {
+                dependent.setEnabled(enabled.test((String) next));
+                return true;
+            });
+        }
+
+        private void configurePeripherals() {
+            PackageManager pm = getActivity().getPackageManager();
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pm.hasSystemFeature("com.nvidia.feature.shield")) {
+                remove("mouse", "checkbox_absolute_mouse_mode");
+            }
+            if (!pm.hasSystemFeature(PackageManager.FEATURE_USB_HOST)) {
+                getPreferenceScreen().removePreference(findPreference("usb"));
+            }
+            // ControllerHandler skips InputDevice sensors on Android 12L (API 32).
+            if (Build.VERSION.SDK_INT != Build.VERSION_CODES.S && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                remove("feedback", "checkbox_gamepad_motion_sensors");
+            } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.S) {
+                findPreference("checkbox_gamepad_motion_sensors").setSummary("Android 12 仅尝试读取索尼和任天堂手柄的体感数据");
+            }
+            if (!pm.hasSystemFeature(PackageManager.FEATURE_SENSOR_ACCELEROMETER) &&
+                    !pm.hasSystemFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)) {
+                remove("feedback", "checkbox_gamepad_motion_fallback");
+            }
+            Vibrator vibrator = getActivity().getSystemService(Vibrator.class);
+            if (vibrator == null || !vibrator.hasVibrator()) {
+                remove("feedback", "seekbar_vibrate_fallback_strength");
+                remove("feedback", "checkbox_vibrate_fallback");
+                remove("feedback", "checkbox_vibrate_osc");
+            } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !vibrator.hasAmplitudeControl()) {
+                remove("feedback", "seekbar_vibrate_fallback_strength");
+            }
+            PreferenceGroup feedback = (PreferenceGroup) findPreference("feedback");
+            if (feedback.getPreferenceCount() == 0) getPreferenceScreen().removePreference(feedback);
+        }
+
+        private void remove(String group, String key) {
+            ((PreferenceGroup) findPreference(group)).removePreference(findPreference(key));
+        }
+    }
+
+    private static void configureActivity(Activity activity) {
         FlashLinkDesign.Palette palette = FlashLinkDesign.of(activity);
         Window window = activity.getWindow();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -81,7 +268,7 @@ public final class FlashLinkStreamSettings {
         root.requestApplyInsets();
     }
 
-    public static void styleList(View fragmentView) {
+    private static void styleList(View fragmentView) {
         if (fragmentView == null) return;
         int paper = FlashLinkDesign.of(fragmentView.getContext()).paper;
         fragmentView.setBackgroundColor(paper);
@@ -109,40 +296,22 @@ public final class FlashLinkStreamSettings {
         list.requestApplyInsets();
     }
 
-    public static void stylePreferences(PreferenceScreen screen) {
-        if (screen == null) return;
-        Preference input = screen.findPreference("category_input_settings");
-        if (input instanceof PreferenceCategory && screen.findPreference(FlashLinkTrackpadPreferences.KEY) == null) {
-            Preference sensitivity = new Preference(screen.getContext()) {
-                @Override protected View onCreateView(ViewGroup parent) {
-                    // Keep the same card background as adjacent settings, with the slider as its content.
-                    LinearLayout card = (LinearLayout) super.onCreateView(parent);
-                    card.removeAllViews();
-                    FlashLinkTrackpadSlider slider = new FlashLinkTrackpadSlider(getContext(), FlashLinkDesign.of(getContext()));
-                    int side = dp(getContext(), 16);
-                    slider.setPadding(side, dp(getContext(), 14), side, 0);
-                    card.addView(slider);
-                    return card;
-                }
-            };
-            sensitivity.setKey(FlashLinkTrackpadPreferences.KEY);
-            sensitivity.setTitle(FlashLinkTrackpadSlider.TITLE);
-            sensitivity.setPersistent(false);
-            ((PreferenceCategory) input).addPreference(sensitivity);
-        }
-        Preference uiCategory = screen.findPreference("category_ui_settings");
-        if (uiCategory instanceof PreferenceCategory) {
-            Preference smallIcons = ((PreferenceCategory) uiCategory).findPreference("checkbox_small_icon_mode");
-            if (smallIcons != null) {
-                ((PreferenceCategory) uiCategory).removePreference(smallIcons);
+    private static void addSensitivity(PreferenceCategory input) {
+        Preference sensitivity = new Preference(input.getContext()) {
+            @Override protected View onCreateView(ViewGroup parent) {
+                LinearLayout card = (LinearLayout) super.onCreateView(parent);
+                card.removeAllViews();
+                FlashLinkTrackpadSlider slider = new FlashLinkTrackpadSlider(getContext(), FlashLinkDesign.of(getContext()));
+                int side = dp(getContext(), 16);
+                slider.setPadding(side, dp(getContext(), 14), side, 0);
+                card.addView(slider);
+                return card;
             }
-        }
-        // FlashLink manages virtual wheel and virtual gamepad from the in-stream Control Center.
-        Preference legacyOsc = screen.findPreference("category_onscreen_controls");
-        if (legacyOsc != null) {
-            screen.removePreference(legacyOsc);
-        }
-        styleGroup(screen);
+        };
+        sensitivity.setKey(FlashLinkTrackpadPreferences.KEY);
+        sensitivity.setTitle(FlashLinkTrackpadSlider.TITLE);
+        sensitivity.setPersistent(false);
+        input.addPreference(sensitivity);
     }
 
     private static void styleGroup(PreferenceGroup group) {
@@ -155,6 +324,10 @@ public final class FlashLinkStreamSettings {
                 styleGroup((PreferenceGroup) pref);
             } else {
                 pref.setLayoutResource(layoutFor(FlashLinkSettingsLayout.cardSlot(i, count)));
+                if (pref instanceof DialogPreference) {
+                    ((DialogPreference) pref).setNegativeButtonText("取消");
+                    ((DialogPreference) pref).setPositiveButtonText("确定");
+                }
                 if (pref instanceof CheckBoxPreference) {
                     pref.setWidgetLayoutResource(R.layout.fl_pref_checkbox);
                 } else {

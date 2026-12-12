@@ -346,7 +346,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   child: ListTile(
                       leading: const FlIconBadge(Icons.tune_rounded),
                       title: const Text('播放设置'),
-                      subtitle: const Text('分辨率、帧率、码率与性能统计'),
+                      subtitle: const Text('画面、声音、触控与外设'),
                       trailing: const Icon(Icons.chevron_right),
                       onTap: controller.phase == SessionPhase.idle
                           ? () => _showResult(controller.openSettings())

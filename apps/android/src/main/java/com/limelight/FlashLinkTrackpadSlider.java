@@ -14,7 +14,7 @@ import android.widget.TextView;
 /** Live sensitivity control shared by playback settings and the streaming overlay. */
 public final class FlashLinkTrackpadSlider extends LinearLayout
         implements SharedPreferences.OnSharedPreferenceChangeListener {
-    static final String TITLE = "触摸板灵敏度";
+    static final String TITLE = "触控板灵敏度";
     private final SeekBar slider;
     private final TextView value;
 

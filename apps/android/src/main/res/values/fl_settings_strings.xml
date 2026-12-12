@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="fl_settings_title">播放设置</string>
+    <string name="fl_settings_back">返回</string>
+    <string name="fl_peripherals">外设与手柄</string>
+    <string name="fl_advanced">高级设置</string>
+    <string-array name="fl_video_formats">
+        <item>自动协商（推荐）</item>
+        <item>优先 AV1</item>
+        <item>优先 HEVC（H.265）</item>
+        <item>仅使用 H.264</item>
+    </string-array>
+    <string-array name="fl_frame_pacing">
+        <item>低延迟优先</item>
+        <item>均衡 · 适时丢帧</item>
+        <item>均衡 · 根据屏幕刷新率限帧</item>
+        <item>流畅优先 · 可能增加延迟</item>
+    </string-array>
+    <string-array name="fl_audio_channels">
+        <item>立体声</item>
+        <item>5.1 声道</item>
+        <item>7.1 声道</item>
+    </string-array>
+    <string-array name="fl_analog_scrolling">
+        <item>不模拟滚轮</item>
+        <item>右摇杆</item>
+        <item>左摇杆</item>
+    </string-array>
+</resources>

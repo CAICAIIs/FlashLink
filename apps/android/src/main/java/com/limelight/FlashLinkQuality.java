@@ -2,6 +2,9 @@
 package com.limelight;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.TreeSet;
 
 /** Video dimensions, negotiated frame rate and target stream bandwidth in kilobits per second. */
 final class FlashLinkQuality {
@@ -57,6 +60,35 @@ final class FlashLinkQuality {
     }
 
     String presetLabel() { return preset().label; }
+
+    String playbackSummary() {
+        return presetLabel() + " · " + width + " × " + height + " · " + fps + " 帧/秒 · "
+                + mbps(bitrateKbps) + " Mbps";
+    }
+
+    private static boolean extraRate(int rate, float maxRefresh) {
+        return rate > 60 && rate > maxRefresh + 2;
+    }
+
+    static boolean hasExtraRates(String[] choices, float maxRefresh) {
+        for (String value : choices) {
+            if (extraRate(Integer.parseInt(value), maxRefresh)) return true;
+        }
+        return false;
+    }
+
+    List<Integer> frameRates(String[] choices, float maxRefresh, boolean unlocked) {
+        TreeSet<Integer> rates = new TreeSet<>();
+        for (String value : choices) {
+            int rate = Integer.parseInt(value);
+            if (unlocked || !extraRate(rate, maxRefresh)) rates.add(rate);
+        }
+        int nativeRate = Math.round(maxRefresh);
+        if (FlashLinkLiveSetting.Kind.FRAME_RATE.valid(nativeRate)) rates.add(nativeRate);
+        // Preserve the current choice, including a previously negotiated display-capped rate.
+        rates.add(fps);
+        return new ArrayList<>(rates);
+    }
 
     String displayText() {
         Preset preset = preset();

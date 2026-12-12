@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+    <PreferenceCategory android:key="picture_and_sound" android:title="画面与声音">
+        <Preference
+            android:key="quality"
+            android:title="画面设置" />
+        <!-- FlashLinkAudio adds the same two choices as the in-stream sound panel. -->
+    </PreferenceCategory>
+
+    <PreferenceCategory android:key="touch" android:title="触控">
+        <CheckBoxPreference
+            android:key="flashlink_touchscreen_trackpad"
+            android:title="触控板模式"
+            android:summaryOff="直接触控，点按屏幕上的目标"
+            android:summaryOn="单指滑动控制指针，轻点单击，三指拖动"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="更多设置">
+        <Preference
+            android:key="peripherals"
+            android:title="@string/fl_peripherals"
+            android:summary="鼠标、手柄按键、振动与体感" />
+        <Preference
+            android:key="advanced"
+            android:title="@string/fl_advanced"
+            android:summary="视频编码、帧同步、音效与串流状态" />
+    </PreferenceCategory>
+</PreferenceScreen>

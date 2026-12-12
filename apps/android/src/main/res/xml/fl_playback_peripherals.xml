@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android">
+    <PreferenceCategory android:key="mouse" android:title="鼠标">
+        <CheckBoxPreference
+            android:key="checkbox_mouse_nav_buttons"
+            android:title="转发鼠标侧键"
+            android:summary="将后退和前进键发送到电脑"
+            android:defaultValue="false" />
+        <CheckBoxPreference
+            android:key="checkbox_absolute_mouse_mode"
+            android:title="使用绝对坐标"
+            android:summary="按屏幕位置移动鼠标和触控板指针。游戏需要连续转动视角时请关闭"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:title="实体手柄">
+        <CheckBoxPreference
+            android:key="checkbox_multi_controller"
+            android:title="多手柄模式"
+            android:summary="为每只手柄分配独立玩家编号。关闭后共用玩家 1"
+            android:defaultValue="true" />
+        <CheckBoxPreference
+            android:key="checkbox_flip_face_buttons"
+            android:title="交换手柄按键"
+            android:summary="互换 A 与 B、X 与 Y"
+            android:defaultValue="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_deadzone"
+            android:title="摇杆死区"
+            android:summary="忽略摇杆中心附近的小幅移动，减少漂移"
+            android:defaultValue="7"
+            android:max="20"
+            android:text="%" />
+        <CheckBoxPreference
+            android:key="checkbox_mouse_emulation"
+            android:title="手柄模拟鼠标"
+            android:summary="长按 Start 键切换鼠标模式，用摇杆移动指针"
+            android:defaultValue="true" />
+        <ListPreference
+            android:key="analog_scrolling"
+            android:dependency="checkbox_mouse_emulation"
+            android:title="模拟滚轮的摇杆"
+            android:entries="@array/fl_analog_scrolling"
+            android:entryValues="@array/analog_scrolling_values"
+            android:summary="%s"
+            android:defaultValue="right" />
+        <CheckBoxPreference
+            android:key="checkbox_gamepad_touchpad_as_mouse"
+            android:title="用手柄触控板控制鼠标"
+            android:summary="将触控板操作转换为鼠标操作，关闭后优先转发原始触控"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:key="feedback" android:title="振动与体感">
+        <CheckBoxPreference
+            android:key="checkbox_vibrate_osc"
+            android:title="虚拟手柄振动"
+            android:summary="使用虚拟手柄时，让手机响应游戏发来的振动指令"
+            android:defaultValue="true" />
+        <CheckBoxPreference
+            android:key="checkbox_vibrate_fallback"
+            android:title="手机代替手柄振动"
+            android:summary="玩家 1 的实体手柄无法振动时，改用手机振动"
+            android:defaultValue="false" />
+        <com.limelight.preferences.SeekBarPreference
+            android:key="seekbar_vibrate_fallback_strength"
+            android:dependency="checkbox_vibrate_fallback"
+            android:title="手机代振强度"
+            android:summary="调整手机代替实体手柄振动时的力度"
+            android:defaultValue="100"
+            android:max="200"
+            android:text="%" />
+        <CheckBoxPreference
+            android:key="checkbox_gamepad_motion_sensors"
+            android:title="转发手柄体感"
+            android:summary="将兼容手柄的陀螺仪和加速度数据发送到电脑"
+            android:defaultValue="true" />
+        <CheckBoxPreference
+            android:key="checkbox_gamepad_motion_fallback"
+            android:title="手机代替手柄体感"
+            android:summary="玩家 1 的手柄无法提供体感数据时，使用手机传感器"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory android:key="usb" android:title="USB 手柄">
+        <CheckBoxPreference
+            android:key="checkbox_usb_driver"
+            android:title="内置 Xbox 手柄驱动"
+            android:summary="尝试连接系统未识别的 Xbox 360 或 Xbox One 手柄"
+            android:defaultValue="true" />
+        <CheckBoxPreference
+            android:key="checkbox_usb_bind_all"
+            android:dependency="checkbox_usb_driver"
+            android:title="优先使用内置驱动"
+            android:summary="也接管系统已识别的兼容 USB 手柄，可能需要授予 USB 权限"
+            android:defaultValue="false" />
+    </PreferenceCategory>
+</PreferenceScreen>

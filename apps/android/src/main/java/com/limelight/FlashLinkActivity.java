@@ -7,7 +7,6 @@ import android.os.Bundle;
 import android.preference.PreferenceManager;
 import android.view.Display;
 
-import com.limelight.preferences.StreamSettings;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
@@ -168,7 +167,7 @@ public final class FlashLinkActivity extends FlutterActivity {
                     return;
                 }
                 try {
-                    startActivity(new Intent(this, StreamSettings.class));
+                    startActivity(new Intent(this, FlashLinkStreamSettings.class));
                     result.success(null);
                 } catch (android.content.ActivityNotFoundException e) {
                     result.error("settings_failed", e.getMessage(), null);

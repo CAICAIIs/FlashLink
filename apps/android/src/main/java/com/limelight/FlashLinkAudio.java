@@ -29,7 +29,7 @@ public final class FlashLinkAudio {
     private static final String[] ROUTES = {BOTH, CONTROLLER, HOST};
     private static final String[] DESTINATIONS = {"两端同时播放", "仅手机或平板播放", "仅电脑播放"};
     private static final String[] POLICIES = {"sync", "mute"};
-    private static final String[] ACTIONS = {"跟随手机或平板的媒体音量", "保持电脑静音"};
+    private static final String[] ACTIONS = {"跟随本机媒体音量", "保持电脑静音"};
 
     private FlashLinkAudio() { }
 
@@ -74,7 +74,7 @@ public final class FlashLinkAudio {
         pref.setEntries(labels);
         pref.setEntryValues(values);
         pref.setDefaultValue(current);
-        pref.setSummary("%s");
+        pref.setSummary(AFTER.equals(key) ? "%s · 需 Windows 主机支持声音控制" : "%s");
         category.addPreference(pref);
     }
 
