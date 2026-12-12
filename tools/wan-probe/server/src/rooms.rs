@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::config::Limits;
 use bytes::Bytes;
 pub(super) use flashlink_wan_signaling::valid_sdp;
+use flashlink_wan_signaling::{Envelope, Operation, PROTOCOL_VERSION, SERVER_CAPABILITIES};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
 use std::{
@@ -10,13 +12,11 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Mutex,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use subtle::ConstantTimeEq;
 
 const MAX_SDP: usize = 32 * 1024;
-const MAX_ROOMS: usize = 32;
-const TTL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 pub struct Counters {
@@ -33,6 +33,7 @@ struct Room {
 }
 
 pub struct Coordinator {
+    limits: Limits,
     bearer: Option<Vec<u8>>,
     rooms: Mutex<HashMap<String, Room>>,
     paired: Mutex<super::paired::Directory>,
@@ -61,13 +62,22 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
 
 impl Coordinator {
     pub fn new(token: Option<&str>) -> Self {
+        Self::with_limits(token, Limits::default())
+    }
+
+    pub fn with_limits(token: Option<&str>, limits: Limits) -> Self {
         Self {
+            limits,
             bearer: token.map(|t| format!("Bearer {t}").into_bytes()),
             rooms: Mutex::default(),
-            paired: Mutex::default(),
+            paired: Mutex::new(super::paired::Directory::with_limits(limits)),
             budgets: Mutex::default(),
             traffic: Counters::default(),
         }
+    }
+
+    pub fn max_connections(&self) -> usize {
+        self.limits.max_connections
     }
 
     // Each SDP may be written once. A matching retry succeeds; reads don't
@@ -99,13 +109,13 @@ impl Coordinator {
             if !offer {
                 return Err(StatusCode::CONFLICT);
             }
-            if rooms.len() >= MAX_ROOMS {
+            if rooms.len() >= self.limits.max_probe_rooms {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
             rooms.insert(
                 id.to_owned(),
                 Room {
-                    expires: now + TTL,
+                    expires: now + self.limits.probe_room_ttl,
                     offer: sdp,
                     answer: None,
                 },
@@ -115,37 +125,94 @@ impl Coordinator {
     }
 
     // Bound public signing requests before parsing JSON or checking a certificate.
-    // Charge more to register a new host than to refresh an existing host.
+    // Charge more to register a new host or probe a pairing code than to refresh active state.
     fn admit(&self, peer: IpAddr, now: Instant, cost: u16) -> bool {
+        if cost == 0 {
+            return true;
+        }
         let peer = match peer.to_canonical() {
             IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
             v4 => v4,
         };
         let mut budgets = self.budgets.lock().unwrap();
-        if !budgets.contains_key(&peer) && budgets.len() >= 4096 {
-            budgets.retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
+        if !budgets.contains_key(&peer) && budgets.len() >= self.limits.max_tracked_peers {
+            budgets.retain(|_, (since, _)| now.duration_since(*since) < self.limits.rate_window);
         }
-        if budgets.len() >= 4096 && !budgets.contains_key(&peer) {
+        if budgets.len() >= self.limits.max_tracked_peers && !budgets.contains_key(&peer) {
             return false;
         }
         let budget = budgets.entry(peer).or_insert((now, 0));
-        if now.duration_since(budget.0) >= Duration::from_secs(60) {
+        if now.duration_since(budget.0) >= self.limits.rate_window {
             *budget = (now, 0);
         }
-        if budget.1 + cost > 600 {
+        if budget.1 + cost > self.limits.rate_budget {
             return false;
         }
         budget.1 += cost;
         true
     }
 
+    // Additional rate-limit weight beyond the base cost of 1 per `/v2/exchange` call.
+    fn operation_cost(&self, message: &Envelope, now: Instant) -> u16 {
+        let Some(op) = message.operation() else {
+            return 0;
+        };
+        match op {
+            Operation::Locate => 8,
+            Operation::PairLocate | Operation::PairOffer => 15,
+            Operation::PairClose => 2,
+            Operation::PairOpen => {
+                if self
+                    .paired
+                    .lock()
+                    .unwrap()
+                    .knows_active_pairing(&message.host, &message.data, now)
+                {
+                    0
+                } else {
+                    6
+                }
+            }
+            Operation::Poll | Operation::PollTurn => {
+                if self.paired.lock().unwrap().knows_host(&message.host) {
+                    0
+                } else {
+                    15
+                }
+            }
+            Operation::Offer
+            | Operation::Answer
+            | Operation::Read
+            | Operation::PairAnswer
+            | Operation::PairRead => 0,
+        }
+    }
+
     pub async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Full<Bytes>> {
         let (parts, input) = request.into_parts();
+        if parts.uri.path() == "/v2/capabilities" {
+            if parts.method != Method::GET {
+                return empty(StatusCode::METHOD_NOT_ALLOWED);
+            }
+            if !self.admit(peer, Instant::now(), 1) {
+                return empty(StatusCode::TOO_MANY_REQUESTS);
+            }
+            let payload = serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "capabilities": SERVER_CAPABILITIES,
+            });
+            return reply(
+                StatusCode::OK,
+                Bytes::from(payload.to_string()),
+                "application/json",
+            );
+        }
         if parts.uri.path() == "/v2/exchange" {
             if parts.method != Method::POST {
                 return empty(StatusCode::METHOD_NOT_ALLOWED);
             }
-            if !self.admit(peer, Instant::now(), 1) {
+            let arrival = Instant::now();
+            if !self.admit(peer, arrival, 1) {
                 return empty(StatusCode::TOO_MANY_REQUESTS);
             }
             let bytes = match Limited::new(input, 64 * 1024).collect().await {
@@ -155,17 +222,11 @@ impl Coordinator {
                 }
                 Err(_) => return empty(StatusCode::BAD_REQUEST),
             };
-            let Ok(message) = serde_json::from_slice::<flashlink_wan_signaling::Envelope>(&bytes)
-            else {
+            let Ok(message) = serde_json::from_slice::<Envelope>(&bytes) else {
                 return empty(StatusCode::BAD_REQUEST);
             };
-            if message.op == "locate" && !self.admit(peer, Instant::now(), 8) {
-                return empty(StatusCode::TOO_MANY_REQUESTS);
-            }
-            if matches!(message.op.as_str(), "poll" | "poll-turn")
-                && !self.paired.lock().unwrap().knows_host(&message.host)
-                && !self.admit(peer, Instant::now(), 15)
-            {
+            let cost = self.operation_cost(&message, Instant::now());
+            if !self.admit(peer, Instant::now(), cost) {
                 return empty(StatusCode::TOO_MANY_REQUESTS);
             }
             let now = flashlink_wan_signaling::unix_time();
@@ -196,9 +257,19 @@ impl Coordinator {
         let path = parts.uri.path();
         if path == "/v1/stats" && parts.method == Method::GET {
             let c = &self.traffic;
+            let dir = self.paired.lock().unwrap().snapshot(Instant::now());
             let stats = serde_json::json!({
-                "https_wire_in_bytes": c.https_in.load(Relaxed), "https_wire_out_bytes": c.https_out.load(Relaxed),
-                "sdp_in_bytes": c.sdp_in.load(Relaxed), "sdp_out_bytes": c.sdp_out.load(Relaxed),
+                "https_wire_in_bytes": c.https_in.load(Relaxed),
+                "https_wire_out_bytes": c.https_out.load(Relaxed),
+                "sdp_in_bytes": c.sdp_in.load(Relaxed),
+                "sdp_out_bytes": c.sdp_out.load(Relaxed),
+                "protocol": PROTOCOL_VERSION,
+                "capabilities": SERVER_CAPABILITIES,
+                "online_hosts": dir.online_hosts,
+                "retained_hosts": dir.retained_hosts,
+                "active_sessions": dir.active_sessions,
+                "active_pairings": dir.active_pairings,
+                "total_pairings": dir.total_pairings,
             });
             return reply(
                 StatusCode::OK,
@@ -248,6 +319,7 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn request_budgets_are_per_source_and_expire() {
@@ -264,13 +336,38 @@ mod tests {
     }
 
     #[test]
+    fn active_pair_open_refresh_uses_lower_rate_cost_than_new_slot() {
+        let service = Coordinator::new(None);
+        let now = Instant::now();
+        let open = Envelope {
+            op: "pair-open".into(),
+            host: "a".repeat(64),
+            client: String::new(),
+            session: String::new(),
+            time: 1000,
+            data: "47989\nABCD2345\nWin Host\nturn\n1".into(),
+            cert: "HOSTCERTB64".into(),
+            sig: String::new(),
+        };
+        assert_eq!(service.operation_cost(&open, now), 6);
+        service
+            .paired
+            .lock()
+            .unwrap()
+            .exchange(open.clone(), now, 1000)
+            .unwrap();
+        assert_eq!(service.operation_cost(&open, now), 0);
+    }
+
+    #[test]
     fn never_allocate_on_read_and_reclaim_expired_rooms() {
         let service = Coordinator::new(Some("test"));
+        let limits = Limits::default();
         let now = Instant::now();
         let bytes = Bytes::from_static(b"test");
         assert_eq!(service.exchange(now, "id", true, None), Ok(None));
         assert!(service.rooms.lock().unwrap().is_empty());
-        for index in 0..MAX_ROOMS {
+        for index in 0..limits.max_probe_rooms {
             service
                 .exchange(now, &index.to_string(), true, Some(bytes.clone()))
                 .unwrap();
@@ -279,13 +376,16 @@ mod tests {
             service.exchange(now, "extra", true, Some(bytes.clone())),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
-        assert_eq!(service.exchange(now + TTL, "0", true, None), Ok(None));
         assert_eq!(
-            service.exchange(now + TTL, "0", false, Some(bytes.clone())),
+            service.exchange(now + limits.probe_room_ttl, "0", true, None),
+            Ok(None)
+        );
+        assert_eq!(
+            service.exchange(now + limits.probe_room_ttl, "0", false, Some(bytes.clone())),
             Err(StatusCode::CONFLICT)
         );
         assert_eq!(
-            service.exchange(now + TTL, "extra", true, Some(bytes)),
+            service.exchange(now + limits.probe_room_ttl, "extra", true, Some(bytes)),
             Ok(None)
         );
     }

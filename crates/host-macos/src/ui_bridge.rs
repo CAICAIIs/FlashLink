@@ -151,6 +151,9 @@ impl HostState {
         Snapshot {
             signaling: self.signaling.clone(),
             wan: self.wan,
+            wan_pair: None,
+            host_enabled: true,
+            client: None,
             host_name: self.host_name.clone(),
             host_version: format!("macOS {}", flashlink_update::WINDOWS_VERSION),
             engine: self.engine.clone(),
@@ -284,7 +287,8 @@ fn read_logs(dir: &std::path::Path) -> (String, bool) {
     }
     let mut buf = Vec::new();
     let _ = file.take(LOG_TAIL).read_to_end(&mut buf);
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    (wan_http::redact_builtin_endpoints(text), truncated)
 }
 
 #[cfg(target_os = "macos")]
@@ -557,6 +561,23 @@ pub fn run(options: Options, experimental_wan: bool) -> Result<(), String> {
                 | ClientMsg::CheckUpdate
                 | ClientMsg::RespondUpdate { .. }
                 | ClientMsg::WindowVisibility { .. }
+                | ClientMsg::SetHostEnabled { .. }
+                | ClientMsg::GenerateWanPairCode
+                | ClientMsg::CancelWanPairCode
+                | ClientMsg::ClientScanLan
+                | ClientMsg::ClientConnectLan { .. }
+                | ClientMsg::ClientConnectManual { .. }
+                | ClientMsg::ClientConnectPaired { .. }
+                | ClientMsg::ClientPairWanCode { .. }
+                | ClientMsg::ClientRetrySession
+                | ClientMsg::ClientCancelSession
+                | ClientMsg::ClientRemovePaired { .. }
+                | ClientMsg::ClientRenamePaired { .. }
+                | ClientMsg::ClientFocusPlayer
+                | ClientMsg::ClientSetAppearance { .. }
+                | ClientMsg::ClientSavePersonalTurn { .. }
+                | ClientMsg::ClientClearPersonalTurn
+                | ClientMsg::ClientSaveStreamSettings { .. }
                 | ClientMsg::Hello { .. } => {}
             },
             Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => running = false,

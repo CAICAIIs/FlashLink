@@ -44,7 +44,7 @@ class SignalingSettingsCard extends StatelessWidget {
           content: SingleChildScrollView(
             child: Column(mainAxisSize: MainAxisSize.min, children: [
               const Text(
-                  '从自己的服务器复制 client.json，在这里和手机上导入同一份配置。切换会断开正在进行的跨网会话。'),
+                  '请在两端导入自建服务器生成的同一份 client.json。切换服务器会断开当前跨网连接。'),
               const SizedBox(height: 12),
               TextField(
                 autofocus: true,
@@ -90,13 +90,13 @@ class SignalingSettingsCard extends StatelessWidget {
   Future<void> _switch(BuildContext context, {required bool personal}) async {
     final target = personal
         ? (jsonDecode(info.profile) as Map<String, dynamic>)['url']
-        : info.url;
+        : null;
     final accepted = await showDialog<bool>(
       context: context,
       builder: (dialog) => AlertDialog(
         title: Text(personal ? '使用已保存的自建信令？' : '恢复官方信令服务器？'),
         content: Text(
-            '${personal ? '电脑将向 $target 登记。' : '电脑将重新向官方服务登记。'}正在进行的跨网会话会断开。手机需要选择同一信令服务器。'),
+            '${personal ? '电脑将向 $target 登记。' : '电脑将重新向官方服务登记。'}当前跨网连接会断开。请在另一台设备上选择相同的信令服务器。'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
@@ -116,9 +116,9 @@ class SignalingSettingsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final label = switch (info.source) {
-      'personal' => '自建信令',
+      'personal' => info.url.isEmpty ? '自建信令 · 配置无法读取' : '自建信令 · ${info.url}',
       'environment' => '环境变量指定',
-      _ => '默认信令',
+      _ => '官方信令',
     };
     return FlCard(
       padding: EdgeInsets.zero,
@@ -126,15 +126,15 @@ class SignalingSettingsCard extends StatelessWidget {
         key: const PageStorageKey<String>('signal-settings'),
         leading: const FlIconBadge(Icons.dns_outlined),
         title: const Text('信令服务器'),
-        subtitle:
-            Text(info.url.isEmpty ? '$label · 配置无法读取' : '$label · ${info.url}'),
+        subtitle: Text(label),
+        expandedAlignment: Alignment.centerLeft,
         expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+        childrenPadding: const EdgeInsets.fromLTRB(72, 0, 20, 12),
         children: [
           if (info.source == 'environment')
             const Text('当前由 FLASHLINK_WAN_CONFIG 指定，修改后请重启主机。')
           else
-            const Text('手机和电脑需要使用同一台信令服务器，才能通过设备卡协商跨网连接。'),
+            const Text('跨网配对和连接时，控制端与被控端需要使用同一台信令服务器。'),
           Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               spacing: 8,
@@ -143,7 +143,7 @@ class SignalingSettingsCard extends StatelessWidget {
                   TextButton(
                       onPressed: () => _import(context),
                       child: const Text('导入自建配置')),
-                if (info.profile.isNotEmpty)
+                if (info.source == 'personal' && info.profile.isNotEmpty)
                   HostCopyButton(text: info.profile, tooltip: '复制信令配置'),
                 if (info.source == 'personal')
                   TextButton(

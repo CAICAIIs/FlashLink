@@ -65,12 +65,16 @@ class _Dashboard extends StatelessWidget {
       index: 0,
       child: _EngineCard(controller: controller, snapshot: snapshot),
     );
-    final privacy = FlEntrance(
+    final wanPair = FlEntrance(
       index: 1,
+      child: _WanPairCard(controller: controller, snapshot: snapshot),
+    );
+    final privacy = FlEntrance(
+      index: 2,
       child: _PrivacyCard(controller: controller, snapshot: snapshot),
     );
     final address = FlEntrance(
-      index: 2,
+      index: 3,
       child: _AddressCard(snapshot: snapshot),
     );
 
@@ -79,6 +83,8 @@ class _Dashboard extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           engine,
+          const SizedBox(height: FlSpace.lg),
+          wanPair,
           const SizedBox(height: FlSpace.lg),
           privacy,
           const SizedBox(height: FlSpace.lg),
@@ -91,6 +97,8 @@ class _Dashboard extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         engine,
+        const SizedBox(height: FlSpace.lg),
+        wanPair,
         const SizedBox(height: FlSpace.lg),
         IntrinsicHeight(
           child: Row(
@@ -119,9 +127,9 @@ class _ConnectionCard extends StatelessWidget {
         controller.canConnect;
     return FlEmptyState(
       icon: connecting ? Icons.radar_rounded : Icons.link_off_rounded,
-      title: connecting ? '正在连接主机' : '未连接到主机',
+      title: connecting ? '正在连接本机服务' : '未连接到本机服务',
       message: controller.linkError ??
-          '界面正在通过本地回环端口与主机建立安全连接，请稍候。',
+          (connecting ? '正在获取本机状态，请稍候。' : '请重新连接。如仍无法连接，请重启 FlashLink。'),
       busy: connecting,
       action: canRetry
           ? FilledButton.icon(
@@ -226,7 +234,44 @@ class _EngineCard extends StatelessWidget {
               HostEnginePill(state: state),
             ],
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: palette.paper,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: palette.outline),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '允许其他设备连接本机',
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        snapshot.hostEnabled
+                            ? '已开启被控服务，允许其他设备连接并串流本机'
+                            : '已关闭，本机仅作为控制端连接其他电脑',
+                        style: TextStyle(fontSize: 12.5, color: palette.muted),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  value: snapshot.hostEnabled,
+                  onChanged: starting
+                      ? null
+                      : (value) => unawaited(controller.setHostEnabled(value)),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
           Wrap(
             spacing: 10,
             runSpacing: 10,
@@ -238,8 +283,9 @@ class _EngineCard extends StatelessWidget {
                         ? '启动串流引擎'
                         : '重新启动串流引擎',
                 child: FilledButton.icon(
-                  onPressed:
-                      starting ? null : () => unawaited(controller.restartEngine()),
+                  onPressed: starting || !snapshot.hostEnabled
+                      ? null
+                      : () => unawaited(controller.restartEngine()),
                   icon: Icon(
                     halted
                         ? Icons.play_arrow_rounded
@@ -333,7 +379,7 @@ class _AddressCard extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 14),
             child: Text(
-              '让手机或平板连接同一网络后，在设备列表中选择这台电脑。',
+              '在同一局域网内，可在控制端选择这台电脑或输入上方地址。',
               style: TextStyle(
                 fontSize: 12.5,
                 color: palette.muted,
@@ -457,6 +503,110 @@ class _PrivacyCard extends StatelessWidget {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WanPairCard extends StatelessWidget {
+  const _WanPairCard({required this.controller, required this.snapshot});
+
+  final HostUiController controller;
+  final Snapshot snapshot;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = FlPalette.of(context);
+    final pair = snapshot.wanPair;
+    final online = snapshot.engine.state == EngineState.online;
+
+    return FlCard(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              FlIconBadge(Icons.public_rounded, pink: pair != null),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '跨网配对码',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '在另一台 Windows 电脑的「远程桌面」输入配对码，再核对两端的确认码。配对码仅可使用一次，2 分钟有效。',
+                      style: TextStyle(fontSize: 12.5, color: palette.muted),
+                    ),
+                  ],
+                ),
+              ),
+              if (pair == null)
+                FilledButton.tonalIcon(
+                  onPressed: online
+                      ? () => unawaited(controller.generateWanPairCode())
+                      : null,
+                  icon: const Icon(Icons.key_rounded, size: 18),
+                  label: const Text('生成配对码'),
+                )
+              else
+                OutlinedButton.icon(
+                  onPressed: () => unawaited(controller.cancelWanPairCode()),
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  label: const Text('取消配对码'),
+                ),
+            ],
+          ),
+          if (pair != null && pair.code.isEmpty) ...[
+            const SizedBox(height: 12),
+            Text(pair.status, style: TextStyle(color: palette.muted)),
+          ] else if (pair != null) ...[
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: BoxDecoration(
+                color: palette.paper,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: palette.pink.withValues(alpha: .35)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SelectableText(
+                          pair.code,
+                          style: TextStyle(
+                            fontFamily: FlTheme.monoFontFamily,
+                            fontFamilyFallback: FlTheme.monoFontFamilyFallback,
+                            fontSize: 26,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 1.5,
+                            color: palette.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${pair.status}（剩余 ${pair.expiresInSecs} 秒）',
+                          style: TextStyle(fontSize: 12.5, color: palette.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  HostCopyButton(
+                    text: pair.code,
+                    tooltip: '复制跨网配对码',
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

@@ -276,4 +276,137 @@ void main() {
     expect(const UpdateProgress(done: 5, total: 10).fraction, .5);
     expect(const UpdateProgress(done: 20, total: 10).fraction, 1);
   });
+
+  test('windows client snapshot and WAN pairing commands encode/decode', () {
+    final snap = Snapshot.fromJson(<String, Object?>{
+      'host_name': 'LAPTOP-1',
+      'host_version': '1.2.0',
+      'host_enabled': false,
+      'wan_pair': <String, Object?>{
+        'code': 'AB34-CD56',
+        'expires_in_secs': 95,
+        'status': '等待控制端输入配对码…',
+      },
+      'client': <String, Object?>{
+        'device_name': 'FlashLink Windows LAPTOP-1',
+        'scanning': true,
+        'discovered': <Object?>[
+          <String, Object?>{
+            'id': 'aa',
+            'name': 'Home-PC',
+            'address': '192.168.1.20',
+            'port': 47989,
+            'paired': false,
+          },
+        ],
+        'paired': <Object?>[
+          <String, Object?>{
+            'id': 'bb',
+            'name': 'Office-PC',
+            'address': '10.0.0.5',
+            'port': 47989,
+            'last_route': '跨网 P2P 直连',
+            'online_lan': false,
+          },
+        ],
+        'session': <String, Object?>{
+          'phase': 'failed',
+          'host_id': 'bb',
+          'host_name': 'Office-PC',
+          'route': '跨网 P2P 直连',
+          'stage': '连接未完成',
+          'failure_category': 'direct_connect_failed',
+          'error_message': 'NAT 打洞失败',
+          'diagnostic': 'stun_mapping_changed',
+        },
+      },
+    });
+    expect(snap.hostEnabled, isFalse);
+    expect(snap.wanPair?.code, 'AB34-CD56');
+    expect(snap.wanPair?.expiresInSecs, 95);
+    expect(snap.client?.scanning, isTrue);
+    expect(snap.client?.discovered.single.name, 'Home-PC');
+    expect(snap.client?.paired.single.lastRoute, '跨网 P2P 直连');
+    expect(snap.client?.session.failureCategory, FailureCategory.directConnectFailed);
+
+    expect(HostCommand.setHostEnabled(false).encode(),
+        '{"type":"set_host_enabled","enabled":false}\n');
+    expect(HostCommand.generateWanPairCode.encode(),
+        '{"type":"generate_wan_pair_code"}\n');
+    expect(HostCommand.clientPairWanCode('AB34-CD56').encode(),
+        '{"type":"client_pair_wan_code","code":"AB34-CD56"}\n');
+    expect(HostCommand.clientConnectPaired('bb').encode(),
+        '{"type":"client_connect_paired","id":"bb"}\n');
+
+    final withTurn = Snapshot.fromJson(<String, Object?>{
+      'client': <String, Object?>{
+        'turn': <String, Object?>{
+          'configured': true,
+          'address': 'turn.example.org:3478',
+          'username': 'alice',
+          'enabled': true,
+          'relay_only': false,
+        },
+        'stream_settings': <String, Object?>{
+          'width': 2560,
+          'height': 1440,
+          'fps': 120,
+          'bitrate_kbps': 25000,
+          'relay_bitrate_kbps': 8000,
+          'capture_system_keys': false,
+        },
+      },
+    });
+    expect(withTurn.client?.turn.configured, isTrue);
+    expect(withTurn.client?.turn.address, 'turn.example.org:3478');
+    expect(withTurn.client?.turn.enabled, isTrue);
+    expect(withTurn.client?.turn.relayOnly, isFalse);
+    expect(withTurn.client?.streamSettings.width, 2560);
+    expect(withTurn.client?.streamSettings.fps, 120);
+    expect(withTurn.client?.streamSettings.relayBitrateKbps, 8000);
+    expect(withTurn.client?.streamSettings.captureSystemKeys, isFalse);
+
+    expect(
+      HostCommand.clientSavePersonalTurn(
+        address: 'turn.example.org:3478',
+        username: 'alice',
+        password: 'pw',
+        enabled: true,
+        relayOnly: false,
+      ).encode(),
+      '{"type":"client_save_personal_turn","address":"turn.example.org:3478","username":"alice","password":"pw","enabled":true,"relay_only":false}\n',
+    );
+    expect(
+      HostCommand.clientClearPersonalTurn.encode(),
+      '{"type":"client_clear_personal_turn"}\n',
+    );
+    expect(
+      HostCommand.clientSaveStreamSettings(
+        const ClientStreamSettings(
+          width: 1920,
+          height: 1080,
+          fps: 60,
+          bitrateKbps: 15000,
+          relayBitrateKbps: 6000,
+          captureSystemKeys: true,
+          startFullscreen: true,
+          showStatsHud: true,
+          scaleMode: 'fill',
+        ),
+      ).encode(),
+      '{"type":"client_save_stream_settings","width":1920,"height":1080,"fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true,"start_fullscreen":true,"show_stats_hud":true,"scale_mode":"fill"}\n',
+    );
+    expect(
+      HostCommand.clientRenamePaired('host-1', '工作室台式机').encode(),
+      '{"type":"client_rename_paired","id":"host-1","name":"工作室台式机"}\n',
+    );
+    expect(
+      HostCommand.clientFocusPlayer.encode(),
+      '{"type":"client_focus_player"}\n',
+    );
+    expect(
+      HostCommand.clientSetAppearance(accent: 'blue', dark: true).encode(),
+      '{"type":"client_set_appearance","accent":"blue","dark":true}\n',
+    );
+  });
 }

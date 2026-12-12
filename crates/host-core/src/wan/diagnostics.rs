@@ -57,7 +57,7 @@ impl Trace {
 
 // The bridge and its linked libraries may emit other JSON or free-form text.
 // Only copy known enum values. Never write a message, candidate address or SDP.
-fn native_event(line: &str) -> Option<String> {
+pub fn native_event(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line).ok()?;
     let field = |key: &str| value.get(key)?.as_str();
     let candidate =

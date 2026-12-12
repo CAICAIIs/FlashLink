@@ -66,7 +66,7 @@ pub async fn serve(
     tls: TlsAcceptor,
     state: Arc<Coordinator>,
 ) -> io::Result<()> {
-    let capacity = Arc::new(Semaphore::new(64));
+    let capacity = Arc::new(Semaphore::new(state.max_connections()));
     loop {
         let permit = Arc::clone(&capacity).acquire_owned().await.unwrap();
         let (socket, peer) = listener.accept().await?;
@@ -196,10 +196,25 @@ mod tests {
             request("GET", &answer, "", "test").await,
             (200, sdp.to_string())
         );
+        let (code, caps_body) = request("GET", "/v2/capabilities", "", "").await;
+        assert_eq!(code, 200);
+        let caps: serde_json::Value = serde_json::from_str(&caps_body).unwrap();
+        assert_eq!(caps["protocol"], 2);
+        assert!(caps["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "pair-code-v1"));
+        assert_eq!(request("POST", "/v2/capabilities", "", "").await.0, 405);
+        assert_eq!(request("GET", "/v2/exchange", "", "").await.0, 405);
+
         let (code, payload) = request("GET", "/v1/stats", "", "test").await;
         assert_eq!(code, 200);
         let stats: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(stats["sdp_out_bytes"].as_u64().unwrap(), sdp.len() as u64);
+        assert_eq!(stats["protocol"], 2);
+        assert_eq!(stats["online_hosts"], 0);
+        assert_eq!(stats["active_pairings"], 0);
         assert!(stats["https_wire_out_bytes"].as_u64().unwrap() > sdp.len() as u64);
         assert!(
             stats["https_wire_in_bytes"].as_u64().unwrap()

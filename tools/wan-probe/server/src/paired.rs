@@ -1,21 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
+//! Host presence directory and paired-device rendezvous.
+use crate::config::Limits;
+use crate::pairing::PairingDirectory;
 use crate::rooms::{lower_hex, valid_sdp};
 use bytes::Bytes;
-use flashlink_wan_signaling::Envelope;
+use flashlink_wan_signaling::{Envelope, Operation};
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const MAX_HOSTS: usize = 1024;
-const MAX_CLIENTS: usize = 64;
-const MAX_SESSIONS: usize = 256;
-const ONLINE: Duration = Duration::from_secs(45);
-// Retain replay history even after a host goes offline or a room is answered.
-// A signature accepted with up to 90 seconds of positive clock skew can still
-// be valid for another 180 seconds.
-const HISTORY: Duration = Duration::from_secs(185);
-
-type Reply = Result<Option<Bytes>, StatusCode>;
+pub(crate) type Reply = Result<Option<Bytes>, StatusCode>;
 
 struct Host {
     base: u16,
@@ -35,13 +29,29 @@ struct Session {
     revoked: bool,
 }
 
-#[derive(Default)]
-pub struct Directory {
-    hosts: HashMap<String, Host>,
-    sessions: HashMap<(String, String, String), Session>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryStats {
+    pub online_hosts: usize,
+    pub retained_hosts: usize,
+    pub active_sessions: usize,
+    pub active_pairings: usize,
+    pub total_pairings: usize,
 }
 
-fn roster(data: &str) -> Result<(u16, BTreeSet<String>), StatusCode> {
+pub struct Directory {
+    limits: Limits,
+    hosts: HashMap<String, Host>,
+    sessions: HashMap<(String, String, String), Session>,
+    pairing: PairingDirectory,
+}
+
+impl Default for Directory {
+    fn default() -> Self {
+        Self::with_limits(Limits::default())
+    }
+}
+
+fn roster(data: &str, max_clients: usize) -> Result<(u16, BTreeSet<String>), StatusCode> {
     let mut lines = data.split('\n');
     let base = lines
         .next()
@@ -50,7 +60,7 @@ fn roster(data: &str) -> Result<(u16, BTreeSet<String>), StatusCode> {
         .ok_or(StatusCode::BAD_REQUEST)?;
     let mut clients = BTreeSet::new();
     for client in lines {
-        if clients.len() >= MAX_CLIENTS
+        if clients.len() >= max_clients
             || !lower_hex(client, 64)
             || !clients.insert(client.to_owned())
         {
@@ -60,42 +70,84 @@ fn roster(data: &str) -> Result<(u16, BTreeSet<String>), StatusCode> {
     Ok((base, clients))
 }
 
-fn json<T: serde::Serialize>(value: &T) -> Reply {
+pub(crate) fn json<T: serde::Serialize>(value: &T) -> Reply {
     Ok(Some(Bytes::from(
         serde_json::to_vec(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     )))
 }
 
 // The identifier is a short prefix of a random session nonce, never a device identity.
-fn trace_session(session: &str, unix: u64, event: &'static str) {
+pub(crate) fn trace_session(session: &str, unix: u64, event: &'static str) {
     if lower_hex(session, 32) {
         eprintln!("wan_trace unix={unix} id={} event={event}", &session[..12]);
     }
 }
 
 impl Directory {
+    pub fn with_limits(limits: Limits) -> Self {
+        Self {
+            limits,
+            hosts: HashMap::new(),
+            sessions: HashMap::new(),
+            pairing: PairingDirectory::new(limits),
+        }
+    }
+
     pub fn knows_host(&self, host: &str) -> bool {
         self.hosts.contains_key(host)
     }
 
+    pub fn knows_active_pairing(&self, host: &str, data: &str, now: Instant) -> bool {
+        self.pairing.knows_active(host, data, now)
+    }
+
+    pub fn snapshot(&self, now: Instant) -> DirectoryStats {
+        let online_hosts = self
+            .hosts
+            .values()
+            .filter(|h| now.duration_since(h.last_seen) < self.limits.online_ttl)
+            .count();
+        let active_sessions = self
+            .sessions
+            .values()
+            .filter(|s| !s.revoked && now.duration_since(s.created) < self.limits.history_ttl)
+            .count();
+        let pairing = self.pairing.stats(now);
+        DirectoryStats {
+            online_hosts,
+            retained_hosts: self.hosts.len(),
+            active_sessions,
+            active_pairings: pairing.active_pairings,
+            total_pairings: pairing.total_pairings,
+        }
+    }
+
     // Caller verifies the envelope signature and timestamp before taking the lock.
     pub fn exchange(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
+        let history = self.limits.history_ttl;
         self.hosts
-            .retain(|_, host| now.duration_since(host.last_seen) < HISTORY);
+            .retain(|_, host| now.duration_since(host.last_seen) < history);
         self.sessions
-            .retain(|_, s| now.duration_since(s.created) < HISTORY);
-        if matches!(message.op.as_str(), "poll" | "poll-turn") {
-            return self.poll(message, now, unix);
+            .retain(|_, s| now.duration_since(s.created) < history);
+        self.pairing.prune(now);
+
+        let op = message.operation().ok_or(StatusCode::BAD_REQUEST)?;
+        if op.is_presence() {
+            return self.poll(op, message, now, unix);
+        }
+        if op.is_pairing() {
+            return self.pairing.exchange(op, message, now, unix);
         }
 
         let host = self
             .hosts
             .get(&message.host)
             .filter(|h| {
-                now.duration_since(h.last_seen) < ONLINE && h.clients.contains(&message.client)
+                now.duration_since(h.last_seen) < self.limits.online_ttl
+                    && h.clients.contains(&message.client)
             })
             .ok_or(StatusCode::NOT_FOUND)?;
-        if message.op == "locate" {
+        if op == Operation::Locate {
             let mut response = serde_json::json!({ "base": host.base });
             if host.relay_supported {
                 response["relaySupported"] = true.into();
@@ -111,10 +163,10 @@ impl Directory {
         );
         // The generic relay capability in a v1.1.0 offer is also sent for P2P.
         // Only the signed client-TURN marker opts this session into a personal relay.
-        let client_turn = message.op == "offer"
+        let client_turn = op == Operation::Offer
             && host.relay_supported
             && flashlink_wan_signaling::uses_personal_turn(&message.data);
-        if matches!(message.op.as_str(), "offer" | "answer")
+        if matches!(op, Operation::Offer | Operation::Answer)
             && (message.data.len() > 32 * 1024 || !valid_sdp(message.data.as_bytes(), client_turn))
         {
             return Err(StatusCode::BAD_REQUEST);
@@ -123,10 +175,10 @@ impl Directory {
             if room.revoked {
                 return Err(StatusCode::NOT_FOUND);
             }
-            return match message.op.as_str() {
-                "offer" if message.data == room.offer.data => Ok(None),
-                "offer" => Err(StatusCode::CONFLICT),
-                "answer" => {
+            return match op {
+                Operation::Offer if message.data == room.offer.data => Ok(None),
+                Operation::Offer => Err(StatusCode::CONFLICT),
+                Operation::Answer => {
                     if let Some(answer) = &room.answer {
                         if message.data != answer.data {
                             return Err(StatusCode::CONFLICT);
@@ -137,7 +189,7 @@ impl Directory {
                     }
                     Ok(None)
                 }
-                "read" => match &room.answer {
+                Operation::Read => match &room.answer {
                     Some(answer) => {
                         let reply = json(answer)?;
                         if !room.answer_served {
@@ -151,10 +203,10 @@ impl Directory {
                 _ => Err(StatusCode::BAD_REQUEST),
             };
         }
-        if message.op != "offer" {
+        if op != Operation::Offer {
             return Err(StatusCode::NOT_FOUND);
         }
-        if self.sessions.len() >= MAX_SESSIONS
+        if self.sessions.len() >= self.limits.max_sessions
             || self
                 .sessions
                 .values()
@@ -165,7 +217,7 @@ impl Directory {
                         && !s.revoked
                 })
                 .count()
-                >= 4
+                >= self.limits.max_pending_sessions_per_pair
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
@@ -185,9 +237,9 @@ impl Directory {
         Ok(None)
     }
 
-    fn poll(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
-        let (base, clients) = roster(&message.data)?;
-        let relay_supported = message.op == "poll-turn";
+    fn poll(&mut self, op: Operation, message: Envelope, now: Instant, unix: u64) -> Reply {
+        let (base, clients) = roster(&message.data, self.limits.max_clients_per_host)?;
+        let relay_supported = op == Operation::PollTurn;
         if let Some(host) = self.hosts.get_mut(&message.host) {
             if message.time < host.signed_at
                 || (message.time == host.signed_at
@@ -221,7 +273,7 @@ impl Directory {
                 };
             }
         } else {
-            if self.hosts.len() >= MAX_HOSTS {
+            if self.hosts.len() >= self.limits.max_hosts {
                 return Err(StatusCode::TOO_MANY_REQUESTS);
             }
             self.hosts.insert(
@@ -235,6 +287,7 @@ impl Directory {
                 },
             );
         }
+        let delivery_retry = self.limits.delivery_retry;
         let next = self
             .sessions
             .values_mut()
@@ -244,7 +297,7 @@ impl Directory {
                     && s.answer.is_none()
                     && unix.abs_diff(s.offer.time) <= flashlink_wan_signaling::CLOCK_SKEW_SECS
                     && s.last_delivery
-                        .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5))
+                        .is_none_or(|last| now.duration_since(last) >= delivery_retry)
             })
             .min_by_key(|s| (s.last_delivery, s.created));
         if let Some(s) = next {
@@ -446,14 +499,15 @@ mod tests {
     #[test]
     fn repeating_a_poll_cannot_keep_a_host_online() {
         let mut d = Directory::default();
+        let limits = Limits::default();
         let now = Instant::now();
         d.exchange(poll(100), now, 100).unwrap();
-        d.exchange(poll(100), now + ONLINE, 145).unwrap();
+        d.exchange(poll(100), now + limits.online_ttl, 145).unwrap();
         assert_eq!(
-            d.exchange(msg("locate", 145, ""), now + ONLINE, 145),
+            d.exchange(msg("locate", 145, ""), now + limits.online_ttl, 145),
             Err(StatusCode::NOT_FOUND)
         );
-        d.exchange(msg("locate", 400, ""), now + HISTORY, 400)
+        d.exchange(msg("locate", 400, ""), now + limits.history_ttl, 400)
             .unwrap_err();
         assert!(d.hosts.is_empty());
     }

@@ -125,8 +125,10 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
             std::lock_guard<std::mutex> lock(incoming->mutex);
             result = incoming->channels;
         }
+        // Open channels can still be using a provisional pair. Wait for ICE
+        // nomination before enforcing relay policy and publishing the route.
         if (published && received && result.media && result.control && result.media->isOpen() &&
-            result.control->isOpen()) {
+            result.control->isOpen() && peer.iceState() == rtc::PeerConnection::IceState::Completed) {
             rtc::Candidate local, other;
             if (!peer.getSelectedCandidatePair(&local, &other)) {
                 trace("selected_pair_missing");

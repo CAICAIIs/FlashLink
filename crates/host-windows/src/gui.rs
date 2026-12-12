@@ -522,9 +522,9 @@ pub fn notice(s: &str) {
 
 const FIRST_LAUNCH_TITLE: &str = "FlashLink · 首次启动";
 const FIRST_LAUNCH_MESSAGE: &str = concat!(
-    "FlashLink 串流引擎已随应用提供。点击“确定”后，FlashLink 会校验引擎并准备局域网连接。\r\n\r\n",
+    "点击“确定”后，FlashLink 会校验内置串流引擎。你可以连接其他电脑，也可以允许其他设备连接本机。\r\n\r\n",
     "如果 Windows 防火墙询问是否允许 FlashLink 或 FlashLink 串流引擎（FlashLinkStream.exe）访问网络，",
-    "请允许专用网络，以便手机和平板发现这台电脑。\r\n\r\n",
+    "请仅在受信任的专用网络中允许访问，以便局域网内的设备发现这台电脑。\r\n\r\n",
     "首次需要防窥时，请在主机上点击“开启防窥模式”。Windows 可能会请求管理员权限来安装显示驱动和服务。"
 );
 
@@ -798,7 +798,7 @@ pub fn window(options: Options) -> Result<(), String> {
     );
     for (id, label, y) in [
         (desktop_menu::DEVICES, "管理已授权设备", 182),
-        (desktop_menu::REPORT, "导出测试报告", 227),
+        (desktop_menu::REPORT, "导出诊断报告", 227),
         (LOG, "查看日志", 272),
         (LICENSES, "开源许可", 317),
         (desktop_menu::UPDATE, "检查更新", 362),
@@ -835,7 +835,7 @@ pub fn window(options: Options) -> Result<(), String> {
         main,
         "STATIC",
         &format!(
-            "Windows  ·  局域网被控端  ·  {}",
+            "Windows  ·  本机被控  ·  {}",
             flashlink_update::WINDOWS_VERSION
         ),
         PAGE_SUBTITLE as _,
@@ -1017,7 +1017,7 @@ pub fn window(options: Options) -> Result<(), String> {
         }
         for event in event_rx.try_iter() {
             match event {
-                Event::Wan(_) => (),
+                Event::Wan(_) | Event::WanPair(_) => (),
                 Event::UpdateIdle(idle) => update_idle = idle,
                 Event::StoppedForUpdate => {
                     handoff = true;
@@ -1029,7 +1029,7 @@ pub fn window(options: Options) -> Result<(), String> {
                         let _ = commands.send(Action::Revoke(id));
                     }
                 }
-                Event::Devices(Ok(_)) => notice("当前没有已授权的安卓设备。"),
+                Event::Devices(Ok(_)) => notice("当前没有已授权的设备。"),
                 Event::Devices(Err(error)) => notice(&error),
                 Event::Paused(state) => {
                     update_idle = false;
@@ -1050,7 +1050,7 @@ pub fn window(options: Options) -> Result<(), String> {
                     set_text(gamepad_note, "请在本机解锁 Windows 后再检查虚拟手柄驱动。");
                     let (heading, explanation)=match state {
                         Desktop::Recovering=>("正在恢复显示","恢复原显示配置后，主机会在桌面可用时自动上线。如果 Windows 暂时拒绝恢复，可在本机解锁后通过“主机 → 本机恢复显示…”确认。"),
-                        Desktop::Locked=>("等待本机解锁","Windows 已锁定。请在电脑上解锁，手机和平板随后即可重新发现并直连。"),
+                        Desktop::Locked=>("等待本机解锁","Windows 已锁定。请在这台电脑上解锁后再连接。"),
                         Desktop::Unknown=>("正在确认 Windows 桌面状态","确认当前用户的桌面已解锁后，主机会自动恢复连接。"),
                         Desktop::Ready=>continue,
                     };
@@ -1070,8 +1070,8 @@ pub fn window(options: Options) -> Result<(), String> {
                         crate::host_update::acknowledge_startup();
                         testing_startup = false;
                     }
-                    set_text(phase, "已就绪，等待手机或平板连接");
-                    set_text(details,&format!("电脑地址   {address}:{base}\r\n在手机或平板的“我的设备”中选择这台电脑。首次连接时，两端会显示同一个确认码。"));
+                    set_text(phase, "已就绪，等待设备连接");
+                    set_text(details,&format!("电脑地址   {address}:{base}\r\n首次连接时，请核对两端的确认码，确认一致后再允许连接。"));
                     connection = Some((exe, base));
                     enable(firewall, true);
                 }
@@ -1096,7 +1096,7 @@ pub fn window(options: Options) -> Result<(), String> {
                     set_text(device, &format!("{} 请求连接", name));
                     set_text(
                         identity,
-                        &format!("设备地址  {address}\r\n请核对手机或平板上显示的确认码。"),
+                        &format!("设备地址  {address}\r\n请核对两台设备上的确认码。"),
                     );
                     set_text(code, &token);
                     visible(main, true);
@@ -1141,8 +1141,8 @@ pub fn window(options: Options) -> Result<(), String> {
         for result in report_rx.try_iter() {
             exporting = false;
             match result {
-                Ok(path) => notice(&format!("测试报告已保存到文稿文件夹：\r\n{path}")),
-                Err(error) => notice(&format!("无法导出测试报告：{error}")),
+                Ok(path) => notice(&format!("诊断报告已保存到文稿文件夹：\r\n{path}")),
+                Err(error) => notice(&format!("无法导出诊断报告：{error}")),
             }
         }
         let stopped = worker.is_finished();
@@ -1549,7 +1549,7 @@ pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String>
         .status()
         .map_err(|e| e.to_string())?;
     Ok(match result.code() {
-        Some(0) => "专用网络规则已就绪。在手机或平板刷新“我的设备”。",
+        Some(0) => "专用网络规则已就绪，请在控制端重新扫描局域网。",
         Some(2) => {
             "规则已保存。当前没有专用网络连接，请在可信 Wi-Fi 的 Windows 网络属性中选择“专用”。"
         }

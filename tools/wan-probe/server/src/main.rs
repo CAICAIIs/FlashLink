@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod config;
 mod paired;
+mod pairing;
 mod rooms;
 mod transport;
 

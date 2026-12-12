@@ -1,0 +1,12 @@
+diff --git a/src/RtspConnection.c b/src/RtspConnection.c
+--- a/src/RtspConnection.c
++++ b/src/RtspConnection.c
+@@ -133,6 +133,8 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
+     encryptedMessage->typeAndLength = BE32(ENCRYPTED_RTSP_BIT | plaintextLen);
+     encryptedMessage->sequenceNumber = BE32(encryptionSequenceNumber);
+ 
++    // mbedTLS takes ciphertext capacity on input and returns bytes written.
++    *messageLen = plaintextLen;
+     success = PltEncryptMessage(encryptionCtx, ALGORITHM_AES_GCM, 0,
+                                 (uint8_t*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
+                                 iv, sizeof(iv),

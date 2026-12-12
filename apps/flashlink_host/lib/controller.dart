@@ -205,10 +205,76 @@ class HostUiController extends ChangeNotifier {
 
   Future<void> stopEngine() => send(HostCommand.stopEngine);
 
+  Future<void> setHostEnabled(bool enabled) =>
+      send(HostCommand.setHostEnabled(enabled));
+
+  Future<void> generateWanPairCode() => send(HostCommand.generateWanPairCode);
+
+  Future<void> cancelWanPairCode() => send(HostCommand.cancelWanPairCode);
+
+  Future<void> clientScanLan() => send(HostCommand.clientScanLan);
+
+  Future<void> clientConnectLan(DiscoveredHostInfo host) =>
+      send(HostCommand.clientConnectLan(
+        id: host.id,
+        name: host.name,
+        address: host.address,
+        port: host.port,
+      ));
+
+  Future<void> clientConnectManual(String address, {int? port}) =>
+      send(HostCommand.clientConnectManual(address, port));
+
+  Future<void> clientConnectPaired(String id) =>
+      send(HostCommand.clientConnectPaired(id));
+
+  Future<void> clientPairWanCode(String code) =>
+      send(HostCommand.clientPairWanCode(code));
+
+  Future<void> clientRetrySession() => send(HostCommand.clientRetrySession);
+
+  Future<void> clientCancelSession() => send(HostCommand.clientCancelSession);
+
+  Future<void> clientRemovePaired(String id) =>
+      send(HostCommand.clientRemovePaired(id));
+
+  Future<void> clientRenamePaired(String id, String name) =>
+      send(HostCommand.clientRenamePaired(id, name));
+
+  Future<void> clientFocusPlayer() => send(HostCommand.clientFocusPlayer);
+
+  Future<void> clientSetAppearance({
+    required String accent,
+    required bool dark,
+  }) =>
+      send(HostCommand.clientSetAppearance(accent: accent, dark: dark));
+
+  Future<void> clientSavePersonalTurn({
+    required String address,
+    required String username,
+    String? password,
+    required bool enabled,
+    required bool relayOnly,
+  }) =>
+      send(HostCommand.clientSavePersonalTurn(
+        address: address,
+        username: username,
+        password: password,
+        enabled: enabled,
+        relayOnly: relayOnly,
+      ));
+
+  Future<void> clientClearPersonalTurn() =>
+      send(HostCommand.clientClearPersonalTurn);
+
+  Future<void> clientSaveStreamSettings(ClientStreamSettings settings) =>
+      send(HostCommand.clientSaveStreamSettings(settings));
+
   Future<void> quitHost() => send(HostCommand.quitHost);
 
   void selectPage(HostPage page) {
     if (page == HostPage.devices && canListDevices) unawaited(listDevices());
+    if (page == HostPage.connect) unawaited(clientScanLan());
     if (_page == page) return;
     _page = page;
     _notify();
@@ -249,7 +315,7 @@ class HostUiController extends ChangeNotifier {
         _notify();
       case final ReportResultMessage report:
         _announce(
-          report.ok ? '测试报告已导出：${report.message}' : '导出测试报告失败：${report.message}',
+          report.ok ? '诊断报告已导出：${report.message}' : '导出诊断报告失败：${report.message}',
           isError: !report.ok,
         );
       case final FirewallResultMessage firewall:

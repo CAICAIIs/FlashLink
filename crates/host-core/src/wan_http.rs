@@ -33,10 +33,12 @@ pub enum SignalSource {
     Environment,
 }
 
-/// Contains only the validated public fields intended for sharing with a phone.
+/// UI state, separate from the transport. The built-in service never exports
+/// its URL or configuration. A saved personal profile can be reactivated.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalSettings {
     pub source: SignalSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub profile: Option<String>,
 }
@@ -100,7 +102,7 @@ fn selected(dir: &Path) -> io::Result<(SignalSettings, Coordinator)> {
     Ok((
         SignalSettings {
             source,
-            url: Some(active.url),
+            url: (source != SignalSource::Default).then_some(active.url),
             profile,
         },
         server,
@@ -288,6 +290,20 @@ impl Coordinator {
     }
 
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
+        match self.exchange_bytes(request)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        }
+    }
+
+    pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
+        match self.exchange_bytes(request)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        }
+    }
+
+    fn exchange_bytes(&self, request: &Envelope) -> io::Result<Option<Vec<u8>>> {
         let time = Duration::from_secs(5);
         let address = (self.host.as_str(), self.port).to_socket_addrs()?;
         let socket = address
@@ -321,11 +337,11 @@ impl Coordinator {
         write!(conn, "POST /v2/exchange HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.port, body.len())?;
         conn.write_all(&body)?;
         conn.flush()?;
-        read_response(conn)
+        read_response_bytes(conn)
     }
 }
 
-fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
+fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
     // The coordinator returns a fixed-length JSON envelope or an empty 204.
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(stream);
@@ -336,7 +352,10 @@ fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
             .take((8192 - old) as u64)
             .read_until(b'\n', &mut head)?;
         if added == 0 {
-            return Err(io::Error::other("incomplete signaling response"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete signaling response",
+            ));
         }
         if &head[old..] == b"\r\n" {
             break;
@@ -361,7 +380,7 @@ fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
                 .ok_or_else(|| io::Error::other("invalid signaling response size"))?;
             let mut data = vec![0; size];
             reader.read_exact(&mut data)?;
-            Ok(Some(serde_json::from_slice(&data)?))
+            Ok(Some(data))
         }
         _ => {
             let code = status
@@ -370,6 +389,14 @@ fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status"))?;
             Err(io::Error::other(HttpStatus(code)))
         }
+    }
+}
+
+#[cfg(test)]
+fn read_response(stream: impl Read) -> io::Result<Option<OfferResponse>> {
+    match read_response_bytes(stream)? {
+        None => Ok(None),
+        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
     }
 }
 
@@ -384,6 +411,13 @@ impl fmt::Display for HttpStatus {
 
 impl std::error::Error for HttpStatus {}
 
+pub fn http_status(error: &io::Error) -> Option<u16> {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<HttpStatus>())
+        .map(|s| s.0)
+}
+
 pub fn legacy_poll_required(error: &io::Error) -> bool {
     matches!(
         error.get_ref().and_then(|e| e.downcast_ref::<HttpStatus>()),
@@ -391,7 +425,9 @@ pub fn legacy_poll_required(error: &io::Error) -> bool {
     )
 }
 
-pub(super) fn failure_category(error: &io::Error) -> String {
+/// Safe to display or copy. Never forward a transport error's raw text,
+/// which can include the server address or certificate information.
+pub fn failure_category(error: &io::Error) -> String {
     if let Some(status) = error.get_ref().and_then(|e| e.downcast_ref::<HttpStatus>()) {
         return format!("http_{}", status.0);
     }
@@ -405,9 +441,78 @@ pub(super) fn failure_category(error: &io::Error) -> String {
     .into()
 }
 
+/// Older host logs may include the destination of a failed TLS connection.
+/// Redact only the built-in endpoints so LAN and custom addresses stay useful.
+pub fn redact_builtin_endpoints(mut text: String) -> String {
+    let Ok(config) =
+        serde_json::from_slice::<Config>(include_bytes!(env!("FLASHLINK_EMBEDDED_WAN_CONFIG")))
+    else {
+        return "无法读取信令配置，已隐藏日志。".into();
+    };
+    let mut hosts = Vec::new();
+    for address in [&config.url, &config.stun]
+        .into_iter()
+        .chain(config.stun_alternate.as_ref())
+    {
+        let value = address.trim_end_matches('/');
+        let authority = value
+            .strip_prefix("https://")
+            .or_else(|| value.strip_prefix("stun:"));
+        if let Some(authority) = authority {
+            if let Ok((host, _)) = endpoint(authority, 443) {
+                text = text
+                    .replace(value, "官方服务")
+                    .replace(authority, "官方服务");
+                hosts.push(host);
+            }
+        }
+    }
+    for host in hosts {
+        text = text.replace(host, "官方服务");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_signaling_replies_are_transport_losses_not_bad_responses() {
+        for reply in [
+            "",
+            "HTTP/1.1 20",
+            "HTTP/1.1 204 No Content\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+        ] {
+            let error = read_response_bytes(reply.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(failure_category(&error), "connection_lost");
+        }
+        let rejected = read_response_bytes(b"HTTP/1.1 401 Unauthorized\r\n\r\n".as_slice())
+            .unwrap_err();
+        assert_eq!(http_status(&rejected), Some(401));
+    }
+
+    #[test]
+    fn built_in_endpoints_stay_out_of_ui_state_logs_and_diagnostics() {
+        let dir = std::env::temp_dir().join(format!("flashlink-default-{}", std::process::id()));
+        let (settings, server) = selected(&dir).unwrap();
+        assert_eq!(settings.source, SignalSource::Default);
+        let ui = serde_json::to_value(&settings).unwrap();
+        assert!(ui.get("url").is_none());
+        assert!(settings.profile.is_none());
+        let raw = format!(
+            "TLS {}:{} {} LAN=192.0.2.10:47989",
+            server.host, server.port, server.stun
+        );
+        let error = io::Error::other(raw.clone());
+        assert_eq!(failure_category(&error), "transport");
+        let log = redact_builtin_endpoints(raw);
+        assert!(!log.contains(&server.host));
+        assert!(!log.contains(&server.stun));
+        assert!(log.contains("LAN=192.0.2.10:47989"));
+    }
 
     #[test]
     fn personal_profile_persists_independently_of_server_selection() {
@@ -422,12 +527,17 @@ mod tests {
         SignalSettings::save(&dir, Some(&json), false).unwrap();
         let dormant = SignalSettings::load(&dir);
         assert_eq!(dormant.source, SignalSource::Default);
+        assert!(dormant.url.is_none());
         let exported = dormant.profile.unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&exported).unwrap(),
             config
         );
         SignalSettings::save(&dir, Some(&exported), true).unwrap();
+        assert_eq!(
+            SignalSettings::load(&dir).url.as_deref(),
+            Some("https://private.example:8543")
+        );
         let server = Coordinator::load(&dir).unwrap();
         assert_eq!(
             (server.host.as_str(), server.port),
@@ -450,6 +560,7 @@ mod tests {
         SignalSettings::save(&dir, None, false).unwrap();
         let restored = SignalSettings::load(&dir);
         assert_eq!(restored.source, SignalSource::Default);
+        assert!(restored.url.is_none());
         assert_eq!(restored.profile, Some(exported));
         fs::write(dir.join(PROFILE), "{").unwrap();
         assert!(Coordinator::load(&dir).is_err());

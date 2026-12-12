@@ -1,0 +1,97 @@
+diff --git a/src/Connection.c b/src/Connection.c
+index b6d7e42..f1a8d21 100644
+--- a/src/Connection.c
++++ b/src/Connection.c
+@@ -29,6 +29,7 @@ uint16_t RtspPortNumber;
+ uint16_t ControlPortNumber;
+ uint16_t AudioPortNumber;
+ uint16_t VideoPortNumber;
++int PortNumberOffset = 0;
+ SS_PING AudioPingPayload;
+ SS_PING VideoPingPayload;
+ uint32_t ControlConnectData;
+@@ -58,6 +59,10 @@ const char* LiGetStageName(int stage) {
+     return stageNames[stage];
+ }
+ 
++void LiSetPortOffset(int offset) {
++    PortNumberOffset = offset;
++}
++
+ // Interrupt a pending connection attempt. This interruption happens asynchronously
+ // so it is not safe to start another connection before LiStartConnection() returns.
+ void LiInterruptConnection(void) {
+diff --git a/src/Limelight-internal.h b/src/Limelight-internal.h
+index a1c9b14..d4b3f90 100644
+--- a/src/Limelight-internal.h
++++ b/src/Limelight-internal.h
+@@ -37,6 +37,7 @@ extern uint16_t RtspPortNumber;
+ extern uint16_t ControlPortNumber;
+ extern uint16_t AudioPortNumber;
+ extern uint16_t VideoPortNumber;
++extern int PortNumberOffset;
+ 
+ extern SS_PING AudioPingPayload;
+ extern SS_PING VideoPingPayload;
+diff --git a/src/Limelight.h b/src/Limelight.h
+index 9f4e2b3..7b6e1c2 100644
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -962,6 +962,10 @@ void LiRequestIdrFrame(void);
+ #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+ uint32_t LiGetHostFeatureFlags(void);
+ 
++// Optional signed port offset applied to negotiated UDP media/control ports
++// before any ping or media sockets start using them.
++void LiSetPortOffset(int offset);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/RtspConnection.c b/src/RtspConnection.c
+index 8e12c34..5c94d01 100644
+--- a/src/RtspConnection.c
++++ b/src/RtspConnection.c
+@@ -919,6 +919,14 @@ bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
+     return true;
+ }
+ 
++static uint16_t applyPortOffset(uint16_t port) {
++    int shifted = (int)port + PortNumberOffset;
++    if (shifted > 0 && shifted <= 65535) {
++        return (uint16_t)shifted;
++    }
++    return port;
++}
++
+ // Perform RTSP Handshake with the streaming server machine as part of the connection process
+ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
+     int ret;
+@@ -1153,6 +1161,11 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
+         else {
+             Limelog("Audio port: %u\n", AudioPortNumber);
+         }
++        if (PortNumberOffset != 0) {
++            // Apply port offset before notifying AudioStream so AudioPingThreadProc
++            // targets the shifted local bridge port from the very first packet.
++            AudioPortNumber = applyPortOffset(AudioPortNumber);
++        }
+ 
+         // Parse the Sunshine ping payload protocol extension if present
+         memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
+@@ -1297,6 +1310,15 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
+         freeMessage(&response);
+     }
+ 
++    if (PortNumberOffset != 0) {
++        // Shift video/control ports after ANNOUNCE (which carries the host's video port in SDP)
++        // and before RTSP handshake returns to control/video stream initialization.
++        VideoPortNumber = applyPortOffset(VideoPortNumber);
++        if (ControlPortNumber != 0) {
++            ControlPortNumber = applyPortOffset(ControlPortNumber);
++        }
++    }
++
+     // GFE 3.22 uses a single PLAY message
+     if (APP_VERSION_AT_LEAST(7, 1, 431)) {
+         RTSP_MESSAGE response;

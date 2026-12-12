@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Test real ICE gathering and an alternate-only path, using loopback STUN fixtures."""
+"""Test ICE gathering and direct paths through simulated NATs on loopback."""
 import argparse
 import contextlib
 import json
@@ -38,10 +38,14 @@ def wait_for(path, child, deadline):
         time.sleep(0.015)
 
 
-def stages_seen(directory):
+def events_seen(directory):
     # The child can still be writing another JSON line.
     lines = (directory / "events").read_bytes().split(b"\n")[:-1]
-    return {json.loads(line).get("stage") for line in lines}
+    return [json.loads(line) for line in lines]
+
+
+def stages_seen(directory):
+    return {event.get("stage") for event in events_seen(directory)}
 
 
 def run_case(bridge, mode, base):
@@ -55,8 +59,12 @@ def run_case(bridge, mode, base):
             selector.register(sock, selectors.EVENT_READ, name)
             return sock
 
+        single_stun = mode == "single_stun_prflx"
         primary = listener("primary")
-        alternate = listener("alternate", "127.0.0.2")
+        stun_args = ["--stun", "stun:%s:%s" % primary.getsockname()]
+        if not single_stun:
+            alternate = listener("alternate", "127.0.0.2")
+            stun_args += ["--stun-alternate", "stun:%s:%s" % alternate.getsockname()]
         blackhole = listener("unroutable")
         mobile_mapped = listener("mobile_mapped")
         host_mapped = listener("host_mapped")
@@ -77,11 +85,16 @@ def run_case(bridge, mode, base):
                             received[key.data] = source
                             if mode != key.data + "_silent":
                                 sock.sendto(reply, source)
-                    elif key.data == "mobile_mapped" and "alternate" in received:
-                        # This mapping only opens when the host tries the alternate candidate.
+                    elif key.data == "unroutable" and single_stun:
+                        # Record the host's socket, but drop every check to the advertised port.
                         host_addr = source
-                        host_mapped.sendto(packet, received["alternate"])
-                    elif key.data == "host_mapped" and host_addr and source == received.get("alternate"):
+                    elif key.data == "mobile_mapped" and "primary" in received:
+                        # In the dual-STUN case the host can try this port from the offer.
+                        host_addr = source
+                        host_mapped.sendto(packet, received["primary"])
+                    elif key.data == "host_mapped" and host_addr and source == received.get("primary"):
+                        # A destination-dependent NAT sends the client's checks from a
+                        # different port than the one observed by the primary STUN server.
                         mobile_mapped.sendto(packet, host_addr)
 
         thread = threading.Thread(target=network)
@@ -99,8 +112,7 @@ def run_case(bridge, mode, base):
             stack.callback(child.kill)
             return signal_dir, child
 
-        client, phone = start("client", base, ["--stun", "stun:%s:%s" % primary.getsockname(),
-                                               "--stun-alternate", "stun:%s:%s" % alternate.getsockname()])
+        client, phone = start("client", base, stun_args)
         wait_for(client / "local.sdp", phone, time.monotonic() + 8)
         offer = (client / "local.sdp").read_text().splitlines()
         srflx = [l for l in offer if l.startswith("a=candidate:") and " typ srflx" in l]
@@ -108,23 +120,24 @@ def run_case(bridge, mode, base):
         expected = set()
         if mode != "primary_silent":
             expected.add(blackhole.getsockname()[1])
-        if mode not in ("same", "alternate_silent"):
+        if not single_stun and mode not in ("same", "alternate_silent"):
             expected.add(mobile_mapped.getsockname()[1])
         assert ports == expected and len(srflx) == len(ports), f"{mode}: incorrect srflx list"
-        assert received.keys() == {"primary", "alternate"} and len(set(received.values())) == 1, (
-            f"{mode}: did not observe the same socket at both STUN destinations")
+        observers = {"primary"} if single_stun else {"primary", "alternate"}
+        assert received.keys() == observers and len(set(received.values())) == 1, (
+            f"{mode}: expected one ICE socket across all configured STUN destinations")
 
         stages = stages_seen(client)
         assert ("stun_primary_observed" in stages) == (mode != "primary_silent")
-        assert ("stun_alternate_observed" in stages) == (mode != "alternate_silent")
+        assert ("stun_alternate_observed" in stages) == (not single_stun and mode != "alternate_silent")
         assert ("stun_mapping_same" in stages) == (mode == "same")
         assert ("stun_mapping_changed" in stages) == (mode == "different")
-        if mode != "different":
+        if mode != "different" and not single_stun:
             return
 
         host_base = base + 80
         media = stack.enter_context(socketserver.UDPServer((LOOP, host_base + 9), DatagramFixture))
-        media.tag, media.profile_seconds = b"alternate", 0
+        media.tag, media.profile_seconds = mode.encode("ascii"), 0
         worker = threading.Thread(target=media.serve_forever, args=(0.02,))
         worker.start()
         stack.callback(worker.join)
@@ -136,7 +149,7 @@ def run_case(bridge, mode, base):
             temp.write_bytes(("\r\n".join(lines) + "\r\n").encode())
             temp.replace(directory / "remote.sdp")
 
-        # Eliminate all LAN shortcuts. Both observed phone candidates remain in the offer.
+        # Eliminate all LAN shortcuts. Only the observed mappings remain in the offer.
         deliver(host, [l for l in offer if not l.startswith("a=candidate:") or l in srflx])
         deadline = time.monotonic() + 15
         wait_for(host / "local.sdp", pc, deadline)
@@ -151,8 +164,12 @@ def run_case(bridge, mode, base):
         deliver(client, rewritten)
         wait_for(client / "ready", phone, deadline)
         wait_for(host / "ready", pc, deadline)
-        udp_check(base + 9, b"alternate")
+        udp_check(base + 9, media.tag)
         assert "ice_peer_check_sent" in stages_seen(host)
+        if single_stun:
+            connected = next(event for event in events_seen(host) if event.get("event") == "connected")
+            assert connected["remote_candidate"] == "prflx", "host did not learn the client's new port"
+            assert all((peer / "route").read_text() == "ipv4" for peer in (client, host))
 
 
 if __name__ == "__main__":
@@ -160,6 +177,7 @@ if __name__ == "__main__":
     parser.add_argument("bridge", type=Path)
     parser.add_argument("--base", type=int, default=43600)
     args = parser.parse_args()
-    for index, scenario in enumerate(("same", "alternate_silent", "primary_silent", "different")):
+    scenarios = ("same", "alternate_silent", "primary_silent", "different", "single_stun_prflx")
+    for index, scenario in enumerate(scenarios):
         run_case(args.bridge.resolve(), scenario, args.base + index * 160)
         print(f"Passed: {scenario}", flush=True)

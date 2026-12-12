@@ -115,7 +115,27 @@ def build_wan_bridge(build_dir):
     return bridge, licenses
 
 
-def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_config):
+def build_win_player(build_dir):
+    source = ROOT / "tools/win-player"
+    subprocess.run(["cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
+                    "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"], check=True)
+    subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", "flashlink-player",
+                    "--parallel", "4"], check=True)
+    candidates = (build_dir / "Release/flashlink-player.exe", build_dir / "flashlink-player.exe")
+    player = next((p for p in candidates if p.is_file()), None)
+    if player is None:
+        raise ValueError(f"CMake did not produce the Windows x64 player in {build_dir}")
+    licenses = [build_dir / "player-licenses" / f"{name}.txt" for name in
+                ("moonlight-common-c", "opus", "mbedtls")]
+    licenses.extend(source / name for name in ("moonlight-common-c-port-offset.patch",
+                                               "moonlight-common-c-rtsp-length.patch"))
+    for notice in licenses:
+        if not notice.is_file() or not notice.stat().st_size:
+            raise ValueError(f"Windows player dependency license missing: {notice.name}")
+    return player, licenses
+
+
+def build_patched_host(original, engine_dir, target, ui_digest, bridge, player, wan_config):
     # Keep the pinned runtime assets and replace only the executable. The build
     # script records exactly which source revision and patch produced it.
     binary = (engine_dir / "sunshine.exe").read_bytes()
@@ -128,6 +148,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
     output = io.BytesIO()
     wan = bridge.read_bytes()
     wan_hash = hashlib.sha256(wan).hexdigest()
+    player_bytes = player.read_bytes()
+    player_hash = hashlib.sha256(player_bytes).hexdigest()
     with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
         original_exe = base.getinfo(LEGACY_MEMBER)
         for item in base.infolist():
@@ -140,6 +162,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", original_exe.date_time)
         engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
         engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
+        engine.writestr(zipfile.ZipInfo("Sunshine/flashlink-player.exe", original_exe.date_time),
+                        player_bytes, zipfile.ZIP_DEFLATED)
     version = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["windows"]
     major, minor, _ = version["version"].split(".")
     from service_runtime import build_msi, product_code, service_files
@@ -156,6 +180,7 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
     env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
            "FLASHLINK_WAN_BUILD_CONFIG": str(wan_config.resolve(strict=True)),
            "FLASHLINK_WAN_EXE_SHA256": wan_hash,
+           "FLASHLINK_PLAYER_EXE_SHA256": player_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
     env["FLASHLINK_ENGINE_DLL_MANIFEST"] = dll_manifest
     env["FLASHLINK_STREAM_RUNTIME_SHA256"] = msi_hash
@@ -174,7 +199,7 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, wan_conf
         raise ValueError("Host does not contain the packaged DLL manifest")
     if wan_config.read_bytes() not in host:
         raise ValueError("Host does not contain the selected WAN service configuration")
-    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash, msi_hash, runner_hash)):
+    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash, player_hash, msi_hash, runner_hash)):
         raise ValueError("Host does not contain the expected runtime digests")
     return archive, host, executables["portable-launcher"].read_bytes()
 
@@ -192,6 +217,8 @@ def main():
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
     parser.add_argument("--wan-build", type=pathlib.Path, default=ROOT / "target/wan-bridge",
                         help="CMake build directory for the Windows x64 WAN bridge")
+    parser.add_argument("--player-build", type=pathlib.Path, default=ROOT / "target/win-player-build",
+                        help="CMake build directory for the Windows x64 streaming player")
     parser.add_argument("--wan-config", type=pathlib.Path,
                         help="WAN service JSON to embed (default: release/wan-service.json)")
     parser.add_argument("--ui-dir", type=pathlib.Path, default=DEFAULT_UI_DIR,
@@ -218,11 +245,14 @@ def main():
         parser.error("Sunshine ZIP digest differs from the pinned upstream release")
     legacy_launcher = None
     wan_licenses = []
+    player_licenses = []
     if args.engine_dir:
         bridge, wan_licenses = build_wan_bridge(args.wan_build)
+        player, player_licenses = build_win_player(args.player_build)
         wan_config = args.wan_config or ROOT / "release/wan-service.json"
         original, host, legacy_launcher = build_patched_host(
-            original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(), bridge, wan_config)
+            original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(),
+            bridge, player, wan_config)
     else:
         host = args.exe.read_bytes()
         if DIGEST.encode() not in host:
@@ -260,6 +290,8 @@ def main():
             out.write(args.sunshine_license, "licenses/Sunshine-LICENSE")
             for license_ in wan_licenses:
                 out.write(license_, f"licenses/wan/{license_.name}")
+            for license_ in player_licenses:
+                out.write(license_, f"licenses/player/{license_.name}")
             with zipfile.ZipFile(io.BytesIO(original)) as engine:
                 for item in engine.infolist():
                     if not item.is_dir():

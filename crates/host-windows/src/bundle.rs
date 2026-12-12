@@ -155,6 +155,31 @@ pub fn wan_bridge(engine: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+pub fn win_player(engine: &Path) -> io::Result<PathBuf> {
+    let beside_engine = engine.with_file_name("flashlink-player.exe");
+    let path = if cfg!(debug_assertions) {
+        env::var_os("FLASHLINK_WIN_PLAYER")
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("flashlink-player.exe")))
+                    .filter(|p| p.is_file())
+            })
+            .unwrap_or(beside_engine)
+    } else {
+        beside_engine
+    };
+    if let Some(hash) = option_env!("FLASHLINK_PLAYER_EXE_SHA256") {
+        if hash_file(&path)? != hash {
+            return Err(io::Error::other("Windows 播放器组件校验失败"));
+        }
+    } else if !path.is_file() {
+        return Err(io::Error::other("缺少 Windows 播放器组件 flashlink-player.exe"));
+    }
+    Ok(path)
+}
+
 // Both downloads carry the same UI immediately after the PE. In the single-file
 // download the existing engine, notices and PACK-1 footer follow this overlay.
 struct UiArchive {
@@ -407,6 +432,7 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         && fs::read_to_string(&marker).is_ok_and(|saved| saved.trim() == ZIP_HASH)
         && verify_bundled_engine(&exe).is_ok()
         && (option_env!("FLASHLINK_WAN_EXE_SHA256").is_none() || wan_bridge(&exe).is_ok())
+        && (option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_none() || win_player(&exe).is_ok())
         && installed.join("Sunshine/assets/web/index.html").is_file()
     {
         return Ok(Some(exe));
@@ -441,6 +467,9 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         verify_bundled_engine(&unpack.join(ENGINE_MEMBER))?;
         if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
             wan_bridge(&unpack.join(ENGINE_MEMBER))?;
+        }
+        if option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_some() {
+            win_player(&unpack.join(ENGINE_MEMBER))?;
         }
         fs::write(unpack.join(".zip-sha256"), ZIP_HASH)?;
         if installed.try_exists()? {

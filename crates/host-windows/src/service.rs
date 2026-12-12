@@ -32,6 +32,7 @@ use std::{
 
 pub enum Event {
     Wan(crate::wan::Status),
+    WanPair(Option<crate::wan::WanPairInfo>),
     UpdateIdle(bool),
     StoppedForUpdate,
     Paused(Desktop),
@@ -55,6 +56,8 @@ pub enum Event {
 }
 pub enum Action {
     ReloadSignaling,
+    GenerateWanPairCode,
+    CancelWanPairCode,
     CheckUpdateIdle,
     StopForUpdate,
     SetPrivacy(bool),
@@ -656,8 +659,16 @@ fn run_engine(
         exe: engine_path,
         address: lan_address().unwrap_or_else(|| "等待局域网连接".into()),
     });
-    let start_wan =
-        || super::wan::Host::start(dir, &engine.path, base, nearby.session_controls.clone(), ui);
+    let start_wan = || {
+        super::wan::Host::start(
+            dir,
+            &engine.path,
+            base,
+            name.clone(),
+            nearby.session_controls.clone(),
+            ui,
+        )
+    };
     let mut wan = start_wan();
     setup.show(ui);
     let mut active: Option<(String, super::lan::Approval, Instant)> = None;
@@ -796,6 +807,21 @@ fn run_engine(
                 drop(wan.take());
                 wan = start_wan();
             }
+            Ok(Action::GenerateWanPairCode) => {
+                if !wan.as_ref().is_some_and(|w| w.open_pair_code()) {
+                    let _ = ui.send(Event::WanPair(Some(crate::wan::WanPairInfo {
+                        code: String::new(),
+                        expires_in_secs: 0,
+                        status: "跨网服务未能启动。请检查信令设置，重新开启本机被控后再试。".into(),
+                    })));
+                }
+            }
+            Ok(Action::CancelWanPairCode) => {
+                if let Some(w) = &wan {
+                    w.close_pair_code();
+                }
+                let _ = ui.send(Event::WanPair(None));
+            }
             Ok(Action::SetPrivacy(enable)) => privacy.local(enable, setup, active.is_some()),
             Ok(Action::InstallGamepad) => {
                 gamepad.install(dir);
@@ -836,7 +862,7 @@ fn run_engine(
                 let status = match result {
                     Ok(true) if allow && valid => "设备已配对，可以开始串流。".into(),
                     Ok(_) if !allow || !valid => "连接请求已拒绝或过期。".into(),
-                    Ok(false) => "配对未完成，请在手机或平板上重新连接。".into(),
+                    Ok(false) => "配对未完成，请在控制端重新发起连接。".into(),
                     Err(e) => format!("本机配对接口失败：{e}"),
                     _ => unreachable!(),
                 };
@@ -944,7 +970,7 @@ fn run_engine(
                 }
                 active = None;
                 let _ = ui.send(Event::Dismiss);
-                let _ = ui.send(Event::Status("请求已结束，等待手机或平板连接。".into()));
+                let _ = ui.send(Event::Status("请求已结束，等待设备连接。".into()));
             }
         }
         if active.is_none() {

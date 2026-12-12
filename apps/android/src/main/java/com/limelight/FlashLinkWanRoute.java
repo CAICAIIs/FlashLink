@@ -313,7 +313,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw e;
         } catch (IOException e) {
             diagnostic.mark(op + "_io_failure");
-            throw new Failure("无法连接所选信令服务器 " + endpoint.getAuthority() + "。请检查网络和服务器配置。", e);
+            throw new Failure("无法连接信令服务器。请检查网络连接和信令设置后重试。", e);
         } finally { connection.disconnect(); }
     }
 

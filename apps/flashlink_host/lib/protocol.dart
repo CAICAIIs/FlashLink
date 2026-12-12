@@ -90,12 +90,14 @@ enum UpdateState {
 
 /// Views the host can ask the UI to reveal.
 enum HostPage {
+  connect,
   console,
   devices,
   update,
   logs;
 
   static HostPage fromWire(Object? page) => switch (page) {
+        'connect' => connect,
         'devices' => devices,
         'update' => update,
         'logs' => logs,
@@ -318,12 +320,322 @@ class WanInfo {
 class SignalSettings {
   SignalSettings.fromJson(Map<String, Object?> data)
       : source = _string(data['source']),
-        url = _string(data['url']),
+        // Older hosts also sent the built-in service URL. Discard it here.
+        url = data['source'] == 'personal' ? _string(data['url']) : '',
         profile = _string(data['profile']);
 
   final String source;
   final String url;
   final String profile;
+}
+
+class WanPairInfo {
+  const WanPairInfo({
+    required this.code,
+    required this.expiresInSecs,
+    required this.status,
+  });
+
+  factory WanPairInfo.fromJson(Map<String, Object?> data) => WanPairInfo(
+        code: _string(data['code']),
+        expiresInSecs: _intOrNull(data['expires_in_secs']) ?? 0,
+        status: _string(data['status']),
+      );
+
+  final String code;
+  final int expiresInSecs;
+  final String status;
+}
+
+class DiscoveredHostInfo {
+  const DiscoveredHostInfo({
+    required this.id,
+    required this.name,
+    required this.address,
+    required this.port,
+    required this.paired,
+  });
+
+  factory DiscoveredHostInfo.fromJson(Map<String, Object?> data) =>
+      DiscoveredHostInfo(
+        id: _string(data['id']),
+        name: _string(data['name']),
+        address: _string(data['address']),
+        port: _intOrNull(data['port']) ?? 47989,
+        paired: _bool(data['paired']),
+      );
+
+  final String id;
+  final String name;
+  final String address;
+  final int port;
+  final bool paired;
+}
+
+class PairedHostInfo {
+  const PairedHostInfo({
+    required this.id,
+    required this.name,
+    required this.address,
+    required this.port,
+    this.lastRoute,
+    required this.onlineLan,
+  });
+
+  factory PairedHostInfo.fromJson(Map<String, Object?> data) => PairedHostInfo(
+        id: _string(data['id']),
+        name: _string(data['name']),
+        address: _string(data['address']),
+        port: _intOrNull(data['port']) ?? 47989,
+        lastRoute: _string(data['last_route']).isEmpty
+            ? null
+            : _string(data['last_route']),
+        onlineLan: _bool(data['online_lan']),
+      );
+
+  final String id;
+  final String name;
+  final String address;
+  final int port;
+  final String? lastRoute;
+  final bool onlineLan;
+}
+
+enum ClientSessionPhase {
+  idle,
+  connecting,
+  pairing,
+  streaming,
+  failed;
+
+  static ClientSessionPhase parse(Object? value) => switch (value) {
+        'connecting' => connecting,
+        'pairing' => pairing,
+        'streaming' => streaming,
+        'failed' => failed,
+        _ => idle,
+      };
+}
+
+enum FailureCategory {
+  none,
+  hostOffline,
+  authRevoked,
+  connectionSetupFailed,
+  directConnectFailed,
+  relayFailed,
+  streamConnectionFailed,
+  signalingUnavailable,
+  pairingFailed,
+  playerFailed;
+
+  static FailureCategory parse(Object? value) => switch (value) {
+        'host_offline' => hostOffline,
+        'auth_revoked' => authRevoked,
+        'connection_setup_failed' => connectionSetupFailed,
+        'direct_connect_failed' => directConnectFailed,
+        'relay_failed' => relayFailed,
+        'stream_connection_failed' => streamConnectionFailed,
+        'signaling_unavailable' => signalingUnavailable,
+        'pairing_failed' => pairingFailed,
+        'player_failed' => playerFailed,
+        _ => none,
+      };
+}
+
+class ClientSessionInfo {
+  const ClientSessionInfo({
+    this.phase = ClientSessionPhase.idle,
+    this.hostId,
+    this.hostName,
+    this.route,
+    this.stage = '',
+    this.pairingCode,
+    this.failureCategory = FailureCategory.none,
+    this.errorMessage,
+    this.diagnostic,
+    this.canRetry = false,
+    this.needsPairCode = false,
+  });
+
+  factory ClientSessionInfo.fromJson(Map<String, Object?>? data) {
+    final map = data ?? const <String, Object?>{};
+    return ClientSessionInfo(
+      phase: ClientSessionPhase.parse(map['phase']),
+      hostId: _string(map['host_id']).isEmpty ? null : _string(map['host_id']),
+      hostName:
+          _string(map['host_name']).isEmpty ? null : _string(map['host_name']),
+      route: _string(map['route']).isEmpty ? null : _string(map['route']),
+      stage: _string(map['stage']),
+      pairingCode: _string(map['pairing_code']).isEmpty
+          ? null
+          : _string(map['pairing_code']),
+      failureCategory: FailureCategory.parse(map['failure_category']),
+      errorMessage: _string(map['error_message']).isEmpty
+          ? null
+          : _string(map['error_message']),
+      diagnostic: _string(map['diagnostic']).isEmpty
+          ? null
+          : _string(map['diagnostic']),
+      canRetry: _bool(map['can_retry']),
+      needsPairCode: _bool(map['needs_pair_code']),
+    );
+  }
+
+  final ClientSessionPhase phase;
+  final String? hostId;
+  final String? hostName;
+  final String? route;
+  final String stage;
+  final String? pairingCode;
+  final FailureCategory failureCategory;
+  final String? errorMessage;
+  final String? diagnostic;
+  final bool canRetry;
+  final bool needsPairCode;
+}
+
+class ClientTurnInfo {
+  const ClientTurnInfo({
+    this.configured = false,
+    this.address = '',
+    this.username = '',
+    this.enabled = false,
+    this.relayOnly = false,
+  });
+
+  factory ClientTurnInfo.fromJson(Map<String, Object?>? data) {
+    final map = data ?? const <String, Object?>{};
+    return ClientTurnInfo(
+      configured: _bool(map['configured']),
+      address: _string(map['address']),
+      username: _string(map['username']),
+      enabled: _bool(map['enabled']),
+      relayOnly: _bool(map['relay_only']),
+    );
+  }
+
+  final bool configured;
+  final String address;
+  final String username;
+  final bool enabled;
+  final bool relayOnly;
+}
+
+class ClientStreamSettings {
+  const ClientStreamSettings({
+    this.width = 1920,
+    this.height = 1080,
+    this.fps = 60,
+    this.bitrateKbps = 15000,
+    this.relayBitrateKbps = 6000,
+    this.captureSystemKeys = true,
+    this.startFullscreen = false,
+    this.showStatsHud = false,
+    this.scaleMode = 'fit',
+  });
+
+  factory ClientStreamSettings.fromJson(Map<String, Object?>? data) {
+    final map = data ?? const <String, Object?>{};
+    final rawScale = _string(map['scale_mode']);
+    final scaleMode =
+        rawScale == 'fill' || rawScale == 'original' ? rawScale : 'fit';
+    return ClientStreamSettings(
+      width: _intOrNull(map['width']) ?? 1920,
+      height: _intOrNull(map['height']) ?? 1080,
+      fps: _intOrNull(map['fps']) ?? 60,
+      bitrateKbps: _intOrNull(map['bitrate_kbps']) ?? 15000,
+      relayBitrateKbps: _intOrNull(map['relay_bitrate_kbps']) ?? 6000,
+      captureSystemKeys: map.containsKey('capture_system_keys')
+          ? _bool(map['capture_system_keys'])
+          : true,
+      startFullscreen: _bool(map['start_fullscreen']),
+      showStatsHud: _bool(map['show_stats_hud']),
+      scaleMode: scaleMode,
+    );
+  }
+
+  final int width;
+  final int height;
+  final int fps;
+  final int bitrateKbps;
+  final int relayBitrateKbps;
+  final bool captureSystemKeys;
+  final bool startFullscreen;
+  final bool showStatsHud;
+  final String scaleMode;
+
+  ClientStreamSettings copyWith({
+    int? width,
+    int? height,
+    int? fps,
+    int? bitrateKbps,
+    int? relayBitrateKbps,
+    bool? captureSystemKeys,
+    bool? startFullscreen,
+    bool? showStatsHud,
+    String? scaleMode,
+  }) =>
+      ClientStreamSettings(
+        width: width ?? this.width,
+        height: height ?? this.height,
+        fps: fps ?? this.fps,
+        bitrateKbps: bitrateKbps ?? this.bitrateKbps,
+        relayBitrateKbps: relayBitrateKbps ?? this.relayBitrateKbps,
+        captureSystemKeys: captureSystemKeys ?? this.captureSystemKeys,
+        startFullscreen: startFullscreen ?? this.startFullscreen,
+        showStatsHud: showStatsHud ?? this.showStatsHud,
+        scaleMode: scaleMode ?? this.scaleMode,
+      );
+}
+
+class ClientSnapshot {
+  const ClientSnapshot({
+    this.deviceName = '',
+    this.scanning = false,
+    this.discovered = const <DiscoveredHostInfo>[],
+    this.paired = const <PairedHostInfo>[],
+    this.session = const ClientSessionInfo(),
+    this.turn = const ClientTurnInfo(),
+    this.streamSettings = const ClientStreamSettings(),
+  });
+
+  factory ClientSnapshot.fromJson(Map<String, Object?> data) {
+    final rawDiscovered = data['discovered'];
+    final discovered = <DiscoveredHostInfo>[];
+    if (rawDiscovered is List) {
+      for (final item in rawDiscovered) {
+        final m = _map(item);
+        if (m != null) discovered.add(DiscoveredHostInfo.fromJson(m));
+      }
+    }
+    final rawPaired = data['paired'];
+    final paired = <PairedHostInfo>[];
+    if (rawPaired is List) {
+      for (final item in rawPaired) {
+        final m = _map(item);
+        if (m != null) paired.add(PairedHostInfo.fromJson(m));
+      }
+    }
+    return ClientSnapshot(
+      deviceName: _string(data['device_name']),
+      scanning: _bool(data['scanning']),
+      discovered: discovered,
+      paired: paired,
+      session: ClientSessionInfo.fromJson(_map(data['session'])),
+      turn: ClientTurnInfo.fromJson(_map(data['turn'])),
+      streamSettings:
+          ClientStreamSettings.fromJson(_map(data['stream_settings'])),
+    );
+  }
+
+  final String deviceName;
+  final bool scanning;
+  final List<DiscoveredHostInfo> discovered;
+  final List<PairedHostInfo> paired;
+  final ClientSessionInfo session;
+  final ClientTurnInfo turn;
+  final ClientStreamSettings streamSettings;
 }
 
 /// The complete host state pushed by `welcome` and `snapshot` frames.
@@ -338,6 +650,9 @@ class Snapshot {
       control: GamepadControl.busy,
       message: '',
     ),
+    this.hostEnabled = true,
+    this.wanPair,
+    this.client,
     this.address,
     this.wan,
     this.signaling,
@@ -356,6 +671,15 @@ class Snapshot {
         privacy: PrivacyInfo.fromJson(_map(json['privacy'])),
         update: UpdateInfo.fromJson(_map(json['update'])),
         gamepad: GamepadInfo.fromJson(_map(json['gamepad'])),
+        hostEnabled: json.containsKey('host_enabled')
+            ? _bool(json['host_enabled'])
+            : true,
+        wanPair: _map(json['wan_pair']) == null
+            ? null
+            : WanPairInfo.fromJson(_map(json['wan_pair'])!),
+        client: _map(json['client']) == null
+            ? null
+            : ClientSnapshot.fromJson(_map(json['client'])!),
         address: _string(json['address']).isEmpty ? null : _string(json['address']),
         wan: _map(json['wan']) == null ? null : WanInfo.fromJson(_map(json['wan'])!),
         signaling: _map(json['signaling']) == null
@@ -379,6 +703,9 @@ class Snapshot {
   final PrivacyInfo privacy;
   final UpdateInfo update;
   final GamepadInfo gamepad;
+  final bool hostEnabled;
+  final WanPairInfo? wanPair;
+  final ClientSnapshot? client;
   final String? address;
   final WanInfo? wan;
   final SignalSettings? signaling;
@@ -637,6 +964,82 @@ class HostCommand {
   static const HostCommand checkUpdate = HostCommand('check_update');
   static const HostCommand restartEngine = HostCommand('restart_engine');
   static const HostCommand stopEngine = HostCommand('stop_engine');
+  factory HostCommand.setHostEnabled(bool enabled) =>
+      HostCommand('set_host_enabled', <String, Object?>{'enabled': enabled});
+  static const HostCommand generateWanPairCode =
+      HostCommand('generate_wan_pair_code');
+  static const HostCommand cancelWanPairCode =
+      HostCommand('cancel_wan_pair_code');
+  static const HostCommand clientScanLan = HostCommand('client_scan_lan');
+  factory HostCommand.clientConnectLan({
+    required String id,
+    required String name,
+    required String address,
+    required int port,
+  }) =>
+      HostCommand('client_connect_lan', <String, Object?>{
+        'id': id,
+        'name': name,
+        'address': address,
+        'port': port,
+      });
+  factory HostCommand.clientConnectManual(String address, int? port) =>
+      HostCommand('client_connect_manual', <String, Object?>{
+        'address': address,
+        'port': port,
+      });
+  factory HostCommand.clientConnectPaired(String id) =>
+      HostCommand('client_connect_paired', <String, Object?>{'id': id});
+  factory HostCommand.clientPairWanCode(String code) =>
+      HostCommand('client_pair_wan_code', <String, Object?>{'code': code});
+  static const HostCommand clientRetrySession = HostCommand('client_retry_session');
+  static const HostCommand clientCancelSession =
+      HostCommand('client_cancel_session');
+  factory HostCommand.clientRemovePaired(String id) =>
+      HostCommand('client_remove_paired', <String, Object?>{'id': id});
+  factory HostCommand.clientRenamePaired(String id, String name) =>
+      HostCommand('client_rename_paired', <String, Object?>{
+        'id': id,
+        'name': name,
+      });
+  static const HostCommand clientFocusPlayer =
+      HostCommand('client_focus_player');
+  factory HostCommand.clientSetAppearance({
+    required String accent,
+    required bool dark,
+  }) =>
+      HostCommand('client_set_appearance', <String, Object?>{
+        'accent': accent,
+        'dark': dark,
+      });
+  factory HostCommand.clientSavePersonalTurn({
+    required String address,
+    required String username,
+    String? password,
+    required bool enabled,
+    required bool relayOnly,
+  }) =>
+      HostCommand('client_save_personal_turn', <String, Object?>{
+        'address': address,
+        'username': username,
+        if (password != null && password.isNotEmpty) 'password': password,
+        'enabled': enabled,
+        'relay_only': relayOnly,
+      });
+  static const HostCommand clientClearPersonalTurn =
+      HostCommand('client_clear_personal_turn');
+  factory HostCommand.clientSaveStreamSettings(ClientStreamSettings s) =>
+      HostCommand('client_save_stream_settings', <String, Object?>{
+        'width': s.width,
+        'height': s.height,
+        'fps': s.fps,
+        'bitrate_kbps': s.bitrateKbps,
+        'relay_bitrate_kbps': s.relayBitrateKbps,
+        'capture_system_keys': s.captureSystemKeys,
+        'start_fullscreen': s.startFullscreen,
+        'show_stats_hud': s.showStatsHud,
+        'scale_mode': s.scaleMode,
+      });
   static const HostCommand quitHost = HostCommand('quit_host');
 
   final String type;

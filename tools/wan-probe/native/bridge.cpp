@@ -23,7 +23,8 @@ namespace {
 constexpr char prefix[] = "flashlink/stream/v1/";
 struct Route { const char *name; int offset; };
 // Only the pinned host APIs and GameStream's negotiated transports are reachable.
-constexpr std::array<Route, 3> tcp_routes{{{"session", -8}, {"https", -5}, {"rtsp", 21}}};
+constexpr std::array<Route, 3> paired_tcp_routes{{{"session", -8}, {"https", -5}, {"rtsp", 21}}};
+constexpr std::array<Route, 4> pairing_tcp_routes{{{"session", -8}, {"https", -5}, {"http", 0}, {"rtsp", 21}}};
 constexpr std::array<int, 3> udp_offsets{{9, 10, 11}};
 constexpr size_t max_flows = 24;
 constexpr size_t tcp_chunk = 8192;
@@ -59,7 +60,9 @@ void observe_ice_checks(rtc::LogLevel level, const std::string &message) {
 
 struct Settings {
     bool client;
+    bool allow_pair = false;
     int base = 0;
+    int local_base = 0;
     int sidecar = 0;
     fs::path directory;
     std::string stun;
@@ -82,7 +85,9 @@ Settings arguments(const std::vector<std::string> &args) {
         const auto &key = args[i], &value = args[i + 1];
         if (key == "--role") role = value;
         else if (key == "--base") s.base = port(value);
+        else if (key == "--local-base") s.local_base = port(value);
         else if (key == "--sidecar-port") s.sidecar = port(value);
+        else if (key == "--allow-pair") s.allow_pair = (value == "1" || value == "true");
         else if (key == "--signal-dir") s.directory = fs::u8path(value);
         else if (key == "--stun") s.stun = value;
         else if (key == "--stun-alternate") s.alternate_stun = value;
@@ -91,6 +96,9 @@ Settings arguments(const std::vector<std::string> &args) {
     check(role == "client" || role == "host", "--role must be client or host");
     s.client = role == "client";
     check(s.base >= 1032 && s.base <= 65514, "base outside valid range");
+    if (s.local_base == 0) s.local_base = s.base;
+    check(s.local_base >= 1032 && s.local_base <= 65514, "local-base outside valid range");
+    check(s.client || s.local_base == s.base, "--local-base is client only");
     check(s.client == (s.sidecar == 0), "--sidecar-port required on host only");
     check(fs::is_directory(s.directory), "signal directory missing");
     check(!fs::exists(s.directory / "local.sdp") && !fs::exists(s.directory / "ready"), "reused signaling directory");
@@ -322,6 +330,13 @@ struct Incoming {
 
 void run(const Settings &s) {
     net::Runtime sockets;
+    std::vector<Route> tcp_routes;
+    if (s.allow_pair) {
+        tcp_routes.assign(pairing_tcp_routes.begin(), pairing_tcp_routes.end());
+    } else {
+        tcp_routes.assign(paired_tcp_routes.begin(), paired_tcp_routes.end());
+    }
+    const int bind_base = s.client ? s.local_base : s.base;
     std::vector<net::Socket> listeners;
     if (s.client) {
         for (auto &route : tcp_routes) {
@@ -332,25 +347,29 @@ void run(const Settings &s) {
             check(setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0,
                   "could not configure loopback TCP listener");
 #endif
-            net::bind_local(sock, s.base + route.offset);
+            net::bind_local(sock, bind_base + route.offset);
             check(listen(sock.get(), 8) == 0, "could not listen on client port");
             listeners.emplace_back(std::move(sock));
         }
     }
     std::vector<UdpRoute> udp;
-    for (int offset : udp_offsets) udp.emplace_back(s.client, s.base + offset);
+    for (int offset : udp_offsets) udp.emplace_back(s.client, bind_base + offset);
 
     rtc::Configuration config;
     config.disableAutoNegotiation = true;
     config.mtu = 1200;
     config.maxMessageSize = max_datagram + 1;
-    if (!s.stun.empty()) config.iceServers.emplace_back(s.stun);
-    if (!s.alternate_stun.empty() && s.alternate_stun != s.stun) {
-        const rtc::IceServer observer(s.alternate_stun);
-        const auto ip = resolve_observer_ipv4(observer.hostname);
-        if (!ip.empty()) config.iceServers.emplace_back(ip, observer.port);
+    const auto mode = configure_turn(s.directory, config);
+    // A relay-only retry must not wait for unrelated STUN servers or gateway mappings.
+    const bool use_stun = mode != IceMode::RelayRequired && !s.stun.empty();
+    if (use_stun) {
+        config.iceServers.emplace_back(s.stun);
+        if (!s.alternate_stun.empty() && s.alternate_stun != s.stun) {
+            const rtc::IceServer observer(s.alternate_stun);
+            const auto ip = resolve_observer_ipv4(observer.hostname);
+            if (!ip.empty()) config.iceServers.emplace_back(ip, observer.port);
+        }
     }
-    auto mode = configure_turn(s.directory, config);
     rtc::InitLogger(rtc::LogLevel::Verbose, observe_ice_checks);
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);
@@ -358,8 +377,12 @@ void run(const Settings &s) {
     std::function<void(rtc::Description &)> prepare_local;
 #ifdef FLASHLINK_HAS_ROUTER_MAPPING
     RouterMapping router(s.directory);
-    if (!s.client && !s.stun.empty() && mode != IceMode::RelayRequired) {
-        prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
+    if (use_stun) {
+        // Local STUN fixtures must not create mappings on a physical gateway.
+        const auto host = rtc::IceServer(s.stun).hostname;
+        if (host != "127.0.0.1" && host != "::1" && host != "localhost") {
+            prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
+        }
     }
 #endif
     negotiate(peer, s.client, s.directory, channels, prefix,
@@ -374,7 +397,7 @@ void run(const Settings &s) {
     fs::rename(route_tmp, s.directory / "route");
     auto tmp = s.directory / "ready.tmp";
     std::ofstream marker(tmp, std::ios::binary);
-    marker << "127.0.0.1:" << s.base;
+    marker << "127.0.0.1:" << bind_base;
     marker.close();
     check(marker.good(), "could not publish readiness");
     fs::rename(tmp, s.directory / "ready");
@@ -412,7 +435,11 @@ void run(const Settings &s) {
                 continue;
             }
             auto socket = net::create(SOCK_STREAM);
-            net::bind_local(socket, 0, true);
+            // Normal WAN sessions bind 127.0.0.2 so Sunshine rejects /pair over WAN.
+            // Host-authorized temporary pairing sessions (--allow-pair 1) bind 127.0.0.1
+            // so Sunshine /pair (HTTP & HTTPS pairchallenge) and the host consent inbox
+            // see the same loopback peer and require explicit local confirmation.
+            net::bind_local(socket, 0, !s.allow_pair);
             auto addr = net::loopback(route->offset == -8 ? s.sidecar : s.base + route->offset);
             int rc = connect(socket.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
             if (rc != 0 && !net::pending(net::error())) { channel->close(); continue; }

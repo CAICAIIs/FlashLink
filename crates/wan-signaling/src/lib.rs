@@ -8,6 +8,110 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CLOCK_SKEW_SECS: u64 = 90;
 pub const MAX_DATA: usize = 32 * 1024;
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const SERVER_CAPABILITIES: &[&str] = &["paired-v2", "client-turn", "pair-code-v1"];
+pub const PAIR_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+pub const PAIR_CODE_LEN: usize = 8;
+pub const UNPAIRED_HOST_SENTINEL: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Typed signaling operations over `/v2/exchange`.
+/// Keeping operation dispatch centralized makes adding future cross-platform
+/// capabilities (e.g. macOS/iOS/Android hosts) explicit and backward compatible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Poll,
+    PollTurn,
+    Locate,
+    Offer,
+    Answer,
+    Read,
+    PairOpen,
+    PairClose,
+    PairLocate,
+    PairOffer,
+    PairAnswer,
+    PairRead,
+}
+
+impl Operation {
+    pub fn parse(op: &str) -> Option<Self> {
+        match op {
+            "poll" => Some(Self::Poll),
+            "poll-turn" => Some(Self::PollTurn),
+            "locate" => Some(Self::Locate),
+            "offer" => Some(Self::Offer),
+            "answer" => Some(Self::Answer),
+            "read" => Some(Self::Read),
+            "pair-open" => Some(Self::PairOpen),
+            "pair-close" => Some(Self::PairClose),
+            "pair-locate" => Some(Self::PairLocate),
+            "pair-offer" => Some(Self::PairOffer),
+            "pair-answer" => Some(Self::PairAnswer),
+            "pair-read" => Some(Self::PairRead),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::PollTurn => "poll-turn",
+            Self::Locate => "locate",
+            Self::Offer => "offer",
+            Self::Answer => "answer",
+            Self::Read => "read",
+            Self::PairOpen => "pair-open",
+            Self::PairClose => "pair-close",
+            Self::PairLocate => "pair-locate",
+            Self::PairOffer => "pair-offer",
+            Self::PairAnswer => "pair-answer",
+            Self::PairRead => "pair-read",
+        }
+    }
+
+    pub fn is_presence(self) -> bool {
+        matches!(self, Self::Poll | Self::PollTurn)
+    }
+
+    pub fn is_pairing(self) -> bool {
+        matches!(
+            self,
+            Self::PairOpen
+                | Self::PairClose
+                | Self::PairLocate
+                | Self::PairOffer
+                | Self::PairAnswer
+                | Self::PairRead
+        )
+    }
+}
+
+pub fn normalize_pair_code(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(PAIR_CODE_LEN);
+    for ch in input.chars() {
+        if ch.is_ascii_whitespace() || ch == '-' {
+            continue;
+        }
+        let upper = ch.to_ascii_uppercase();
+        if !upper.is_ascii() || !PAIR_CODE_ALPHABET.contains(&(upper as u8)) {
+            return None;
+        }
+        out.push(upper);
+        if out.len() > PAIR_CODE_LEN {
+            return None;
+        }
+    }
+    (out.len() == PAIR_CODE_LEN).then_some(out)
+}
+
+pub fn format_pair_code(code: &str) -> String {
+    if code.len() == PAIR_CODE_LEN {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
 
 pub fn unix_time() -> u64 {
     SystemTime::now()
@@ -80,21 +184,39 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    pub fn operation(&self) -> Option<Operation> {
+        Operation::parse(&self.op)
+    }
+
     fn signer_id(&self) -> Result<&str, String> {
         if !lower_hex(&self.host, 64) || self.data.len() > MAX_DATA {
             return Err("invalid host or payload length".into());
         }
         let client_ok = lower_hex(&self.client, 64);
         let session_ok = lower_hex(&self.session, 32);
-        match self.op.as_str() {
-            "poll" | "poll-turn" if self.client.is_empty() && self.session.is_empty() => {
-                Ok(&self.host)
-            }
-            "locate" | "read" if client_ok && session_ok && self.data.is_empty() => {
+        match self.operation() {
+            Some(
+                Operation::Poll
+                | Operation::PollTurn
+                | Operation::PairOpen
+                | Operation::PairClose,
+            ) if self.client.is_empty() && self.session.is_empty() => Ok(&self.host),
+            Some(Operation::Locate | Operation::Read | Operation::PairRead)
+                if client_ok && session_ok && self.data.is_empty() =>
+            {
                 Ok(&self.client)
             }
-            "offer" if client_ok && session_ok => Ok(&self.client),
-            "answer" if client_ok && session_ok => Ok(&self.host),
+            Some(Operation::PairLocate)
+                if self.host == UNPAIRED_HOST_SENTINEL && client_ok && session_ok =>
+            {
+                Ok(&self.client)
+            }
+            Some(Operation::Offer | Operation::PairOffer) if client_ok && session_ok => {
+                Ok(&self.client)
+            }
+            Some(Operation::Answer | Operation::PairAnswer) if client_ok && session_ok => {
+                Ok(&self.host)
+            }
             _ => Err("invalid signaling operation or identity".into()),
         }
     }
@@ -213,5 +335,45 @@ mod tests {
             );
         }
         assert!(!valid_sdp(personal.as_bytes(), false));
+    }
+
+    #[test]
+    fn pair_code_normalization_and_formatting() {
+        assert_eq!(
+            normalize_pair_code(" abcd-efgh ").as_deref(),
+            Some("ABCDEFGH")
+        );
+        assert_eq!(format_pair_code("ABCDEFGH"), "ABCD-EFGH");
+        // Ambiguous characters (0, 1, I, O) and wrong lengths are rejected.
+        assert_eq!(normalize_pair_code("ABCD-EFG0"), None);
+        assert_eq!(normalize_pair_code("ABCD-EFG1"), None);
+        assert_eq!(normalize_pair_code("ABCD-EFGI"), None);
+        assert_eq!(normalize_pair_code("ABCD-EFGO"), None);
+        assert_eq!(normalize_pair_code("ABCD-EFG"), None);
+    }
+
+    #[test]
+    fn operation_parsing_roundtrips_all_supported_ops() {
+        for op in [
+            Operation::Poll,
+            Operation::PollTurn,
+            Operation::Locate,
+            Operation::Offer,
+            Operation::Answer,
+            Operation::Read,
+            Operation::PairOpen,
+            Operation::PairClose,
+            Operation::PairLocate,
+            Operation::PairOffer,
+            Operation::PairAnswer,
+            Operation::PairRead,
+        ] {
+            assert_eq!(Operation::parse(op.as_str()), Some(op));
+        }
+        assert_eq!(Operation::parse("unknown-op"), None);
+        assert!(Operation::PollTurn.is_presence());
+        assert!(!Operation::PairOpen.is_presence());
+        assert!(Operation::PairLocate.is_pairing());
+        assert!(!Operation::Locate.is_pairing());
     }
 }

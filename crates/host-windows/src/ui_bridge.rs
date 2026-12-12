@@ -9,6 +9,7 @@ use crate::{
     windows_job::KillOnClose,
     Options,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     ffi::OsString,
@@ -38,6 +39,9 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 pub struct State {
     signaling: Option<crate::wan_http::SignalSettings>,
     wan: Option<crate::wan::Status>,
+    wan_pair: Option<crate::wan::WanPairInfo>,
+    host_enabled: bool,
+    client: Option<crate::client::ClientSnapshot>,
     host_name: String,
     engine: EngineInfo,
     address: Option<String>,
@@ -90,6 +94,9 @@ impl State {
         Self {
             signaling: None,
             wan: None,
+            wan_pair: None,
+            host_enabled: true,
+            client: None,
             host_name,
             engine: engine_info(
                 EngineState::Starting,
@@ -114,6 +121,9 @@ impl State {
         Snapshot {
             signaling: self.signaling.clone(),
             wan: self.wan,
+            wan_pair: self.wan_pair.clone(),
+            host_enabled: self.host_enabled,
+            client: self.client.clone(),
             host_name: self.host_name.clone(),
             host_version: flashlink_update::WINDOWS_VERSION.to_string(),
             engine: self.engine.clone(),
@@ -174,6 +184,7 @@ impl State {
     /// Reset to the starting phase before the engine worker is launched again.
     pub fn restarting(&mut self) {
         self.wan = None;
+        self.wan_pair = None;
         self.engine = engine_info(
             EngineState::Starting,
             "正在启动串流引擎…",
@@ -189,11 +200,20 @@ impl State {
 
     pub fn stopped(&mut self) {
         self.wan = None;
-        self.engine = engine_info(
-            EngineState::Stopped,
-            "串流引擎已停止",
-            "点击“重新启动”后，手机和平板即可再次发现这台电脑。",
-        );
+        self.wan_pair = None;
+        self.engine = if self.host_enabled {
+            engine_info(
+                EngineState::Stopped,
+                "串流引擎已停止",
+                "点击“重新启动”后，其他设备即可再次发现并连接这台电脑。",
+            )
+        } else {
+            engine_info(
+                EngineState::Stopped,
+                "已关闭本机被控模式",
+                "当前仅作为控制端使用，未运行本机 Sunshine 引擎。开启「允许其他设备连接本机」后可恢复被控。",
+            )
+        };
         self.exe = None;
         self.port = None;
         self.consent = None;
@@ -202,11 +222,19 @@ impl State {
         self.dirty = true;
     }
 
+    pub fn set_client(&mut self, snapshot: crate::client::ClientSnapshot) {
+        if self.client.as_ref() != Some(&snapshot) {
+            self.client = Some(snapshot);
+            self.dirty = true;
+        }
+    }
+
     /// Fold one service event into the state. Returns messages that must go out directly.
     pub fn apply(&mut self, event: &Event) -> Vec<ServerMsg> {
         let mut out = Vec::new();
         match event {
             Event::Wan(status) => self.wan = Some(*status),
+            Event::WanPair(pair) => self.wan_pair = pair.clone(),
             Event::UpdateIdle(_) | Event::StoppedForUpdate => return out,
             Event::Paused(desktop) => {
                 let (title, details, note) = match desktop {
@@ -217,7 +245,7 @@ impl State {
                     ),
                     Desktop::Locked => (
                         "等待本机解锁",
-                        "Windows 已锁定。请在电脑上解锁，手机和平板随后即可重新发现并直连。",
+                        "Windows 已锁定。请在这台电脑上解锁后再连接。",
                         "请在本机解锁 Windows 后使用防窥模式。",
                     ),
                     Desktop::Unknown => (
@@ -274,8 +302,8 @@ impl State {
             Event::Online { base, exe, address } => {
                 self.engine = engine_info(
                     EngineState::Online,
-                    "已就绪，等待手机或平板连接",
-                    "在手机或平板的“我的设备”中选择这台电脑。首次连接时，两端会显示同一个确认码。",
+                    "已就绪，等待设备连接",
+                    "首次连接时，请核对两端的确认码，确认一致后再允许连接。",
                 );
                 self.address = Some(address.clone());
                 self.port = Some(*base);
@@ -627,7 +655,10 @@ fn read_head(path: &Path, max: u64) -> Option<String> {
 
 pub fn logs_message(profile_dir: &Path) -> ServerMsg {
     match read_tail(&profile_dir.join(LOG_NAME), LOG_TAIL) {
-        Ok((text, truncated)) => ServerMsg::Logs { text, truncated },
+        Ok((text, truncated)) => ServerMsg::Logs {
+            text: crate::wan_http::redact_builtin_endpoints(text),
+            truncated,
+        },
         Err(_) => ServerMsg::Logs {
             text: NO_LOG.into(),
             truncated: false,
@@ -682,7 +713,29 @@ impl Prompt for UiPrompt {
     }
 }
 
-/// The host owns its engine and update state independently of the optional control panel.
+const HOST_MODE_FILE: &str = "host-mode.json";
+
+#[derive(Serialize, Deserialize)]
+struct HostModePref {
+    host_enabled: bool,
+}
+
+fn load_host_enabled(dir: &Path) -> bool {
+    match fs::read(dir.join(HOST_MODE_FILE)) {
+        Ok(bytes) => serde_json::from_slice::<HostModePref>(&bytes).is_ok_and(|p| p.host_enabled),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn save_host_enabled(dir: &Path, enabled: bool) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec(&HostModePref {
+        host_enabled: enabled,
+    })?;
+    crate::client::store::atomic_write(&dir.join(HOST_MODE_FILE), &bytes)
+}
+
+/// The host owns its engine, client controller, and update state independently of the optional control panel.
 pub struct Session {
     options: Options,
     state: State,
@@ -692,6 +745,8 @@ pub struct Session {
     worker: thread::JoinHandle<()>,
     event_tx: mpsc::Sender<Event>,
     events: mpsc::Receiver<Event>,
+    client: crate::client::ClientManager,
+    client_rx: mpsc::Receiver<()>,
     updater: Updater,
     offer: Option<OfferInfo>,
     update_idle: bool,
@@ -725,10 +780,29 @@ impl Session {
         ) -> (mpsc::Sender<Action>, thread::JoinHandle<()>),
     ) -> Self {
         let (event_tx, events) = mpsc::channel();
-        state.signaling = crate::service::profile_dir(&options)
-            .ok()
-            .map(|dir| crate::wan_http::SignalSettings::load(&dir));
-        let (commands, worker) = start(options.clone(), event_tx.clone());
+        let profile = crate::service::profile_dir(&options).ok();
+        let host_enabled = profile.as_deref().is_some_and(load_host_enabled);
+        state.host_enabled = host_enabled;
+        state.signaling = profile
+            .as_deref()
+            .map(crate::wan_http::SignalSettings::load);
+        let (client_tx, client_rx) = mpsc::channel();
+        let client_host_dir = profile.unwrap_or_else(|| env::temp_dir().join("FlashLinkHost"));
+        let client = crate::client::ClientManager::new(
+            client_host_dir,
+            options.sunshine.clone(),
+            move || {
+                let _ = client_tx.send(());
+            },
+        );
+        state.set_client(client.snapshot());
+        let (commands, worker) = if host_enabled {
+            start(options.clone(), event_tx.clone())
+        } else {
+            state.stopped();
+            let (tx, _rx) = mpsc::channel();
+            (tx, thread::spawn(|| {}))
+        };
         let (fw_tx, fw_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
         Self {
@@ -740,6 +814,8 @@ impl Session {
             worker,
             event_tx,
             events,
+            client,
+            client_rx,
             updater: Updater::new(),
             offer: None,
             update_idle: false,
@@ -838,6 +914,9 @@ impl Session {
             };
             self.send(&ServerMsg::ReportResult { ok, message });
         }
+        if self.client_rx.try_iter().last().is_some() {
+            self.state.set_client(self.client.snapshot());
+        }
     }
 
     fn refresh_update(&mut self) {
@@ -877,7 +956,9 @@ impl Session {
             visible: self.ui_visible && self.ui_attached(),
             out: Vec::new(),
         };
-        let idle = (self.update_idle || stopped) && self.state.consent_id().is_none();
+        let idle = (self.update_idle || stopped)
+            && self.state.consent_id().is_none()
+            && !self.client.is_active();
         let stop = self.updater.poll_with(&mut prompt, idle);
         for msg in prompt.out {
             if let ServerMsg::UpdateOffer {
@@ -1010,6 +1091,113 @@ impl Session {
             }
             ClientMsg::RestartEngine => self.restart_engine(),
             ClientMsg::StopEngine => self.stop_engine(),
+            ClientMsg::SetHostEnabled { enabled } => self.set_host_enabled(enabled),
+            ClientMsg::GenerateWanPairCode => {
+                if self.state.is_online() {
+                    let _ = self.commands.send(Action::GenerateWanPairCode);
+                } else {
+                    self.error("not_ready", "请先开启并等待本机被控服务就绪，再生成跨网配对码。");
+                }
+            }
+            ClientMsg::CancelWanPairCode => {
+                let _ = self.commands.send(Action::CancelWanPairCode);
+            }
+            ClientMsg::ClientScanLan => {
+                self.client.dispatch(crate::client::ClientAction::ScanLan);
+            }
+            ClientMsg::ClientConnectLan {
+                id,
+                name,
+                address,
+                port,
+            } => {
+                self.client.dispatch(crate::client::ClientAction::ConnectLan {
+                    id,
+                    name,
+                    address,
+                    port,
+                });
+            }
+            ClientMsg::ClientConnectManual { address, port } => {
+                self.client
+                    .dispatch(crate::client::ClientAction::ConnectManual { address, port });
+            }
+            ClientMsg::ClientConnectPaired { id } => {
+                self.client
+                    .dispatch(crate::client::ClientAction::ConnectPaired { id });
+            }
+            ClientMsg::ClientPairWanCode { code } => {
+                self.client
+                    .dispatch(crate::client::ClientAction::PairWanCode { code });
+            }
+            ClientMsg::ClientRetrySession => self.client.retry(),
+            ClientMsg::ClientCancelSession => {
+                self.client
+                    .dispatch(crate::client::ClientAction::CancelSession);
+            }
+            ClientMsg::ClientRemovePaired { id } => {
+                self.client
+                    .dispatch(crate::client::ClientAction::RemovePaired { id });
+            }
+            ClientMsg::ClientRenamePaired { id, name } => {
+                if let Err(message) = self.client.rename_paired(&id, &name) {
+                    self.error("client_rename", &message);
+                }
+            }
+            ClientMsg::ClientFocusPlayer => {
+                self.client.focus_player();
+            }
+            ClientMsg::ClientSetAppearance { accent, dark } => {
+                self.client.set_appearance(accent, dark);
+            }
+            ClientMsg::ClientSavePersonalTurn {
+                address,
+                username,
+                password,
+                enabled,
+                relay_only,
+            } => {
+                if let Err(message) = self.client.save_personal_turn(
+                    &address,
+                    &username,
+                    password.as_deref(),
+                    enabled,
+                    relay_only,
+                ) {
+                    self.error("client_turn", &message);
+                }
+            }
+            ClientMsg::ClientClearPersonalTurn => {
+                if let Err(message) = self.client.clear_personal_turn() {
+                    self.error("client_turn", &message);
+                }
+            }
+            ClientMsg::ClientSaveStreamSettings {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                relay_bitrate_kbps,
+                capture_system_keys,
+                start_fullscreen,
+                show_stats_hud,
+                scale_mode,
+            } => {
+                let settings = crate::client::turn::ClientStreamSettings {
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                    relay_bitrate_kbps,
+                    capture_system_keys,
+                    start_fullscreen,
+                    show_stats_hud,
+                    scale_mode,
+                };
+                if let Err(message) = self.client.save_stream_settings(settings) {
+                    self.error("client_stream_settings", &message);
+                }
+            }
             ClientMsg::WindowVisibility { visible } => self.ui_visible = visible,
             ClientMsg::QuitHost => self.quit = true,
         }
@@ -1109,6 +1297,10 @@ impl Session {
     }
 
     fn restart_engine(&mut self) {
+        self.state.host_enabled = true;
+        if let Ok(dir) = crate::service::profile_dir(&self.options) {
+            let _ = save_host_enabled(&dir, true);
+        }
         self.halt_worker();
         self.state.restarting();
         let (commands, worker) = crate::gui::start(self.options.clone(), self.event_tx.clone());
@@ -1119,6 +1311,24 @@ impl Session {
     fn stop_engine(&mut self) {
         self.halt_worker();
         self.state.stopped();
+    }
+
+    fn set_host_enabled(&mut self, enabled: bool) {
+        if self.state.host_enabled == enabled && (enabled == self.state.is_online() || !enabled) {
+            return;
+        }
+        if let Err(e) = crate::service::profile_dir(&self.options)
+            .and_then(|dir| save_host_enabled(&dir, enabled).map_err(|e| e.to_string()))
+        {
+            self.error("host_mode", &format!("无法保存被控模式设置：{e}"));
+            return;
+        }
+        self.state.host_enabled = enabled;
+        if enabled {
+            self.restart_engine();
+        } else {
+            self.stop_engine();
+        }
     }
 
     pub fn tray(&mut self, action: TrayAction) {
@@ -1164,6 +1374,7 @@ impl Session {
 
     /// Tell the UI to quit, stop the engine, and start the installer when an update was handed off.
     pub fn finish(mut self) -> Result<(), String> {
+        self.client.shutdown();
         if let Some(mut bridge) = self.bridge.take() {
             bridge.shutdown();
         }
@@ -1204,6 +1415,19 @@ mod tests {
 
     fn hello(token: &str, protocol: u32) -> String {
         serde_json::json!({"type": "hello", "token": token, "protocol": protocol}).to_string()
+    }
+
+    #[test]
+    fn host_mode_defaults_only_for_a_missing_preference() {
+        let dir = temp_dir("host-mode");
+        assert!(load_host_enabled(&dir));
+        save_host_enabled(&dir, false).unwrap();
+        assert!(!load_host_enabled(&dir));
+        save_host_enabled(&dir, true).unwrap();
+        assert!(load_host_enabled(&dir));
+        fs::write(dir.join(HOST_MODE_FILE), b"{").unwrap();
+        assert!(!load_host_enabled(&dir));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

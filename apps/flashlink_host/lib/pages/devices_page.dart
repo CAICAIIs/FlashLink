@@ -28,7 +28,7 @@ class DevicesPage extends StatelessWidget {
       builder: (dialogContext) => AlertDialog(
         icon: Icon(Icons.link_off_rounded, color: palette.danger),
         title: const Text('撤销设备授权？'),
-        content: Text('$name 将被立即断开，下次连接需要重新配对并确认配对码。\n\n设备 ID：${device.id}'),
+        content: Text('$name 将立即断开，下次连接需要重新配对。\n\n设备 ID：${device.id}'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
@@ -86,7 +86,7 @@ class DevicesPage extends StatelessWidget {
                   child: FlEmptyState(
                     icon: Icons.phonelink_lock_rounded,
                     title: '暂无已授权设备',
-                    message: '在手机或平板上连接这台电脑并完成首次配对后，设备会显示在这里。',
+                    message: '其他设备与本机完成首次配对后，会显示在这里。',
                     action: FilledButton.icon(
                       onPressed: () => unawaited(controller.listDevices()),
                       icon: const Icon(Icons.refresh_rounded, size: 18),
@@ -115,7 +115,7 @@ class DevicesPage extends StatelessWidget {
                     const SizedBox(width: 7),
                     Expanded(
                       child: Text(
-                        '撤销后设备需要重新配对。设备上的“暂停”开关由手机端控制。',
+                        '撤销授权会断开该设备的连接。下次连接时需要重新配对。',
                         style: TextStyle(
                           fontSize: 12.5,
                           color: palette.muted,
@@ -149,7 +149,7 @@ class _DeviceRow extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         child: Row(
           children: [
-            const FlIconBadge(Icons.smartphone_rounded),
+            const FlIconBadge(Icons.devices_rounded),
             const SizedBox(width: 14),
             Expanded(
               child: Column(

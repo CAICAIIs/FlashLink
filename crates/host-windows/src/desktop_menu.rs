@@ -63,7 +63,7 @@ pub fn host_menu_action(window: HWND, anchor: HWND) -> usize {
     add_separator(menu);
     add(menu, RESTORE, "本机恢复显示(&R)…");
     add(menu, DEVICES, "管理已授权设备(&D)…");
-    add(menu, REPORT, "导出测试报告(&E)…");
+    add(menu, REPORT, "导出诊断报告(&E)…");
     add(menu, UPDATE, "检查更新(&U)…");
     add_separator(menu);
     add(menu, EXIT, "退出主机(&X)");
@@ -198,7 +198,7 @@ pub fn tray_action(window: HWND) -> usize {
     let menu = unsafe { CreatePopupMenu() };
     add(menu, OPEN, "打开 FlashLink");
     add(menu, DEVICES, "管理已授权设备…");
-    add(menu, REPORT, "导出测试报告…");
+    add(menu, REPORT, "导出诊断报告…");
     add(menu, UPDATE, "检查更新…");
     add(menu, EXIT, "退出主机");
     popup(window, menu)

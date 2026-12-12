@@ -2,7 +2,7 @@
 use crate::lan::SessionControls;
 use crate::service::Event;
 use crate::windows_job::KillOnClose;
-pub use flashlink_host_core::wan::Status;
+pub use flashlink_host_core::wan::{Status, WanPairInfo};
 use flashlink_host_core::wan::{BridgeSpawner, Host as CoreHost, Registration};
 use std::io;
 use std::os::windows::process::CommandExt;
@@ -32,25 +32,39 @@ impl Host {
         dir: &Path,
         engine: &Path,
         base: u16,
+        host_name: String,
         controls: SessionControls,
         ui: &mpsc::Sender<Event>,
     ) -> Option<Self> {
         let bridge = crate::bundle::wan_bridge(engine);
-        let events = ui.clone();
-        let host = CoreHost::start(
+        let status_events = ui.clone();
+        let pair_events = ui.clone();
+        let host = CoreHost::start_with_pairing(
             dir,
             bridge,
             base,
+            host_name,
             controls,
             WindowsBridgeSpawner,
             move |status| {
-                let _ = events.send(Event::Wan(status));
+                let _ = status_events.send(Event::Wan(status));
+            },
+            move |pair| {
+                let _ = pair_events.send(Event::WanPair(pair));
             },
         );
         if host.is_none() {
             let _ = ui.send(Event::Wan(Status::new(Registration::ComponentUnavailable)));
         }
         host.map(Self)
+    }
+
+    pub fn open_pair_code(&self) -> bool {
+        self.0.open_pair_code()
+    }
+
+    pub fn close_pair_code(&self) {
+        self.0.close_pair_code();
     }
 }
 
