@@ -47,14 +47,14 @@
 | **自建服务器（可选）** | Linux x64（Ubuntu 22.04 / Debian 12+） | `FlashLink-Server-linux-x64.tar.gz` · [部署信令或个人中继](tools/wan-probe/README.md#自建信令服务器) |
 
 > [!NOTE]
-> Windows 端内置基于 Sunshine 二次开发的串流引擎与按需启用的防窥驱动，Android 端内置 Moonlight 播放器；电脑已有 Sunshine 时可共存。
+> Windows 端内置基于 Sunshine 二次开发的串流引擎和防窥驱动，Android 端内置 Moonlight 播放器。电脑已有 Sunshine 时可共存。
 
-1. **运行电脑端**：启动 `FlashLink-Windows-x64.exe`（或便携版 `FlashLink.exe`），等待显示「已就绪」。
+1. **在电脑上**双击 `FlashLink-Windows-x64.exe`。看到[安装向导](docs/usage.md#安装-windows-主机)后，选择目录、快捷方式和开机自启选项，确认 Windows 管理员授权，完成后打开主机。便携版请完整解压 ZIP，运行 `FlashLink.exe`。等主机显示「已就绪」。
 2. **局域网首次配对**：同一局域网打开 Android 端，在「我的设备」选择电脑（搜不到可点 `+` 手动填 IPv4）。
 3. **确认授权即连**：核对两端完整确认码并在电脑点「允许连接」进入桌面，后续一点即连。
 4. **出门跨网连接**：保持家里的电脑开机联网并运行主机，出门切换移动数据或异地 Wi-Fi 后，直接点同一张已配对卡片即可 P2P 远程连接；按需可配置[自建信令或个人 TURN 中继](docs/usage.md#从外网连接已配对的电脑)。
 
-详细手势、跨网排障、防窥设置与卸载步骤请查看 [使用说明](docs/usage.md)。
+带安装向导的版本可在主机「设置 → 常规设置 → 安装与维护」中修复或卸载。升级沿用原目录，默认保留配对与配置。详见[使用说明](docs/usage.md)。
 
 ***
 
@@ -85,7 +85,7 @@
 
 * **局域网免云端直连**：自动发现 + 手动 IPv4 + 尝试上次地址；证书指纹与确认码双向校验，同型号多设备按独立 ID 管理，断网或画中画返回支持 15 秒自动重连。
 * **跨网 P2P 直连、自建信令与个人中继**：在家配对一次，出门直接点原电脑卡片连接。默认通过官方信令协助打洞直连，画面与操作端到端直传；支持导入 `client.json` 切换自建 VPS 信令，并可为单台电脑独立启停个人 TURN 中继（直连失败回退，或开启「始终使用此中继」）。[跨网使用说明](docs/usage.md#从外网连接已配对的电脑)
-* **一键隐私防窥黑屏**：普通串流免提权；按需启用虚拟屏驱动后，可在手机、平板或主机端一键熄灭实体屏，支持多设备协同及断开/掉线自动锁屏恢复。[防窥说明](docs/usage.md#防窥模式)
+* 虚拟屏驱动就绪后，可在手机、平板或主机端**一键开启隐私防窥**，熄灭实体屏，支持多设备协同及断开/掉线自动锁屏恢复。[防窥说明](docs/usage.md#防窥模式)
 * **轻量驻留与签名更新**：Windows 关闭窗口驻留托盘；双端支持应用内签名校验自动检查更新（Windows 自动读取系统代理），局域网串流完全可离线使用。[检查更新](docs/usage.md#检查更新)
 
 <p align="center">
@@ -105,7 +105,7 @@
 ### 🎮 手柄转发与震动回传
 
 * **外接手柄完整映射**：手机或平板通过蓝牙 / USB 接上手柄后，按键、摇杆、扳机与震动都会转发到 Windows，电脑上的游戏会看到 Xbox 360 或 DualShock 4 虚拟手柄。
-* **驱动按需安装，不打扰普通串流**：主机只在虚拟手柄驱动运行时才让串流引擎接受手柄；未安装时键鼠、触控与声音照常可用，不会弹窗或要求管理员授权。在主机「设置 → 常规设置」点「安装手柄驱动」，主机会下载官方 ViGEmBus 1.22.0、校验 SHA-256 后提权静默安装。
+* 安装向导会检测并按需下载安装 **ViGEmBus 虚拟手柄驱动**。驱动未就绪时，键鼠、触控与声音照常可用。可在主机「设置 → 常规设置」点「安装手柄驱动」补装。
 * **断开不留卡键**：连接中断或会话结束时，主机会把虚拟手柄的按键与摇杆状态归零。[手柄说明](docs/usage.md#手柄转发)
 
 ***
@@ -167,7 +167,7 @@ FlashLink 的实现离不开以下开源项目与组件：
 * **[libdatachannel](https://github.com/paullouisageneau/libdatachannel)**（MPL-2.0，含 `libjuice` / `usrsctp` / `Mbed TLS`）：跨网 ICE / DTLS 加密直连与中继桥接传输
 * **[coturn](https://github.com/coturn/coturn)**（BSD-3-Clause）：可选自建 STUN 地址发现与个人 TURN 中继服务
 * **[Virtual Display Driver (MttVDD)](https://github.com/VirtualDrivers/Virtual-Display-Driver)**（MIT）：Windows 虚拟显示驱动，支撑防窥黑屏输出
-* **[ViGEmBus](https://github.com/nefarius/ViGEmBus)**（BSD-3-Clause）：Windows 虚拟手柄驱动，由主机在你点击安装时从官方发布页下载并校验
+* **[ViGEmBus](https://github.com/nefarius/ViGEmBus)**（BSD-3-Clause）为 Windows 提供虚拟手柄驱动，由安装向导或主机从官方发布页下载并校验
 * **[Flutter](https://github.com/flutter/flutter)**（BSD-3-Clause）：Android 与 Windows 控制面板跨端 UI 框架
 * **[Rust](https://www.rust-lang.org/)**（MIT / Apache-2.0）：主机服务编排、发现授权、信令协调、防窥守护、安全更新与客户端核心
 * **[IBM Plex](https://github.com/IBM/plex)**（SIL OFL 1.1）：内置 `IBM Plex Sans SC` 与 `IBM Plex Mono` 字体

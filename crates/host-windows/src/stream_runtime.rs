@@ -135,7 +135,7 @@ impl Drop for Descriptor {
     }
 }
 
-fn protected_dir(path: &Path, sddl: &str) -> io::Result<()> {
+pub(crate) fn protected_dir(path: &Path, sddl: &str) -> io::Result<()> {
     let desc = Descriptor::new(sddl)?;
     let attrs = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
         nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
@@ -190,7 +190,7 @@ impl Service {
     }
 }
 
-fn install_package(source: &Path, root: &Path, digest: &str) -> io::Result<()> {
+fn install_package(mut source: fs::File, root: &Path, digest: &str) -> io::Result<bool> {
     let system = privacy_driver::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)?;
     let staged = root
         .parent()
@@ -198,7 +198,7 @@ fn install_package(source: &Path, root: &Path, digest: &str) -> io::Result<()> {
         .join(format!("FlashLink-{}.msi", bundle::nonce()?));
     let result = (|| {
         let mut output = fs::File::create_new(&staged)?;
-        std::io::copy(&mut fs::File::open(source)?, &mut output)?;
+        std::io::copy(&mut source, &mut output)?;
         output.sync_all()?;
         drop(output);
         if bundle::hash_file(&staged)? != digest {
@@ -223,10 +223,8 @@ fn install_package(source: &Path, root: &Path, digest: &str) -> io::Result<()> {
         }
         let status = installer.status()?;
         match status.code() {
-            Some(0) => Ok(()),
-            Some(code) if code == ERROR_SUCCESS_REBOOT_REQUIRED as i32 => {
-                Err(io::Error::from_raw_os_error(code))
-            }
+            Some(0) => Ok(false),
+            Some(code) if code == ERROR_SUCCESS_REBOOT_REQUIRED as i32 => Ok(true),
             _ => Err(io::Error::other(format!("Windows Installer {status}"))),
         }
     })();
@@ -250,8 +248,18 @@ fn verify_installation(root: &Path) -> io::Result<()> {
     bundle::verify_bundled_engine(&root.join("sunshine.exe"))
 }
 
-pub fn install(pid: u32) -> io::Result<()> {
-    let digest = MSI_HASH.ok_or_else(|| io::Error::other("缺少系统串流组件"))?;
+pub(crate) fn check_owner() -> io::Result<()> {
+    match owner_record() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(owner) if owner == sid(unsafe { GetCurrentProcess() })? => Ok(()),
+        _ => Err(io::Error::other(
+            "请使用系统串流组件所属的 Windows 帐户操作",
+        )),
+    }
+}
+
+pub(crate) fn caller(pid: u32) -> io::Result<(OwnedHandle, String)> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return Err(io::Error::last_os_error());
@@ -265,39 +273,78 @@ pub fn install(pid: u32) -> io::Result<()> {
         || unsafe { ProcessIdToSessionId(std::process::id(), &mut own_session) } == 0
         || session == 0
         || session != own_session
-        || owner_record().is_ok_and(|registered| registered != owner)
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "请使用主机所属的 Windows 帐户准备系统串流组件",
         ));
     }
-    let root = runtime_root()?;
+    Ok((process, owner))
+}
+
+pub fn install(pid: u32) -> io::Result<()> {
     let profile =
         crate::service::profile_dir(&crate::Options::default()).map_err(io::Error::other)?;
-    if verify_installation(&root).is_err() {
-        let portable = std::env::current_exe()?
-            .with_file_name("Sunshine")
-            .join(INSTALLER);
-        let extracted = profile
-            .with_file_name("Engines")
-            .join("Current/Sunshine")
-            .join(INSTALLER);
-        let source = if portable.is_file() {
-            portable
+    let portable = std::env::current_exe()?
+        .with_file_name("Sunshine")
+        .join(INSTALLER);
+    let extracted = profile
+        .with_file_name("Engines")
+        .join("Current/Sunshine")
+        .join(INSTALLER);
+    install_at(
+        pid,
+        &profile,
+        if crate::bundle::single_file()? {
+            &extracted
         } else {
-            extracted
-        };
-        install_package(&source, &root, digest)?;
+            &portable
+        },
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn install_at(pid: u32, profile: &Path, source: &Path) -> io::Result<bool> {
+    let digest = MSI_HASH.ok_or_else(|| io::Error::other("缺少系统串流组件"))?;
+    let (process, owner) = caller(pid)?;
+    check_owner()?;
+    let root = runtime_root()?;
+    let service_missing = open_service(SERVICE_QUERY_STATUS).is_err_and(|e| {
+        e.raw_os_error()
+            == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST as i32)
+    });
+    let mut reboot = false;
+    if service_missing || verify_installation(&root).is_err() {
+        let installer = as_caller(&process, || fs::File::open(source))?;
+        reboot = install_package(installer, &root, digest)?;
         verify_installation(&root)?;
     }
     let directory = root.join("flashlink-config");
-    let registry_owner = owner_record().ok();
+    let service = open_service(SERVICE_ALL_ACCESS)?;
+    if directory.try_exists()? && owner_record().ok().as_deref() != Some(owner.as_str()) {
+        return Err(io::Error::other("系统串流目录尚未关联到当前 Windows 帐户"));
+    }
+    // Publish the owner before publishing the identity. A failed first install
+    // can then be retried without claiming an unowned, pre-existing profile.
+    let value = wide(&owner);
+    let code = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(REGISTRY).as_ptr(),
+            wide("OwnerSid").as_ptr(),
+            REG_SZ,
+            value.as_ptr().cast(),
+            size_of_val(value.as_slice()) as u32,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
     if !directory.try_exists()? {
         let stage = root.join(format!("enroll-{}", bundle::nonce()?));
         protected_dir(&stage, &format!("O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;OW)(A;OICI;GRGX;;;{owner})"))?;
         let result = (|| {
-            let (cert, key, state) = read_profile(process.as_raw_handle(), &profile)?;
+            let (cert, key, state) = as_caller(&process, || read_profile(profile))?;
             let _: serde_json::Value = serde_json::from_slice(&state)?;
             fs::write(stage.join("host.pem"), cert)?;
             fs::write(stage.join("host.key"), key)?;
@@ -325,26 +372,16 @@ pub fn install(pid: u32) -> io::Result<()> {
             let _ = fs::remove_dir_all(stage);
             return Err(error);
         }
-    } else if registry_owner.as_deref() != Some(owner.as_str()) {
-        return Err(io::Error::other("系统串流目录尚未关联到当前 Windows 帐户"));
     }
-    let service = open_service(SERVICE_ALL_ACCESS)?;
+    let runtime = Runtime {
+        exe: root.join("sunshine.exe"),
+        dir: directory,
+    };
+    if !as_caller(&process, || Ok(runtime.matches_profile(profile)))? {
+        return Err(io::Error::other("系统串流服务与当前主机身份或配对记录不同。请备份配对数据，卸载旧版 FlashLink Stream Runtime 后重试。"));
+    }
     let service_acl =
         Descriptor::new(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRPWP;;;{owner})"))?;
-    let value = wide(&owner);
-    let code = unsafe {
-        RegSetKeyValueW(
-            HKEY_LOCAL_MACHINE,
-            wide(REGISTRY).as_ptr(),
-            wide("OwnerSid").as_ptr(),
-            REG_SZ,
-            value.as_ptr().cast(),
-            size_of_val(value.as_slice()) as u32,
-        )
-    };
-    if code != 0 {
-        return Err(io::Error::from_raw_os_error(code as i32));
-    }
     unsafe {
         if SetServiceObjectSecurity(service.0, DACL_SECURITY_INFORMATION, service_acl.0) == 0
             || ChangeServiceConfigW(
@@ -364,34 +401,50 @@ pub fn install(pid: u32) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    Ok(())
+    Ok(reboot)
 }
 
-fn read_profile(process: HANDLE, profile: &Path) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+fn as_caller<T>(process: &OwnedHandle, read: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     // Open the source as the caller. The elevated process writes only the fixed
     // files in the new, administrator-owned directory.
     let mut token = ptr::null_mut();
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) } == 0 {
+    if unsafe {
+        OpenProcessToken(
+            process.as_raw_handle(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        )
+    } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     if unsafe { ImpersonateLoggedOnUser(token.as_raw_handle()) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let source = (|| {
-        let cert = fs::read(profile.join("flashlink-cert.pem"))?;
-        let key = fs::read(profile.join("flashlink-key.pem"))?;
-        let state = match fs::read(profile.join("flashlink-state.json")) {
-            Ok(state) => state,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
-            Err(e) => return Err(e),
-        };
-        Ok((cert, key, state))
-    })();
+    let source = read();
     if unsafe { RevertToSelf() } == 0 {
         std::process::abort();
     }
     source
+}
+
+fn read_profile(profile: &Path) -> io::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let cert = fs::read(profile.join("flashlink-cert.pem"))?;
+    let key = fs::read(profile.join("flashlink-key.pem"))?;
+    let state = match fs::read(profile.join("flashlink-state.json")) {
+        Ok(state) => state,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
+        Err(e) => return Err(e),
+    };
+    Ok((cert, key, state))
+}
+
+pub(crate) fn remember_setup(profile: &Path) -> io::Result<()> {
+    fs::write(
+        profile.join("stream-runtime-setup"),
+        MSI_HASH.unwrap_or_default(),
+    )
 }
 
 pub fn approve_pair(base: u16, id: &str, pin: &str, name: &str) -> Result<bool, String> {
@@ -502,6 +555,17 @@ impl Runtime {
     }
 
     pub fn matches_profile(&self, profile: &Path) -> bool {
+        for (local, machine) in [
+            ("flashlink-cert.pem", "host.pem"),
+            ("flashlink-key.pem", "host.key"),
+        ] {
+            let Ok(hash) = bundle::hash_file(&profile.join(local)) else {
+                return false;
+            };
+            if !bundle::hash_file(&self.dir.join(machine)).is_ok_and(|actual| actual == hash) {
+                return false;
+            }
+        }
         let path = profile.join("flashlink-state.json");
         let current = match bundle::hash_file(&path) {
             Ok(hash) => hash,
@@ -539,12 +603,19 @@ impl Runtime {
 
 pub struct Lease(Service);
 impl Lease {
-    pub fn stopped(&self) -> io::Result<bool> {
+    pub fn stop_reason(&self) -> io::Result<Option<String>> {
         let mut status = SERVICE_STATUS::default();
         if unsafe { QueryServiceStatus(self.0 .0, &mut status) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(status.dwCurrentState == SERVICE_STOPPED)
+        Ok((status.dwCurrentState == SERVICE_STOPPED).then(|| {
+            if status.dwWin32ExitCode == 0 {
+                "Windows 已停止系统串流组件。".into()
+            } else {
+                let error = io::Error::from_raw_os_error(status.dwWin32ExitCode as i32);
+                format!("系统串流组件已停止：{error}")
+            }
+        }))
     }
 }
 impl Drop for Lease {

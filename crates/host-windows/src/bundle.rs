@@ -77,7 +77,14 @@ impl Bundle {
     }
 }
 
-fn appdata() -> io::Result<PathBuf> {
+pub(crate) fn appdata() -> io::Result<PathBuf> {
+    if let Some(root) = crate::setup::installed_root() {
+        return Ok(root);
+    }
+    default_root()
+}
+
+pub(crate) fn default_root() -> io::Result<PathBuf> {
     env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("FlashLink"))
         .ok_or_else(|| io::Error::other("缺少当前用户的本地目录"))
@@ -199,6 +206,10 @@ fn complete_ui(dir: &Path) -> bool {
 }
 
 pub fn prepare_ui() -> io::Result<Option<PathBuf>> {
+    prepare_ui_at(&appdata()?)
+}
+
+pub(crate) fn prepare_ui_at(base: &Path) -> io::Result<Option<PathBuf>> {
     let current = env::current_exe()?;
     let mut file = fs::File::open(&current)?;
     let end = Bundle::open(&current)?.map_or(file.metadata()?.len(), |b| b.zip_offset);
@@ -208,7 +219,7 @@ pub fn prepare_ui() -> io::Result<Option<PathBuf>> {
         }
         return Ok(None);
     };
-    let root = appdata()?.join("UI");
+    let root = base.join("UI");
     fs::create_dir_all(&root)?;
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -244,10 +255,8 @@ pub fn prepare_ui() -> io::Result<Option<PathBuf>> {
         let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
             .join(r"System32\tar.exe");
         let status = Command::new(tar)
-            .arg("-xf")
-            .arg(zip)
-            .arg("-C")
-            .arg(&runtime)
+            .current_dir(&stage)
+            .args(["-xf", "ui.zip", "-C", "runtime"])
             .creation_flags(0x08000000)
             .status()?;
         if !status.success() || !complete_ui(&runtime) {
@@ -299,47 +308,7 @@ pub fn write_pure_executable(dest: &Path) -> io::Result<()> {
     Err(last_err.unwrap_or_else(|| io::Error::other("替换虚拟屏助手程序失败")))
 }
 
-pub fn relaunch_installed() -> io::Result<bool> {
-    let current = env::current_exe()?;
-    if Bundle::open(&current)?.is_none() {
-        return Ok(false);
-    }
-    let dir = appdata()?.join("Application");
-    fs::create_dir_all(&dir)?;
-    let installed = dir.join("FlashLink.exe");
-    if installed.is_file() && fs::canonicalize(&installed)? == fs::canonicalize(&current)? {
-        return Ok(false);
-    }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("install.lock"))?;
-    lock.lock()?;
-    // A desktop shortcut may still point to the previously downloaded single-file package.
-    // Opening it after an in-app update must launch the newer installed copy.
-    let installed_is_newer = product_version(&installed)
-        .zip(product_version(&current))
-        .is_some_and(|(installed, launcher)| installed > launcher);
-    if !installed_is_newer
-        && (!installed.is_file() || hash_file(&installed)? != hash_file(&current)?)
-    {
-        let tmp = dir.join(format!("update-{}.exe", nonce()?));
-        if let Err(e) = fs::copy(&current, &tmp).and_then(|_| fs::rename(&tmp, &installed)) {
-            let _ = fs::remove_file(tmp);
-            return Err(io::Error::other(format!(
-                "更新本机主程序失败。请先关闭已运行的 FlashLink：{e}"
-            )));
-        }
-    }
-    Command::new(installed)
-        .args(env::args_os().skip(1))
-        .spawn()?;
-    Ok(true)
-}
-
-fn product_version(path: &Path) -> Option<(u32, u32)> {
+pub(crate) fn product_version(path: &Path) -> Option<(u32, u32)> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
@@ -387,7 +356,7 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
         let isolated = PATCHED_ENGINE && hash_file(&path)? == EXE_HASH;
         return Ok(Engine { path, isolated });
     }
-    if let Some(path) = unpack_engine()? {
+    if let Some(path) = unpack_engine(&appdata()?)? {
         return Ok(Engine {
             path,
             isolated: PATCHED_ENGINE,
@@ -406,11 +375,11 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
     })
 }
 
-fn unpack_engine() -> io::Result<Option<PathBuf>> {
+pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
     let Some(mut bundle) = Bundle::open(&env::current_exe()?)? else {
         return Ok(None);
     };
-    let root = appdata()?.join("Engines");
+    let root = base.join("Engines");
     fs::create_dir_all(&root)?;
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -425,7 +394,7 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
     let installed = root.join("Current");
     let exe = installed.join(ENGINE_MEMBER);
     let marker = installed.join(".zip-sha256");
-    let notices = appdata()?.join("Application").join("OpenSourceNotices.txt");
+    let notices = base.join("Application").join("OpenSourceNotices.txt");
     bundle
         .file
         .seek(SeekFrom::Start(bundle.zip_offset + bundle.zip_len))?;
@@ -462,16 +431,17 @@ fn unpack_engine() -> io::Result<Option<PathBuf>> {
         let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
             .join(r"System32\tar.exe");
         let status = Command::new(tar)
-            .arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&unpack)
+            .current_dir(&stage)
+            .args(["-xf", "engine.zip", "-C", "runtime"])
             .creation_flags(0x08000000)
             .status()?;
         if !status.success() {
             return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
         }
         verify_bundled_engine(&unpack.join(ENGINE_MEMBER))?;
+        if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
+            wan_bridge(&unpack.join(ENGINE_MEMBER))?;
+        }
         fs::write(unpack.join(".zip-sha256"), ZIP_HASH)?;
         if installed.try_exists()? {
             let previous = root.join(format!("previous-runtime-{token}"));

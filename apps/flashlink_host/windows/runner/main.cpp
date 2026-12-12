@@ -29,11 +29,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1180, 820);
-  if (!window.Create(L"FlashLink Host", origin, size)) {
+  const bool setup = GetEnvironmentVariableW(L"FLASHLINK_SETUP", nullptr, 0) != 0;
+  Win32Window::Size size(setup ? 720 : 1180, setup ? 650 : 820);
+  if (!window.Create(setup ? L"FlashLink \u5b89\u88c5\u4e0e\u7ef4\u62a4" : L"FlashLink Host", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
+  if (setup) {
+    RECT area{}, bounds{};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0) &&
+        GetWindowRect(window.GetHandle(), &bounds)) {
+      const int w = (std::min)(bounds.right - bounds.left, area.right - area.left);
+      const int h = (std::min)(bounds.bottom - bounds.top, area.bottom - area.top);
+      SetWindowPos(window.GetHandle(), nullptr, (area.left + area.right - w) / 2,
+                   (area.top + area.bottom - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
 
   ::MSG msg;
   while (::GetMessage(&msg, nullptr, 0, 0)) {

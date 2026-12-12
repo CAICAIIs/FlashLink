@@ -617,6 +617,9 @@ class HostCommand {
         <String, Object?>{'visible': visible},
       );
 
+  factory HostCommand.maintenance({required bool uninstall}) =>
+      HostCommand('maintenance', <String, Object?>{'uninstall': uninstall});
+
   static const HostCommand requestSnapshot = HostCommand('request_snapshot');
   static const HostCommand listDevices = HostCommand('list_devices');
   static const HostCommand togglePrivacy = HostCommand('toggle_privacy');

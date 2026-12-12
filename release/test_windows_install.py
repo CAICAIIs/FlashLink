@@ -61,8 +61,8 @@ class WindowsInstall(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(dir=self.base)
         self.addCleanup(directory.cleanup)
         self.sandbox = Path(directory.name)
-        self.install = self.sandbox / "portable host"
-        self.install.mkdir()
+        self.install = self.sandbox / "闪连 主机" / "Application"
+        self.install.mkdir(parents=True)
         self.exe = self.install / "FlashLink.exe"
         shutil.copyfile(self.base / "old.exe", self.exe)
         self.payload = self.sandbox / "download"

@@ -1,3 +1,5 @@
+#[path = "engine_log.rs"]
+mod engine_log;
 #[path = "service_privacy.rs"]
 mod service_privacy;
 use super::{
@@ -13,6 +15,7 @@ use super::{
     windows_job::KillOnClose,
     Options,
 };
+use engine_log::StartupLog;
 use service_privacy::PrivacySession;
 use std::{
     env, fs,
@@ -284,13 +287,12 @@ fn needs_gamepad_restart(
 }
 
 pub fn profile_dir(options: &Options) -> Result<PathBuf, String> {
-    options
-        .state_dir
-        .clone()
-        .or_else(|| {
-            env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("FlashLink").join("DemoHost"))
-        })
-        .ok_or_else(|| "找不到当前 Windows 用户目录".into())
+    if let Some(dir) = &options.state_dir {
+        return Ok(dir.clone());
+    }
+    crate::bundle::appdata()
+        .map(|root| root.join("DemoHost"))
+        .map_err(|e| e.to_string())
 }
 
 /// A failed startup may have been caused by another host. Hold the same profile and discovery
@@ -420,7 +422,10 @@ fn start_runtime(
     commands: &Receiver<Action>,
     startup: &mut StartupCommands,
 ) -> Result<Option<(stream_runtime::Lease, Api, u32, OwnedHandle)>, String> {
-    let lease = runtime.start(base, gamepad)?;
+    let path = runtime.dir.join("engine.log");
+    let log = StartupLog::watch(&path);
+    let failure = |e| format!("{e}\r\n{}", log.note());
+    let lease = runtime.start(base, gamepad).map_err(failure)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if super::privacy_shutdown::ending() {
@@ -431,19 +436,19 @@ fn start_runtime(
             break;
         }
         if ready(base).unwrap_or(false) {
-            let api = runtime.api(base)?;
-            let pid = api.secure_desktop_process()?;
+            let api = runtime.api(base).map_err(failure)?;
+            let pid = api.secure_desktop_process().map_err(failure)?;
             let handle = stream_runtime::process(pid).map_err(|e| e.to_string())?;
             return Ok(Some((lease, api, pid, handle)));
         }
-        if lease.stopped().map_err(|e| e.to_string())? {
-            return Err("Windows 已停止系统串流组件".into());
+        if let Some(reason) = lease.stop_reason().map_err(|e| e.to_string())? {
+            return Err(format!("{reason}\r\n{}", log.note()));
         }
         if startup.take(commands.recv_timeout(Duration::from_millis(150))) {
             return Ok(None);
         }
     }
-    Err("系统串流引擎未就绪".into())
+    Err(format!("系统串流引擎未就绪。\r\n{}", log.note()))
 }
 
 fn run_engine(
@@ -494,7 +499,10 @@ fn run_engine(
             Ok(Some(session)) => Some(session),
             Ok(None) => return Ok(Exit::Stop),
             Err(error) => {
-                super::privacy::record(dir, &format!("stream_runtime_start_failed {error}"));
+                super::privacy::record(
+                    dir,
+                    &format!("stream_runtime_start_failed {}", error.replace("\r\n", " ")),
+                );
                 let _ = ui.send(Event::Status(format!(
                     "系统串流组件未就绪，正在启动普通串流：{error}"
                 )));
@@ -541,21 +549,35 @@ fn run_engine(
         let credentials = Credentials::create(&profile.auth)?;
         let job = KillOnClose::new().map_err(|e| format!("创建进程管理器失败：{e}"))?;
         profile.remember_stream_log();
+        let mut log = StartupLog::watch(&profile.log);
+        let (stdout, stderr) = log
+            .pipes()
+            .map_err(|e| format!("无法读取串流引擎启动输出：{e}"))?;
         let mut child = Command::new(&engine.path)
             .current_dir(engine_dir)
             .env("FLASHLINK_ENGINE_STATE_DIR", dir)
             .arg(&profile.config)
             .args(&profile.overrides)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
             .creation_flags(0x08000000)
             .spawn()
             .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
+        let early_exit = |exit| {
+            format!(
+                "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
+                log.after_exit()
+            )
+        };
         if let Err(e) = job.attach(&child) {
+            // A config failure can beat the host's first call to AssignProcessToJobObject.
+            if let Ok(Some(exit)) = child.try_wait() {
+                return Err(early_exit(exit));
+            }
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("无法管理串流进程：{e}"));
+            return Err(format!("无法管理串流进程：{e}\r\n{}", log.after_exit()));
         }
         ordinary_job = Some(job);
         engine_pid = child.id();
@@ -577,31 +599,25 @@ fn run_engine(
                 return pause_engine(&engine_handle);
             }
             if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
-                return Err(format!(
-                    "串流引擎在端口 {base} 就绪前退出（{exit}）。\r\n{}",
-                    log_note(&profile.log)
-                ));
+                return Err(early_exit(exit));
             }
             if startup.take(commands.recv_timeout(Duration::from_millis(210))) {
                 return Ok(Exit::Stop);
             }
             if ready(base).unwrap_or(false) {
-                let api = Api::new(base, &cert, credentials)?;
-                api.pending().map_err(|e| {
-                    format!(
-                        "引擎已监听，但本机管理验证失败：{e}\r\n{}",
-                        log_note(&profile.log)
-                    )
-                })?;
+                let failure = |e| format!("引擎已监听，但本机管理验证失败：{e}\r\n{}", log.note());
+                let api = Api::new(base, &cert, credentials).map_err(failure)?;
+                api.pending().map_err(failure)?;
                 break api;
             }
             if Instant::now() >= deadline {
                 return Err(format!(
                     "等待串流引擎在端口 {base} 就绪超时。\r\n{}",
-                    log_note(&profile.log)
+                    log.note()
                 ));
             }
         };
+        drop(log);
         if supports_runtime && needs_identity && Runtime::prepare(&engine.path, dir).is_some() {
             return pause_engine(&engine_handle);
         }
@@ -761,9 +777,12 @@ fn run_engine(
                 let _ = ui.send(Event::Paused(Desktop::Recovering));
                 return Ok(Exit::DesktopChanged);
             }
+            let machine_log = runtime
+                .as_ref()
+                .map(|runtime| runtime.dir.join("engine.log"));
             return Err(format!(
                 "串流引擎已退出（{exit}）。\r\n{}",
-                log_note(&profile.log)
+                engine_log::log_note(machine_log.as_deref().unwrap_or(&profile.log))
             ));
         }
         let wait = next_audio_poll
@@ -947,25 +966,6 @@ fn run_engine(
             }
         }
     }
-}
-
-fn log_note(path: &std::path::Path) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut details = String::new();
-    if let Ok(mut file) = fs::File::open(path) {
-        let len = file.metadata().map(|s| s.len()).unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(len.saturating_sub(8192)));
-        let mut bytes = Vec::new();
-        let _ = file.take(8192).read_to_end(&mut bytes);
-        if let Some(line) = String::from_utf8_lossy(&bytes)
-            .lines()
-            .rev()
-            .find(|line| line.contains("Fatal:") || line.contains("Error:"))
-        {
-            details = line.chars().take(230).collect();
-        }
-    }
-    format!("{details}\r\n日志：{}", path.display())
 }
 
 fn lan_address() -> Option<String> {

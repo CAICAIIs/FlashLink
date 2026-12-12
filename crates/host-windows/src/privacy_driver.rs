@@ -1,5 +1,8 @@
 //! Install only the four pinned files from the upstream signed amd64 MttVDD release. The
 //! elevated entry point accepts no paths, commands or driver packages from the caller.
+#[path = "privacy_driver_ownership.rs"]
+mod ownership;
+pub(crate) use ownership::uninstall;
 use std::{
     fs,
     io::{self, Write},
@@ -291,7 +294,11 @@ fn register(inf: &Path) -> io::Result<bool> {
         {
             return Err(io::Error::last_os_error());
         }
-        let result = bind(inf);
+        let result = (|| {
+            let instance = super::privacy_vdd_service::device_instance_id(set.0, &dev)?;
+            ownership::record_new_device(inf, &instance)?;
+            bind(inf)
+        })();
         if result.is_err() {
             SetupDiCallClassInstaller(DIF_REMOVE, set.0, &dev);
         }
@@ -618,10 +625,8 @@ fn prepare_with(
     }
 }
 
-// This elevated entry point only accepts a fixed operation and only writes bundled bytes.
-fn provision() -> io::Result<Readiness> {
-    let dir = component_dir()?;
-    fs::create_dir_all(&dir)?;
+fn setup_lock(dir: &Path) -> io::Result<fs::File> {
+    ownership::validate_dir(dir)?;
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -629,7 +634,18 @@ fn provision() -> io::Result<Readiness> {
         .truncate(false)
         .open(dir.join("setup.lock"))?;
     lock.lock()?;
+    Ok(lock)
+}
+
+// This elevated entry point only accepts a fixed operation and only writes bundled bytes.
+pub(crate) fn provision() -> io::Result<Readiness> {
+    let dir = component_dir()?;
+    fs::create_dir_all(&dir)?;
+    let _lock = setup_lock(&dir)?;
     if restart_pending()? {
+        if uses_directory(&dir) {
+            super::privacy_vdd_service::install_or_update(&dir, Readiness::RestartRequired)?;
+        }
         return Ok(Readiness::RestartRequired);
     }
     let state = device()?;
@@ -661,6 +677,11 @@ fn provision() -> io::Result<Readiness> {
         write_component(&dir.join("vdd_settings.xml"), settings.as_bytes())?;
     }
     configure_directory(&dir)?;
+    if !uses_directory(&dir) {
+        return Err(io::Error::other(
+            "已有第三方虚拟屏设置。请先修复现有虚拟屏或移除其残留设置后重试。",
+        ));
+    }
     let inf = dir.join("MttVDD.inf");
     let reboot = if state == Device::Unconfigured {
         bind(&inf)?
@@ -672,9 +693,7 @@ fn provision() -> io::Result<Readiness> {
     } else {
         Readiness::Ready
     };
-    if uses_directory(&dir) {
-        super::privacy_vdd_service::install_or_update(&dir, readiness)?;
-    }
+    super::privacy_vdd_service::install_or_update(&dir, readiness)?;
     Ok(readiness)
 }
 

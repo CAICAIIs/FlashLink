@@ -6,7 +6,6 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::os::windows::process::CommandExt;
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsString,
     io,
     path::{Path, PathBuf},
     ptr,
@@ -34,7 +33,7 @@ use windows_sys::Win32::{
 
 const RETRY: usize = 1001;
 #[path = "desktop_menu.rs"]
-mod desktop_menu;
+pub(crate) mod desktop_menu;
 const FIREWALL: usize = 1002;
 const LOG: usize = 1003;
 const LICENSES: usize = 1006;
@@ -726,6 +725,7 @@ pub fn window(options: Options) -> Result<(), String> {
     let dir = service::profile_dir(&options)?;
     STATE_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
     if options.sunshine.is_none()
+        && crate::setup::installed_root().is_none()
         && !confirm_first_launch(
             &dir,
             std::env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
@@ -990,7 +990,7 @@ pub fn window(options: Options) -> Result<(), String> {
     gamepad_control(gamepad_button, gamepad);
     let mut tray = desktop_menu::Tray::install(main);
     SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
-    visible(main, true);
+    visible(main, !crate::setup::tray_start() || !tray.available);
     let (event_tx, event_rx) = mpsc::channel();
     let (mut commands, mut worker) = start(options.clone(), event_tx.clone());
     let mut pending = None;
@@ -1359,6 +1359,9 @@ fn bridge_loop(
     let mut tray = desktop_menu::Tray::install(main);
     SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
     let mut session = ui_bridge::Session::new(options, state, bridge, frontend);
+    if crate::setup::tray_start() && !tray.available {
+        session.tray(TrayAction::Open);
+    }
     // This taskbar window is only shown if the panel is lost or cannot be reached via the tray.
     let font = Font::new(16, false);
     child(
@@ -1521,35 +1524,24 @@ fn export_report_to(directory: &Path, output_dir: Option<&Path>) -> Result<Strin
 
 pub(crate) fn firewall_setup(engine: &Path, base: u16) -> Result<String, String> {
     let gui = std::env::current_exe().map_err(|e| e.to_string())?;
-    // Pass paths as quoted PowerShell literals (apostrophes doubled). Only the firewall
-    // helper elevates. The GUI and desktop streaming engine retain the user's token.
+    // Only the firewall helper elevates. The GUI and engine retain the user's token.
     let literal = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
-    // One approval also covers later launches when the independent host starts first
-    // and FlashLink automatically chooses another port family.
-    let bases = if crate::AUTOMATIC_PORTS.contains(&base) {
-        crate::AUTOMATIC_PORTS
-    } else {
-        std::slice::from_ref(&base)
-    };
-    let script = include_str!("../assets/firewall.ps1")
-        .replace("__GUI__", &literal(&gui))
-        .replace("__ENGINE__", &literal(engine))
-        .replace(
-            "__BASES__",
-            &bases
-                .iter()
-                .map(u16::to_string)
-                .collect::<Vec<_>>()
-                .join(","),
-        );
+    let installed = crate::setup::installed_root()
+        .map(|root| root.join("Engines/Current").join(crate::bundle::ENGINE_MEMBER));
+    let script = crate::setup_components::firewall_script(
+        &gui,
+        installed.as_deref().unwrap_or(engine),
+        base,
+    );
     let encoded = STANDARD.encode(
         script
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    let shell = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let shell = crate::privacy_driver::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
+        .map_err(|e| e.to_string())?
+        .join(r"WindowsPowerShell\v1.0\powershell.exe");
     let launch=format!("try {{ $p=Start-Process -FilePath {} -Verb RunAs -ArgumentList '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}' -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode }} catch {{ exit 5 }}",literal(&shell),encoded);
     let result = std::process::Command::new(shell)
         .args(["-NoProfile", "-NonInteractive", "-Command", &launch])

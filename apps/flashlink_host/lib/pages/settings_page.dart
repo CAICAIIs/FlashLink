@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flashlink/design.dart';
 import 'package:flutter/material.dart';
@@ -247,11 +248,48 @@ class _GeneralSettingsTab extends StatelessWidget {
                 gamepad: snapshot.gamepad,
               ),
             ),
+            if (Platform.isWindows && Platform.environment.containsKey('FLASHLINK_DATA_ROOT'))
+              _InstallationCard(controller: controller),
           ],
         ],
       ),
     );
   }
+}
+
+class _InstallationCard extends StatelessWidget {
+  const _InstallationCard({required this.controller});
+  final HostUiController controller;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(top: FlSpace.lg),
+        child: FlCard(
+          padding: const EdgeInsets.all(22),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('安装与维护', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 6),
+              const Text('可补装驱动和系统服务、修复防火墙规则或更改开机自启。确认操作后会断开当前串流。'),
+              const SizedBox(height: 14),
+              Wrap(spacing: 12, runSpacing: 8, children: [
+                OutlinedButton.icon(
+                  onPressed: () => controller.send(
+                      HostCommand.maintenance(uninstall: false)),
+                  icon: const Icon(Icons.build_outlined, size: 18),
+                  label: const Text('修复或更改安装'),
+                ),
+                TextButton(
+                  onPressed: () => controller.send(
+                      HostCommand.maintenance(uninstall: true)),
+                  child: const Text('卸载 FlashLink'),
+                ),
+              ]),
+            ],
+          ),
+        ),
+      );
 }
 
 /// Virtual gamepad driver status and the one action the host can take about it.

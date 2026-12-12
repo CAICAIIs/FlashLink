@@ -21,6 +21,8 @@ pub enum ClientMsg {
     RespondConsent { id: String, allow: bool },
     TogglePrivacy,
     InstallGamepadDriver,
+    #[cfg(windows)]
+    Maintenance { uninstall: bool },
     RestoreDisplay,
     ConfigureFirewall,
     ImportSignaling { profile: String, activate: bool },

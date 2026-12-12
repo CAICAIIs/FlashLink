@@ -888,7 +888,9 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                 record(dir, "guard_engine_exited");
                 break;
             }
-            if matches!(received, Ok(Control::End)) {
+            if matches!(received, Ok(Control::End))
+                || fs::read_to_string(dir.join(MANUAL)).is_ok_and(|id| id == journal.transaction)
+            {
                 // END is issued only by the local user or a verified running viewer.
                 // The final heartbeat can already be old when its TLS request arrives.
                 release_vdd_lease(dir, &mut vdd_lease);
@@ -1170,6 +1172,60 @@ pub fn request_local_restore(dir: &Path) -> Result<(), String> {
     // The service supervisor owns recovery startup. A running guard sees this journal token
     // on its next poll; no parallel process should contend for its transaction.
     Ok(())
+}
+
+/// Setup must never stop the guard or remove its files while it is restoring.
+/// Hold the same lock until the host is gone to prevent a new private session.
+pub(crate) fn restore_for_setup(dir: &Path) -> Result<Option<File>, String> {
+    let exists = |path: &Path| path.try_exists().map_err(|e| e.to_string());
+    if !exists(dir)? {
+        return Ok(None);
+    }
+    let pending = dir.join(MARKER);
+    let deferred = dir.join(DEFERRED_MARKER);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("privacy-guard.lock"))
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(35);
+    let mut requested = false;
+    let mut child = None;
+    loop {
+        if exists(&pending)? {
+            if !requested {
+                request_local_restore(dir)?;
+                requested = true;
+            }
+            if child.is_none() {
+                child = recover_if_abandoned(dir)?;
+            }
+        } else {
+            match lock.try_lock() {
+                Ok(()) if exists(&pending)? => lock.unlock().map_err(|e| e.to_string())?,
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e.to_string()),
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("防窥会话尚未结束。请在主机关闭防窥并确认实体屏恢复后重试。".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let deferred_restore = exists(&deferred)?;
+    if deferred_restore {
+        reconcile_deferred_restore(dir);
+        if exists(&deferred)? {
+            return Err("原显示布局尚未恢复。请连接之前的显示器并解锁电脑后重试。".into());
+        }
+    }
+    if (requested || deferred_restore) && !Topology::active()?.has_physical_output() {
+        return Err("未检测到已恢复的实体屏，请先恢复本机显示。".into());
+    }
+    Ok(Some(lock))
 }
 
 #[cfg(test)]

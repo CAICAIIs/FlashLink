@@ -2,7 +2,7 @@
 //!
 //! Sunshine can only present a client gamepad to Windows through a virtual gamepad driver. ViGEmBus is
 //! the only driver that needs no license, so the host keeps `controller` enabled exactly while that
-//! driver is running. Everything here is opt-in: detection is read-only, and installation runs the
+//! driver is running. Detection is read-only. Setup and in-app driver repair run the
 //! official signed installer elevated, only after its pinned SHA-256 matches. The elevated step
 //! verifies the installer again inside an administrator-only directory and starts it from there,
 //! so nothing can swap the file between the check and the run.
@@ -19,14 +19,13 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    ptr,
-    thread,
+    ptr, thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
     Foundation::{
-        ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS_REBOOT_REQUIRED, HWND, LocalFree,
+        LocalFree, ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS_REBOOT_REQUIRED, HWND,
         WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
@@ -234,7 +233,10 @@ fn download(directory: &Path) -> Result<PathBuf, String> {
     }
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|e| format!("无法准备下载：{e}"))?;
-    let temp = dir.join(format!("installer-{:032x}.tmp", u128::from_le_bytes(random)));
+    let temp = dir.join(format!(
+        "installer-{:032x}.tmp",
+        u128::from_le_bytes(random)
+    ));
     let result = (|| -> io::Result<()> {
         let mut file = fs::File::create_new(&temp)?;
         let count = crate::host_update::fetch(INSTALLER_URL, INSTALLER_SIZE, &mut file)?;
@@ -509,16 +511,7 @@ fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u3
         if copied != INSTALLER_SIZE || !verified(&copy) {
             return Err(Failure::Verify);
         }
-        Command::new(&copy)
-            .args(INSTALLER_ARGUMENTS)
-            .arg(dir.join(LOG_NAME))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(NO_WINDOW)
-            .status()
-            .map_err(|_| Failure::Setup)
-            .map(|status| status.code().unwrap_or(PROTECTED_SETUP_FAILED as i32) as u32)
+        run_verified(&copy, &dir).map_err(|_| Failure::Setup)
     })();
     // The log stays for diagnosis; the installer itself must not outlive the run. Only once the
     // copy is really gone may the directory open up, so nothing unverified is ever readable.
@@ -529,6 +522,41 @@ fn install_in_protected_directory(source: &OsStr, dir_name: &OsStr) -> Result<u3
         let _ = fs::remove_dir(&dir);
     }
     outcome
+}
+
+fn run_verified(installer: &Path, dir: &Path) -> io::Result<u32> {
+    Command::new(installer)
+        .args(INSTALLER_ARGUMENTS)
+        .arg(dir.join(LOG_NAME))
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .status()
+        .map(|status| status.code().unwrap_or(PROTECTED_SETUP_FAILED as i32) as u32)
+}
+
+/// The setup wizard already holds an administrator token. Download directly into
+/// a fresh protected directory and never write to a caller-controlled cache.
+pub(crate) fn provision() -> Result<State, String> {
+    match detect().map_err(|e| format!("无法检查虚拟手柄驱动：{e}"))? {
+        state @ (State::Ready | State::RestartRequired) => return Ok(state),
+        _ => {}
+    }
+    let dir = program_data()
+        .and_then(|path| fresh_dir_name().map(|name| path.join(name)))
+        .map_err(|e| format!("无法准备手柄驱动目录：{e}"))?;
+    create_protected_directory(&dir).map_err(|e| format!("无法保护手柄驱动目录：{e}"))?;
+    let result = (|| {
+        let installer = download(&dir)?;
+        let code =
+            run_verified(&installer, &dir).map_err(|e| format!("无法启动手柄驱动安装程序：{e}"))?;
+        confirm_install(code)
+    })();
+    // Only files created under the private, newly-created staging directory.
+    let _ = fs::remove_dir_all(dir);
+    result
 }
 
 /// CommandLineToArgvW quoting for one argument, keeping every UTF-16 code unit of a path intact.
@@ -610,10 +638,15 @@ fn launch(installer: &Path, dir_name: &str, window: HWND) -> io::Result<u32> {
 /// Turn the installer's exit code and the resulting driver state into the host's answer. Only a
 /// running device counts as success; a reboot request is reported as such instead of as a failure.
 fn outcome(code: u32, state: State) -> Result<State, String> {
+    if code == ERROR_SUCCESS_REBOOT_REQUIRED {
+        return Ok(State::RestartRequired);
+    }
+    if code != 0 && matches!(state, State::Ready | State::RestartRequired) {
+        return Err(format!("虚拟手柄安装程序返回错误（退出码 {code}）。"));
+    }
     match state {
         State::Ready => Ok(State::Ready),
         State::RestartRequired => Ok(State::RestartRequired),
-        _ if code == ERROR_SUCCESS_REBOOT_REQUIRED => Ok(State::RestartRequired),
         State::Missing => Err(format!(
             "安装程序已结束（退出码 {code}），但未检测到虚拟手柄驱动。"
         )),
@@ -656,13 +689,22 @@ pub fn install(directory: &Path, window: HWND) -> Result<State, String> {
             log.display()
         ));
     }
-    // The bus device can take a moment to start after the installer returns.
+    confirm_install(code).map_err(|error| format!("{error}日志：{}", log.display()))
+}
+
+fn confirm_install(code: u32) -> Result<State, String> {
+    if code == ERROR_SUCCESS_REBOOT_REQUIRED {
+        return Ok(State::RestartRequired);
+    }
+    // The bus device can take a moment to appear after the installer returns.
     let deadline = Instant::now() + STARTUP_GRACE;
     loop {
-        let state = detect().unwrap_or(State::Missing);
-        if state != State::Starting || Instant::now() >= deadline {
-            return outcome(code, state)
-                .map_err(|error| format!("{error}日志：{}", log.display()));
+        let state = detect().map_err(|e| format!("无法复查虚拟手柄驱动状态：{e}"))?;
+        if code != 0
+            || !matches!(state, State::Missing | State::Starting)
+            || Instant::now() >= deadline
+        {
+            return outcome(code, state);
         }
         thread::sleep(Duration::from_millis(250));
     }
@@ -715,6 +757,8 @@ mod tests {
     #[test]
     fn only_a_running_driver_or_a_reboot_request_counts_as_installed() {
         assert_eq!(outcome(0, State::Ready), Ok(State::Ready));
+        assert_eq!(outcome(3010, State::Ready), Ok(State::RestartRequired));
+        assert!(outcome(1603, State::Ready).unwrap_err().contains("1603"));
         assert_eq!(outcome(3010, State::Missing), Ok(State::RestartRequired));
         assert_eq!(
             outcome(3010, State::RestartRequired),
@@ -771,7 +815,10 @@ mod tests {
                 })
                 .collect();
             LocalFree(argv.cast());
-            assert_eq!(args, vec![OsString::from(INSTALL_ARGUMENT), path.to_owned()]);
+            assert_eq!(
+                args,
+                vec![OsString::from(INSTALL_ARGUMENT), path.to_owned()]
+            );
         }
     }
 
@@ -847,16 +894,20 @@ mod tests {
         let copied = copy_pinned(fs::File::open(&source).unwrap(), &mut output).unwrap();
         drop(output);
         assert_eq!(copied, INSTALLER_SIZE);
-        assert_eq!(fs::metadata(dir.join("copy.bin")).unwrap().len(), INSTALLER_SIZE);
+        assert_eq!(
+            fs::metadata(dir.join("copy.bin")).unwrap().len(),
+            INSTALLER_SIZE
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
     /// The owner and the access entries Windows actually stored on `dir`, read back from disk.
     fn read_security(dir: &Path) -> (String, Vec<(u32, String)>, bool) {
         use windows_sys::Win32::Security::{
+            AclSizeInformation,
             Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
             GetAce, GetAclInformation, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACL,
-            ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+            ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, INHERITED_ACE,
             OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
         };
         // ACCESS_ALLOWED_ACE_TYPE, which windows-sys does not export.
@@ -936,7 +987,10 @@ mod tests {
             Ok(()) => true,
             Err(e) => {
                 assert_eq!(e.raw_os_error(), Some(ERROR_INVALID_OWNER as i32), "{e}");
-                assert!(!dir.exists(), "a refused creation must leave nothing behind");
+                assert!(
+                    !dir.exists(),
+                    "a refused creation must leave nothing behind"
+                );
                 create_directory_with(&dir, PROTECTED_DACL).expect("access list alone");
                 false
             }
@@ -944,7 +998,10 @@ mod tests {
         let (owner, mut entries, protected) = read_security(&dir);
         println!("protected directory: owner {owner}, named administrators: {owned}, entries {entries:?}");
         if owned {
-            assert_eq!(owner, "S-1-5-32-544", "the administrators must own the directory");
+            assert_eq!(
+                owner, "S-1-5-32-544",
+                "the administrators must own the directory"
+            );
         }
         entries.sort();
         assert_eq!(

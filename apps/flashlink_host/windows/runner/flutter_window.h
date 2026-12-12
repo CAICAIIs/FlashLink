@@ -42,6 +42,7 @@ class FlutterWindow : public Win32Window {
 
   // False while closing the window only hides it to the host tray.
   bool quitting_ = false;
+  bool setup_busy_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

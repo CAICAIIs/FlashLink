@@ -38,14 +38,14 @@ flowchart LR
 
 1. **发现。** Android 在局域网发送带随机值的 UDP 查询。已就绪的 Windows 主机在端口 `47980` 回送该随机值、电脑名、串流基准端口和主机证书的 SHA-256 指纹。安卓按证书指纹合并设备，使用应答报文的来源 IP 建立连接。串流基准端口默认为 `47989`。[安卓发现](../apps/android/src/main/java/com/limelight/FlashLinkDiscovery.java) · [主机发现与授权队列](../crates/host-windows/src/lan.rs)
 2. **首次授权。** Android 连接基准端口减 8 的 TLS 服务，核对服务证书与发现指纹，再发送一次性请求编号、临时 PIN 和设备名称。同时，Moonlight 以同一编号发起配对。Windows 匹配请求编号和来源地址，在两端展示由主机指纹前缀与临时 PIN 组成的确认码。Windows 用户核对并允许后，主机程序向 Sunshine 本机管理接口批准对应请求；拒绝或超时会结束本次授权。[安卓授权通道](../apps/android/src/main/java/com/limelight/FlashLinkConsent.java) · [Windows 授权处理](../crates/host-windows/src/service.rs)
-3. **保存身份。** Moonlight 完成握手并核对主机证书后，Android 将主机身份写入其设备库；Sunshine 保存已授权的客户端身份。Windows 默认将主机证书、配对记录和日志保存在当前用户的 `%LOCALAPPDATA%\FlashLink\DemoHost`。[客户端身份处理](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java) · [Windows 配置目录](../crates/host-windows/src/profile.rs)
+3. **保存身份。** Moonlight 完成握手并核对主机证书后，Android 将主机身份写入其设备库。Sunshine 保存已授权的客户端身份。Windows 单文件安装版将用户证书、配对记录和日志放在安装目录的 `DemoHost` 子目录，默认位置为 `%LOCALAPPDATA%\FlashLink\DemoHost`。[客户端身份处理](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java) · [Windows 配置目录](../crates/host-windows/src/service.rs)
 4. **再次连接。** Android 从新的发现应答取得最新地址，用保存的证书验证主机和配对状态，通过已认证连接查询 `Desktop` 的实际应用 ID，再启动原生播放器。电脑更换局域网 IP 后仍可按证书识别；主机证书变化或配对已失效时，需要重新确认。
 
 ## 播放、重连与隐私
 
 Flutter 呈现手机设备列表及平板的列表／详情双栏。串流打开后由 Android 原生播放器管理覆盖在画面上的鼠标和工具面板。重连逻辑监听实际媒体回调，使用单调时钟、退避间隔与 15 秒期限；只使用已配对身份，主动断开不触发重连。播放器将分时段的接收帧、提交至 Surface 的帧以及丢帧写入诊断计数。[原生播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java) · [重连策略](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java)
 
-Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 中的主程序都嵌入了 MttVDD 驱动、签名目录和默认配置。启动时检查本机防窥组件。用户在 Windows 主机上开启防窥且需要写入系统配置时，Windows 会请求管理员授权。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
+Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 都嵌入了 MttVDD 驱动、签名目录和默认配置。安装向导预先部署防窥组件，便携版和需要补装的主机可在开启防窥时请求管理员授权。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
 
 Windows 安装包自带 FlashLink Stream Runtime。用户首次批准安装后，主机会随启动请求系统服务在当前已解锁的本机控制台会话运行 DXGI 串流引擎。主机退出、会话锁定或登出时，服务结束引擎。系统引擎使用受保护的配置及配对记录，只有本机管理员能批准新增设备。主机通过本机 TLS 管理接口处理声音、显示器和防窥所需的会话状态。
 
@@ -97,11 +97,13 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 控制端手柄输入由 Moonlight 原生通道上报，主机端由 Sunshine 写入虚拟手柄驱动。FlashLink 只负责让引擎在驱动可用时接受手柄，并在驱动缺失时保持普通串流可用。
 
-引擎配置在每次启动前决定。`profile.rs` 先用 `gamepad::detect()` 读取 ViGEmBus 设备节点状态，只有设备正在运行才写入 `controller=enabled`，否则写 `controller=disabled`。`gamepad_driver` 固定为 `vigembus`，避开 Virtual HID Driver 的许可与提示；`gamepad` 保持引擎默认的 `auto`，由控制端上报的类型决定虚拟手柄类型（PlayStation 风格、带陀螺仪或带触摸板 → DualShock 4，其余 → Xbox 360）。[引擎配置](../crates/host-windows/src/profile.rs) · [驱动检测](../crates/host-windows/src/gamepad.rs)
+主机每次启动引擎前调用 `gamepad::detect()` 读取 ViGEmBus 设备节点状态。仅在设备运行时启用 `controller`。`gamepad_driver` 固定为 `vigembus`，`gamepad` 保持引擎默认的 `auto`，由控制端上报的类型决定虚拟手柄类型（PlayStation 风格、带陀螺仪或带触摸板 → DualShock 4，其余 → Xbox 360）。[引擎配置](../crates/host-core/src/profile.rs) · [驱动检测](../crates/host-windows/src/gamepad.rs)
 
 检测是只读的。`gamepad.rs` 用 SetupDi 枚举当前设备，按硬件 ID 是否包含 `vigembus` 匹配（覆盖 `Root\ViGEmBus` 与 `Nefarius\ViGEmBus\Gen1`），再用 `CM_Get_DevNode_Status` 区分「正在运行」「正在启动」「需要重启」和「状态异常」。多台匹配设备同时存在时，正在运行的设备优先。
 
-安装只在用户点击后发生。主机用 `host_update::fetch`（沿用当前用户的系统代理）把官方 ViGEmBus v1.22.0 安装器下载到状态目录的 `gamepad/`，核对固定大小与 SHA-256 后，用 `ShellExecuteExW` 的 `runas` 提权启动自身的 `--install-gamepad-driver` 子命令；下载路径和目录名作为普通命令行参数传入，不拼进任何脚本源码。提权进程在 `%ProgramData%` 下新建一个无法猜测的目录，`CreateDirectoryW` 在同一次调用里带上完整安全描述符（所有者 Administrators，移除继承，只有 SYSTEM 与 Administrators 可访问），目录因此从未以继承权限存在过，其他账户连读取都不行；无法指定该所有者时整次创建失败，不会退回更弱的描述符。复制进该目录的内容最多为固定的安装包大小（`copy_pinned`），随后才校验大小与 SHA-256 并从该目录执行 `/quiet /norestart /log`，因此尚未通过校验的内容始终只有管理员可读。结束时只删除本次自己创建的副本和目录；副本删除之后，目录与 `install.log` 才单独开放读取（替换目录的列表不会作用于已存在的文件，所以日志另有自己的列表）。随后主机轮询设备状态最多 10 秒。取消授权、校验失败和安装器返回需要重启（3010）分别给出不同提示。
+安装向导沿用可用的 ViGEmBus 设备。需要安装时，已获授权的进程在 `%ProgramData%` 下创建随机目录，创建时即设置所有者为 Administrators，仅 SYSTEM 和 Administrators 有权访问。`host_update::fetch` 将官方 v1.22.0 安装包下载至此，核对大小与 SHA-256 后执行 `/quiet /norestart /log`。向导清理临时目录，汇总退出码 3010 和设备重启提示。
+
+设置页单独补装时，普通用户进程先下载到 `DemoHost/gamepad/` 并校验，再通过 `runas` 启动 `--install-gamepad-driver`。提权进程将文件复制到同样受保护的随机目录，限制最大复制长度并再次校验。安装结束后删除副本，再向用户开放 `install.log` 的读取权限。两种流程均在安装后复查设备状态，最多等待 10 秒。
 
 `service.rs` 用 `GamepadSetup` 状态机在后台线程执行安装，主循环只轮询结果，不会阻塞引擎或正在进行的串流；每次启动引擎时，界面直接采用引擎配置所用的那一次 `gamepad::detect()` 结果，不会沿用上一轮会话的旧结论。引擎就绪等待期间收到的安装请求由 `StartupCommands` 保留，引擎就绪后立即执行——原生窗口发出请求后就禁用按钮，请求不能被静默丢弃。安装成功且没有活动会话、没有待授权请求、防窥未开启、媒体空闲时，主机结束并重启引擎，让 `controller=enabled` 生效；否则提示串流结束后自动重启。`ui_bridge.rs` 在快照里增加 `gamepad { control, message }`，并接受 `install_gamepad_driver` 命令。Flutter 控制面板在「常规设置」渲染手柄卡片，Win32 兜底窗口提供同一按钮。[主机状态机](../crates/host-windows/src/service.rs) · [界面桥接](../crates/host-windows/src/ui_bridge.rs) · [兜底窗口](../crates/host-windows/src/gui.rs) · [控制面板](../apps/flashlink_host/lib/pages/settings_page.dart)
 
@@ -109,8 +111,16 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机检测到系统开启内存完整性（HVCI）时只在界面提示风险，不阻止安装。
 
+## Windows 安装与维护
+
+单文件 EXE 启动 Flutter 安装向导。用户进程负责校验、解包和 Windows 当前用户集成。安装目录内的 `Application`、`Engines`、`UI`、`Updates` 和 `DemoHost` 分别保存主程序、普通串流引擎、界面、更新缓存和用户资料。升级优先读取当前用户的标准卸载注册项，兼容默认目录中的旧版。运行中的主机按自身路径和 `.flashlink-install.json` 定位安装目录，内置更新也使用该目录。[安装流程](../crates/host-windows/src/setup.rs) · [文件与注册](../crates/host-windows/src/setup/files.rs) · [更新](../crates/host-windows/src/host_update.rs)
+
+安装向导用一次 UAC 授权启动系统组件进程。该进程核对调用方与 Windows 会话，按固定组件名接收请求并逐项回报结果。失败项可单独重试。FlashLink Stream 由 MSI 部署到受保护的系统目录，VDD 服务也使用单独的受保护副本。六条入站规则只允许专用网络的本地子网访问发现、审批和串流端口，分别绑定主程序、普通引擎和系统引擎。[授权与通信](../crates/host-windows/src/setup/machine.rs) · [组件部署](../crates/host-windows/src/setup_components.rs) · [防火墙](../crates/host-windows/assets/firewall.ps1)
+
+卸载和覆盖安装先检查防窥恢复记录，等待守护进程恢复实体屏，然后持有守护锁直到主机退出。未完成的显示恢复会阻止后续操作。卸载按设备实例记录识别 FlashLink 安装的 MttVDD，只尝试移除本次新增且 INF 与内置内容一致的驱动包。Windows 仍在使用的共享包予以保留。ViGEmBus 与用户资料均需用户另行勾选才会删除。[显示恢复](../crates/host-windows/src/privacy.rs) · [虚拟屏设备归属](../crates/host-windows/src/privacy_driver_ownership.rs)
+
 ## 构建
 
-Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译带会话内画质调整补丁的引擎。打包工具校验官方资源包和引擎构建记录，将新引擎及归档的 SHA-256 编入 Rust 主程序，再生成离线单文件 EXE 和便携 ZIP。单文件版按引擎归档摘要缓存运行时，升级后会解包对应版本。两种发行格式的 FlashLink.exe 都内置同一套 Flutter 控制面板。主机在当前用户的本地目录按资源 SHA-256 解包，旧版便携更新器可继续通过原有文件清单升级。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [Windows 打包](../crates/host-windows/bundle.py)
+Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译定制引擎。引擎嵌入 UTF-8 清单，通过 Windows 宽字符命令行读取路径，文件操作保留 Unicode。主机在普通引擎就绪前持续读取标准输出和标准错误，提前退出时提取本次启动的错误摘要。打包工具校验官方资源包和引擎构建记录，将引擎及归档的 SHA-256 编入 Rust 主程序，再生成单文件 EXE 和便携 ZIP。两种发行格式都内置同一套 Flutter 控制面板。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [引擎补丁](../integrations/sunshine/live-settings.patch) · [启动日志](../crates/host-windows/src/engine_log.rs) · [Windows 打包](../crates/host-windows/bundle.py)
 
 Android 构建脚本从固定提交的 Moonlight Android `v12.1` 应用补丁，将 Flutter AAR、Rust 动态库和 Moonlight 原生库打进同一个 APK。[Android 构建](../apps/android/build.py)

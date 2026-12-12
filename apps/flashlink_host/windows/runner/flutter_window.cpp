@@ -2,6 +2,9 @@
 
 #include <flutter/standard_method_codec.h>
 #include <windows.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
+#include "utils.h"
 
 #include <optional>
 #include <string>
@@ -33,7 +36,11 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (!GetEnvironmentVariableW(L"FLASHLINK_TRAY", nullptr, 0)) {
+      this->Show();
+    } else {
+      NotifyVisibility(false);
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -64,7 +71,28 @@ void FlutterWindow::RegisterWindowChannel() {
              std::unique_ptr<
                  flutter::MethodResult<flutter::EncodableValue>> result) {
         const std::string& method = call.method_name();
-        if (method == "show") {
+        if (method == "chooseDirectory") {
+          Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+          Microsoft::WRL::ComPtr<IShellItem> item;
+          PWSTR selected = nullptr;
+          if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                         CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) &&
+              SUCCEEDED(dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                                           FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR)) &&
+              SUCCEEDED(dialog->Show(GetHandle())) &&
+              SUCCEEDED(dialog->GetResult(&item)) &&
+              SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &selected))) {
+            result->Success(flutter::EncodableValue(Utf8FromUtf16(selected)));
+            CoTaskMemFree(selected);
+          } else {
+            result->Success();
+          }
+          return;
+        } else if (method == "setupBusy") {
+          if (call.arguments() && std::holds_alternative<bool>(*call.arguments())) {
+            setup_busy_ = std::get<bool>(*call.arguments());
+          }
+        } else if (method == "show") {
           ::ShowWindow(GetHandle(), SW_RESTORE);
           ::SetForegroundWindow(GetHandle());
           NotifyVisibility(true);
@@ -128,6 +156,10 @@ LRESULT FlutterWindow::MessageHandler(HWND hwnd,
       break;
 
     case WM_CLOSE:
+      if (!quitting_ && GetEnvironmentVariableW(L"FLASHLINK_SETUP", nullptr, 0)) {
+        if (setup_busy_) return 0;
+        quitting_ = true;
+      }
       // Closing the window hides it to the host tray. The Dart UI reports the
       // visibility change and the host decides when to really exit via the
       // "quit" method.

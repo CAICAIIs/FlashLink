@@ -5,19 +5,22 @@ FlashLink 的 Windows 桌面控制面板。Flutter 客户端通过本机回环 N
 
 ## 与主机的连接
 
-主程序启动界面时会注入两个环境变量：
+主程序通过环境变量提供连接信息，并区分主机窗口和安装向导。
 
 | 变量 | 说明 |
 | --- | --- |
 | `FLASHLINK_UI_PORT` | 本机回环监听端口 |
 | `FLASHLINK_UI_TOKEN` | 48 位十六进制一次性密钥 |
+| `FLASHLINK_SETUP` | 值为 `1` 时进入安装、修复或卸载向导 |
+| `FLASHLINK_DATA_ROOT` | 已安装主机保存用户数据的根目录 |
+| `FLASHLINK_TRAY` | 值为 `1` 时启动后收起到托盘 |
 
 界面在 10 秒内连接 `127.0.0.1:<port>`，首帧发送 `hello`。没有环境变量时
 会进入离线预览界面，方便单独调试 UI。
 
-关闭窗口不会退出进程：原生 runner 将窗口隐藏到托盘，并通过
-`flashlink/window` 的 `visibilityChanged` 通知 Dart 层；主机发送 `quit`
-时界面才真正退出。
+关闭主机窗口时，原生 runner 将窗口隐藏到托盘，并通过
+`flashlink/window` 的 `visibilityChanged` 通知 Dart 层。主机发送 `quit`
+时界面退出。安装向导有独立窗口，在配置页关闭即可取消，无需管理员授权。
 
 ## 开发
 
@@ -47,5 +50,7 @@ python crates/host-windows/bundle.py --engine-dir target/sunshine/engine `
 ```
 
 打包会检查主程序、Flutter 引擎、AOT 代码、资源清单、ICU 数据与 VC++ 运行库。
-主机首次启动时在当前用户的 `%LOCALAPPDATA%\FlashLink\UI` 按资源摘要解压控制面板，
-后续直接复用。开发时也可通过 `FLASHLINK_HOST_UI_EXE` 指定界面程序。
+单文件安装向导在 `%TEMP%\FlashLink-setup-<随机值>\UI` 中运行。安装后的控制面板
+按资源摘要解压到所选目录下的 `UI`，后续直接复用。便携 ZIP 仍使用
+`%LOCALAPPDATA%\FlashLink\UI`。开发时可通过 `FLASHLINK_HOST_UI_EXE` 指定主机界面程序，
+或用 `--sunshine <路径>` 指定引擎并跳过单文件安装向导。

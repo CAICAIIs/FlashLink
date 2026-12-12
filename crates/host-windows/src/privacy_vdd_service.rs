@@ -130,7 +130,7 @@ fn device_disabled(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
 }
 
 /// Device instance ID of a node, such as `ROOT\DISPLAY\0003`.
-fn device_instance_id(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<String> {
+pub(crate) fn device_instance_id(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<String> {
     let mut buffer = [0u16; 512];
     let mut required = 0;
     if unsafe {
@@ -181,7 +181,7 @@ fn device_hardware_ids(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<Vec<S
 /// PCI or USB adapter is ruled out even when its hardware ID cannot be read. On a candidate a
 /// failed query stays an error instead of skipping the node, because skipping a node whose
 /// hardware ID is unreadable would report a still-enabled virtual display as disabled.
-fn is_mttvdd_node(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
+pub(crate) fn is_mttvdd_node(set: HDEVINFO, dev: &SP_DEVINFO_DATA) -> io::Result<bool> {
     let instance = device_instance_id(set, dev)?;
     let root_enumerated = instance
         .split('\\')
@@ -955,7 +955,7 @@ fn wait_service_state(svc: SC_HANDLE, desired: u32, timeout: Duration) -> io::Re
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "等待虚拟屏辅助服务状态切换超时",
+                "等待 Windows 服务切换状态超时",
             ));
         }
         thread::sleep(Duration::from_millis(100));
@@ -989,6 +989,37 @@ fn stop_service_and_wait(svc: SC_HANDLE, timeout: Duration) -> io::Result<StopOu
     }
 }
 
+/// A lease can belong to a different Windows session than the wizard.
+/// Do not stop either service while a desktop is still being protected.
+pub(crate) fn ensure_idle() -> io::Result<()> {
+    if recovery::read()?.is_some() {
+        return Err(io::Error::other("防窥会话仍在使用虚拟屏，请先恢复实体屏。"));
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_service(name: &str) -> io::Result<()> {
+    let scm =
+        ServiceHandle(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) });
+    if scm.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let service =
+        ServiceHandle(unsafe { OpenServiceW(scm.0, wide(name).as_ptr(), SERVICE_ALL_ACCESS_MASK) });
+    if service.0.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    stop_service_and_wait(service.0, Duration::from_secs(15))?;
+    if unsafe { DeleteService(service.0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn start_service_and_wait(svc: SC_HANDLE, timeout: Duration) -> io::Result<()> {
     if unsafe { StartServiceW(svc, 0, ptr::null()) } == 0 {
         let err = io::Error::last_os_error();
@@ -1004,6 +1035,7 @@ fn start_service_and_wait(svc: SC_HANDLE, timeout: Duration) -> io::Result<()> {
 /// (`SERVICE_AUTO_START`), and start it so `Root\MttVDD` stays disabled outside
 /// privacy mode.
 pub fn install_or_update(vdd_dir: &Path, readiness: privacy_driver::Readiness) -> io::Result<()> {
+    ensure_idle()?;
     let scm = ServiceHandle(unsafe {
         OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS_MASK)
     });

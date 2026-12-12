@@ -37,6 +37,8 @@ jobs:
         run: cargo test --locked --workspace
       - name: Test Windows update and rollback
         run: python -m unittest discover -s release -p test_windows_install.py
+      - name: Test Windows setup integration with temporary shortcuts and a mock registry
+        run: python crates/host-windows/test_setup_user.py -v
       - name: Set up the Sunshine toolchain
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
         with:
@@ -91,6 +93,9 @@ jobs:
         shell: pwsh
         run: |
           Expand-Archive dist/FlashLink-Windows-x64.zip target/package-check
+          $env:FLASHLINK_TEST_ENGINE = (Resolve-Path target/package-check/Sunshine).Path
+          python crates/host-windows/test_engine_unicode.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Set-Location target/package-check/Sunshine
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           # An administrative extraction exercises the MSI without registering it on the runner.

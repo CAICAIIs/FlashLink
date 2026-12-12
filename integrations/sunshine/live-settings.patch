@@ -11,7 +11,7 @@ index 94fbb14..6c366ef 100644
          target_compile_definitions(${target_name} PRIVATE
                  NVENC_FACTORY_SUFFIX=${sdk_version}
 diff --git a/cmake/compile_definitions/windows.cmake b/cmake/compile_definitions/windows.cmake
-index a7c18bd..042a73e 100644
+index a7c18bd..e889cb0 100644
 --- a/cmake/compile_definitions/windows.cmake
 +++ b/cmake/compile_definitions/windows.cmake
 @@ -37,12 +37,7 @@ add_definitions(-DMINIUPNP_STATICLIB)
@@ -28,6 +28,15 @@ index a7c18bd..042a73e 100644
  
  # vigem
  include_directories(SYSTEM "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include")
+@@ -59,7 +54,7 @@ add_library(sunshine_rc_object OBJECT "${CMAKE_SOURCE_DIR}/src/platform/windows/
+ # Otherwise compilation can fail due to "line too long" errors
+ set_target_properties(sunshine_rc_object PROPERTIES
+     COMPILE_DEFINITIONS "PROJECT_ICON_PATH=${SUNSHINE_ICON_PATH};PROJECT_NAME=${PROJECT_NAME};PROJECT_VENDOR=${SUNSHINE_PUBLISHER_NAME};PROJECT_VERSION=${PROJECT_VERSION};PROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR};PROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR};PROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH};RC_VERSION_BUILD=${RC_VERSION_BUILD};RC_VERSION_REVISION=${RC_VERSION_REVISION}"  # cmake-lint: disable=C0301
+-    INCLUDE_DIRECTORIES ""
++    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/src/platform/windows"
+ )
+ 
+ set(PLATFORM_TARGET_FILES
 @@ -79,8 +74,7 @@ set(PLATFORM_TARGET_FILES
          "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Client.h"
          "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/include/ViGEm/Common.h"
@@ -47,10 +56,80 @@ index a7c18bd..042a73e 100644
          D3DCompiler
          dwmapi
 diff --git a/src/config.cpp b/src/config.cpp
-index e0e8647..62bd224 100644
+index e0e8647..7aa9093 100644
 --- a/src/config.cpp
 +++ b/src/config.cpp
-@@ -1956,10 +1956,6 @@ namespace config {
+@@ -21,6 +21,7 @@
+ 
+ // local includes
+ #include "config.h"
++#include "confighttp.h"
+ #include "entry_handler.h"
+ #include "file_handler.h"
+ #include "logging.h"
+@@ -58,7 +59,7 @@ using namespace std::literals;
+ constexpr auto CA_DIR = "credentials";  ///< Subdirectory under app data that stores Sunshine credentials.
+ const std::string PRIVATE_KEY_FILE = std::string(CA_DIR) + "/cakey.pem";  ///< Relative path to the persisted private key PEM file.
+ const std::string CERTIFICATE_FILE = std::string(CA_DIR) + "/cacert.pem";  ///< Relative path to the persisted certificate PEM file.
+-const std::string APPS_JSON_PATH = platf::appdata().string() + "/apps.json";  ///< Default path to the applications JSON file.
++const std::string APPS_JSON_PATH = file_handler::utf8_string(platf::appdata()) + "/apps.json";  ///< Default path to the applications JSON file.
+ 
+ namespace config {
+ 
+@@ -880,12 +881,12 @@ namespace config {
+     {},  // Username
+     {},  // Password
+     {},  // Password Salt
+-    platf::appdata().string() + "/sunshine.conf",  // config file
++    file_handler::utf8_string(platf::appdata()) + "/sunshine.conf",  // config file
+     {},  // cmd args
+     47989,  // Base port number
+     "ipv4",  // Address family
+     {},  // Bind address
+-    platf::appdata().string() + "/sunshine.log",  // log file
++    file_handler::utf8_string(platf::appdata()) + "/sunshine.log",  // log file
+     false,  // notify_pre_releases
+     true,  // system_tray
+     {},  // prep commands
+@@ -1170,7 +1171,7 @@ namespace config {
+     string_f(vars, name, temp);
+ 
+     if (!temp.empty()) {
+-      input = temp;
++      input = file_handler::utf8_path(temp);
+     }
+ 
+     if (input.is_relative()) {
+@@ -1194,11 +1195,11 @@ namespace config {
+    * @param input Destination field updated when the setting exists and parses successfully.
+    */
+   void path_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, std::string &input) {
+-    fs::path temp = input;
++    auto temp = file_handler::utf8_path(input);
+ 
+     path_f(vars, name, temp);
+ 
+-    input = temp.string();
++    input = file_handler::utf8_string(temp);
+   }
+ 
+   /**
+@@ -1781,10 +1782,11 @@ namespace config {
+     path_f(vars, "file_apps", stream.file_apps);
+ #ifndef __ANDROID__
+     // TODO: Android can possibly support this
+-    if (!fs::exists(stream.file_apps.c_str())) {
+-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
++    const auto apps = file_handler::utf8_path(stream.file_apps);
++    if (!fs::exists(apps)) {
++      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", apps);
+       fs::permissions(
+-        stream.file_apps,
++        apps,
+         fs::perms::owner_read | fs::perms::owner_write,
+         fs::perm_options::add
+       );
+@@ -1956,10 +1958,6 @@ namespace config {
     */
    int parse(int argc, char *argv[]) {
      std::unordered_map<std::string, std::string> cmd_vars;
@@ -61,7 +140,7 @@ index e0e8647..62bd224 100644
  
      for (auto x = 1; x < argc; ++x) {
        auto line = argv[x];
-@@ -1967,15 +1963,7 @@ namespace config {
+@@ -1967,15 +1965,7 @@ namespace config {
        if (line == "--help"sv) {
          logging::print_help(*argv);
          return 1;
@@ -78,11 +157,47 @@ index e0e8647..62bd224 100644
          if (*(line + 1) == '-') {
            sunshine.cmd.name = line + 2;
            sunshine.cmd.argc = argc - x - 1;
-@@ -2040,64 +2028,10 @@ namespace config {
-       BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
-     }
+@@ -2015,15 +2005,17 @@ namespace config {
+     bool config_loaded = false;
+     try {
+       // Create appdata folder if it does not exist
+-      file_handler::make_directory(platf::appdata().string());
+-
+-      // Create empty config file if it does not exist
+-      if (!fs::exists(sunshine.config_file)) {
+-        std::ofstream {sunshine.config_file};
++      fs::create_directories(platf::appdata());
++      const auto path = file_handler::utf8_path(sunshine.config_file);
++      if (!fs::exists(path) && !std::ofstream(path, std::ios::app)) {
++        throw std::runtime_error("Cannot create " + sunshine.config_file);
+       }
+-
+-      // Read config file
+-      auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
++      std::ifstream input(path);
++      if (!input) {
++        throw std::runtime_error("Cannot read " + sunshine.config_file);
++      }
++      const std::string content {std::istreambuf_iterator<char>(input), {}};
++      auto vars = parse_config(content);
  
--#ifdef _WIN32
+       for (auto &[name, value] : cmd_vars) {
+         vars.insert_or_assign(std::move(name), std::move(value));
+@@ -2034,69 +2026,23 @@ namespace config {
+       // the path is incorrect or inaccessible.
+       apply_config(std::move(vars));
+       config_loaded = true;
+-    } catch (const std::filesystem::filesystem_error &err) {
+-      BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
+-    } catch (const boost::filesystem::filesystem_error &err) {
+-      BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
+-    }
+-
++    } catch (const std::exception &err) {
++      // The logging backend has not been initialized yet.
++      const std::string message = "Failed to apply config: "s + err.what();
++      std::cerr << message << '\n';
+ #ifdef _WIN32
 -    // UCRT64 raises an access denied exception if launching from the shortcut
 -    // as non-admin and the config folder is not yet present; we can defer
 -    // so that service instance will do the work instead.
@@ -91,9 +206,15 @@ index e0e8647..62bd224 100644
 -      BOOST_LOG(fatal) << "To relaunch Sunshine successfully, use the shortcut in the Start Menu. Do not run Sunshine.exe manually."sv;
 -      std::this_thread::sleep_for(10s);
 -#else
-     if (!config_loaded) {
--#endif
-       return -1;
+-    if (!config_loaded) {
++      // The service starts us in a different session with no inherited stdio.
++      // Its cwd and machine configuration are fixed by the protected runner.
++      if (argc > 1 && argv[1] == "machine-stream.conf"sv &&
++          confighttp::current_engine_account() == confighttp::engine_account::system) {
++        std::ofstream("flashlink-config/engine.log") << "Fatal: " << message << '\n';
++      }
+ #endif
+-      return -1;
      }
  
 -#ifdef _WIN32
@@ -137,12 +258,13 @@ index e0e8647..62bd224 100644
 -
 -      // Always return 1 to ensure Sunshine doesn't start normally
 -      return 1;
--    }
++    if (!config_loaded) {
++      return -1;
+     }
 -#endif
--
+ 
      return 0;
    }
- }  // namespace config
 diff --git a/src/audio.cpp b/src/audio.cpp
 index 28a3d81..6de8bd9 100644
 --- a/src/audio.cpp
@@ -175,7 +297,7 @@ index 28a3d81..6de8bd9 100644
          if (control->set_sink(*sink)) {
            return;
 diff --git a/src/confighttp.cpp b/src/confighttp.cpp
-index 1b47397..66f6047 100644
+index 1b47397..b48366b 100644
 --- a/src/confighttp.cpp
 +++ b/src/confighttp.cpp
 @@ -53,6 +53,7 @@
@@ -318,15 +440,13 @@ index 1b47397..66f6047 100644
        output_tree["status"] = removed;
  
        if (removed && nvhttp::get_all_clients().empty()) {
-@@ -2307,6 +2389,33 @@ namespace confighttp {
+@@ -2307,6 +2389,31 @@ namespace confighttp {
      }
    }
  
 +  // Only the ordinary host owns interactive pairing and the full configuration UI.
 +  // Inspect the process token rather than a request thread's impersonation token.
-+  enum class engine_account { user, system, unknown };
-+
-+  static engine_account current_engine_account() {
++  engine_account current_engine_account() {
 +#ifdef _WIN32
 +    HANDLE token {};
 +    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
@@ -352,7 +472,7 @@ index 1b47397..66f6047 100644
    /**
     * @brief Start the HTTPS configuration server.
     */
-@@ -2317,7 +2426,22 @@ namespace confighttp {
+@@ -2317,7 +2424,22 @@ namespace confighttp {
      const auto port_https = net::map_port(PORT_HTTPS);
      const auto address_family = net::af_from_enum_string(config::sunshine.address_family);
  
@@ -367,7 +487,7 @@ index 1b47397..66f6047 100644
 +      // A separate private key authenticates administrator management requests.
 +      management_key = (platf::appdata() / "enrollment" / "manager.key").string();
 +      management_cert = (platf::appdata() / "manager.pem").string();
-+      if ((!fs::exists(management_key) || !fs::exists(management_cert)) &&
++      if ((!fs::exists(file_handler::utf8_path(management_key)) || !fs::exists(file_handler::utf8_path(management_cert))) &&
 +          http::create_creds(management_key, management_cert)) {
 +        return;
 +      }
@@ -376,7 +496,7 @@ index 1b47397..66f6047 100644
  
      // Helper to create page handler lambdas without repeating the signature
      auto page_handler = [](const char *file, bool require_auth = true, bool redirect_if_username = false) {
-@@ -2341,56 +2465,77 @@ namespace confighttp {
+@@ -2341,56 +2463,77 @@ namespace confighttp {
      server.default_resource["PUT"] = bad_request_handler;
      server.default_resource["GET"] = not_found_handler;
  
@@ -1312,10 +1432,30 @@ index a12514d..dcf4ea4 100644
      task_pool.cancel(input->mouse_left_button_timeout);
  
 diff --git a/src/main.cpp b/src/main.cpp
-index f349a23..8cc4466 100644
+index f349a23..7825ea9 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
-@@ -88,11 +88,6 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
+@@ -10,6 +10,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <vector>
+ 
+ // platform includes
+ #ifdef __APPLE__
+@@ -44,6 +45,11 @@
+ #include "upnp.h"
+ #include "video.h"
+ 
++#ifdef _WIN32
++  #include "platform/windows/utf_utils.h"
++  #include <shellapi.h>
++#endif
++
+ #ifdef __linux__
+   #include "platform/common.h"
+   #include "platform/linux/misc.h"
+@@ -88,11 +94,6 @@ std::map<std::string_view, std::function<int(const char *name, int argc, char **
    {"version"sv, [](const char *name, int argc, char **argv) {
       return args::version();
     }},
@@ -1327,7 +1467,116 @@ index f349a23..8cc4466 100644
  };
  
  #ifdef _WIN32
-@@ -262,7 +257,7 @@ int main(int argc, char *argv[]) {
+@@ -174,6 +175,53 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event)
+   BOOST_LOG(info) << "Main loop has exited"sv;
+ }
+ 
++#ifdef _WIN32
++// Setup needs the same identity as ordinary startup before installing the
++// service. Never overwrite either half of an existing pairing identity.
++static int create_flashlink_identity(const std::filesystem::path &dir) {
++  std::error_code ec;
++  if (!dir.is_absolute() || !std::filesystem::is_directory(dir, ec)) {
++    std::cerr << "Expected an existing absolute profile directory\n";
++    return 1;
++  }
++  auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
++  const auto key_path = dir / L"flashlink-key.pem";
++  const auto cert_path = dir / L"flashlink-cert.pem";
++  // UCRT does not implement the exclusive "x" fopen mode used by
++  // std::ios::noreplace. Keep both handles exclusive until the pair is ready.
++  auto create = [](const std::filesystem::path &path) {
++    return CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
++  };
++  auto write = [](HANDLE handle, const std::string &data) {
++    DWORD written = 0;
++    return !data.empty() && WriteFile(handle, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
++           written == data.size() && FlushFileBuffers(handle);
++  };
++  auto key = create(key_path);
++  if (key == INVALID_HANDLE_VALUE) {
++    std::cerr << "Cannot create FlashLink private key (Windows error " << GetLastError() << ")\n";
++    return 1;
++  }
++  auto cert = create(cert_path);
++  bool ok = cert != INVALID_HANDLE_VALUE && write(key, creds.pkey) && write(cert, creds.x509);
++  if (!ok) {
++    const auto error = GetLastError();
++    // Remove only files we created, by handle, without reopening a pathname.
++    FILE_DISPOSITION_INFO discard {TRUE};
++    SetFileInformationByHandle(key, FileDispositionInfo, &discard, sizeof(discard));
++    if (cert != INVALID_HANDLE_VALUE) {
++      SetFileInformationByHandle(cert, FileDispositionInfo, &discard, sizeof(discard));
++    }
++    std::cerr << "Cannot write FlashLink identity (Windows error " << error << ")\n";
++  }
++  if (cert != INVALID_HANDLE_VALUE) {
++    CloseHandle(cert);
++  }
++  CloseHandle(key);
++  return ok ? 0 : 1;
++}
++#endif
++
+ /**
+  * @brief Run the main application or worker loop.
+  *
+@@ -229,8 +277,6 @@ int main(int argc, char *argv[]) {
+   }
+ #endif
+ 
+-  lifetime::argv = argv;
+-
+   task_pool_util::TaskPool::task_id_t force_shutdown = nullptr;
+ 
+ #ifdef _WIN32
+@@ -239,7 +285,33 @@ int main(int argc, char *argv[]) {
+   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+ 
+   setlocale(LC_ALL, "C");
++  setlocale(LC_CTYPE, ".UTF8");
++
++  // MSYS2 may supply ANSI argv even with an activeCodePage manifest.
++  // Keep both the strings and null-terminated pointer array alive for main.
++  std::unique_ptr<LPWSTR, decltype(&LocalFree)> wide_argv(
++    CommandLineToArgvW(GetCommandLineW(), &argc), LocalFree
++  );
++  if (!wide_argv) {
++    std::cerr << "Cannot read Unicode command line\n";
++    return 1;
++  }
++  if (argc > 1 && wide_argv.get()[1] == L"--flashlink-identity"sv) {
++    return argc == 3 ? create_flashlink_identity(wide_argv.get()[2]) : 1;
++  }
++  std::vector<std::string> arguments(argc);
++  std::vector<char *> pointers(argc + 1, nullptr);
++  for (int i = 0; i < argc; ++i) {
++    arguments[i] = utf_utils::to_utf8(wide_argv.get()[i]);
++    if (arguments[i].empty() && *wide_argv.get()[i]) {
++      std::cerr << "Invalid Unicode in command line argument " << i << '\n';
++      return 1;
++    }
++    pointers[i] = arguments[i].data();
++  }
++  argv = pointers.data();
+ #endif
++  lifetime::argv = argv;
+ 
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+@@ -250,8 +322,9 @@ int main(int argc, char *argv[]) {
+   mail::man = std::make_shared<safe::mail_raw_t>();
+ 
+   // parse config file
+-  if (config::parse(argc, argv)) {
+-    return 0;
++  if (const int result = config::parse(argc, argv)) {
++    // parse returns +1 only for --help, negative values on error.
++    return result < 0 ? 1 : 0;
+   }
+ 
+   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
+@@ -262,7 +335,7 @@ int main(int argc, char *argv[]) {
    // logging can begin at this point
    // if anything is logged prior to this point, it will appear in stdout, but not in the log viewer in the UI
    // the version should be printed to the log before anything else
@@ -1336,7 +1585,7 @@ index f349a23..8cc4466 100644
  
    // Log publisher metadata
    log_publisher_data();
-@@ -300,18 +295,6 @@ int main(int argc, char *argv[]) {
+@@ -300,18 +373,6 @@ int main(int argc, char *argv[]) {
    }
  
  #ifdef _WIN32
@@ -1355,7 +1604,7 @@ index f349a23..8cc4466 100644
    // Wait as long as possible to terminate Sunshine.exe during logoff/shutdown
    SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
  
-@@ -326,7 +309,7 @@ int main(int argc, char *argv[]) {
+@@ -326,7 +387,7 @@ int main(int argc, char *argv[]) {
      session_monitor_join_thread_promise.set_value_at_thread_exit();
  
      WNDCLASSA wnd_class {};
@@ -1364,7 +1613,7 @@ index f349a23..8cc4466 100644
      wnd_class.lpfnWndProc = SessionMonitorWindowProc;
      if (!RegisterClassA(&wnd_class)) {
        session_monitor_hwnd_promise.set_value(nullptr);
-@@ -337,7 +320,7 @@ int main(int argc, char *argv[]) {
+@@ -337,7 +398,7 @@ int main(int argc, char *argv[]) {
      auto wnd = CreateWindowExA(
        0,
        wnd_class.lpszClassName,
@@ -1373,7 +1622,7 @@ index f349a23..8cc4466 100644
        0,
        CW_USEDEFAULT,
        CW_USEDEFAULT,
-@@ -444,6 +427,12 @@ int main(int argc, char *argv[]) {
+@@ -444,6 +505,12 @@ int main(int argc, char *argv[]) {
    auto platf_deinit_guard = platf::init();
    if (!platf_deinit_guard) {
      BOOST_LOG(error) << "Platform failed to initialize"sv;
@@ -1386,7 +1635,7 @@ index f349a23..8cc4466 100644
    }
  
    auto proc_deinit_guard = proc::init();
-@@ -465,10 +454,6 @@ int main(int argc, char *argv[]) {
+@@ -465,10 +532,6 @@ int main(int argc, char *argv[]) {
    if (http::init()) {
      BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;
  
@@ -1397,7 +1646,7 @@ index f349a23..8cc4466 100644
  
      return -1;
    }
-@@ -525,13 +510,5 @@ int main(int argc, char *argv[]) {
+@@ -525,13 +588,5 @@ int main(int argc, char *argv[]) {
    task_pool.stop();
    task_pool.join();
  
@@ -1556,7 +1805,7 @@ index 4c75058..ca843c3 100644
       * @brief Encode the next frame using the platform-specific input surface.
       *
 diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
-index 8e33cad..7f2d468 100644
+index 8e33cad..de77451 100644
 --- a/src/nvhttp.cpp
 +++ b/src/nvhttp.cpp
 @@ -59,11 +59,16 @@ namespace nvhttp {
@@ -1577,7 +1826,7 @@ index 8e33cad..7f2d468 100644
    public:
      /**
       * @brief Initialize the HTTPS server with Sunshine's certificate and key files.
-@@ -71,7 +76,7 @@ namespace nvhttp {
+@@ -71,14 +76,20 @@ namespace nvhttp {
       * @param certification_file Path to the server certificate file.
       * @param private_key_file Path to the matching private key file.
       */
@@ -1586,19 +1835,21 @@ index 8e33cad..7f2d468 100644
          ServerBase<SunshineHTTPS>::ServerBase(443),
          context(boost::asio::ssl::context::tls_server) {
        // Disabling TLS 1.0 and 1.1 (see RFC 8996)
-@@ -81,6 +86,12 @@ namespace nvhttp {
-       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
-     }
- 
+       context.set_options(boost::asio::ssl::context::no_tlsv1);
+       context.set_options(boost::asio::ssl::context::no_tlsv1_1);
+-      context.use_certificate_chain_file(certification_file);
+-      context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
++      context.use_certificate_chain(boost::asio::buffer(file_handler::read_file(certification_file.c_str())));
++      context.use_private_key(boost::asio::buffer(file_handler::read_file(private_key_file.c_str())), boost::asio::ssl::context::pem);
++    }
++
 +    // Each Request grants its matching Server specialization access to its TLS connection.
 +    static crypto::x509_t peer_certificate(const Request &request) {
 +      const auto connection = request.connection.lock();
 +      return crypto::x509_t {connection ? SSL_get_peer_certificate(connection->socket->native_handle()) : nullptr};
-+    }
-+
-     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
-     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
+     }
  
+     std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
 @@ -148,10 +159,13 @@ namespace nvhttp {
      }
    };
@@ -1625,6 +1876,45 @@ index 8e33cad..7f2d468 100644
    /**
     * @brief Case-insensitive map used for HTTP headers and query parameters.
     */
+@@ -257,9 +267,9 @@ namespace nvhttp {
+   void save_state() {
+     pt::ptree root;
+ 
+-    if (fs::exists(config::nvhttp.file_state)) {
++    if (fs::exists(file_handler::utf8_path(config::nvhttp.file_state))) {
+       try {
+-        pt::read_json(config::nvhttp.file_state, root);
++        file_handler::read_json(config::nvhttp.file_state, root);
+       } catch (std::exception &e) {
+         BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
+         return;
+@@ -284,7 +294,7 @@ namespace nvhttp {
+     root.add_child("root.named_devices"s, named_cert_nodes);
+ 
+     try {
+-      pt::write_json(config::nvhttp.file_state, root);
++      file_handler::write_json(config::nvhttp.file_state, root);
+     } catch (std::exception &e) {
+       BOOST_LOG(error) << "Couldn't write "sv << config::nvhttp.file_state << ": "sv << e.what();
+       return;
+@@ -364,7 +374,7 @@ namespace nvhttp {
+    * @brief Load state from its backing store.
+    */
+   void load_state() {
+-    if (!fs::exists(config::nvhttp.file_state)) {
++    if (!fs::exists(file_handler::utf8_path(config::nvhttp.file_state))) {
+       BOOST_LOG(info) << "File "sv << config::nvhttp.file_state << " doesn't exist"sv;
+       http::unique_id = uuid_util::uuid_t::generate().string();
+       return;
+@@ -372,7 +382,7 @@ namespace nvhttp {
+ 
+     pt::ptree tree;
+     try {
+-      pt::read_json(config::nvhttp.file_state, tree);
++      file_handler::read_json(config::nvhttp.file_state, tree);
+     } catch (std::exception &e) {
+       BOOST_LOG(error) << "Couldn't read "sv << config::nvhttp.file_state << ": "sv << e.what();
+ 
 @@ -466,7 +476,7 @@ namespace nvhttp {
     * @param args Arguments forwarded to the callable or parser.
     * @return Constructed launch session object.
@@ -2756,7 +3046,7 @@ index 5eac499..a4653cc 100644
      POINT p;
      if (!GetCursorPos(&p)) {
 diff --git a/src/platform/windows/misc.cpp b/src/platform/windows/misc.cpp
-index a03f56d..9a29fc2 100644
+index a03f56d..4201a18 100644
 --- a/src/platform/windows/misc.cpp
 +++ b/src/platform/windows/misc.cpp
 @@ -4,6 +4,7 @@
@@ -2779,13 +3069,15 @@ index a03f56d..9a29fc2 100644
    decltype(WlanSetInterface) *fn_WlanSetInterface = nullptr;  ///< Fn wlan set interface.
  
    std::filesystem::path appdata() {
+-    WCHAR sunshine_path[MAX_PATH];
+-    GetModuleFileNameW(nullptr, sunshine_path, _countof(sunshine_path));
+-    return std::filesystem::path {sunshine_path}.remove_filename() / L"config"sv;
 +    // Supplied by the host before config defaults and display recovery are initialized.
 +    if (const wchar_t *profile = _wgetenv(L"FLASHLINK_ENGINE_STATE_DIR"); profile && std::filesystem::path(profile).is_absolute()) {
 +      return profile;
 +    }
-     WCHAR sunshine_path[MAX_PATH];
-     GetModuleFileNameW(nullptr, sunshine_path, _countof(sunshine_path));
--    return std::filesystem::path {sunshine_path}.remove_filename() / L"config"sv;
++    std::wstring sunshine_path(32768, L'\0');
++    sunshine_path.resize(GetModuleFileNameW(nullptr, sunshine_path.data(), static_cast<DWORD>(sunshine_path.size())));
 +    return std::filesystem::path {sunshine_path}.remove_filename() / L"flashlink-config"sv;
    }
  
@@ -2882,10 +3174,20 @@ index f4a954d..ea7dc62 100644
      }
  
 diff --git a/src/platform/windows/windows.rc b/src/platform/windows/windows.rc
-index 417fcf0..0eb8b3f 100644
+index 417fcf0..3e79646 100644
 --- a/src/platform/windows/windows.rc
 +++ b/src/platform/windows/windows.rc
-@@ -19,10 +19,11 @@ BEGIN
+@@ -4,6 +4,9 @@
+  */
+ #include "winver.h"
+ 
++// RT_MANIFEST / CREATEPROCESS_MANIFEST_RESOURCE_ID
++1 24 "flashlink.manifest"
++
+ #define STRINGIFY(x) #x
+ #define TOSTRING(x) STRINGIFY(x)
+ 
+@@ -19,10 +22,11 @@ BEGIN
          BLOCK "040904E4"
          BEGIN
              VALUE "CompanyName",      TOSTRING(PROJECT_VENDOR)
@@ -5746,3 +6048,254 @@ index e23ecf9..5d5d60f 100644
  
    // Trigger our ServiceMain()
    return StartServiceCtrlDispatcher(service_table);
+diff --git a/src/confighttp.h b/src/confighttp.h
+index 49c7039..cf161a8 100644
+--- a/src/confighttp.h
++++ b/src/confighttp.h
+@@ -33,6 +33,9 @@ namespace confighttp {
+   using resp_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Response>;
+   using req_https_t = std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTPS>::Request>;
+ 
++  enum class engine_account { user, system, unknown };
++  engine_account current_engine_account();
++
+   // Main server start function
+   void start();
+ 
+diff --git a/src/file_handler.cpp b/src/file_handler.cpp
+index f7b4ee7..baa01d4 100644
+--- a/src/file_handler.cpp
++++ b/src/file_handler.cpp
+@@ -6,6 +6,7 @@
+ // standard includes
+ #include <filesystem>
+ #include <fstream>
++#include <boost/property_tree/json_parser.hpp>
+ 
+ // local includes
+ #include "file_handler.h"
+@@ -19,38 +20,53 @@ namespace file_handler {
+       trimmed_path.pop_back();
+     }
+ 
+-    std::filesystem::path p(trimmed_path);
+-    return p.parent_path().string();
++    return utf8_string(utf8_path(trimmed_path).parent_path());
+   }
+ 
+   bool make_directory(const std::string &path) {
+     // first, check if the directory already exists
+-    if (std::filesystem::exists(path)) {
++    if (std::filesystem::exists(utf8_path(path))) {
+       return true;
+     }
+ 
+-    return std::filesystem::create_directories(path);
++    return std::filesystem::create_directories(utf8_path(path));
+   }
+ 
+   std::string read_file(const char *path) {
+-    if (!std::filesystem::exists(path)) {
++    if (!std::filesystem::exists(utf8_path(path))) {
+       BOOST_LOG(debug) << "Missing file: " << path;
+       return {};
+     }
+ 
+-    std::ifstream in(path);
++    std::ifstream in(utf8_path(path));
+     return std::string {(std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()};
+   }
+ 
+   int write_file(const char *path, const std::string_view &contents) {
+-    std::ofstream out(path);
++    std::ofstream out(utf8_path(path));
+ 
+     if (!out.is_open()) {
+       return -1;
+     }
+ 
+     out << contents;
++    out.close();
++    return out ? 0 : -1;
++  }
++
++  // The filename overloads in Boost.PropertyTree use narrow CRT file I/O.
++  void read_json(const std::string &path, boost::property_tree::ptree &tree) {
++    std::ifstream input(utf8_path(path));
++    if (!input) {
++      throw std::runtime_error("Cannot open " + path);
++    }
++    boost::property_tree::read_json(input, tree);
++  }
+ 
+-    return 0;
++  void write_json(const std::string &path, const boost::property_tree::ptree &tree) {
++    std::ofstream output(utf8_path(path));
++    output.exceptions(std::ios::failbit | std::ios::badbit);
++    boost::property_tree::write_json(output, tree);
++    output.close();
+   }
+ }  // namespace file_handler
+diff --git a/src/file_handler.h b/src/file_handler.h
+index 5029fb0..8977a74 100644
+--- a/src/file_handler.h
++++ b/src/file_handler.h
+@@ -5,12 +5,28 @@
+ #pragma once
+ 
+ // standard includes
++#include <filesystem>
+ #include <string>
++#include <boost/property_tree/ptree_fwd.hpp>
+ 
+ /**
+  * @brief Responsible for file handling functions.
+  */
+ namespace file_handler {
++  // A narrow std::filesystem::path may use the C locale on Windows. Treat
++  // engine strings as UTF-8 explicitly, including before main() runs.
++  inline std::filesystem::path utf8_path(std::string_view value) {
++    return std::filesystem::path {std::u8string {value.begin(), value.end()}};
++  }
++
++  inline std::string utf8_string(const std::filesystem::path &path) {
++    const auto bytes = path.u8string();
++    return {bytes.begin(), bytes.end()};
++  }
++
++  void read_json(const std::string &path, boost::property_tree::ptree &tree);
++  void write_json(const std::string &path, const boost::property_tree::ptree &tree);
++
+   /**
+    * @brief Get the parent directory of a file or directory.
+    * @param path The path of the file or directory.
+diff --git a/src/httpcommon.cpp b/src/httpcommon.cpp
+index d12d010..51edea3 100644
+--- a/src/httpcommon.cpp
++++ b/src/httpcommon.cpp
+@@ -63,7 +63,7 @@ namespace http {
+       config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
+     }
+ 
+-    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
++    if ((!fs::exists(file_handler::utf8_path(config::nvhttp.pkey)) || !fs::exists(file_handler::utf8_path(config::nvhttp.cert))) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
+       return -1;
+     }
+     if (!user_creds_exist(config::sunshine.credentials_file)) {
+@@ -86,9 +86,9 @@ namespace http {
+   int save_user_creds(const std::string &file, const std::string &username, const std::string &password, bool run_our_mouth) {
+     pt::ptree outputTree;
+ 
+-    if (fs::exists(file)) {
++    if (fs::exists(file_handler::utf8_path(file))) {
+       try {
+-        pt::read_json(file, outputTree);
++        file_handler::read_json(file, outputTree);
+       } catch (std::exception &e) {
+         BOOST_LOG(error) << "Couldn't read user credentials: "sv << e.what();
+         return -1;
+@@ -100,7 +100,7 @@ namespace http {
+     outputTree.put("salt", salt);
+     outputTree.put("password", util::hex(crypto::hash(password + salt)).to_string());
+     try {
+-      pt::write_json(file, outputTree);
++      file_handler::write_json(file, outputTree);
+     } catch (std::exception &e) {
+       BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator? Details: "sv << e.what();
+       return -1;
+@@ -114,13 +114,13 @@ namespace http {
+    * @brief Check whether the Web UI credentials file exists and is readable.
+    */
+   bool user_creds_exist(const std::string &file) {
+-    if (!fs::exists(file)) {
++    if (!fs::exists(file_handler::utf8_path(file))) {
+       return false;
+     }
+ 
+     pt::ptree inputTree;
+     try {
+-      pt::read_json(file, inputTree);
++      file_handler::read_json(file, inputTree);
+       return inputTree.find("username") != inputTree.not_found() &&
+              inputTree.find("password") != inputTree.not_found() &&
+              inputTree.find("salt") != inputTree.not_found();
+@@ -137,7 +137,7 @@ namespace http {
+   int reload_user_creds(const std::string &file) {
+     pt::ptree inputTree;
+     try {
+-      pt::read_json(file, inputTree);
++      file_handler::read_json(file, inputTree);
+       config::sunshine.username = inputTree.get<std::string>("username");
+       config::sunshine.password = inputTree.get<std::string>("password");
+       config::sunshine.salt = inputTree.get<std::string>("salt");
+@@ -152,8 +152,8 @@ namespace http {
+    * @brief Generate HTTPS credential files from the provided key and certificate paths.
+    */
+   int create_creds(const std::string &pkey, const std::string &cert) {
+-    fs::path pkey_path = pkey;
+-    fs::path cert_path = cert;
++    const auto pkey_path = file_handler::utf8_path(pkey);
++    const auto cert_path = file_handler::utf8_path(cert);
+ 
+     auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
+ 
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 814c168..f9e835a 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -173,7 +173,7 @@ namespace logging {
+     sink->locked_backend()->add_stream(stream);
+ #endif
+ 
+-    sink->locked_backend()->add_stream(boost::make_shared<std::ofstream>(log_file));
++    sink->locked_backend()->add_stream(boost::make_shared<std::ofstream>(log_path));
+     sink->set_filter(severity >= min_log_level);
+     sink->set_formatter(&formatter);
+ 
+diff --git a/src/platform/windows/flashlink.manifest b/src/platform/windows/flashlink.manifest
+new file mode 100644
+index 0000000..263ae55
+--- /dev/null
++++ b/src/platform/windows/flashlink.manifest
+@@ -0,0 +1,20 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
++    <security>
++      <requestedPrivileges>
++        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
++      </requestedPrivileges>
++    </security>
++  </trustInfo>
++  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
++    <application>
++      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
++    </application>
++  </compatibility>
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
++    </windowsSettings>
++  </application>
++</assembly>
+diff --git a/src/process.cpp b/src/process.cpp
+index 8a35cca..7a6cc89 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -25,6 +25,7 @@
+ #include "config.h"
+ #include "crypto.h"
+ #include "display_device.h"
++#include "file_handler.h"
+ #include "input.h"
+ #include "logging.h"
+ #include "platform/common.h"
+@@ -668,7 +669,7 @@ namespace proc {
+     pt::ptree tree;
+ 
+     try {
+-      pt::read_json(file_name, tree);
++      file_handler::read_json(file_name, tree);
+ 
+       auto &apps_node = tree.get_child("apps"s);
+       auto &env_vars = tree.get_child("env"s);

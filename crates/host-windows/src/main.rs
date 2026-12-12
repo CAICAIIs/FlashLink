@@ -32,6 +32,10 @@ mod privacy_vdd_service;
 #[cfg(windows)]
 mod service;
 #[cfg(windows)]
+mod setup;
+#[cfg(windows)]
+mod setup_components;
+#[cfg(windows)]
 mod stream_runtime;
 #[cfg(windows)]
 mod ui_bridge;
@@ -43,21 +47,21 @@ mod wan;
 #[cfg(windows)]
 mod windows_job;
 
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(unused_imports))]
-pub(crate) use flashlink_host_core::{lan, management, profile, wan_http};
+use flashlink_host_core::profile::parse_args;
 #[cfg(windows)]
 pub(crate) use flashlink_host_core::profile::{
     check_legacy_recovery, check_ports, ready, select_port, Options, AUTOMATIC_PORTS,
 };
-use flashlink_host_core::profile::parse_args;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub(crate) use flashlink_host_core::{lan, management, profile, wan_http};
+use std::process::ExitCode;
 #[cfg(windows)]
 use std::{
     env,
     io::{self, Write},
     path::Path,
 };
-use std::process::ExitCode;
 
 const HELP: &str = "FlashLink.exe [--sunshine PATH] [--state-dir DIR] [--port PORT]
 
@@ -71,6 +75,15 @@ fn main() -> ExitCode {
     {
         let mut args = env::args_os().skip(1);
         let op = args.next();
+        if let Some(result) = setup::dispatch(op.as_deref(), env::args_os().skip(2)) {
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    gui::notice(&format!("FlashLink 安装维护失败：{e}"));
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if op.as_deref() == Some(std::ffi::OsStr::new("--vdd-service")) {
             return match privacy_vdd_service::run_service() {
                 Ok(()) => ExitCode::SUCCESS,
@@ -133,7 +146,10 @@ fn main() -> ExitCode {
             };
         }
     }
-    let options = match parse_args(std::env::args_os().skip(1)) {
+    let args = std::env::args_os().skip(1);
+    #[cfg(windows)]
+    let args = args.skip(usize::from(setup::tray_start()));
+    let options = match parse_args(args) {
         Ok(Some(options)) => options,
         Ok(None) => {
             #[cfg(windows)]
@@ -155,7 +171,7 @@ fn main() -> ExitCode {
         if recovering {
             Ok(true)
         } else {
-            bundle::relaunch_installed()
+            setup::on_launch(options.sunshine.is_some())
         }
     }) {
         Ok(true) => return ExitCode::SUCCESS,

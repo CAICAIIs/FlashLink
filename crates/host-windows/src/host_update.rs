@@ -28,18 +28,11 @@ const INSTALL_SCRIPT: &str = include_str!("../assets/install-update.ps1");
 const FETCH_SCRIPT: &str = include_str!("../assets/fetch-update.ps1");
 
 fn system_dir() -> io::Result<PathBuf> {
-    Ok(PathBuf::from(
-        env::var_os("SystemRoot").ok_or_else(|| io::Error::other("找不到 Windows 系统目录"))?,
-    )
-    .join("System32"))
+    crate::privacy_driver::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_System)
 }
 
 fn updates_dir() -> io::Result<PathBuf> {
-    let dir = PathBuf::from(
-        env::var_os("LOCALAPPDATA").ok_or_else(|| io::Error::other("找不到本机用户目录"))?,
-    )
-    .join("FlashLink")
-    .join("Updates");
+    let dir = crate::bundle::appdata()?.join("Updates");
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -126,7 +119,7 @@ struct Package {
     install_lock: Option<fs::File>,
 }
 
-fn reserve_install(root: &Path) -> io::Result<fs::File> {
+pub(crate) fn reserve_install(root: &Path) -> io::Result<fs::File> {
     if fs::symlink_metadata(root)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::other("安装目录是重解析点"));
     }
@@ -469,7 +462,7 @@ impl Client {
     }
 }
 
-fn powershell(script: &str) -> io::Result<Command> {
+pub(crate) fn powershell(script: &str) -> io::Result<Command> {
     let encoded = STANDARD.encode(
         script
             .encode_utf16()
@@ -612,6 +605,7 @@ mod tests {
         let mut first_line = String::new();
         while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
             if let Ok((mut socket, _)) = listener.accept() {
+                socket.set_nonblocking(false).unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

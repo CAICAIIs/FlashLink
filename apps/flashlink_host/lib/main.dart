@@ -7,9 +7,14 @@ import 'app.dart';
 import 'bridge.dart';
 import 'controller.dart';
 import 'window_channel.dart';
+import 'setup.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isWindows && Platform.environment['FLASHLINK_SETUP'] == '1') {
+    runApp(const SetupApp());
+    return;
+  }
   flAccent.load();
   final controller = _createController();
   runApp(

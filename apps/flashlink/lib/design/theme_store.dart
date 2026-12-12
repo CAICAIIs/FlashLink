@@ -67,7 +67,7 @@ class FlAccentController extends ValueNotifier<FlAccent> {
     if (base == null || base.isEmpty) return null;
     final sep = Platform.pathSeparator;
     final dir = Platform.isWindows
-        ? '$base${sep}FlashLink'
+        ? (env['FLASHLINK_DATA_ROOT'] ?? '$base${sep}FlashLink')
         : '$base$sep.config${sep}flashlink';
     return File('$dir${sep}theme_accent.txt');
   }

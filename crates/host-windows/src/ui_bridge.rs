@@ -359,9 +359,23 @@ pub struct Frontend {
 }
 
 impl Frontend {
-    pub fn spawn(exe: &Path, port: u16, token: &str) -> Result<Self, String> {
+    pub fn spawn(exe: &Path, port: u16, token: &str, setup: bool) -> Result<Self, String> {
         let job = KillOnClose::new().map_err(|e| format!("创建界面进程管理器失败：{e}"))?;
         let mut command = Command::new(exe);
+        command
+            .env_remove("FLASHLINK_SETUP")
+            .env_remove("FLASHLINK_TRAY")
+            .env_remove("FLASHLINK_DATA_ROOT");
+        if setup {
+            command.env("FLASHLINK_SETUP", "1");
+        } else {
+            if crate::setup::tray_start() {
+                command.env("FLASHLINK_TRAY", "1");
+            }
+            if let Some(root) = crate::setup::installed_root() {
+                command.env("FLASHLINK_DATA_ROOT", root);
+            }
+        }
         command
             .env(ENV_PORT, port.to_string())
             .env(ENV_TOKEN, token)
@@ -457,13 +471,16 @@ pub fn check_hello(expected: &str, line: &str) -> Result<(), String> {
 }
 
 /// Read one complete line of at most `MAX_LINE` bytes; EOF, errors and oversize lines yield `None`.
-fn next_line(reader: &mut BufReader<TcpStream>, line: &mut String) -> Option<()> {
+pub(crate) fn next_line(reader: &mut BufReader<TcpStream>, line: &mut String) -> Option<()> {
     line.clear();
     let n = reader.by_ref().take(MAX_LINE).read_line(line).ok()?;
     (n > 0 && line.ends_with('\n')).then_some(())
 }
 
-fn accept_ui(listener: &TcpListener, frontend: &mut Frontend) -> Result<TcpStream, String> {
+pub(crate) fn accept_ui(
+    listener: &TcpListener,
+    frontend: &mut Frontend,
+) -> Result<TcpStream, String> {
     let deadline = Instant::now() + HANDSHAKE;
     loop {
         match listener.accept() {
@@ -548,7 +565,7 @@ impl Bridge {
         listener.set_nonblocking(true).map_err(text)?;
         let port = listener.local_addr().map_err(text)?.port();
         let token = new_token()?;
-        let mut frontend = Frontend::spawn(exe, port, &token)?;
+        let mut frontend = Frontend::spawn(exe, port, &token, false)?;
         let stream = accept_ui(&listener, &mut frontend)?;
         drop(listener);
         let bridge = Self::from_stream(stream, &token, welcome, HANDSHAKE)?;
@@ -727,7 +744,7 @@ impl Session {
             offer: None,
             update_idle: false,
             next_idle_probe: Instant::now(),
-            ui_visible: true,
+            ui_visible: !crate::setup::tray_start(),
             testing_startup: env::var_os("FLASHLINK_UPDATE_BOOT").is_some(),
             reservation: None,
             fw_tx,
@@ -959,6 +976,13 @@ impl Session {
             ClientMsg::TogglePrivacy => self.toggle_privacy(),
             ClientMsg::InstallGamepadDriver => {
                 let _ = self.commands.send(Action::InstallGamepad);
+            }
+            ClientMsg::Maintenance { uninstall } => {
+                // Starting maintenance from the Flutter child would tie the uninstaller
+                // to its kill-on-close job, which ends as soon as we exit the host.
+                if let Err(error) = crate::setup::maintenance(uninstall) {
+                    self.error("maintenance", &error.to_string());
+                }
             }
             ClientMsg::RestoreDisplay => self.restore_display(),
             ClientMsg::ConfigureFirewall => self.configure_firewall(),
