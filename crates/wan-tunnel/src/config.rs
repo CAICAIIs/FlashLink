@@ -39,17 +39,14 @@ pub struct TransportTuning {
     pub keep_alive_interval: Duration,
     /// QUIC datagram receive buffer capacity in bytes.
     pub datagram_receive_buffer_size: usize,
-    /// QUIC datagram send buffer capacity in bytes.
+    /// Actual Quinn FIFO limit. Keep this small so queued video cannot delay input.
+    /// Control and audio retain their own priority queues outside Quinn.
     pub datagram_send_buffer_size: usize,
-    /// Maximum bytes allowed in QUIC's internal datagram send buffer before gating
-    /// Video sends (keeping Video buffered in its own queue so Control/Audio never wait
-    /// behind a large in-QUIC FIFO).
-    pub video_send_buffer_watermark: usize,
     /// Bounded queue capacity for Control (+10) datagrams awaiting transmission.
     pub control_queue_capacity: usize,
     /// Bounded queue capacity for Audio (+11) datagrams awaiting transmission.
     pub audio_queue_capacity: usize,
-    /// Bounded queue capacity for Video (+9) datagrams awaiting transmission.
+    /// Video ring capacity in packets, rounded up to a power of two by Tokio.
     pub video_queue_capacity: usize,
     /// Maximum age of a queued Video packet before dropping it as stale (default: 80ms).
     pub video_max_queue_age: Duration,
@@ -71,8 +68,7 @@ impl Default for TransportTuning {
             max_idle_timeout: Duration::from_secs(15),
             keep_alive_interval: Duration::from_secs(4),
             datagram_receive_buffer_size: 2 * 1024 * 1024,
-            datagram_send_buffer_size: 128 * 1024,
-            video_send_buffer_watermark: 16 * 1024,
+            datagram_send_buffer_size: 16 * 1024,
             control_queue_capacity: 256,
             audio_queue_capacity: 256,
             video_queue_capacity: 128,
@@ -92,10 +88,20 @@ impl TransportTuning {
                 "invalid MTU bounds (require 1200 <= min_mtu <= initial_mtu)",
             ));
         }
+        if self.datagram_send_buffer_size < usize::from(self.initial_mtu) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "datagram send buffer must fit an initial MTU",
+            ));
+        }
         let mut transport = TransportConfig::default();
         match self.congestion_control {
             CongestionControl::Bbr => {
-                transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+                // The Quinn default opens with 200 datagrams, enough to overflow
+                // a 10 Mbps uplink before the first RTT sample comes back.
+                let mut bbr = BbrConfig::default();
+                bbr.initial_window(64 * 1024);
+                transport.congestion_controller_factory(Arc::new(bbr));
             }
             CongestionControl::Cubic => {
                 transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
@@ -104,6 +110,9 @@ impl TransportTuning {
                 transport.congestion_controller_factory(Arc::new(NewRenoConfig::default()));
             }
         }
+        // A frame burst can have a full FIFO reordered within a few milliseconds.
+        // Leave the RTT-based loss threshold intact for sparse control traffic.
+        transport.packet_threshold(16);
         transport.initial_mtu(self.initial_mtu);
         transport.min_mtu(self.min_mtu);
         if self.enable_mtu_discovery {

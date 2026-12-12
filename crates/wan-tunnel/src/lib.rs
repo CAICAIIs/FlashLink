@@ -10,8 +10,11 @@
 pub mod auth;
 pub mod bridge;
 pub mod config;
+mod pacing;
 pub mod protocol;
 pub mod telemetry;
+#[cfg(windows)]
+mod timer;
 
 pub use auth::{build_client_config, build_server_config, parse_fingerprint, Identity};
 pub use bridge::{ClientBridge, HostBridge};

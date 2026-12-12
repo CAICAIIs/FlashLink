@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
 const SERVER_SNI: &str = "flashlink-host.invalid";
@@ -22,6 +22,7 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_CODE_SHUTDOWN: u32 = 0;
 
+#[derive(Clone, Debug)]
 struct QueuedVideo {
     enqueued_at: Instant,
     packet: Bytes,
@@ -30,17 +31,17 @@ struct QueuedVideo {
 struct PriorityQueues {
     control_tx: mpsc::Sender<Bytes>,
     audio_tx: mpsc::Sender<Bytes>,
-    video_tx: mpsc::Sender<QueuedVideo>,
+    video_tx: broadcast::Sender<QueuedVideo>,
     control_rx: mpsc::Receiver<Bytes>,
     audio_rx: mpsc::Receiver<Bytes>,
-    video_rx: mpsc::Receiver<QueuedVideo>,
+    video_rx: broadcast::Receiver<QueuedVideo>,
 }
 
 impl PriorityQueues {
     fn new(tuning: &TransportTuning) -> Self {
         let (control_tx, control_rx) = mpsc::channel(tuning.control_queue_capacity.max(1));
         let (audio_tx, audio_rx) = mpsc::channel(tuning.audio_queue_capacity.max(1));
-        let (video_tx, video_rx) = mpsc::channel(tuning.video_queue_capacity.max(1));
+        let (video_tx, video_rx) = broadcast::channel(tuning.video_queue_capacity.max(1));
         Self {
             control_tx,
             audio_tx,
@@ -68,7 +69,10 @@ fn create_host_loopback_udp(
 ) -> io::Result<(UdpSocket, Ipv4Addr)> {
     match create_loopback_udp(SocketAddrV4::new(preferred_src, 0), buf_size) {
         Ok(s) => Ok((s, preferred_src)),
-        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable && preferred_src != Ipv4Addr::LOCALHOST => {
+        Err(e)
+            if e.kind() == io::ErrorKind::AddrNotAvailable
+                && preferred_src != Ipv4Addr::LOCALHOST =>
+        {
             Ok((
                 create_loopback_udp(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), buf_size)?,
                 Ipv4Addr::LOCALHOST,
@@ -88,8 +92,11 @@ async fn bind_host_udp_routes(
     for route in UdpRoute::ALL {
         let (sock, bound_ip) = create_host_loopback_udp(active_src, buf_size)?;
         active_src = bound_ip;
-        sock.connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, route.port(base_port)))
-            .await?;
+        sock.connect(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            route.port(base_port),
+        ))
+        .await?;
         sockets.push(Arc::new(sock));
     }
     Ok((
@@ -137,7 +144,10 @@ async fn connect_host_tcp(preferred_src: Ipv4Addr, target_port: u16) -> io::Resu
     Ok(stream)
 }
 
-fn create_quic_udp_socket(bind_addr: SocketAddr, buf_size: usize) -> io::Result<std::net::UdpSocket> {
+fn create_quic_udp_socket(
+    bind_addr: SocketAddr,
+    buf_size: usize,
+) -> io::Result<std::net::UdpSocket> {
     let domain = if bind_addr.is_ipv6() {
         Domain::IPV6
     } else {
@@ -154,167 +164,166 @@ fn create_quic_udp_socket(bind_addr: SocketAddr, buf_size: usize) -> io::Result<
     Ok(sock.into())
 }
 
-/// Forward a QUIC bidirectional stream and a local TCP stream with proper half-close semantics.
-/// Aborts promptly if the underlying QUIC connection closes.
+/// The task can be cancelled at any await point, including during session teardown.
+struct ActiveTcpFlow<'a>(&'a Telemetry);
+
+impl Drop for ActiveTcpFlow<'_> {
+    fn drop(&mut self) {
+        self.0.tcp_streams_active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A clean EOF half-closes only its destination. A reset ends both directions.
 async fn pump_tcp_stream(
     conn: &quinn::Connection,
-    tcp: TcpStream,
+    telemetry: &Telemetry,
+    mut tcp: TcpStream,
     mut quic_send: quinn::SendStream,
     mut quic_recv: quinn::RecvStream,
 ) {
-    let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let to_quic = async {
-        let _ = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
-        let _ = quic_send.finish();
+    telemetry.tcp_streams_opened.fetch_add(1, Ordering::Relaxed);
+    telemetry.tcp_streams_active.fetch_add(1, Ordering::Relaxed);
+    let _active = ActiveTcpFlow(telemetry);
+
+    // STOP_SENDING must wake an idle flow even when there is no next TCP write.
+    // Ok(None) acknowledges a normal FIN and leaves the reverse copy running.
+    let stopped = quic_send.stopped();
+    let (mut tcp_read, mut tcp_write) = tcp.split();
+    let failed = tokio::select! {
+        _ = conn.closed() => return,
+        Ok(Some(_)) = stopped => true,
+        result = async {
+            tokio::try_join!(
+                async {
+                    tokio::io::copy(&mut tcp_read, &mut quic_send).await?;
+                    quic_send.shutdown().await
+                },
+                async {
+                    tokio::io::copy(&mut quic_recv, &mut tcp_write).await?;
+                    tcp_write.shutdown().await
+                },
+            )
+        } => result.is_err(),
     };
-    let to_tcp = async {
-        let _ = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
-        let _ = tcp_write.shutdown().await;
-    };
-    tokio::select! {
-        _ = async { tokio::join!(to_quic, to_tcp) } => {}
-        _ = conn.closed() => {}
+    if failed {
+        let stream_error = quinn::VarInt::from_u32(1);
+        let _ = quic_send.reset(stream_error);
+        let _ = quic_recv.stop(stream_error);
+        // A truncated response must not look like a successful EOF to the TCP peer.
+        let _ = socket2::SockRef::from(&tcp).set_linger(Some(Duration::ZERO));
     }
 }
 
-fn try_send_datagram(
-    conn: &quinn::Connection,
-    route: UdpRoute,
-    packet: Bytes,
+// A single receiver makes this broadcast channel a bounded, drop-oldest video ring.
+// Count overwritten packets separately from those that aged out while waiting.
+async fn next_video(
+    rx: &mut broadcast::Receiver<QueuedVideo>,
     telemetry: &Telemetry,
-) {
-    let counters = telemetry.route(route);
-    let payload_len = packet.len().saturating_sub(1) as u64;
-    let max_size = conn.max_datagram_size().unwrap_or(0);
-    if packet.len() > max_size {
-        counters.dropped_oversize.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    // Check available QUIC datagram send-buffer space explicitly: quinn-proto's
-    // `send_datagram` silently evicts older buffered datagrams without returning an
-    // error when full, which could displace higher-priority Control/Audio packets.
-    if conn.datagram_send_buffer_space() < packet.len() {
-        counters.dropped_congestion.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    match conn.send_datagram(packet) {
-        Ok(()) => {
-            counters.sent_packets.fetch_add(1, Ordering::Relaxed);
-            counters.sent_bytes.fetch_add(payload_len, Ordering::Relaxed);
-        }
-        Err(quinn::SendDatagramError::TooLarge) => {
-            counters.dropped_oversize.fetch_add(1, Ordering::Relaxed);
-        }
-        Err(_) => {
-            counters.dropped_congestion.fetch_add(1, Ordering::Relaxed);
+) -> Option<QueuedVideo> {
+    loop {
+        match rx.recv().await {
+            Ok(item) => return Some(item),
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                telemetry
+                    .video
+                    .dropped_queue_full
+                    .fetch_add(n, Ordering::Relaxed);
+            }
+            Err(broadcast::error::RecvError::Closed) => return None,
         }
     }
 }
 
-/// Spawn the strict-priority datagram transmission scheduler (`Control > Audio > Video`).
-///
-/// Because QUIC exposes a single internal datagram send FIFO, Video is only fed into
-/// QUIC while QUIC's internal occupancy is below `video_send_buffer_watermark` (default 16 KiB).
-/// Under congestion, stale video packets exceeding `video_max_queue_age` (default 40ms) are
-/// dropped from the head so fresh frames always take precedence, while Control (+10) and
-/// Audio (+11) bypass video gating using the remaining QUIC send-buffer headroom.
+async fn before_expiry<T>(
+    enqueued_at: Instant,
+    max_age: Duration,
+    send: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let elapsed = enqueued_at.elapsed();
+    if elapsed >= max_age {
+        return None;
+    }
+    let remaining = max_age - elapsed;
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep(remaining) => None,
+        result = send => Some(result),
+    }
+}
+
+/// Wait for actual Quinn capacity instead of polling an artificial low watermark.
+/// A preempted send keeps its Bytes here. Quinn enqueues only on a successful poll.
 fn spawn_datagram_tx_scheduler(
     conn: quinn::Connection,
     mut control_rx: mpsc::Receiver<Bytes>,
     mut audio_rx: mpsc::Receiver<Bytes>,
-    mut video_rx: mpsc::Receiver<QueuedVideo>,
+    mut video_rx: broadcast::Receiver<QueuedVideo>,
     tuning: TransportTuning,
     telemetry: Arc<Telemetry>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut held_video: Option<QueuedVideo> = None;
+        #[cfg(windows)]
+        let _timer = crate::timer::TimerPeriod::request();
+        let mut pacer = crate::pacing::VideoPacer::new(Instant::now());
+        let mut control: Option<Bytes> = None;
+        let mut audio: Option<Bytes> = None;
+        let mut video: Option<QueuedVideo> = None;
         loop {
-            // Drop expired held video packet immediately so stale frames never occupy QUIC.
-            if let Some(ref queued) = held_video {
-                if queued.enqueued_at.elapsed() > tuning.video_max_queue_age {
-                    held_video = None;
-                    telemetry
-                        .video
-                        .dropped_congestion
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            let pending = control
+                .as_ref()
+                .map(|p| (UdpRoute::Control, p))
+                .or_else(|| audio.as_ref().map(|p| (UdpRoute::Audio, p)))
+                .or_else(|| video.as_ref().map(|v| (UdpRoute::Video, &v.packet)));
 
-            let quic_used = tuning
-                .datagram_send_buffer_size
-                .saturating_sub(conn.datagram_send_buffer_space());
-            let video_ready = quic_used < tuning.video_send_buffer_watermark;
-
-            if video_ready {
-                if let Some(queued) = held_video.take() {
-                    if let Ok(ctrl) = control_rx.try_recv() {
-                        try_send_datagram(&conn, UdpRoute::Control, ctrl, &telemetry);
-                        held_video = Some(queued);
-                        continue;
-                    }
-                    if let Ok(aud) = audio_rx.try_recv() {
-                        try_send_datagram(&conn, UdpRoute::Audio, aud, &telemetry);
-                        held_video = Some(queued);
-                        continue;
-                    }
-                    try_send_datagram(&conn, UdpRoute::Video, queued.packet, &telemetry);
-                    continue;
-                }
-            }
-
-            let video_gated = !video_ready && held_video.is_some();
             tokio::select! {
                 biased;
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
+                _ = shutdown.changed() => break,
+                pkt = control_rx.recv(), if control.is_none() => {
+                    let Some(pkt) = pkt else { break };
+                    control = Some(pkt);
                 }
-                pkt = control_rx.recv() => match pkt {
-                    Some(p) => try_send_datagram(&conn, UdpRoute::Control, p, &telemetry),
-                    None => break,
-                },
-                pkt = audio_rx.recv() => match pkt {
-                    Some(p) => try_send_datagram(&conn, UdpRoute::Audio, p, &telemetry),
-                    None => break,
-                },
-                pkt = video_rx.recv(), if !video_gated => match pkt {
-                    Some(queued) => {
-                        if queued.enqueued_at.elapsed() > tuning.video_max_queue_age {
-                            telemetry.video.dropped_congestion.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        let used = tuning
-                            .datagram_send_buffer_size
-                            .saturating_sub(conn.datagram_send_buffer_space());
-                        if used < tuning.video_send_buffer_watermark {
-                            try_send_datagram(&conn, UdpRoute::Video, queued.packet, &telemetry);
-                        } else {
-                            // Keep the newest video packet when gated, dropping any older held one.
-                            if held_video.replace(queued).is_some() {
-                                telemetry.video.dropped_congestion.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
+                pkt = audio_rx.recv(), if control.is_none() && audio.is_none() => {
+                    let Some(pkt) = pkt else { break };
+                    audio = Some(pkt);
+                }
+                pkt = next_video(&mut video_rx, &telemetry), if pending.is_none() => {
+                    let Some(pkt) = pkt else { break };
+                    video = Some(pkt);
+                }
+                result = async {
+                    let (route, packet) = pending.unwrap();
+                    let send = conn.send_datagram_wait(packet.clone());
+                    if route == UdpRoute::Video {
+                        before_expiry(video.as_ref().unwrap().enqueued_at, tuning.video_max_queue_age, async {
+                            pacer.ready().await;
+                            send.await
+                        }).await
+                    } else {
+                        Some(send.await)
                     }
-                    None => break,
-                },
-                _ = tokio::time::sleep(Duration::from_micros(500)), if video_gated => {
-                    // While gated, expire any head packet older than video_max_queue_age
-                    // without discarding fresh packets belonging to the current frame burst.
-                    if let Some(ref queued) = held_video {
-                        if queued.enqueued_at.elapsed() > tuning.video_max_queue_age {
-                            held_video = None;
-                            telemetry.video.dropped_congestion.fetch_add(1, Ordering::Relaxed);
-                            while let Ok(next) = video_rx.try_recv() {
-                                if next.enqueued_at.elapsed() > tuning.video_max_queue_age {
-                                    telemetry.video.dropped_congestion.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    held_video = Some(next);
-                                    break;
-                                }
+                }, if pending.is_some() => {
+                    let (route, packet) = pending.unwrap();
+                    let counters = telemetry.route(route);
+                    match result {
+                        Some(Ok(())) => {
+                            if route == UdpRoute::Video {
+                                pacer.on_sent(&conn, packet.len());
                             }
+                            counters.sent_packets.fetch_add(1, Ordering::Relaxed);
+                            counters.sent_bytes.fetch_add((packet.len() - 1) as u64, Ordering::Relaxed);
                         }
+                        None => { counters.dropped_expired.fetch_add(1, Ordering::Relaxed); }
+                        Some(Err(quinn::SendDatagramError::TooLarge)) => {
+                            counters.dropped_oversize.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some(Err(quinn::SendDatagramError::ConnectionLost(_))) => break,
+                        Some(Err(_)) => { counters.dropped_congestion.fetch_add(1, Ordering::Relaxed); }
+                    }
+                    match route {
+                        UdpRoute::Control => control = None,
+                        UdpRoute::Audio => audio = None,
+                        UdpRoute::Video => video = None,
                     }
                 }
             }
@@ -349,7 +358,8 @@ impl HostBridge {
             &config.expected_client_fingerprint,
             &config.tuning,
         )?;
-        let udp_sock = create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)?;
+        let udp_sock =
+            create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)?;
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(server_config),
@@ -373,7 +383,16 @@ impl HostBridge {
         let tel = telemetry.clone();
         let conn_slot = active_conn.clone();
         let task = tokio::spawn(async move {
-            run_host_loop(ep, udp_routes, loopback_source, config, tel, conn_slot, shutdown_rx).await;
+            run_host_loop(
+                ep,
+                udp_routes,
+                loopback_source,
+                config,
+                tel,
+                conn_slot,
+                shutdown_rx,
+            )
+            .await;
             let _ = ended_tx.send(true);
         });
 
@@ -471,9 +490,21 @@ async fn run_host_loop(
 
     let queues = PriorityQueues::new(&config.tuning);
     let tx_handles = [
-        spawn_host_video_reader(udp_routes[0].clone(), queues.video_tx, telemetry.clone(), shutdown.clone()),
-        spawn_host_udp_reader(UdpRoute::Control, udp_routes[1].clone(), queues.control_tx, telemetry.clone(), shutdown.clone()),
-        spawn_host_udp_reader(UdpRoute::Audio, udp_routes[2].clone(), queues.audio_tx, telemetry.clone(), shutdown.clone()),
+        spawn_host_video_reader(udp_routes[0].clone(), queues.video_tx, shutdown.clone()),
+        spawn_host_udp_reader(
+            UdpRoute::Control,
+            udp_routes[1].clone(),
+            queues.control_tx,
+            telemetry.clone(),
+            shutdown.clone(),
+        ),
+        spawn_host_udp_reader(
+            UdpRoute::Audio,
+            udp_routes[2].clone(),
+            queues.audio_tx,
+            telemetry.clone(),
+            shutdown.clone(),
+        ),
     ];
     let sched_handle = spawn_datagram_tx_scheduler(
         conn.clone(),
@@ -528,9 +559,10 @@ async fn run_host_loop(
 
     // Accept bidirectional QUIC streams for the 3 allowlisted TCP routes.
     let permits = Arc::new(Semaphore::new(config.tuning.max_tcp_flows));
-    let mut flow_handles: Vec<JoinHandle<()>> = Vec::new();
+    let mut flows = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            _ = flows.join_next(), if !flows.is_empty() => {}
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -548,7 +580,7 @@ async fn run_host_loop(
                 let tel = telemetry.clone();
                 let base_port = config.base_port;
                 let sidecar_port = config.sidecar_port;
-                flow_handles.push(tokio::spawn(async move {
+                flows.spawn(async move {
                     let _permit = permit;
                     let mut header = [0u8; 2];
                     let read_res = tokio::time::timeout(HEADER_READ_TIMEOUT, recv.read_exact(&mut header)).await;
@@ -564,35 +596,24 @@ async fn run_host_loop(
                         tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                         return;
                     };
-                    tel.tcp_streams_opened.fetch_add(1, Ordering::Relaxed);
-                    tel.tcp_streams_active.fetch_add(1, Ordering::Relaxed);
-                    pump_tcp_stream(&flow_conn, tcp, send, recv).await;
-                    tel.tcp_streams_active.fetch_sub(1, Ordering::Relaxed);
-                }));
-                flow_handles.retain(|h| !h.is_finished());
+                    pump_tcp_stream(&flow_conn, &tel, tcp, send, recv).await;
+                });
             }
         }
     }
 
     conn.close(CLOSE_CODE_SHUTDOWN.into(), b"closed");
-    {
-        let mut slot = active_conn.write().expect("conn lock poisoned");
-        *slot = None;
+    flows.shutdown().await;
+    for task in tx_handles.into_iter().chain([sched_handle, rx_handle]) {
+        task.abort();
+        let _ = task.await;
     }
-    for h in tx_handles {
-        h.abort();
-    }
-    sched_handle.abort();
-    rx_handle.abort();
-    for h in flow_handles {
-        h.abort();
-    }
+    *active_conn.write().expect("conn lock poisoned") = None;
 }
 
 fn spawn_host_video_reader(
     socket: Arc<UdpSocket>,
-    tx: mpsc::Sender<QueuedVideo>,
-    telemetry: Arc<Telemetry>,
+    tx: broadcast::Sender<QueuedVideo>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -616,8 +637,8 @@ fn spawn_host_video_reader(
                         enqueued_at: Instant::now(),
                         packet: packet.freeze(),
                     };
-                    if tx.try_send(item).is_err() {
-                        telemetry.video.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                    if tx.send(item).is_err() {
+                        break;
                     }
                 }
             }
@@ -663,20 +684,17 @@ pub struct ClientBridge {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     telemetry: Arc<Telemetry>,
-    shutdown_tx: watch::Sender<bool>,
-    tasks: Vec<JoinHandle<()>>,
+    ended_rx: watch::Receiver<bool>,
 }
 
 impl ClientBridge {
     /// Connect to the paired host over QUIC and bind local loopback TCP/UDP listeners.
     pub async fn connect(identity: &Identity, config: ClientBridgeConfig) -> io::Result<Self> {
         validate_base_port(config.base_port)?;
-        let client_config = build_client_config(
-            identity,
-            &config.expected_host_fingerprint,
-            &config.tuning,
-        )?;
-        let udp_sock = create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)?;
+        let client_config =
+            build_client_config(identity, &config.expected_host_fingerprint, &config.tuning)?;
+        let udp_sock =
+            create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)?;
         let mut endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
@@ -686,27 +704,48 @@ impl ClientBridge {
         endpoint.set_default_client_config(client_config);
 
         let tcp_listeners = bind_client_tcp_listeners(config.base_port)?;
-        let udp_routes = bind_client_udp_routes(config.base_port, config.tuning.loopback_udp_buf_size)?;
+        let udp_routes =
+            bind_client_udp_routes(config.base_port, config.tuning.loopback_udp_buf_size)?;
 
         let connecting = endpoint
             .connect(config.remote_addr, SERVER_SNI)
             .map_err(|e| io::Error::other(format!("QUIC connect setup failed: {e}")))?;
-        let connection = connecting
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, format!("QUIC handshake failed: {e}")))?;
+        let connection = connecting.await.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("QUIC handshake failed: {e}"),
+            )
+        })?;
 
         // Wait for the host's authenticated session-ready signal so a server-side
         // client-certificate rejection surfaces immediately here and host UDP/TCP
         // forwarders are guaranteed active before connect() returns.
         let mut ready_recv = tokio::time::timeout(HEADER_READ_TIMEOUT, connection.accept_uni())
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for host readiness"))?
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, format!("host rejected session: {e}")))?;
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for host readiness",
+                )
+            })?
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("host rejected session: {e}"),
+                )
+            })?;
         let mut ready_ver = [0u8; 1];
         tokio::time::timeout(HEADER_READ_TIMEOUT, ready_recv.read_exact(&mut ready_ver))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out reading host readiness"))?
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid host readiness: {e}")))?;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "timed out reading host readiness")
+            })?
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid host readiness: {e}"),
+                )
+            })?;
         if ready_ver[0] != WIRE_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -729,7 +768,6 @@ impl ClientBridge {
         {
             let sock = udp_routes[UdpRoute::Video as usize].clone();
             let peer_slot = peer_addrs[UdpRoute::Video as usize].clone();
-            let tel = telemetry.clone();
             let mut sd = shutdown_rx.clone();
             let video_tx = queues.video_tx;
             tasks.push(tokio::spawn(async move {
@@ -757,8 +795,8 @@ impl ClientBridge {
                                 enqueued_at: Instant::now(),
                                 packet: packet.freeze(),
                             };
-                            if video_tx.try_send(item).is_err() {
-                                tel.video.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                            if video_tx.send(item).is_err() {
+                                break;
                             }
                         }
                     }
@@ -816,11 +854,11 @@ impl ClientBridge {
         ));
 
         // Event-driven QUIC datagram RX dispatcher.
-        {
+        let rx_task = {
             let conn = connection.clone();
             let tel = telemetry.clone();
             let mut sd = shutdown_rx.clone();
-            tasks.push(tokio::spawn(async move {
+            tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         changed = sd.changed() => {
@@ -850,8 +888,8 @@ impl ClientBridge {
                         }
                     }
                 }
-            }));
-        }
+            })
+        };
 
         // Event-driven TCP accept loops for Session (-8), Https (-5), Rtsp (+21).
         let permits = Arc::new(Semaphore::new(config.tuning.max_tcp_flows));
@@ -861,8 +899,10 @@ impl ClientBridge {
             let tel = telemetry.clone();
             let mut sd = shutdown_rx.clone();
             tasks.push(tokio::spawn(async move {
+                let mut flows = tokio::task::JoinSet::new();
                 loop {
                     tokio::select! {
+                        _ = flows.join_next(), if !flows.is_empty() => {}
                         changed = sd.changed() => {
                             if changed.is_err() || *sd.borrow() {
                                 break;
@@ -877,7 +917,7 @@ impl ClientBridge {
                             };
                             let conn = conn.clone();
                             let tel = tel.clone();
-                            tokio::spawn(async move {
+                            flows.spawn(async move {
                                 let _permit = permit;
                                 let Ok((mut send, recv)) = conn.open_bi().await else {
                                     tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
@@ -887,23 +927,36 @@ impl ClientBridge {
                                     tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
-                                tel.tcp_streams_opened.fetch_add(1, Ordering::Relaxed);
-                                tel.tcp_streams_active.fetch_add(1, Ordering::Relaxed);
-                                pump_tcp_stream(&conn, tcp, send, recv).await;
-                                tel.tcp_streams_active.fetch_sub(1, Ordering::Relaxed);
+                                pump_tcp_stream(&conn, &tel, tcp, send, recv).await;
                             });
                         }
                     }
                 }
+                flows.shutdown().await;
             }));
         }
+
+        // Both remote closure and local cancellation must release the loopback
+        // ports, even when the owner retains a closed bridge for diagnostics.
+        let (ended_tx, ended_rx) = watch::channel(false);
+        let conn = connection.clone();
+        tokio::spawn(async move {
+            conn.closed().await;
+            let _ = shutdown_tx.send(true);
+            // The dispatcher may be blocked in a loopback send_to().
+            rx_task.abort();
+            let _ = rx_task.await;
+            for task in tasks {
+                let _ = task.await;
+            }
+            let _ = ended_tx.send(true);
+        });
 
         Ok(Self {
             endpoint,
             connection,
             telemetry,
-            shutdown_tx,
-            tasks,
+            ended_rx,
         })
     }
 
@@ -911,8 +964,14 @@ impl ClientBridge {
         &self.connection
     }
 
+    /// True once the listeners, UDP routes and TCP flows have all been released.
     pub fn is_closed(&self) -> bool {
-        self.connection.close_reason().is_some()
+        *self.ended_rx.borrow()
+    }
+
+    /// Wait until the local GameStream ports can be reused for another session.
+    pub async fn wait_closed(&self) {
+        let _ = self.ended_rx.clone().wait_for(|closed| *closed).await;
     }
 
     pub fn telemetry(&self) -> TelemetrySnapshot {
@@ -921,11 +980,61 @@ impl ClientBridge {
 
     /// Gracefully stop the client bridge and close its QUIC connection.
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
-        self.connection.close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown");
-        for task in self.tasks {
-            task.abort();
-        }
+        self.connection
+            .close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown");
+        self.wait_closed().await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.endpoint.wait_idle()).await;
+    }
+}
+
+impl Drop for ClientBridge {
+    fn drop(&mut self) {
+        // Workers keep Connection clones. Dropping our handle alone cannot
+        // signal shutdown while an idle TCP flow is still alive.
+        self.connection
+            .close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown");
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overload_discards_oldest_and_keeps_recent_video_in_order() {
+        let tuning = TransportTuning {
+            video_queue_capacity: 2,
+            ..Default::default()
+        };
+        let mut queues = PriorityQueues::new(&tuning);
+        let telemetry = Telemetry::default();
+        for n in 0..5u8 {
+            queues
+                .video_tx
+                .send(QueuedVideo {
+                    enqueued_at: Instant::now(),
+                    packet: Bytes::from(vec![n]),
+                })
+                .unwrap();
+        }
+        for expected in [3, 4] {
+            let packet = next_video(&mut queues.video_rx, &telemetry).await.unwrap();
+            assert_eq!(packet.packet[0], expected);
+        }
+        assert_eq!(telemetry.snapshot(None).video.dropped_queue_full, 3);
+    }
+
+    #[tokio::test]
+    async fn expired_video_never_starts_a_send_and_blocked_sends_expire() {
+        let max_age = Duration::from_millis(10);
+        let stale = Instant::now() - max_age;
+        let expired = before_expiry(stale, max_age, async { panic!("sent stale video") }).await;
+        assert!(expired.is_none());
+        let blocked = std::future::pending::<()>();
+        assert_eq!(before_expiry(Instant::now(), max_age, blocked).await, None);
+        assert_eq!(
+            before_expiry(Instant::now(), Duration::from_secs(1), async { 1 }).await,
+            Some(1)
+        );
     }
 }

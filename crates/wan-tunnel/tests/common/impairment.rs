@@ -3,8 +3,8 @@
 //!
 //! Works identically on macOS, Linux, and Windows without root privileges or `tc netem`.
 
-use std::collections::BinaryHeap;
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -41,7 +41,11 @@ struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Self {
-        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -84,9 +88,16 @@ impl Ord for ScheduledPacket {
     }
 }
 
-/// Bidirectional UDP proxy sitting between client and host QUIC endpoints.
+#[cfg(windows)]
+#[path = "../../src/timer.rs"]
+mod timer;
+
+/// Bidirectional UDP proxy sitting between the endpoints.
 pub struct UdpImpairmentProxy {
     client_facing_addr: SocketAddr,
+    server_facing_addr: SocketAddr,
+    #[cfg(windows)]
+    _timer: timer::TimerPeriod,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -100,6 +111,13 @@ impl UdpImpairmentProxy {
             UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).await?,
         );
         let client_facing_addr = client_sock.local_addr()?;
+        let server_facing_addr = server_sock.local_addr()?;
+        for sock in [&client_sock, &server_sock] {
+            let _ = socket2::SockRef::from(sock.as_ref()).set_recv_buffer_size(2 * 1024 * 1024);
+        }
+        #[cfg(windows)]
+        let timer = timer::TimerPeriod::request()
+            .ok_or_else(|| io::Error::other("cannot request 1 ms benchmark timer"))?;
         let last_client: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -184,6 +202,9 @@ impl UdpImpairmentProxy {
 
         Ok(Self {
             client_facing_addr,
+            server_facing_addr,
+            #[cfg(windows)]
+            _timer: timer,
             shutdown_tx,
             tasks,
         })
@@ -191,6 +212,11 @@ impl UdpImpairmentProxy {
 
     pub fn client_facing_addr(&self) -> SocketAddr {
         self.client_facing_addr
+    }
+
+    // ICE needs both sides advertised, whereas QUIC initiates from one side.
+    pub fn server_facing_addr(&self) -> SocketAddr {
+        self.server_facing_addr
     }
 
     pub async fn shutdown(self) {
@@ -221,13 +247,12 @@ fn schedule_time(
     } else {
         now
     };
-    let jitter_offset = if !profile.jitter.is_zero() {
-        let span = profile.jitter.as_nanos() as f64;
-        Duration::from_nanos((rng.next_f64() * span) as u64)
-    } else {
-        Duration::ZERO
-    };
-    Some(serial_done + profile.one_way_delay + jitter_offset)
+    let mut delay = profile.one_way_delay;
+    if !profile.jitter.is_zero() {
+        let jitter = (2.0 * rng.next_f64() - 1.0) * profile.jitter.as_secs_f64();
+        delay = Duration::from_secs_f64((delay.as_secs_f64() + jitter).max(0.0));
+    }
+    Some(serial_done + delay)
 }
 
 fn spawn_deliverer(
@@ -265,4 +290,30 @@ fn spawn_deliverer(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn routes_both_directions_through_the_advertised_sockets() -> io::Result<()> {
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let proxy =
+            UdpImpairmentProxy::start(host.local_addr()?, NetworkProfile::default()).await?;
+        let mut packet = [0; 4];
+        client.send_to(b"ping", proxy.client_facing_addr()).await?;
+        let (size, origin) = timeout(Duration::from_secs(2), host.recv_from(&mut packet)).await??;
+        assert_eq!(origin, proxy.server_facing_addr());
+        assert_eq!(&packet[..size], b"ping");
+        host.send_to(b"pong", origin).await?;
+        let (size, origin) =
+            timeout(Duration::from_secs(2), client.recv_from(&mut packet)).await??;
+        assert_eq!(origin, proxy.client_facing_addr());
+        assert_eq!(&packet[..size], b"pong");
+        proxy.shutdown().await;
+        Ok(())
+    }
 }

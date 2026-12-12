@@ -7,19 +7,24 @@
 
 #[path = "../tests/common/impairment.rs"]
 mod impairment;
+#[path = "bench/legacy.rs"]
+mod legacy;
 
 use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, CongestionControl, HostBridge, HostBridgeConfig, Identity,
-    TcpRoute, TransportTuning, UdpRoute,
+    RouteSnapshot, TcpRoute, TransportTuning, UdpRoute, MAX_UDP_DATAGRAM,
 };
 use impairment::{NetworkProfile, UdpImpairmentProxy};
 use serde::Serialize;
 use std::env;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::time::{sleep_until, timeout, timeout_at};
+
+const FPS: u32 = 60;
 
 #[derive(Serialize)]
 struct BenchReport {
@@ -33,20 +38,27 @@ struct BenchReport {
     duration_secs: u64,
     video_packet_bytes: usize,
     video_expected_packets: u32,
+    video_sent_packets: u32,
     video_received_packets: u32,
     video_delivery_pct: f64,
     video_goodput_mbps: f64,
+    video_max_gap_ms: f64,
     control_sent: u32,
     control_received: u32,
     control_delivery_pct: f64,
-    control_rtt_p50_ms: f64,
-    control_rtt_p95_ms: f64,
-    control_rtt_max_ms: f64,
+    control_rtt_p50_ms: Option<f64>,
+    control_rtt_p95_ms: Option<f64>,
+    control_rtt_max_ms: Option<f64>,
     audio_sent: u32,
     audio_received: u32,
     audio_delivery_pct: f64,
+    // Video flows host -> client. The route byte consumes part of the QUIC budget.
     quic_pmtu: Option<u16>,
     quic_max_datagram_size: Option<u32>,
+    quic_max_udp_payload_bytes: Option<u32>,
+    quic_lost_packets: Option<u64>,
+    host_video: Option<RouteSnapshot>,
+    client_video_received_packets: Option<u64>,
 }
 
 struct Args {
@@ -60,6 +72,27 @@ struct Args {
     jitter_ms: u64,
     loss_pct: f64,
     bandwidth_kbps: Option<u64>,
+}
+
+impl Args {
+    fn network_profile(&self) -> Option<NetworkProfile> {
+        (self.one_way_ms > 0
+            || self.jitter_ms > 0
+            || self.loss_pct > 0.0
+            || self.bandwidth_kbps.is_some())
+        .then(|| NetworkProfile {
+            one_way_delay: Duration::from_millis(self.one_way_ms),
+            jitter: Duration::from_millis(self.jitter_ms),
+            loss_rate: self.loss_pct / 100.0,
+            bandwidth_kbps: self.bandwidth_kbps,
+            seed: 120,
+        })
+    }
+
+    fn packets_per_frame(&self) -> u32 {
+        let bytes = self.video_mbps * 1_000_000.0 / (8.0 * FPS as f64);
+        ((bytes / self.video_packet_bytes as f64).round() as u32).max(1)
+    }
 }
 
 fn parse_args() -> Args {
@@ -99,18 +132,39 @@ fn parse_args() -> Args {
             other => panic!("unknown flag {other}"),
         }
     }
+    assert!(
+        (4..=MAX_UDP_DATAGRAM).contains(&args.video_packet_bytes),
+        "--packet-bytes must be in 4..={MAX_UDP_DATAGRAM}"
+    );
+    assert!(
+        args.video_mbps.is_finite() && args.video_mbps > 0.0,
+        "--video-mbps must be finite and positive"
+    );
+    assert!(
+        args.seconds > 0
+            && args.seconds <= u32::MAX as u64 / FPS as u64 / args.packets_per_frame() as u64,
+        "--seconds must be positive and the video packet count must fit in u32"
+    );
+    assert!(
+        (0.0..=100.0).contains(&args.loss_pct),
+        "--loss-pct must be in 0..=100"
+    );
+    assert!(
+        args.bandwidth_kbps != Some(0),
+        "--bandwidth-kbps must be positive"
+    );
     args
 }
 
 fn find_free_base_port(start: u16) -> u16 {
     let mut candidate = start;
     while candidate < 60000 {
-        let tcp_ok = TcpRoute::ALL.iter().all(|r| {
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, r.port(candidate))).is_ok()
-        });
-        let udp_ok = UdpRoute::ALL.iter().all(|r| {
-            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, r.port(candidate))).is_ok()
-        });
+        let tcp_ok = TcpRoute::ALL
+            .iter()
+            .all(|r| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, r.port(candidate))).is_ok());
+        let udp_ok = UdpRoute::ALL
+            .iter()
+            .all(|r| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, r.port(candidate))).is_ok());
         if tcp_ok && udp_ok {
             return candidate;
         }
@@ -121,231 +175,238 @@ fn find_free_base_port(start: u16) -> u16 {
 
 fn generate_identity(cn: &str) -> Identity {
     let cert = rcgen::generate_simple_self_signed(vec![cn.to_string()]).unwrap();
-    Identity::from_pem(cert.cert.pem().as_bytes(), cert.key_pair.serialize_pem().as_bytes())
-        .unwrap()
+    Identity::from_pem(
+        cert.cert.pem().as_bytes(),
+        cert.key_pair.serialize_pem().as_bytes(),
+    )
+    .unwrap()
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
+fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
+    let idx = (sorted.len().checked_sub(1)? as f64 * p).round() as usize;
+    sorted.get(idx).copied()
+}
+
+// Both fixtures live in this process. Confirm receipt on the host socket before
+// starting any timed traffic, retrying the unreliable trigger on the media path.
+async fn video_peer(host: &UdpSocket, client: &UdpSocket) -> io::Result<SocketAddr> {
+    timeout(Duration::from_secs(5), async {
+        let mut buf = [0; 32];
+        loop {
+            client.send(b"start").await?;
+            if let Ok(result) = timeout(Duration::from_millis(100), host.recv_from(&mut buf)).await
+            {
+                let (n, peer) = result?;
+                if &buf[..n] == b"start" {
+                    return Ok(peer);
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "host did not receive video trigger",
+        )
+    })?
+}
+
+// A gap, including one longer than a frame or a network RTT, is part of the
+// measurement. Only the absolute drain deadline or a complete set ends it.
+async fn receive_unique(
+    socket: &UdpSocket,
+    size: usize,
+    expected: u32,
+    deadline: Instant,
+    mut on_packet: impl FnMut(&[u8], Instant),
+) -> io::Result<u32> {
+    let mut seen = vec![false; expected as usize];
+    let mut received = 0;
+    let mut buf = vec![0u8; MAX_UDP_DATAGRAM + 1];
+    while received < expected && Instant::now() < deadline {
+        let Ok(result) = timeout_at(deadline.into(), socket.recv(&mut buf)).await else {
+            break;
+        };
+        if result? != size {
+            continue;
+        }
+        let seq = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+        if let Some(false) = seen.get(seq) {
+            seen[seq] = true;
+            received += 1;
+            on_packet(&buf[..size], Instant::now());
+        }
     }
-    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    Ok(received)
 }
 
-async fn run_workload(
-    host_base: u16,
-    client_base: u16,
-    args: &Args,
-) -> (u32, u32, f64, u32, u32, Vec<f64>, u32, u32) {
-    let fps = 60u32;
-    let total_frames = fps * args.seconds as u32;
-    let bytes_per_frame = (args.video_mbps * 1_000_000.0 / 8.0) / (fps as f64);
-    let pkts_per_frame = ((bytes_per_frame / args.video_packet_bytes as f64).round() as u32).max(1);
+async fn echo(socket: UdpSocket) {
+    let mut buf = [0u8; 512];
+    while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+        let _ = socket.send_to(&buf[..n], peer).await;
+    }
+}
+
+// Use the same epoch as the video bursts. Encoding the timestamp in the echo
+// avoids waiting for a previous reply or contending on a shared timestamp map.
+async fn probes<const SIZE: usize>(
+    socket: UdpSocket,
+    count: u32,
+    started: Instant,
+    deadline: Instant,
+) -> io::Result<Vec<f64>> {
+    let send = async {
+        let mut packet = [0u8; SIZE];
+        for seq in 0..count {
+            sleep_until((started + Duration::from_millis(seq as u64 * 20)).into()).await;
+            packet[..4].copy_from_slice(&seq.to_be_bytes());
+            packet[4..12].copy_from_slice(&(started.elapsed().as_nanos() as u64).to_be_bytes());
+            socket.send(&packet).await?;
+        }
+        Ok(())
+    };
+    let mut rtts = Vec::with_capacity(count as usize);
+    let recv = receive_unique(&socket, SIZE, count, deadline, |packet, now| {
+        let nanos = u64::from_be_bytes(packet[4..12].try_into().unwrap());
+        let rtt = (now - started).saturating_sub(Duration::from_nanos(nanos));
+        rtts.push(rtt.as_secs_f64() * 1000.0);
+    });
+    tokio::try_join!(send, recv)?;
+    Ok(rtts)
+}
+
+async fn client_socket(base: u16, route: UdpRoute) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    socket
+        .connect((Ipv4Addr::LOCALHOST, route.port(base)))
+        .await?;
+    Ok(socket)
+}
+
+async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Result<BenchReport> {
+    let total_frames = FPS * args.seconds as u32;
+    let pkts_per_frame = args.packets_per_frame();
     let expected_video = total_frames * pkts_per_frame;
     let pkt_bytes = args.video_packet_bytes;
 
-    // Host fixtures
-    let host_video = UdpSocket::bind((Ipv4Addr::LOCALHOST, UdpRoute::Video.port(host_base)))
-        .await
-        .unwrap();
-    let host_video_task = tokio::spawn(async move {
-        let mut trigger = [0u8; 32];
-        let Ok((_, peer)) = host_video.recv_from(&mut trigger).await else { return; };
-        let start = Instant::now();
-        let mut pkt = vec![0xEEu8; pkt_bytes];
+    let host_video =
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, UdpRoute::Video.port(host_base))).await?;
+    let host_ctrl =
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, UdpRoute::Control.port(host_base))).await?;
+    let host_audio =
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, UdpRoute::Audio.port(host_base))).await?;
+    let client_video = client_socket(client_base, UdpRoute::Video).await?;
+    let client_ctrl = client_socket(client_base, UdpRoute::Control).await?;
+    let client_audio = client_socket(client_base, UdpRoute::Audio).await?;
+    // Let the fixture absorb a whole frame burst even on systems with small UDP defaults.
+    let _ = socket2::SockRef::from(&client_video).set_recv_buffer_size(2 * 1024 * 1024);
+
+    let peer = video_peer(&host_video, &client_video).await?;
+    let ctrl_echo = tokio::spawn(echo(host_ctrl));
+    let audio_echo = tokio::spawn(echo(host_audio));
+    let started = Instant::now();
+    let duration = Duration::from_secs(args.seconds);
+    let deadline = started + duration + Duration::from_secs(2);
+    let video_tx = tokio::spawn(async move {
+        let mut sent = 0;
+        let mut packet = vec![0xEEu8; pkt_bytes];
         for frame in 0..total_frames {
             for idx in 0..pkts_per_frame {
                 let seq = frame * pkts_per_frame + idx;
-                pkt[..4].copy_from_slice(&seq.to_be_bytes());
-                let _ = host_video.send_to(&pkt, peer).await;
+                packet[..4].copy_from_slice(&seq.to_be_bytes());
+                if host_video.send_to(&packet, peer).await.is_ok() {
+                    sent += 1;
+                }
             }
-            let next = start + Duration::from_nanos(((frame + 1) as u64) * 16_666_667);
-            tokio::time::sleep_until(tokio::time::Instant::from_std(next)).await;
+            let next = started + Duration::from_nanos((frame + 1) as u64 * 16_666_667);
+            sleep_until(next.into()).await;
         }
+        sent
     });
 
-    let host_ctrl = UdpSocket::bind((Ipv4Addr::LOCALHOST, UdpRoute::Control.port(host_base)))
-        .await
-        .unwrap();
-    let host_ctrl_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        loop {
-            let Ok((n, peer)) = host_ctrl.recv_from(&mut buf).await else { break; };
-            let _ = host_ctrl.send_to(&buf[..n], peer).await;
-        }
-    });
-
-    let host_audio = UdpSocket::bind((Ipv4Addr::LOCALHOST, UdpRoute::Audio.port(host_base)))
-        .await
-        .unwrap();
-    let host_audio_task = tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        loop {
-            let Ok((n, peer)) = host_audio.recv_from(&mut buf).await else { break; };
-            let _ = host_audio.send_to(&buf[..n], peer).await;
-        }
-    });
-
-    // Client video receiver
-    let client_video = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    client_video
-        .connect((Ipv4Addr::LOCALHOST, UdpRoute::Video.port(client_base)))
-        .await
-        .unwrap();
-
-    // Warm up client UDP peer mappings
-    let client_ctrl = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    client_ctrl
-        .connect((Ipv4Addr::LOCALHOST, UdpRoute::Control.port(client_base)))
-        .await
-        .unwrap();
-    let client_audio = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    client_audio
-        .connect((Ipv4Addr::LOCALHOST, UdpRoute::Audio.port(client_base)))
-        .await
-        .unwrap();
-
-    let started = Instant::now();
-    client_video.send(b"start").await.unwrap();
-
-    let seconds = args.seconds;
-    let video_rx_task = tokio::spawn(async move {
-        let mut received = 0u32;
+    let video_rx = tokio::spawn(async move {
         let mut last_rx = started;
-        let mut buf = vec![0u8; 4096];
-        let deadline = Instant::now() + Duration::from_secs(seconds + 2);
-        while Instant::now() < deadline && received < expected_video {
-            match tokio::time::timeout(Duration::from_millis(400), client_video.recv(&mut buf)).await {
-                Ok(Ok(n)) if n == pkt_bytes => {
-                    received += 1;
-                    last_rx = Instant::now();
-                }
-                _ => break,
-            }
-        }
-        (received, last_rx.saturating_duration_since(started))
+        let mut max_gap = Duration::ZERO;
+        let received = receive_unique(
+            &client_video,
+            pkt_bytes,
+            expected_video,
+            deadline,
+            |_, now| {
+                max_gap = max_gap.max(now - last_rx);
+                last_rx = now;
+            },
+        )
+        .await?;
+        // Include a stalled tail up to the end of the load, excluding the drain grace period.
+        max_gap = max_gap.max((started + duration).saturating_duration_since(last_rx));
+        Ok::<_, io::Error>((received, last_rx - started, max_gap))
     });
+    let count = args.seconds as u32 * 50;
+    let ctrl = tokio::spawn(probes::<32>(client_ctrl, count, started, deadline));
+    let audio = tokio::spawn(probes::<160>(client_audio, count, started, deadline));
 
-    // Run 50 Hz control RTT probes and 50 Hz audio echoes concurrently with sequence matching.
-    let probes = (args.seconds as u32) * 50;
-    let ctrl_sock = std::sync::Arc::new(client_ctrl);
-    let ctrl_sent_times = std::sync::Arc::new(tokio::sync::Mutex::new(
-        std::collections::HashMap::<u32, Instant>::with_capacity(probes as usize),
-    ));
-    let ctrl_rx_task = {
-        let sock = ctrl_sock.clone();
-        let sent_times = ctrl_sent_times.clone();
-        tokio::spawn(async move {
-            let mut rtts = Vec::with_capacity(probes as usize);
-            let mut buf = [0u8; 128];
-            let deadline = Instant::now() + Duration::from_secs(seconds + 1);
-            while Instant::now() < deadline && rtts.len() < probes as usize {
-                match tokio::time::timeout(Duration::from_millis(250), sock.recv(&mut buf)).await {
-                    Ok(Ok(32)) => {
-                        let seq = u32::from_be_bytes(buf[..4].try_into().unwrap());
-                        if let Some(t0) = sent_times.lock().await.remove(&seq) {
-                            rtts.push(t0.elapsed().as_secs_f64() * 1000.0);
-                        }
-                    }
-                    _ => {
-                        if Instant::now() >= started + Duration::from_secs(seconds) {
-                            break;
-                        }
-                    }
-                }
-            }
-            rtts
-        })
-    };
-    let ctrl_tx_task = {
-        let sock = ctrl_sock;
-        let sent_times = ctrl_sent_times;
-        tokio::spawn(async move {
-            let probe_start = Instant::now();
-            for seq in 0..probes {
-                let target_time = probe_start + Duration::from_millis((seq as u64) * 20);
-                tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)).await;
-                let mut ping = [0u8; 32];
-                ping[..4].copy_from_slice(&seq.to_be_bytes());
-                sent_times.lock().await.insert(seq, Instant::now());
-                let _ = sock.send(&ping).await;
-            }
-        })
-    };
-
-    let audio_sock = std::sync::Arc::new(client_audio);
-    let audio_rx_task = {
-        let sock = audio_sock.clone();
-        tokio::spawn(async move {
-            let mut seen = std::collections::HashSet::<u32>::with_capacity(probes as usize);
-            let mut buf = [0u8; 256];
-            let deadline = Instant::now() + Duration::from_secs(seconds + 1);
-            while Instant::now() < deadline && seen.len() < probes as usize {
-                match tokio::time::timeout(Duration::from_millis(250), sock.recv(&mut buf)).await {
-                    Ok(Ok(160)) => {
-                        let seq = u32::from_be_bytes(buf[..4].try_into().unwrap());
-                        seen.insert(seq);
-                    }
-                    _ => {
-                        if Instant::now() >= started + Duration::from_secs(seconds) {
-                            break;
-                        }
-                    }
-                }
-            }
-            seen.len() as u32
-        })
-    };
-    let audio_tx_task = {
-        let sock = audio_sock;
-        tokio::spawn(async move {
-            let probe_start = Instant::now();
-            for seq in 0..probes {
-                let target_time = probe_start + Duration::from_millis((seq as u64) * 20);
-                tokio::time::sleep_until(tokio::time::Instant::from_std(target_time)).await;
-                let mut apkt = [0x44u8; 160];
-                apkt[..4].copy_from_slice(&seq.to_be_bytes());
-                let _ = sock.send(&apkt).await;
-            }
-        })
-    };
-
-    let _ = ctrl_tx_task.await;
-    let _ = audio_tx_task.await;
-    let (video_res, ctrl_res, audio_res) =
-        tokio::join!(video_rx_task, ctrl_rx_task, audio_rx_task);
-    let (video_received, video_dur) = video_res.unwrap();
-    let ctrl_rtts = ctrl_res.unwrap();
-    let audio_rx = audio_res.unwrap();
-    let elapsed = video_dur.as_secs_f64().max(args.seconds as f64);
-    let goodput_mbps = (video_received as f64) * (pkt_bytes as f64) * 8.0 / (elapsed * 1_000_000.0);
-
-    host_video_task.abort();
-    host_ctrl_task.abort();
-    host_audio_task.abort();
-
-    (
-        expected_video,
-        video_received,
-        goodput_mbps,
-        probes,
-        ctrl_rtts.len() as u32,
-        ctrl_rtts,
-        probes,
-        audio_rx,
-    )
+    let (tx, rx, ctrl, audio) = tokio::join!(video_tx, video_rx, ctrl, audio);
+    ctrl_echo.abort();
+    audio_echo.abort();
+    let sent = tx?;
+    if sent == 0 {
+        return Err(io::Error::other("video source sent no packets"));
+    }
+    let (received, video_duration, max_gap) = rx??;
+    let mut rtts = ctrl??;
+    rtts.sort_by(f64::total_cmp);
+    let audio_rx = audio??.len() as u32;
+    let elapsed = video_duration.max(duration).as_secs_f64();
+    Ok(BenchReport {
+        target: args.target.clone(),
+        congestion_control: if args.target == "legacy-bridge" {
+            "usrsctp-rfc2581".into()
+        } else {
+            format!("{:?}", args.cc).to_lowercase()
+        },
+        one_way_delay_ms: args.one_way_ms,
+        jitter_ms: args.jitter_ms,
+        loss_pct: args.loss_pct,
+        bandwidth_kbps: args.bandwidth_kbps,
+        target_video_mbps: args.video_mbps,
+        duration_secs: args.seconds,
+        video_packet_bytes: pkt_bytes,
+        video_expected_packets: expected_video,
+        video_sent_packets: sent,
+        video_received_packets: received,
+        video_delivery_pct: received as f64 * 100.0 / sent as f64,
+        video_goodput_mbps: received as f64 * pkt_bytes as f64 * 8.0 / (elapsed * 1_000_000.0),
+        video_max_gap_ms: max_gap.as_secs_f64() * 1000.0,
+        control_sent: count,
+        control_received: rtts.len() as u32,
+        control_delivery_pct: rtts.len() as f64 * 100.0 / count as f64,
+        control_rtt_p50_ms: percentile(&rtts, 0.50),
+        control_rtt_p95_ms: percentile(&rtts, 0.95),
+        control_rtt_max_ms: rtts.last().copied(),
+        audio_sent: count,
+        audio_received: audio_rx,
+        audio_delivery_pct: audio_rx as f64 * 100.0 / count as f64,
+        quic_pmtu: None,
+        quic_max_datagram_size: None,
+        quic_max_udp_payload_bytes: None,
+        quic_lost_packets: None,
+        host_video: None,
+        client_video_received_packets: None,
+    })
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() {
+async fn main() -> io::Result<()> {
     let args = parse_args();
+    let profile = args.network_profile();
     let host_base = find_free_base_port(44100);
     let client_base = find_free_base_port(host_base + 64);
     let sidecar = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let sidecar_port = sidecar.local_addr().unwrap().port();
 
-    let (report, _keep_sidecar) = if args.target == "wan-tunnel" {
+    let report = if args.target == "wan-tunnel" {
         let host_id = generate_identity("bench.host");
         let client_id = generate_identity("bench.client");
         let tuning = TransportTuning {
@@ -366,25 +427,8 @@ async fn main() {
         .await
         .unwrap();
 
-        let needs_proxy = args.one_way_ms > 0
-            || args.jitter_ms > 0
-            || args.loss_pct > 0.0
-            || args.bandwidth_kbps.is_some();
-        let proxy = if needs_proxy {
-            Some(
-                UdpImpairmentProxy::start(
-                    host.local_addr(),
-                    NetworkProfile {
-                        one_way_delay: Duration::from_millis(args.one_way_ms),
-                        jitter: Duration::from_millis(args.jitter_ms),
-                        loss_rate: args.loss_pct / 100.0,
-                        bandwidth_kbps: args.bandwidth_kbps,
-                        seed: 120,
-                    },
-                )
-                .await
-                .unwrap(),
-            )
+        let proxy = if let Some(profile) = profile {
+            Some(UdpImpairmentProxy::start(host.local_addr(), profile).await?)
         } else {
             None
         };
@@ -406,131 +450,76 @@ async fn main() {
         .await
         .unwrap();
 
-        let (exp_v, rx_v, goodput, c_sent, c_rx, mut rtts, a_sent, a_rx) =
-            run_workload(host_base, client_base, &args).await;
-        let tel = client.telemetry();
-        rtts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-        let report = BenchReport {
-            target: "wan-tunnel".into(),
-            congestion_control: format!("{:?}", args.cc).to_lowercase(),
-            one_way_delay_ms: args.one_way_ms,
-            jitter_ms: args.jitter_ms,
-            loss_pct: args.loss_pct,
-            bandwidth_kbps: args.bandwidth_kbps,
-            target_video_mbps: args.video_mbps,
-            duration_secs: args.seconds,
-            video_packet_bytes: args.video_packet_bytes,
-            video_expected_packets: exp_v,
-            video_received_packets: rx_v,
-            video_delivery_pct: (rx_v as f64) * 100.0 / (exp_v as f64),
-            video_goodput_mbps: goodput,
-            control_sent: c_sent,
-            control_received: c_rx,
-            control_delivery_pct: (c_rx as f64) * 100.0 / (c_sent as f64),
-            control_rtt_p50_ms: percentile(&rtts, 0.50),
-            control_rtt_p95_ms: percentile(&rtts, 0.95),
-            control_rtt_max_ms: *rtts.last().unwrap_or(&0.0),
-            audio_sent: a_sent,
-            audio_received: a_rx,
-            audio_delivery_pct: (a_rx as f64) * 100.0 / (a_sent as f64),
-            quic_pmtu: tel.quic.as_ref().map(|q| q.current_mtu),
-            quic_max_datagram_size: tel.quic.as_ref().map(|q| q.max_datagram_size),
-        };
+        let mut report = run_workload(host_base, client_base, &args).await;
+        if let Ok(report) = &mut report {
+            let tel = host.telemetry();
+            if let Some(path) = tel.quic {
+                report.quic_pmtu = Some(path.current_mtu);
+                report.quic_max_datagram_size = Some(path.max_datagram_size);
+                report.quic_max_udp_payload_bytes = Some(path.max_datagram_size.saturating_sub(1));
+                report.quic_lost_packets = Some(path.lost_packets);
+            }
+            report.host_video = Some(tel.video);
+            report.client_video_received_packets = Some(client.telemetry().video.recv_packets);
+        }
 
         client.shutdown().await;
         if let Some(p) = proxy {
             p.shutdown().await;
         }
         host.shutdown().await;
-        (report, sidecar)
+        report?
     } else if args.target == "legacy-bridge" {
-        let bin = args.bridge_bin.as_ref().expect("--bridge-bin is required for legacy-bridge");
-        let work = env::temp_dir().join(format!("fl-legacy-bench-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        let hdir = work.join("host");
-        let cdir = work.join("client");
-        std::fs::create_dir_all(&hdir).unwrap();
-        std::fs::create_dir_all(&cdir).unwrap();
-
-        let mut hproc = Command::new(bin)
-            .args([
-                "--role", "host",
-                "--base", &host_base.to_string(),
-                "--sidecar-port", &sidecar_port.to_string(),
-                "--signal-dir", hdir.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut cproc = Command::new(bin)
-            .args([
-                "--role", "client",
-                "--base", &client_base.to_string(),
-                "--signal-dir", cdir.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        // Exchange SDPs just like test_bridge.py
-        let wait_file = |p: &PathBuf| {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while !p.is_file() {
-                assert!(Instant::now() < deadline, "timed out waiting for {}", p.display());
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            std::fs::read(p).unwrap()
-        };
-        let offer = wait_file(&cdir.join("local.sdp"));
-        std::fs::write(hdir.join("remote.sdp"), offer).unwrap();
-        let answer = wait_file(&hdir.join("local.sdp"));
-        std::fs::write(cdir.join("remote.sdp"), answer).unwrap();
-        let _ = wait_file(&hdir.join("ready"));
-        let _ = wait_file(&cdir.join("ready"));
-
-        let (exp_v, rx_v, goodput, c_sent, c_rx, mut rtts, a_sent, a_rx) =
-            run_workload(host_base, client_base, &args).await;
-        rtts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-        let _ = std::fs::write(hdir.join("stop"), []);
-        let _ = std::fs::write(cdir.join("stop"), []);
-        let _ = hproc.wait();
-        let _ = cproc.wait();
-        let _ = std::fs::remove_dir_all(&work);
-
-        let report = BenchReport {
-            target: "legacy-bridge".into(),
-            congestion_control: "usrsctp-rfc2581".into(),
-            one_way_delay_ms: 0,
-            jitter_ms: 0,
-            loss_pct: 0.0,
-            bandwidth_kbps: None,
-            target_video_mbps: args.video_mbps,
-            duration_secs: args.seconds,
-            video_packet_bytes: args.video_packet_bytes,
-            video_expected_packets: exp_v,
-            video_received_packets: rx_v,
-            video_delivery_pct: (rx_v as f64) * 100.0 / (exp_v as f64),
-            video_goodput_mbps: goodput,
-            control_sent: c_sent,
-            control_received: c_rx,
-            control_delivery_pct: (c_rx as f64) * 100.0 / (c_sent as f64),
-            control_rtt_p50_ms: percentile(&rtts, 0.50),
-            control_rtt_p95_ms: percentile(&rtts, 0.95),
-            control_rtt_max_ms: *rtts.last().unwrap_or(&0.0),
-            audio_sent: a_sent,
-            audio_received: a_rx,
-            audio_delivery_pct: (a_rx as f64) * 100.0 / (a_sent as f64),
-            quic_pmtu: None,
-            quic_max_datagram_size: None,
-        };
-        (report, sidecar)
+        legacy::run(&args, host_base, client_base, sidecar_port, profile).await?
     } else {
         panic!("unknown --target {}", args.target);
     };
 
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retries_lost_video_trigger() -> io::Result<()> {
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let proxy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        client.connect(proxy.local_addr()?).await?;
+        let relay = async {
+            let mut buf = [0; 32];
+            proxy.recv_from(&mut buf).await?;
+            let (n, _) = proxy.recv_from(&mut buf).await?;
+            proxy.send_to(&buf[..n], host.local_addr()?).await
+        };
+        let (peer, _) = tokio::try_join!(video_peer(&host, &client), relay)?;
+        assert_eq!(peer, proxy.local_addr()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counts_unique_packets_after_long_gap() -> io::Result<()> {
+        let rx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let tx = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        tx.connect(rx.local_addr()?).await?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let send = async {
+            for seq in [1u32, 1, 99] {
+                tx.send(&seq.to_be_bytes()).await?;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send(&0u32.to_be_bytes()).await
+        };
+        let mut ids = Vec::new();
+        let recv = receive_unique(&rx, 4, 2, deadline, |packet, _| {
+            ids.push(u32::from_be_bytes(packet.try_into().unwrap()));
+        });
+        let (received, _) = tokio::try_join!(recv, send)?;
+        assert_eq!(received, 2);
+        assert_eq!(ids, [1, 0]);
+        Ok(())
+    }
 }

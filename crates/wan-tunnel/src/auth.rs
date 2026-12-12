@@ -32,10 +32,12 @@ pub struct Identity {
 impl Identity {
     /// Load an endpoint identity from PEM-encoded certificate and private key bytes.
     pub fn from_pem(cert_pem: &[u8], key_pem: &[u8]) -> io::Result<Self> {
-        let cert = CertificateDer::from_pem_slice(cert_pem)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid cert PEM: {e}")))?;
-        let key = PrivateKeyDer::from_pem_slice(key_pem)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid key PEM: {e}")))?;
+        let cert = CertificateDer::from_pem_slice(cert_pem).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid cert PEM: {e}"))
+        })?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("invalid key PEM: {e}"))
+        })?;
         Ok(Self::from_der(cert, key))
     }
 
@@ -233,7 +235,12 @@ pub fn build_server_config(
         .map_err(|e| io::Error::other(format!("TLS 1.3 server config failed: {e}")))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![identity.cert.clone()], identity.key.clone_key())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid host identity: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid host identity: {e}"),
+            )
+        })?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::other(format!("QUIC server crypto failed: {e}")))?;
@@ -260,7 +267,12 @@ pub fn build_client_config(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid client identity: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid client identity: {e}"),
+            )
+        })?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::other(format!("QUIC client crypto failed: {e}")))?;
