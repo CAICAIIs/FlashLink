@@ -1,9 +1,10 @@
 //! Both the Windows button and remote controls use one machine-wide display transaction.
 use super::{Event, PrivacyControl, PrivacySetup, SetupAction};
 use crate::{
-    lan::{Nearby, PrivacyOp, StreamOp},
+    lan::{Nearby, PrivacyOp, StreamOp, VirtualSize},
     management::{Api, MediaSession},
     privacy::{self, Guard},
+    privacy_display::Topology,
     privacy_driver::Readiness,
     privacy_time::STALE,
 };
@@ -21,6 +22,31 @@ type SessionKey = (Owner, u32);
 
 fn key(session: &MediaSession) -> SessionKey {
     (session.owner, session.id)
+}
+
+// Report the desktop source in pixels, independent of the stream size, panel
+// timings and Windows DPI. A selected secondary capture is not the primary.
+fn desktop_reply(
+    primary: Option<(u32, u32)>,
+    private: bool,
+    modes: &[VirtualSize],
+) -> Result<String, String> {
+    let (width, height) = primary.ok_or("无法读取当前主屏分辨率")?;
+    let kind = if private { "VIRTUAL" } else { "PRIMARY" };
+    let mut reply = format!("DESKTOP/1 OK {width} {height} {kind}");
+    // Optional hints only. Leave room for the newline in Android's 512-byte reader.
+    if private {
+        for mode in modes {
+            let (w, h) = mode.pixels();
+            let field = format!(" {w}x{h}");
+            if reply.len() + field.len() >= 512 {
+                break;
+            }
+            reply.push_str(&field);
+        }
+    }
+    reply.push('\n');
+    Ok(reply)
 }
 
 fn caller(
@@ -45,6 +71,10 @@ fn heartbeat(nearby: &Nearby, session: &MediaSession) -> Option<Instant> {
     nearby
         .heartbeat(&session.owner)
         .filter(|t| *t >= session.started_by && t.elapsed() < STALE)
+}
+
+fn sole_viewer(online: &[MediaSession], request: &MediaSession, received_at: Instant) -> bool {
+    matches!(online, [current] if key(current) == key(request) && received_at >= current.started_by)
 }
 
 // A controller sends LEAVE before shutting down its media transport. Two near-simultaneous
@@ -270,6 +300,49 @@ impl<'a> PrivacySession<'a> {
                 let op = match &request.op {
                     StreamOp::Privacy(op) => *op,
                     StreamOp::Gamepad => return Ok(gamepad_reply.to_owned()),
+                    StreamOp::VirtualDesktop(size) => {
+                        // A mode change affects all viewers. Recheck the live engine and
+                        // pairing list after any earlier command in this batch.
+                        if !self.confirmed
+                            || !sole_viewer(online, &session, request.received_at)
+                            || !sole_viewer(&self.running()?, &session, request.received_at)
+                        {
+                            return Err("防窥模式未就绪或有其他串流会话".into());
+                        }
+                        let beat = heartbeat(self.nearby, &session).ok_or("串流连接已过期")?;
+                        let guard = self
+                            .guard
+                            .as_mut()
+                            .filter(|g| !g.ending())
+                            .ok_or("防窥模式未就绪")?;
+                        guard.beat(beat);
+                        if !guard.resize(*size, request.deadline) {
+                            return Err("无法切换防窥桌面分辨率".into());
+                        }
+                        return desktop_reply(Some(size.pixels()), true, &[]);
+                    }
+                    StreamOp::Desktop => {
+                        let now = Topology::active()?;
+                        if let Some(guard) = &self.guard {
+                            if !self.confirmed
+                                || guard.ending()
+                                || now.path_count() != 1
+                                || now.primary_is_physical()
+                            {
+                                return Err("防窥显示器正在切换".into());
+                            }
+                        }
+                        let modes = if self.guard.is_some() {
+                            now.virtual_sizes()
+                        } else {
+                            Vec::new()
+                        };
+                        return desktop_reply(
+                            now.primary_resolution(),
+                            self.guard.is_some(),
+                            &modes,
+                        );
+                    }
                     StreamOp::Displays(selection) => {
                         if self.guard.is_some()
                             || self.requested_owner.is_some()
@@ -313,6 +386,9 @@ impl<'a> PrivacySession<'a> {
                 .reply
                 .send(reply.unwrap_or_else(|e| match request.op {
                     StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n".to_owned(),
+                    StreamOp::Desktop | StreamOp::VirtualDesktop(_) => {
+                        "DESKTOP/1 UNAVAILABLE\n".to_owned()
+                    }
                     StreamOp::Gamepad => {
                         format!("GAMEPAD/1 UNAVAILABLE {}\n", e.replace(['\r', '\n'], " "))
                     }
@@ -351,12 +427,45 @@ impl<'a> PrivacySession<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_reply_distinguishes_main_and_current_private_desktop() {
+        assert_eq!(
+            desktop_reply(Some((2560, 1600)), false, &[]).unwrap(),
+            "DESKTOP/1 OK 2560 1600 PRIMARY\n"
+        );
+        assert_eq!(
+            desktop_reply(Some((1920, 1200)), true, &[]).unwrap(),
+            "DESKTOP/1 OK 1920 1200 VIRTUAL\n"
+        );
+        assert!(desktop_reply(None, false, &[]).is_err());
+        let phone = VirtualSize::new(2400, 1080).unwrap();
+        assert_eq!(
+            desktop_reply(Some((1920, 1200)), true, &[phone]).unwrap(),
+            "DESKTOP/1 OK 1920 1200 VIRTUAL 2400x1080\n"
+        );
+        let bounded = desktop_reply(Some((1920, 1200)), true, &[phone; 100]).unwrap();
+        assert!(bounded.len() <= 512 && bounded.ends_with(" 2400x1080\n"));
+    }
+
     fn stream(owner: u8, id: u32, started_by: Instant) -> MediaSession {
         MediaSession {
             owner: [owner; 32],
             id,
             started_by,
         }
+    }
+
+    #[test]
+    fn a_virtual_mode_change_requires_the_same_single_live_session() {
+        let now = Instant::now();
+        let phone = stream(1, 10, now);
+        let tablet = stream(2, 11, now);
+        assert!(sole_viewer(&[phone], &phone, now));
+        assert!(!sole_viewer(&[], &phone, now));
+        assert!(!sole_viewer(&[tablet, phone], &phone, now));
+        assert!(!sole_viewer(&[tablet], &phone, now));
+        assert!(!sole_viewer(&[stream(1, 11, now)], &phone, now));
+        assert!(!sole_viewer(&[stream(1, 10, now + STALE)], &phone, now));
     }
 
     #[test]

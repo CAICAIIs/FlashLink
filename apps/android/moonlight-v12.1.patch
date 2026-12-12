@@ -2072,6 +2072,15 @@ diff --git a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration
      private static final String DEFAULT_FRAME_PACING = "latency";
      private static final boolean DEFAULT_ABSOLUTE_MOUSE_MODE = false;
      private static final boolean DEFAULT_ENABLE_AUDIO_FX = false;
+@@ -174,7 +160,7 @@
+             return false;
+         }
+ 
+-        return true;
++        return !com.limelight.FlashLinkVideoMode.isExtraPreset(width, height);
+     }
+ 
+     // If we have a screen that has semi-square dimensions, we may want to change our behavior
 @@ -336,6 +322,14 @@
          return context.getResources().getConfiguration().smallestScreenWidthDp < 500;
      }

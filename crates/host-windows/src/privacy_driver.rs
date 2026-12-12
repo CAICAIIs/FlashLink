@@ -327,6 +327,37 @@ fn bind(inf: &Path) -> io::Result<bool> {
 
 const DEFAULT_SETTINGS: &str = include_str!("../assets/mttvdd/vdd_settings.xml");
 
+// The bundled XML is hash-pinned to the upstream driver. Merge these desktop
+// modes into both fresh and existing FlashLink-managed settings at setup time.
+const DESKTOP_PRESETS: &[(u32, u32)] = &[
+    (1280, 720),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    (1280, 800),
+    (1600, 1000),
+    (1920, 1200),
+    (2560, 1600),
+    (1440, 960),
+    (1920, 1280),
+    (2160, 1440),
+    (3000, 2000),
+    (2560, 1080),
+    (3440, 1440),
+    (1024, 768),
+    (1600, 1200),
+    (2048, 1536),
+    // Common landscape controller sizes for matching the virtual display.
+    (1560, 720),
+    (2340, 1080),
+    (2532, 1170),
+    (3120, 1440),
+    (1600, 720),
+    (2400, 1080),
+    (3200, 1440),
+];
+
 // Only the elevated helper writes the protected settings file.
 fn settings_with_modes(settings: &str, modes: &[(u32, u32)]) -> io::Result<String> {
     let (prefix, suffix) = settings
@@ -365,7 +396,7 @@ fn settings_with_modes(settings: &str, modes: &[(u32, u32)]) -> io::Result<Strin
             known.insert((w, h));
         }
     }
-    for &(width, height) in modes {
+    for &(width, height) in modes.iter().chain(DESKTOP_PRESETS) {
         if width > 0 && height > 0 && known.insert((width, height)) {
             result.push_str(&format!("<resolution><width>{width}</width><height>{height}</height><refresh_rate>60</refresh_rate></resolution>\n    "));
         }
@@ -823,11 +854,22 @@ mod tests {
 
     #[test]
     fn installer_adds_each_connected_desktop_size_once_and_preserves_existing_modes() {
-        let sizes = [(3840, 2160), (1600, 2560), (3440, 1440), (1600, 2560)];
+        let sizes = [(3840, 2160), (1600, 2560), (2560, 1600), (1600, 2560)];
         let updated = settings_with_modes(DEFAULT_SETTINGS, &sizes).unwrap();
-        assert_eq!(updated.matches("<width>1600</width>").count(), 1);
+        for (width, height) in [
+            (1600, 2560),
+            (2560, 1600),
+            (1920, 1200),
+            (2160, 1440),
+            (3440, 1440),
+            (2048, 1536),
+            (2532, 1170),
+            (2400, 1080),
+        ] {
+            let mode = format!("<width>{width}</width><height>{height}</height>");
+            assert_eq!(updated.matches(&mode).count(), 1, "{mode}");
+        }
         assert_eq!(updated.matches("<width>3840</width>").count(), 1);
-        assert!(updated.contains("<width>3440</width><height>1440</height>"));
         assert_eq!(settings_with_modes(&updated, &sizes).unwrap(), updated);
     }
 
@@ -847,13 +889,20 @@ mod tests {
         let existing = DEFAULT_SETTINGS
             .replace("</resolutions>", "<resolution><width>3440</width><height>1440</height><refresh_rate>75</refresh_rate></resolution></resolutions>")
             .replace("<logging>false", "<logging>true");
-        assert_eq!(
-            settings_with_modes(&existing, &[]).unwrap(),
-            existing.replace("<g_refresh_rate>244", "<g_refresh_rate>240")
-        );
+        let upgraded = settings_with_modes(&existing, &[]).unwrap();
+        assert!(upgraded.contains("<g_refresh_rate>240"));
+        assert!(upgraded.contains("<logging>true"));
+        assert!(upgraded.contains("<width>3440</width><height>1440</height><refresh_rate>75"));
+        assert_eq!(upgraded.matches("<width>3440</width>").count(), 1);
+        assert!(upgraded.contains("<width>2560</width><height>1600</height>"));
+        assert_eq!(settings_with_modes(&upgraded, &[]).unwrap(), upgraded);
 
         let customized =
             existing.replace("</global>", "<g_refresh_rate>75</g_refresh_rate></global>");
-        assert_eq!(settings_with_modes(&customized, &[]).unwrap(), customized);
+        let merged = settings_with_modes(&customized, &[]).unwrap();
+        assert_eq!(
+            merged.split_once("</global>").unwrap().0,
+            customized.split_once("</global>").unwrap().0
+        );
     }
 }

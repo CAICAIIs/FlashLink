@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
 public final class FlashLinkGame extends Game {
@@ -72,6 +73,10 @@ public final class FlashLinkGame extends Game {
     private final Runnable privacyPoll = () -> privacy().poll();
     private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
     private Future<?> displayTask;
+    // A display list refresh can supersede another refresh, never an explicit virtual mode request.
+    private Future<?> virtualMatchTask;
+    private int virtualMatchToken;
+    private FlashLinkPrivacyLease requestedVirtualLease;
     private final Runnable displayPoll = () -> displays().poll();
     private final ExecutorService gamepadSender = Executors.newSingleThreadExecutor();
     private Future<?> gamepadStatusTask;
@@ -229,7 +234,8 @@ public final class FlashLinkGame extends Game {
     }
 
     private boolean waitingForSetting() {
-        return liveBitrate.waiting() || liveFps.waiting() || liveSize.waiting() || resolution.pending();
+        return liveBitrate.waiting() || liveFps.waiting() || liveSize.waiting() || resolution.pending()
+                || virtualMatchTask != null;
     }
 
     private void notifySetting(String message) {
@@ -248,6 +254,10 @@ public final class FlashLinkGame extends Game {
 
     void showQualitySettings() {
         if (liveBitrate.state() == FlashLinkLiveSetting.State.CLOSED) return;
+        if (virtualMatchTask != null) {
+            notifySetting("正在确认防窥虚拟屏分辨率…");
+            return;
+        }
         if (liveBitrate.probing() || liveFps.probing() || liveSize.probing()) {
             openQualityWhenReady = true;
             liveBitrate.probe();
@@ -264,7 +274,30 @@ public final class FlashLinkGame extends Game {
         new FlashLinkQualityDialog(this, activeQuality).show();
     }
 
+    void queryDesktopMode(Consumer<FlashLinkVideoMode.Desktop> onResult) {
+        FlashLinkPrivacyLease lease = privacyLease;
+        if (lease == null || displaySender.isShutdown()) {
+            onResult.accept(null);
+            return;
+        }
+        displaySender.execute(() -> {
+            FlashLinkVideoMode.Desktop result = null;
+            try {
+                result = lease.desktopMode();
+            } catch (Exception error) {
+                Log.d(LOG, "Desktop mode unavailable: " + error.getClass().getSimpleName());
+            }
+            FlashLinkVideoMode.Desktop desktop = result;
+            timer.post(() -> {
+                if (privacyLease == lease && !isFinishing() && !isDestroyed() && !displaySender.isShutdown()) {
+                    onResult.accept(desktop);
+                }
+            });
+        });
+    }
+
     private void closeLiveSettings() {
+        cancelVirtualMatch();
         displays.menu(false);
         timer.removeCallbacks(displayPoll);
         displaySender.shutdownNow();
@@ -362,6 +395,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void onStreamSizePresented(int width, int height) {
         if (activeQuality == null || isFinishing()) return;
         if (activeQuality.width != width || activeQuality.height != height) {
+            if (virtualMatchTask != null) cancelVirtualMatch();
             updateStreamSize(width, height);
             activeQuality = new FlashLinkQuality(width, height, activeQuality.fps, activeQuality.bitrateKbps);
         }
@@ -371,6 +405,7 @@ public final class FlashLinkGame extends Game {
 
     @Override protected void recoverOversizedStream(int size) {
         if (resolution.inputTooSmall(size)) {
+            cancelVirtualMatch();
             requestedQuality = null;
             notifySetting("新尺寸的画面超出解码缓冲，正在尝试恢复上次分辨率。");
         }
@@ -457,6 +492,7 @@ public final class FlashLinkGame extends Game {
     }
 
     private void requestDisplays(long token, String id) {
+        if (id != null) cancelVirtualMatch();
         FlashLinkPrivacyLease lease = privacyLease;
         timer.removeCallbacks(displayPoll);
         if (displayTask != null) displayTask.cancel(false);
@@ -489,6 +525,7 @@ public final class FlashLinkGame extends Game {
     }
 
     private void sendPrivacy(FlashLinkPrivacyControl.Action action) {
+        if (action != FlashLinkPrivacyControl.Action.QUERY) cancelVirtualMatch();
         FlashLinkPrivacyLease lease = privacyLease;
         // Keep media and heartbeats alive until Windows accepts the voluntary exit or the deadline expires.
         if (action.leaving()) timer.postDelayed(() -> privacy.complete(action, null), 3000);
@@ -575,13 +612,19 @@ public final class FlashLinkGame extends Game {
         return null;
     }
 
-    void applyQuality(FlashLinkQuality selected) {
+    void applyQuality(FlashLinkQuality selected, boolean matchVirtual) {
         if (tools == null || activeQuality == null || waitingForSetting() || requestedQuality != null) return;
+        if (isFinishing() || isDestroyed() || switchingToIce || privacy.leaving() || displaySender.isShutdown()) return;
         String reason = liveQualityRestriction(selected);
         if (reason != null) {
             notifySetting(reason);
             return;
         }
+        if (matchVirtual && privacyLease == null) {
+            notifySetting("无法确认当前防窥会话，请重新打开画面设置。");
+            return;
+        }
+        requestedVirtualLease = matchVirtual ? privacyLease : null;
         requestedQuality = selected;
         continueQualityChange();
     }
@@ -592,7 +635,11 @@ public final class FlashLinkGame extends Game {
         FlashLinkLiveSetting.Kind next = activeQuality.nextChange(target);
         if (next == null) {
             requestedQuality = null;
-            notifySetting("画质已切换至 " + activeQuality.displayText());
+            // Only here have all requested media settings (including decoded size) been confirmed.
+            FlashLinkPrivacyLease lease = requestedVirtualLease;
+            requestedVirtualLease = null;
+            if (lease != null) matchVirtualDisplay(lease, target);
+            else notifySetting("画质已切换至 " + activeQuality.displayText());
             return;
         }
         boolean queued;
@@ -614,8 +661,50 @@ public final class FlashLinkGame extends Game {
     }
 
     private void failQualityChange(String reason) {
+        cancelVirtualMatch();
         requestedQuality = null;
         notifySetting(reason + " 上次确认的画质为 " + activeQuality.displayText());
+    }
+
+    private void matchVirtualDisplay(FlashLinkPrivacyLease lease, FlashLinkQuality target) {
+        if (lease != privacyLease || displaySender.isShutdown() || privacy.leaving()
+                || switchingToIce || isFinishing() || isDestroyed()) return;
+        int token = ++virtualMatchToken;
+        // Include time queued behind an earlier display operation. A timeout never triggers a retry.
+        long deadline = SystemClock.elapsedRealtime() + FlashLinkPrivacyLease.VIRTUAL_MODE_TIMEOUT_MS;
+        Runnable timeout = () -> finishVirtualMatch(token, lease, target, false);
+        timer.postDelayed(timeout, FlashLinkPrivacyLease.VIRTUAL_MODE_TIMEOUT_MS);
+        virtualMatchTask = displaySender.submit(() -> {
+            boolean matched = false;
+            try {
+                if (SystemClock.elapsedRealtime() < deadline) {
+                    matched = lease.matchVirtualMode(target.width, target.height);
+                }
+            } catch (Exception error) {
+                Log.d(LOG, "Virtual display mode unconfirmed: " + error.getClass().getSimpleName());
+            }
+            boolean confirmed = matched;
+            timer.post(() -> {
+                timer.removeCallbacks(timeout);
+                finishVirtualMatch(token, lease, target, confirmed);
+            });
+        });
+    }
+
+    private void finishVirtualMatch(int token, FlashLinkPrivacyLease lease, FlashLinkQuality target, boolean confirmed) {
+        if (token != virtualMatchToken || virtualMatchTask == null) return;
+        cancelVirtualMatch();
+        if (privacyLease != lease || !target.equals(activeQuality) || isDestroyed()) return;
+        notifySetting(confirmed ? "串流与防窥虚拟屏已匹配 " + target.width + " × " + target.height
+                : "串流已设置，虚拟屏未确认。可在 Windows 显示设置中手动调整。");
+    }
+
+    private void cancelVirtualMatch() {
+        requestedVirtualLease = null;
+        if (virtualMatchTask != null) {
+            virtualMatchTask.cancel(true);
+            virtualMatchTask = null;
+        }
     }
 
     @Override public void connectionTerminated(int code) {
@@ -673,6 +762,7 @@ public final class FlashLinkGame extends Game {
 
     private void switchToIce() {
         if (switchingToIce || isFinishing() || isDestroyed()) return;
+        cancelVirtualMatch();
         switchingToIce = true;
         stopConnectionForQuality(() -> endWith(RETRY_WITH_ICE, 0));
     }
@@ -1034,6 +1124,7 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
     }
     private void closeLease(boolean ended) {
+        cancelVirtualMatch();
         if (privacyLease != null) {
             privacyLease.close(ended);
             privacyLease = null;

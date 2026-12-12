@@ -30,6 +30,15 @@ public final class FlashLinkQualityTest {
         assert new FlashLinkQuality(1920, 1080, 30, 12500).nextChange(target) == FlashLinkLiveSetting.Kind.BITRATE;
         assert target.nextChange(target) == null;
         assert target.nextChange(previous) == FlashLinkLiveSetting.Kind.RESOLUTION;
+        // Matching the stream requires a virtual display reply with both exact dimensions.
+        FlashLinkVideoMode.Desktop virtual = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1920 1080 VIRTUAL");
+        assert virtual.matchesVirtual(target.width, target.height);
+        assert !virtual.matchesVirtual(previous.width, previous.height);
+        assert !virtual.matchesVirtual(target.width, 1200);
+        assert !FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1920 1080 PRIMARY")
+                .matchesVirtual(target.width, target.height);
+        assert FlashLinkVideoMode.Desktop.parse("DESKTOP/1 UNAVAILABLE") == null;
+        assert FlashLinkVideoMode.Desktop.parse("NO") == null;
         assert FlashLinkQuality.mbps(500).equals("0.5");
         assert FlashLinkQuality.mbps(150000).equals("150");
         assert previous.playbackSummary().equals("自定义 · 2280 × 1080 · 59 帧/秒 · 12.5 Mbps");

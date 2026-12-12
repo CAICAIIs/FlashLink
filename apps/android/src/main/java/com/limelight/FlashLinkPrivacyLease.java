@@ -16,6 +16,7 @@ import static com.limelight.FlashLinkPairedConnection.exchange;
 /** Controller-only playback can wait for an initial mute confirmation. Heartbeats run off the UI thread. */
 final class FlashLinkPrivacyLease {
     private static final int INTERVAL_MS = 1800;
+    static final int VIRTUAL_MODE_TIMEOUT_MS = 5500;
     private final Context app;
     private final String host;
     private final int base;
@@ -143,6 +144,23 @@ final class FlashLinkPrivacyLease {
         return exchange(tls(), host, base, "FLASHLINK_DISPLAYS/1 " + request,
                 FlashLinkDisplayControl::readReply, 5500,
                 FlashLinkDiscovery.resolveBinding(app, route, host));
+    }
+
+    FlashLinkVideoMode.Desktop desktopMode() throws Exception {
+        String reply = exchange(tls(), host, base, "FLASHLINK_DESKTOP/1 query",
+                FlashLinkDisplayControl::readLine, 2500, FlashLinkDiscovery.resolveBinding(app, route, host));
+        return FlashLinkVideoMode.Desktop.parse(reply);
+    }
+
+    boolean matchVirtualMode(int width, int height) throws Exception {
+        synchronized (this) {
+            if (!"live".equals(session.phase())) return false;
+        }
+        // Never hold the lease lock during a display change. The heartbeat must continue.
+        String reply = exchange(tls(), host, base, "FLASHLINK_DESKTOP/1 virtual " + width + " " + height,
+                FlashLinkDisplayControl::readLine, VIRTUAL_MODE_TIMEOUT_MS, FlashLinkDiscovery.resolveBinding(app, route, host));
+        FlashLinkVideoMode.Desktop desktop = FlashLinkVideoMode.Desktop.parse(reply);
+        return desktop != null && desktop.matchesVirtual(width, height);
     }
 
     FlashLinkGamepadStatus.Reply gamepadStatus() throws Exception {

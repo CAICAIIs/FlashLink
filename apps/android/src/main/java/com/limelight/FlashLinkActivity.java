@@ -57,14 +57,8 @@ public final class FlashLinkActivity extends FlutterActivity {
             return;
         }
         Display.Mode panel = getWindowManager().getDefaultDisplay().getMode();
-        int longEdge = Math.max(panel.getPhysicalWidth(), panel.getPhysicalHeight());
-        int shortEdge = Math.min(panel.getPhysicalWidth(), panel.getPhysicalHeight());
-        String resolution = "1280x720";
-        if (longEdge >= 2560 && shortEdge >= 1440) {
-            resolution = "2560x1440";
-        } else if (longEdge >= 1920 && shortEdge >= 1080) {
-            resolution = "1920x1080";
-        }
+        String resolution = FlashLinkVideoMode.landscape(panel.getPhysicalWidth(), panel.getPhysicalHeight())
+                .initialResolution(getResources().getStringArray(R.array.resolution_values));
         settings.edit().putString("list_resolution", resolution).apply();
     }
 

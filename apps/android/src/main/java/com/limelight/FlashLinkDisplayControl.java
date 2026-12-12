@@ -166,7 +166,7 @@ final class FlashLinkDisplayControl {
         return result;
     }
 
-    private static String readLine(InputStream input) throws IOException {
+    static String readLine(InputStream input) throws IOException {
         byte[] data = new byte[512];
         for (int i = 0; i < data.length; i++) {
             int b = input.read();

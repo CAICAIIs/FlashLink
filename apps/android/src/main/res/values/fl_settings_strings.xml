@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="fl_settings_title">播放设置</string>
+    <string name="fl_resolution_title">串流分辨率</string>
+    <string name="fl_resolution_local">跟随本机</string>
+    <string name="fl_resolution_remote">跟随被控端</string>
+    <string name="fl_resolution_local_ratio">按本机比例</string>
+    <string name="fl_resolution_remote_ratio">按被控端比例</string>
+    <string name="fl_resolution_other">其他比例</string>
+    <string name="fl_resolution_manual">其他分辨率</string>
+    <string name="fl_resolution_count">%1$d 档</string>
     <string name="fl_settings_back">返回</string>
     <string name="fl_peripherals">外设与手柄</string>
     <string name="fl_advanced">高级设置</string>

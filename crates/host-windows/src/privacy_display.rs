@@ -1,3 +1,4 @@
+use super::lan::VirtualSize;
 use super::privacy_display_plan::{
     candidate_sort_key, canonical_source_groups, classify_device_bus, classify_monitor_path_tag,
     combine_mttvdd_identity, dpi_scale_percent, format_available_target_log, format_call_log,
@@ -144,7 +145,7 @@ fn read_settled_refresh_rate(
 }
 
 impl PlanAttempt {
-    fn matches(&self, now: &Topology) -> bool {
+    fn is_only_target(&self, now: &Topology) -> bool {
         let [path] = now.paths.as_slice() else {
             return false;
         };
@@ -153,11 +154,11 @@ impl PlanAttempt {
         actual.adapterId.HighPart == wanted.adapterId.HighPart
             && actual.adapterId.LowPart == wanted.adapterId.LowPart
             && actual.id == wanted.id
-            && now.primary_resolution() == self.topology.primary_resolution()
     }
 
     fn observed_rate(&self, now: &Topology) -> Option<DISPLAYCONFIG_RATIONAL> {
-        if !self.matches(now)
+        if !self.is_only_target(now)
+            || now.primary_resolution()? != self.topology.primary_resolution()?
             || now.paths[0].targetInfo.rotation != self.topology.paths[0].targetInfo.rotation
         {
             return None;
@@ -188,15 +189,33 @@ impl PlanAttempt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DisplayCheck {
+    Initial,
+    Monitoring,
+}
+
+#[derive(Clone, Copy)]
+pub struct PrivacyDesktop {
+    path: DISPLAYCONFIG_PATH_INFO,
+    source: DISPLAYCONFIG_SOURCE_MODE,
+    dpi_percent: Option<u32>,
+    temporary: bool,
+}
+
+impl PrivacyDesktop {
+    fn refresh_hz(&self) -> Option<u32> {
+        let rate = self.path.targetInfo.refreshRate;
+        rounded_refresh_hz(rate.Numerator, rate.Denominator)
+    }
+}
+
 pub struct VirtualPlan {
     active: PlanAttempt,
     fallbacks: Vec<PlanAttempt>,
-    primary_dpi_percent: Option<u32>,
-    /// Whole-Hz rate of the pre-privacy physical primary. Tracked separately from the
-    /// active attempt because a fallback attempt may leave the requested rate
-    /// unspecified, and Windows then silently selects the virtual display's default
-    /// mode (60 Hz on MttVDD).
-    desired_refresh_hz: Option<u32>,
+    /// Keep the requested desktop separate from the active attempt. A fallback
+    /// can leave its rate unspecified and Windows may default to 60 Hz.
+    desktop: PrivacyDesktop,
 }
 
 impl VirtualPlan {
@@ -232,7 +251,7 @@ impl VirtualPlan {
     }
 
     pub fn sync_dpi(&self, log_dir: &Path) {
-        let Some(target_percent) = self.primary_dpi_percent else {
+        let Some(target_percent) = self.desktop.dpi_percent else {
             return;
         };
         let src = &self.active.topology.paths[0].sourceInfo;
@@ -244,7 +263,7 @@ impl VirtualPlan {
         log_dir: &Path,
         persistence: ApplyPersistence,
     ) -> Result<()> {
-        let desired = self.desired_refresh_hz;
+        let desired = self.desktop.refresh_hz();
         self.apply_candidates(log_dir, |attempt, already_validated| {
             if !already_validated {
                 attempt
@@ -276,6 +295,7 @@ impl VirtualPlan {
     ) -> Result<()> {
         let mut selected = None;
         let mut last_error = String::new();
+        let desired_hz = self.desktop.refresh_hz();
         for (index, attempt) in std::iter::once(&self.active)
             .chain(&self.fallbacks)
             .enumerate()
@@ -284,7 +304,7 @@ impl VirtualPlan {
             let requested_hz = rounded_refresh_hz(requested.Numerator, requested.Denominator);
             // Keep an already protected desktop once the remaining attempts can only
             // ask for the display default or another rate below the requested quality.
-            if selected.is_some() && requested_hz != self.desired_refresh_hz {
+            if selected.is_some() && requested_hz != desired_hz {
                 break;
             }
             let observed = match apply(attempt, index == 0) {
@@ -295,7 +315,7 @@ impl VirtualPlan {
                 }
             };
             selected = Some(index);
-            let Some(desired) = self.desired_refresh_hz else {
+            let Some(desired) = desired_hz else {
                 break;
             };
             let Some(rate) = observed.filter(|r| r.Numerator != 0 && r.Denominator != 0) else {
@@ -336,13 +356,114 @@ impl VirtualPlan {
             return false;
         };
         // A saved lower-rate target must not bypass the initial mode selection.
-        self.desired_refresh_hz
+        self.desktop
+            .refresh_hz()
             .is_none_or(|hz| refresh_rate_equivalent((rate.Numerator, rate.Denominator), (hz, 1)))
     }
 
-    pub fn still_private(&self, log_dir: &Path) -> bool {
+    fn current_virtual(&self) -> Option<Topology> {
+        let now = Topology::active().ok()?;
+        if !self.active.is_only_target(&now)
+            || IdentityCache::default().available_privacy_path(&now.paths[0]) != Some(true)
+        {
+            return None;
+        }
+        now.primary_path()?;
+        Some(now)
+    }
+
+    /// The guard owns the private desktop. Never enumerate replacement paths,
+    /// change the driver configuration or save this request to the CCD database.
+    pub fn resize(&mut self, dir: &Path, size: VirtualSize, allowed: impl Fn() -> bool) -> bool {
+        let Some(before) = self.current_virtual() else {
+            return false;
+        };
+        let path = &before.paths[0];
+        if before.primary_resolution() == Some(size.pixels()) {
+            return allowed();
+        }
+        if !source_sizes(path).contains(&size) {
+            return false;
+        }
+        let Some(attempt) = resize_attempts(path, size)
+            .into_iter()
+            .find(|a| allowed() && a.validate(dir).is_ok())
+        else {
+            return false;
+        };
+        // Repeat after enumeration/validation. Windows may have changed the
+        // layout independently, e.g. on hotplug or a local mode change.
+        let Some(current) = self.current_virtual() else {
+            return false;
+        };
+        if !same_source(path, &current.paths[0])
+            || current.primary_resolution() != before.primary_resolution()
+            || !allowed()
+            || attempt.apply(dir, ApplyPersistence::Transient).is_err()
+        {
+            return false;
+        }
+        self.desktop.temporary = true;
+        for i in 0..4 {
+            if i != 0 {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let Some(after) = self.current_virtual() else {
+                return false;
+            };
+            if !same_source(path, &after.paths[0]) || !allowed() {
+                return false;
+            }
+            if after.primary_resolution() == Some(size.pixels()) {
+                return self.accept_desktop(dir, &after, DisplayCheck::Monitoring);
+            }
+        }
+        false
+    }
+
+    fn accept_desktop(&mut self, log_dir: &Path, now: &Topology, check: DisplayCheck) -> bool {
+        // The adapter LUID and target ID were verified as MttVDD during planning.
+        // Never learn a mode from another target or a layout with extra outputs.
+        if !self.active.is_only_target(now) {
+            return false;
+        }
+        let Some((path, source)) = now.primary_path() else {
+            return false;
+        };
+        if (source.width, source.height) == (self.desktop.source.width, self.desktop.source.height)
+        {
+            return true;
+        }
+        if check == DisplayCheck::Initial {
+            // Enabling the driver can recall a stale virtual-only CCD layout.
+            return false;
+        }
+
+        // Windows Display Settings changed the private desktop. Keep the entire
+        // observed mode for hotplug repair, separate from the restore snapshot.
+        log_topology_call(
+            log_dir,
+            "private_mode_changed",
+            "windows",
+            0,
+            0,
+            &now.paths,
+            &now.modes,
+        );
+        self.desktop.path = *path;
+        self.desktop.source = source;
+        self.active.topology = now.clone();
+        self.active.strategy = PlanStrategy::SuppliedFullModes;
+        self.fallbacks.clear();
+        true
+    }
+
+    pub fn still_private(&mut self, log_dir: &Path, check: DisplayCheck) -> bool {
         let actual = Topology::active();
-        if actual.as_ref().is_ok_and(|now| self.active.matches(now)) {
+        if actual
+            .as_ref()
+            .is_ok_and(|now| self.accept_desktop(log_dir, now, check))
+        {
             return true;
         }
         let secs = now_secs();
@@ -375,14 +496,13 @@ impl VirtualPlan {
     pub fn reapply_if_known_displays(
         &mut self,
         dir: &Path,
-        original: &Topology,
         known: &[Target],
         persistence: ApplyPersistence,
     ) -> Result<bool> {
         let mut now = Topology::active()?;
         // Windows may have finished the transition since the watchdog sampled
         // the mismatch. Another mode set here would restart desktop capture.
-        if self.active.matches(&now) {
+        if self.accept_desktop(dir, &now, DisplayCheck::Monitoring) {
             return Ok(false);
         }
         let mut cache = IdentityCache::default();
@@ -401,14 +521,20 @@ impl VirtualPlan {
         // external monitor standby HPD drops) never occur outside privacy mode, so persisting
         // virtual-only eliminates repeated Set-B bounces without risking an unplug black screen.
         // For legacy always-on MttVDD installs, `persistence` stays `Transient`.
+        // A later HPD recovery must not persist a remote temporary mode either.
+        let persistence = if self.desktop.temporary {
+            ApplyPersistence::Transient
+        } else {
+            persistence
+        };
         if let Err(code) = self.active.apply(dir, persistence) {
             let fallback_ok = persistence == ApplyPersistence::SaveToDatabase
                 && code != 5
                 && self.active.apply(dir, ApplyPersistence::Transient).is_ok();
             if !fallback_ok {
-                // Hotplug can invalidate source and target IDs. Rebuild from current
-                // available paths, always using the pre-privacy desktop as the template.
-                let mut next = Topology::virtual_only_plan(dir, original)?;
+                // Hotplug can invalidate source and target IDs. Rebuild using the
+                // latest private desktop, never the immutable restore snapshot.
+                let mut next = Topology::virtual_only_plan(dir, self.desktop)?;
                 next.activate_with_persistence(dir, persistence)?;
                 *self = next;
             }
@@ -416,6 +542,66 @@ impl VirtualPlan {
         self.sync_dpi(dir);
         Ok(true)
     }
+}
+
+fn same_source(before: &DISPLAYCONFIG_PATH_INFO, now: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    before.sourceInfo.id == now.sourceInfo.id
+        && before.sourceInfo.adapterId.LowPart == now.sourceInfo.adapterId.LowPart
+        && before.sourceInfo.adapterId.HighPart == now.sourceInfo.adapterId.HighPart
+        && before.targetInfo.rotation == now.targetInfo.rotation
+}
+
+fn source_sizes(path: &DISPLAYCONFIG_PATH_INFO) -> Vec<VirtualSize> {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW};
+    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        },
+        ..Default::default()
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } != 0
+        || name.viewGdiDeviceName[0] == 0
+        || !name.viewGdiDeviceName.contains(&0)
+    {
+        return Vec::new();
+    }
+    let mut sizes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..16384 {
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if unsafe { EnumDisplaySettingsW(name.viewGdiDeviceName.as_ptr(), i, &mut mode) } == 0 {
+            break;
+        }
+        let pixels = (mode.dmPelsWidth, mode.dmPelsHeight);
+        if seen.insert(pixels) {
+            if let Some(size) = VirtualSize::new(pixels.0, pixels.1) {
+                sizes.push(size);
+            }
+        }
+    }
+    sizes
+}
+
+fn resize_attempts(path: &DISPLAYCONFIG_PATH_INFO, size: VirtualSize) -> Vec<PlanAttempt> {
+    let (width, height) = size.pixels();
+    let source = DISPLAYCONFIG_SOURCE_MODE {
+        width,
+        height,
+        ..Default::default()
+    };
+    let mut attempts = virtual_plan_attempts(&[*path], &[], path, source);
+    attempts.retain_mut(|attempt| {
+        let candidate = &mut attempt.topology.paths[0];
+        candidate.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
+        same_source(path, candidate)
+    });
+    attempts
 }
 
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
@@ -549,6 +735,7 @@ fn log_available_targets(log_dir: &Path, secs: u64) {
     }
 }
 
+#[derive(Clone)]
 pub struct Topology {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
@@ -647,25 +834,63 @@ impl Topology {
         }
     }
 
+    fn source_mode(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<DISPLAYCONFIG_SOURCE_MODE> {
+        let idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+        let mode = self.modes.get(idx)?;
+        if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            return None;
+        }
+        let source = unsafe { mode.Anonymous.sourceMode };
+        (source.width > 0 && source.height > 0).then_some(source)
+    }
+
     fn primary_path(&self) -> Option<(&DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_MODE)> {
         self.paths.iter().find_map(|path| {
-            let idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
-            let mode = self.modes.get(idx)?;
-            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                return None;
-            }
-            let source = unsafe { mode.Anonymous.sourceMode };
-            (source.position.x == 0
-                && source.position.y == 0
-                && source.width > 0
-                && source.height > 0)
-                .then_some((path, source))
+            let source = self.source_mode(path)?;
+            (source.position.x == 0 && source.position.y == 0).then_some((path, source))
         })
     }
 
-    fn primary_resolution(&self) -> Option<(u32, u32)> {
+    /// CCD source dimensions are already desktop pixels, independent of DPI scaling.
+    pub(crate) fn primary_resolution(&self) -> Option<(u32, u32)> {
         self.primary_path()
             .map(|(_, source)| (source.width, source.height))
+    }
+
+    pub(crate) fn virtual_sizes(&self) -> Vec<VirtualSize> {
+        match self.paths.as_slice() {
+            [path] if is_mttvdd_path(path) => source_sizes(path),
+            _ => Vec::new(),
+        }
+    }
+
+    fn physical_source(
+        &self,
+        mut is_virtual: impl FnMut(&DISPLAYCONFIG_PATH_INFO) -> bool,
+    ) -> Option<(&DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_MODE)> {
+        let primary = self.primary_path()?;
+        if !is_virtual(primary.0) {
+            return Some(primary);
+        }
+        // A pre-existing MttVDD may already own (0, 0). Use the highest-priority
+        // physical path rather than inheriting the virtual display's saved size.
+        self.paths
+            .iter()
+            .filter(|p| !is_virtual(p))
+            .find_map(|p| self.source_mode(p).map(|source| (p, source)))
+    }
+
+    pub fn privacy_desktop(&self) -> Result<PrivacyDesktop> {
+        let mut cache = IdentityCache::default();
+        let (path, source) = self
+            .physical_source(|p| cache.is_mttvdd_path(p))
+            .ok_or("当前没有可保护的物理显示器。")?;
+        Ok(PrivacyDesktop {
+            path: *path,
+            source,
+            dpi_percent: source_dpi_percent(path.sourceInfo.adapterId, path.sourceInfo.id),
+            temporary: false,
+        })
     }
 
     pub fn targets(&self) -> Result<Vec<Target>> {
@@ -919,7 +1144,9 @@ impl Topology {
             .map_err(|code| format_display_error("restore", code))
     }
 
-    pub fn virtual_only_plan(log_dir: &Path, original: &Self) -> Result<VirtualPlan> {
+    pub fn virtual_only_plan(log_dir: &Path, template: PrivacyDesktop) -> Result<VirtualPlan> {
+        let primary = &template.path;
+        let desktop = template.source;
         let all = Self::query(QDC_ALL_PATHS)?;
         let mut cache = IdentityCache::default();
         // A path whose identity could not be read must not be planned on: a privacy
@@ -941,8 +1168,8 @@ impl Topology {
         append_display_log(
             log_dir,
             &format!(
-                "{secs} phase=plan_start original_paths={} all_paths={} all_modes={} mttvdd_candidates={}",
-                original.paths.len(),
+                "{secs} phase=plan_start requested={}x{} all_paths={} all_modes={} mttvdd_candidates={}",
+                desktop.width, desktop.height,
                 all.paths.len(),
                 all.modes.len(),
                 candidates.len(),
@@ -955,15 +1182,6 @@ impl Topology {
             );
         }
 
-        let (primary, desktop) = original
-            .primary_path()
-            .ok_or("无法读取当前主屏的桌面分辨率。")?;
-        let primary_dpi_percent =
-            source_dpi_percent(primary.sourceInfo.adapterId, primary.sourceInfo.id);
-        let desired_refresh_hz = rounded_refresh_hz(
-            primary.targetInfo.refreshRate.Numerator,
-            primary.targetInfo.refreshRate.Denominator,
-        );
         let mut iter = virtual_plan_attempts(&candidates, &all.modes, primary, desktop).into_iter();
         let mut last_code = 0;
         while let Some(attempt) = iter.next() {
@@ -972,8 +1190,7 @@ impl Topology {
                     return Ok(VirtualPlan {
                         active: attempt,
                         fallbacks: iter.collect(),
-                        primary_dpi_percent,
-                        desired_refresh_hz,
+                        desktop: template,
                     });
                 }
                 Err(code) => last_code = code,
@@ -1084,6 +1301,17 @@ fn build_attempts_for_candidate(
             // With a supplied target mode, Windows takes the scan order and refresh
             // rate from its signal timing. Use those same values for ranking and logs.
             let signal = unsafe { target.Anonymous.targetMode.targetVideoSignalInfo };
+            // A previous virtual-only desktop may have left a differently sized
+            // timing in CCD. Reusing it would allow a scaled/letterboxed source.
+            let expected = match rotation {
+                DISPLAYCONFIG_ROTATION_ROTATE90 | DISPLAYCONFIG_ROTATION_ROTATE270 => {
+                    (desktop.height, desktop.width)
+                }
+                _ => (desktop.width, desktop.height),
+            };
+            if (signal.activeSize.cx, signal.activeSize.cy) != expected {
+                continue;
+            }
             path.targetInfo.refreshRate = signal.vSyncFreq;
             path.targetInfo.scanLineOrdering = signal.scanLineOrdering;
             out.push(PlanAttempt {
@@ -1116,26 +1344,162 @@ fn normalized_path_without_target_mode(
 mod tests {
     use super::*;
 
+    fn requested_desktop(width: u32, height: u32) -> PrivacyDesktop {
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: 144,
+            Denominator: 1,
+        };
+        PrivacyDesktop {
+            path,
+            source: DISPLAYCONFIG_SOURCE_MODE {
+                width,
+                height,
+                ..Default::default()
+            },
+            dpi_percent: None,
+            temporary: false,
+        }
+    }
+
+    fn single_output(w: u32, h: u32, rot: i32, num: u32, den: u32) -> Topology {
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.targetInfo.adapterId.LowPart = 0x5f41_39e9;
+        path.targetInfo.id = 256;
+        path.targetInfo.rotation = rot;
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+            Numerator: num,
+            Denominator: den,
+        };
+        let mut mode = DISPLAYCONFIG_MODE_INFO::default();
+        mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        mode.Anonymous.sourceMode.width = w;
+        mode.Anonymous.sourceMode.height = h;
+        Topology {
+            paths: vec![path],
+            modes: vec![mode],
+        }
+    }
+
+    #[test]
+    fn a_saved_virtual_primary_never_supplies_the_physical_desktop_size() {
+        let mut original = single_output(3840, 2560, 1, 60, 1);
+        let mut physical = single_output(2560, 1600, 1, 144, 1);
+        physical.paths[0].targetInfo.id = 42;
+        physical.paths[0].sourceInfo.Anonymous.modeInfoIdx = 1;
+        physical.modes[0].Anonymous.sourceMode.position.x = -2560;
+        original.paths.extend(physical.paths);
+        original.modes.extend(physical.modes);
+
+        let (path, source) = original
+            .physical_source(|p| p.targetInfo.id == 256)
+            .unwrap();
+        assert_eq!(path.targetInfo.id, 42);
+        assert_eq!((source.width, source.height), (2560, 1600));
+        assert!(original.physical_source(|_| true).is_none());
+        assert_eq!(original.primary_resolution(), Some((3840, 2560)));
+    }
+
+    #[test]
+    fn remote_mode_candidates_preserve_target_source_and_rotation_and_never_scale() {
+        let mut current = single_output(1600, 2560, DISPLAYCONFIG_ROTATION_ROTATE90, 144, 1);
+        current.paths[0].sourceInfo.id = 19;
+        let size = VirtualSize::parse("1200 1920").unwrap();
+        let attempts = resize_attempts(&current.paths[0], size);
+        assert!(!attempts.is_empty());
+        for attempt in attempts {
+            assert!(attempt.is_only_target(&current));
+            let [p] = attempt.topology.paths.as_slice() else {
+                panic!()
+            };
+            assert!(same_source(&current.paths[0], p));
+            assert_eq!(p.targetInfo.scaling, DISPLAYCONFIG_SCALING_IDENTITY);
+            assert_eq!(attempt.topology.primary_resolution(), Some(size.pixels()));
+            assert_eq!(attempt.strategy, PlanStrategy::SuppliedSourceOnly);
+            assert_eq!(attempt.config_flags, SDC_USE_SUPPLIED_DISPLAY_CONFIG);
+        }
+    }
+
+    #[test]
+    fn stale_virtual_timings_are_not_reused_for_a_different_desktop() {
+        let desktop = requested_desktop(2560, 1600);
+        let mut target = DISPLAYCONFIG_MODE_INFO::default();
+        target.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        target.Anonymous.targetMode.targetVideoSignalInfo.activeSize =
+            DISPLAYCONFIG_2DREGION { cx: 3840, cy: 2560 };
+        let attempts = virtual_plan_attempts(
+            &[DISPLAYCONFIG_PATH_INFO::default()],
+            &[target],
+            &desktop.path,
+            desktop.source,
+        );
+        assert!(!attempts.is_empty());
+        assert!(attempts
+            .iter()
+            .all(|a| a.strategy == PlanStrategy::SuppliedSourceOnly
+                && a.topology.primary_resolution() == Some((2560, 1600))));
+    }
+
+    #[test]
+    fn only_the_confirmed_virtual_target_can_change_size_after_activation() {
+        let original = single_output(2560, 1600, 1, 144, 1);
+        let mut plan = VirtualPlan {
+            active: PlanAttempt {
+                topology: original.clone(),
+                strategy: PlanStrategy::SuppliedSourceOnly,
+                config_flags: SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+            },
+            fallbacks: Vec::new(),
+            desktop: requested_desktop(2560, 1600),
+        };
+        let dir = std::env::temp_dir().join(format!("flashlink-mode-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = single_output(3840, 2560, 1, 144, 1);
+        assert!(!plan.matches_exact(&saved));
+        assert!(!plan.accept_desktop(&dir, &saved, DisplayCheck::Initial));
+        assert!(plan.accept_desktop(&dir, &original, DisplayCheck::Initial));
+        let changed = single_output(1920, 1200, 1, 120, 1);
+        let mut other = changed.clone();
+        other.paths[0].targetInfo.id += 1;
+        let mut mirrored = changed.clone();
+        mirrored.paths.push(other.paths[0]);
+        let mut wrong_adapter = changed.clone();
+        wrong_adapter.paths[0].targetInfo.adapterId.LowPart += 1;
+        let mut invalid = changed.clone();
+        invalid.paths[0].sourceInfo.Anonymous.modeInfoIdx = MODE_IDX_INVALID;
+        for bad in [other, mirrored, wrong_adapter, invalid] {
+            assert!(!plan.accept_desktop(&dir, &bad, DisplayCheck::Monitoring));
+        }
+        assert_eq!(
+            plan.active.topology.primary_resolution(),
+            Some((2560, 1600))
+        );
+        assert!(plan.accept_desktop(&dir, &changed, DisplayCheck::Monitoring));
+        assert!(plan.matches_exact(&changed));
+        assert_eq!(
+            (plan.desktop.source.width, plan.desktop.source.height),
+            (1920, 1200)
+        );
+        let rebuilt = virtual_plan_attempts(
+            &[DISPLAYCONFIG_PATH_INFO::default()],
+            &[],
+            &plan.desktop.path,
+            plan.desktop.source,
+        );
+        assert!(rebuilt
+            .iter()
+            .all(|a| a.topology.primary_resolution() == Some((1920, 1200))));
+        assert_eq!(original.primary_resolution(), Some((2560, 1600)));
+        let log = std::fs::read_to_string(dir.join(DISPLAY_LOG)).unwrap();
+        assert!(log.contains("phase=private_mode_changed"));
+        std::fs::remove_file(dir.join(DISPLAY_LOG)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn matches_exact_checks_rotation_and_requested_refresh_rate() {
-        let make = |w, h, rot, num, den| {
-            let mut path = DISPLAYCONFIG_PATH_INFO::default();
-            path.targetInfo.adapterId.LowPart = 0x5f41_39e9;
-            path.targetInfo.id = 256;
-            path.targetInfo.rotation = rot;
-            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
-                Numerator: num,
-                Denominator: den,
-            };
-            let mut mode = DISPLAYCONFIG_MODE_INFO::default();
-            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-            mode.Anonymous.sourceMode.width = w;
-            mode.Anonymous.sourceMode.height = h;
-            Topology {
-                paths: vec![path],
-                modes: vec![mode],
-            }
-        };
+        let make = single_output;
         let plan = VirtualPlan {
             active: PlanAttempt {
                 topology: make(3840, 2160, 1, 144, 1),
@@ -1143,8 +1507,7 @@ mod tests {
                 config_flags: SDC_USE_SUPPLIED_DISPLAY_CONFIG,
             },
             fallbacks: Vec::new(),
-            primary_dpi_percent: None,
-            desired_refresh_hz: Some(144),
+            desktop: requested_desktop(3840, 2160),
         };
         assert!(plan.matches_exact(&make(3840, 2160, 1, 144, 1)));
         assert!(plan.matches_exact(&make(3840, 2160, 1, 288, 2)));
@@ -1158,24 +1521,7 @@ mod tests {
 
     #[test]
     fn an_unspecified_plan_rate_still_rejects_the_virtual_default_60hz() {
-        let make = |num, den| {
-            let mut path = DISPLAYCONFIG_PATH_INFO::default();
-            path.targetInfo.adapterId.LowPart = 0x5f41_39e9;
-            path.targetInfo.id = 256;
-            path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
-                Numerator: num,
-                Denominator: den,
-            };
-            let mut mode = DISPLAYCONFIG_MODE_INFO::default();
-            mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
-            mode.Anonymous.sourceMode.width = 3840;
-            mode.Anonymous.sourceMode.height = 2160;
-            Topology {
-                paths: vec![path],
-                modes: vec![mode],
-            }
-        };
+        let make = |num, den| single_output(3840, 2160, DISPLAYCONFIG_ROTATION_IDENTITY, num, den);
         let plan = VirtualPlan {
             active: PlanAttempt {
                 topology: make(0, 0),
@@ -1183,8 +1529,7 @@ mod tests {
                 config_flags: SDC_USE_SUPPLIED_DISPLAY_CONFIG,
             },
             fallbacks: Vec::new(),
-            primary_dpi_percent: None,
-            desired_refresh_hz: Some(144),
+            desktop: requested_desktop(3840, 2160),
         };
         // Windows defaulted the virtual display to 60 Hz. Treating that topology as
         // "already active" is what kept 4K 144 fps streaming capped at 60 fps.
@@ -1229,8 +1574,7 @@ mod tests {
         let make_plan = || VirtualPlan {
             active: attempt(0, 143998, 1000),
             fallbacks: vec![attempt(1, 144, 1), attempt(2, 0, 0)],
-            primary_dpi_percent: None,
-            desired_refresh_hz: Some(144),
+            desktop: requested_desktop(3840, 2160),
         };
         let dir =
             std::env::temp_dir().join(format!("flashlink-refresh-test-{}", std::process::id()));
@@ -1289,6 +1633,8 @@ mod tests {
         let timings = [60, 144].map(|hz| {
             let mut mode = DISPLAYCONFIG_MODE_INFO::default();
             mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+            mode.Anonymous.targetMode.targetVideoSignalInfo.activeSize =
+                DISPLAYCONFIG_2DREGION { cx: 3840, cy: 2160 };
             mode.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = DISPLAYCONFIG_RATIONAL {
                 Numerator: hz,
                 Denominator: 1,
@@ -1357,6 +1703,7 @@ mod tests {
         // Secondary paths precede the primary, as can happen on docked laptops.
         for (width, height, rotation, multi) in [
             (1920, 1080, 1, false),
+            (2560, 1600, 1, true),
             (3840, 2160, 1, true),
             (1600, 2560, 2, true),
             (5120, 1440, 1, false),
@@ -1425,20 +1772,23 @@ mod tests {
         let original = Topology::active().unwrap();
         let targets = original.targets().unwrap();
         let icons = crate::desktop_icons::DesktopIcons::capture().unwrap();
-        let mut plan = Topology::virtual_only_plan(&dir, &original).unwrap();
+        let mut plan =
+            Topology::virtual_only_plan(&dir, original.privacy_desktop().unwrap()).unwrap();
         let result = (|| -> Result<()> {
             plan.activate(&dir)?;
+            if !plan.still_private(&dir, DisplayCheck::Initial) {
+                return Err("unexpected initial virtual display".into());
+            }
             let start = std::time::Instant::now();
             let mut repair = crate::privacy_time::DisplayRepair::default();
             let mut align_at = Some(start + std::time::Duration::from_millis(900));
             while start.elapsed().as_secs() < 45 {
-                if !plan.still_private(&dir) {
+                if !plan.still_private(&dir, DisplayCheck::Monitoring) {
                     if !repair.can_repair(std::time::Instant::now()) {
                         return Err("virtual desktop did not recover".into());
                     }
                     if plan.reapply_if_known_displays(
                         &dir,
-                        &original,
                         &targets,
                         ApplyPersistence::Transient,
                     )? {
@@ -1494,6 +1844,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "read-only comparison against the active Windows desktop"]
+    fn primary_pixels_match_windows_current_mode() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+            DISPLAY_DEVICE_PRIMARY_DEVICE, ENUM_CURRENT_SETTINGS,
+        };
+        let topology = Topology::active().unwrap();
+        let primary = topology.primary_resolution().unwrap();
+        if topology.primary_is_physical() {
+            let desktop = topology.privacy_desktop().unwrap();
+            assert_eq!(primary, (desktop.source.width, desktop.source.height));
+            println!("Pre-privacy desktop DPI scale: {:?}%", desktop.dpi_percent);
+        }
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        for index in 0.. {
+            assert_ne!(
+                unsafe { EnumDisplayDevicesW(ptr::null(), index, &mut device, 0) },
+                0
+            );
+            if device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+                break;
+            }
+        }
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        assert_ne!(
+            unsafe {
+                EnumDisplaySettingsW(device.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode)
+            },
+            0
+        );
+        assert_eq!(primary, (mode.dmPelsWidth, mode.dmPelsHeight));
+        println!("Primary desktop pixels: {}x{}", primary.0, primary.1);
+    }
+
+    #[test]
     #[ignore = "read-only live Windows CCD/SetupAPI probe on local displays"]
     fn probe_local_display_paths_readonly() {
         let dir = std::env::temp_dir().join(format!("flashlink-vdd-probe-{}", std::process::id()));
@@ -1511,8 +1902,9 @@ mod tests {
     #[ignore = "requires an interactive Windows desktop and an installed MttVDD supporting the primary resolution"]
     fn validate_primary_resolution_on_local_virtual_display() {
         let original = Topology::active().unwrap();
-        let primary = original.primary_resolution().unwrap();
-        let plan = Topology::virtual_only_plan(&std::env::temp_dir(), &original).unwrap();
+        let desktop = original.privacy_desktop().unwrap();
+        let primary = (desktop.source.width, desktop.source.height);
+        let plan = Topology::virtual_only_plan(&std::env::temp_dir(), desktop).unwrap();
         // virtual_only_plan uses SDC_VALIDATE. Running this test must not switch displays.
         let selected = plan.active.topology.primary_resolution();
         let rate = plan.active.topology.paths[0].targetInfo.refreshRate;

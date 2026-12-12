@@ -43,10 +43,44 @@ impl PrivacyOp {
     }
 }
 
+pub const VIRTUAL_DESKTOP_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// A live video size, validated at both the TLS and guard pipe boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualSize(u32, u32);
+
+impl VirtualSize {
+    pub fn parse(value: &str) -> Option<Self> {
+        fn dimension(value: &str) -> Option<u32> {
+            if !(2..=4).contains(&value.len())
+                || value.starts_with('0')
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            value.parse::<u32>().ok()
+        }
+        let (width, height) = value.split_once(' ')?;
+        Self::new(dimension(width)?, dimension(height)?)
+    }
+
+    pub fn new(width: u32, height: u32) -> Option<Self> {
+        let valid = |n| (64..=4096).contains(&n) && n % 2 == 0;
+        (valid(width) && valid(height) && width * height <= 4096 * 2160)
+            .then_some(Self(width, height))
+    }
+
+    pub fn pixels(self) -> (u32, u32) {
+        (self.0, self.1)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamOp {
     Privacy(PrivacyOp),
     Displays(Option<String>),
+    Desktop,
+    VirtualDesktop(VirtualSize),
     Gamepad,
 }
 
@@ -57,6 +91,13 @@ impl StreamOp {
         }
         if line == b"FLASHLINK_GAMEPAD/1 query\n" {
             return Some(Self::Gamepad);
+        }
+        if line == b"FLASHLINK_DESKTOP/1 query\n" {
+            return Some(Self::Desktop);
+        }
+        if let Some(value) = line.strip_prefix(b"FLASHLINK_DESKTOP/1 virtual ") {
+            let value = std::str::from_utf8(value.strip_suffix(b"\n")?).ok()?;
+            return VirtualSize::parse(value).map(Self::VirtualDesktop);
         }
         let command = line
             .strip_prefix(b"FLASHLINK_DISPLAYS/1 ")?
@@ -96,12 +137,24 @@ fn stream_response(
     };
     let now = Instant::now();
     let (reply, done) = mpsc::channel();
-    let (budget, busy) = match op {
-        StreamOp::Displays(_) => (4500, "DISPLAYS/1 UNAVAILABLE\n"),
-        StreamOp::Privacy(_) => (1500, "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n"),
-        StreamOp::Gamepad => (1500, "GAMEPAD/1 UNAVAILABLE 主机忙，请稍后重试\n"),
+    let normal = now + Duration::from_millis(1500);
+    let (deadline, busy) = match op {
+        StreamOp::Displays(_) => (
+            now + Duration::from_millis(4500),
+            "DISPLAYS/1 UNAVAILABLE\n",
+        ),
+        StreamOp::Desktop => (normal, "DESKTOP/1 UNAVAILABLE\n"),
+        // A queued or slow TLS request must not resize a newer desktop.
+        StreamOp::VirtualDesktop(_) => (
+            received_at + VIRTUAL_DESKTOP_TIMEOUT,
+            "DESKTOP/1 UNAVAILABLE\n",
+        ),
+        StreamOp::Privacy(_) => (normal, "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n"),
+        StreamOp::Gamepad => (normal, "GAMEPAD/1 UNAVAILABLE 主机忙，请稍后重试\n"),
     };
-    let deadline = now + Duration::from_millis(budget);
+    if now >= deadline {
+        return busy.into();
+    }
     if queue
         .try_send(StreamRequest {
             owner,
@@ -304,6 +357,10 @@ fn receive(
     if let Some(op) = StreamOp::parse(&line) {
         let reply = stream_response(owner, op, received_at, &session.controls);
         encrypted.write_all(reply.as_bytes())?;
+        return encrypted.flush();
+    }
+    if owner.is_some() && line.starts_with(b"FLASHLINK_DESKTOP/1 ") {
+        encrypted.write_all(b"DESKTOP/1 UNAVAILABLE\n")?;
         return encrypted.flush();
     }
     let mut audio_route_in_use = false;
@@ -755,6 +812,80 @@ mod wan_test;
 mod tests {
     use super::*;
     const TOKEN: &str = "281202ee7c001f0281202ee7c001f02a";
+
+    #[test]
+    fn virtual_desktop_requires_a_complete_valid_live_size_and_fresh_request() {
+        for (width, height) in [
+            (64, 64),
+            (2560, 1600),
+            (2400, 1080),
+            (4096, 2160),
+            (2160, 4096),
+        ] {
+            let line = format!("FLASHLINK_DESKTOP/1 virtual {width} {height}\n");
+            assert_eq!(
+                StreamOp::parse(line.as_bytes()),
+                Some(StreamOp::VirtualDesktop(VirtualSize(width, height)))
+            );
+        }
+        for invalid in [
+            "64 64",
+            "64 64\r\n",
+            "64 64 \n",
+            "64 64 64\n",
+            "64  64\n",
+            "+64 64\n",
+            "064 64\n",
+            "64\t64\n",
+            "64 63\n",
+            "65 64\n",
+            "4097 64\n",
+            "4096 2162\n",
+            "3840 2560\n",
+            "4294967296 100\n",
+            "0 0\n",
+        ] {
+            let line = format!("FLASHLINK_DESKTOP/1 virtual {invalid}");
+            assert_eq!(StreamOp::parse(line.as_bytes()), None);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let op = || StreamOp::VirtualDesktop(VirtualSize(2560, 1600));
+        assert_eq!(stream_response(None, op(), Instant::now(), &tx), "NO\n");
+        assert_eq!(
+            stream_response(
+                Some([1; 32]),
+                op(),
+                Instant::now() - VIRTUAL_DESKTOP_TIMEOUT,
+                &tx
+            ),
+            "DESKTOP/1 UNAVAILABLE\n"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn desktop_size_is_a_read_only_paired_session_query() {
+        assert_eq!(
+            StreamOp::parse(b"FLASHLINK_DESKTOP/1 query\n"),
+            Some(StreamOp::Desktop)
+        );
+        assert_eq!(StreamOp::parse(b"FLASHLINK_DESKTOP/1 query"), None);
+        assert_eq!(
+            StreamOp::parse(b"FLASHLINK_DESKTOP/1 set 1920 1200\n"),
+            None
+        );
+        let (tx, rx) = mpsc::sync_channel(1);
+        assert_eq!(
+            stream_response(None, StreamOp::Desktop, Instant::now(), &tx),
+            "NO\n"
+        );
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        assert_eq!(
+            stream_response(Some([1; 32]), StreamOp::Desktop, Instant::now(), &tx),
+            "DESKTOP/1 UNAVAILABLE\n"
+        );
+    }
 
     #[test]
     fn display_commands_require_a_complete_id_and_a_verified_peer() {

@@ -8,8 +8,12 @@ import android.util.Range;
 
 import com.limelight.binding.video.MediaCodecHelper;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** Query the platform without initializing the player's process-wide decoder policy before GL is ready. */
 final class FlashLinkVideoCapabilities {
+    private final List<MediaCodecInfo.VideoCapabilities> decoders = new ArrayList<>();
     int maxWidth;
     boolean hevc, av1, hevcHdr, av1Hdr;
 
@@ -25,7 +29,9 @@ final class FlashLinkVideoCapabilities {
                 if (!"video/avc".equals(type) && !"video/hevc".equals(type) && !"video/av01".equals(type)) continue;
                 try {
                     MediaCodecInfo.CodecCapabilities caps = codec.getCapabilitiesForType(type);
-                    Range<Integer> widths = caps.getVideoCapabilities().getSupportedWidths();
+                    MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
+                    result.decoders.add(video);
+                    Range<Integer> widths = video.getSupportedWidths();
                     if (widths.contains(1280)) result.maxWidth = Math.max(result.maxWidth, widths.getUpper());
                     if ("video/hevc".equals(type)) {
                         result.hevc = true;
@@ -45,6 +51,13 @@ final class FlashLinkVideoCapabilities {
     private static boolean hasProfile(MediaCodecInfo.CodecCapabilities caps, int profile) {
         for (MediaCodecInfo.CodecProfileLevel level : caps.profileLevels) {
             if (level.profile == profile) return true;
+        }
+        return false;
+    }
+
+    boolean supportsSize(FlashLinkVideoMode mode) {
+        for (MediaCodecInfo.VideoCapabilities decoder : decoders) {
+            if (decoder.isSizeSupported(mode.width, mode.height)) return true;
         }
         return false;
     }
