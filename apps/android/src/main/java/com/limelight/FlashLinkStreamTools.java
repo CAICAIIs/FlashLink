@@ -241,11 +241,13 @@ final class FlashLinkStreamTools {
             collapse();
             layer.showModeHint(game.isTouchscreenTrackpad());
         });
-        FlashLinkQuality quality = game.currentQuality();
-        if (quality != null) primary(first, "画面设置", quality.presetLabel(), R.drawable.fl_display, () -> {
-            collapse();
-            game.showQualitySettings();
-        });
+        if (game.currentQuality() != null) {
+            String preset = FlashLinkDisplaySettings.quality(game).presetLabel();
+            primary(first, "画面设置", preset, R.drawable.fl_display, () -> {
+                collapse();
+                game.showQualitySettings();
+            });
+        }
         LinearLayout actions = row();
         tool(actions, "快捷键", R.drawable.fl_keys, () -> open(Page.KEYS));
         tool(actions, "虚拟键盘", R.drawable.fl_keyboard, () -> { collapse(); game.toggleKeyboard(); });

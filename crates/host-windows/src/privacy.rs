@@ -1,6 +1,7 @@
 //! The guard runs outside Sunshine's kill-on-close job. Its stdin is a private, inherited pipe;
 //! closing the host drops the pipe, even when the GUI is killed before doing normal cleanup.
 use super::{
+    desktop_icons::{Alignment, DesktopIcons},
     lan::{VirtualSize, VIRTUAL_DESKTOP_TIMEOUT},
     privacy_display::{self, DisplayCheck, Target, Topology},
     privacy_driver, privacy_shutdown,
@@ -79,6 +80,26 @@ impl Journal {
         Topology::active()
             .and_then(|s| s.targets())
             .is_ok_and(|s| s == self.targets)
+    }
+    /// Windows can recall the original targets while leaving icons and
+    /// windows reflowed, including when enabling the driver failed halfway.
+    /// Only a live guard has a snapshot of that desktop.
+    fn finish_if_restored(&self, dir: &Path, icons: Option<&DesktopIcons>) -> Result<bool, String> {
+        if !self.restored() {
+            return Ok(false);
+        }
+        if let Some(icons) = icons {
+            thread::sleep(Duration::from_millis(500));
+            if !self.restored() || privacy_shutdown::ending() {
+                return Ok(false);
+            }
+            icons.finish();
+            if !self.restored() {
+                return Ok(false);
+            }
+        }
+        self.clear(dir)?;
+        Ok(true)
     }
     fn clear(&self, dir: &Path) -> Result<(), String> {
         fs::remove_file(dir.join(MARKER)).map_err(|e| e.to_string())?;
@@ -207,6 +228,7 @@ fn restore(
     dir: &Path,
     journal: &Journal,
     original: Option<&Topology>,
+    icons: Option<&DesktopIcons>,
     local_override: bool,
 ) -> Result<(), String> {
     let mut reported = false;
@@ -262,11 +284,11 @@ fn restore(
                 let _ = privacy_display::restore_database(log_dir);
             }
         }
-        if journal.restored() && off {
+        if off && journal.finish_if_restored(dir, icons)? {
             if reported {
                 privacy_display::log_restore_recovered(dir, manual);
             }
-            return journal.clear(dir);
+            return Ok(());
         }
         if manual && off && Topology::active().is_ok_and(|s| s.has_physical_output()) {
             if reported {
@@ -456,7 +478,7 @@ fn restore_while_connected(
     dir: &Path,
     journal: &Journal,
     original: &Topology,
-    icons: &crate::desktop_icons::DesktopIcons,
+    icons: &DesktopIcons,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_secs(14);
     // On multi-monitor hosts, hand off through primary-only first so Sunshine drops MttVDD
@@ -466,7 +488,10 @@ fn restore_while_connected(
         let handoff_deadline = Instant::now() + Duration::from_secs(9);
         let mut primary_stable_since: Option<Instant> = None;
         let mut next_write = Instant::now();
-        while Instant::now() < handoff_deadline && locked() == Some(false) {
+        while Instant::now() < handoff_deadline
+            && !privacy_shutdown::ending()
+            && locked() == Some(false)
+        {
             if Topology::active().is_ok_and(|now| original.matches_primary_only(&now)) {
                 let since = *primary_stable_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= Duration::from_millis(1800) {
@@ -489,11 +514,8 @@ fn restore_while_connected(
     }
 
     let mut next_write = Instant::now();
-    while Instant::now() < deadline && locked() == Some(false) {
-        if journal.restored() {
-            thread::sleep(Duration::from_millis(500));
-            icons.finish();
-            journal.clear(dir)?;
+    while Instant::now() < deadline && !privacy_shutdown::ending() && locked() == Some(false) {
+        if journal.finish_if_restored(dir, Some(icons))? {
             return Ok(true);
         }
         if Instant::now() >= next_write {
@@ -723,7 +745,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
             restore_for_ending(dir, &journal, None, ending_deadline());
             return Ok(());
         }
-        return restore(dir, &journal, None, local_override);
+        return restore(dir, &journal, None, None, local_override);
     }
     let Some(engine) = engine else {
         return Ok(());
@@ -743,7 +765,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     };
     // Capture desktop icons and window layout BEFORE enabling dynamic MttVDD,
     // because enabling MttVDD can immediately load a saved virtual-only Set-A layout.
-    let icons = crate::desktop_icons::DesktopIcons::capture()?;
+    let icons = DesktopIcons::capture()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -811,9 +833,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
             privacy_display::log_vdd_lease(dir, "acquire", "dynamic", "err");
             // A lost helper reply can follow a successful device-enable. Keep the
             // journal for recovery unless Windows confirms the original targets.
-            if journal.restored() {
-                journal.clear(dir)?;
-            }
+            journal.finish_if_restored(dir, Some(&icons))?;
             return Err(e);
         }
     };
@@ -840,7 +860,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
             return ending(lease);
         }
         release_vdd_lease(dir, lease);
-        restore(dir, &journal, Some(&original), false)?;
+        restore(dir, &journal, Some(&original), Some(&icons), false)?;
         if !privacy_shutdown::ending() {
             report("RESTORED");
         }
@@ -857,13 +877,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
             return Err(e);
         }
         release_vdd_lease(dir, vdd_lease);
-        if journal.restored() {
-            journal.clear(dir)?;
+        if journal.finish_if_restored(dir, Some(&icons))? {
             return Err(e);
         }
         if !restore_while_connected(dir, &journal, &original, &icons)? {
             stop_engine(&engine);
-            restore(dir, &journal, Some(&original), false)?;
+            restore(dir, &journal, Some(&original), Some(&icons), false)?;
         }
         Err(e)
     };
@@ -900,15 +919,12 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
     let mut timer = Timer::new(latest);
     let mut last = State::Playing;
     let mut repair = super::privacy_time::DisplayRepair::default();
-    let mut align_passes = [
-        Some(started + Duration::from_millis(900)),
-        Some(started + Duration::from_millis(2200)),
-    ];
+    let mut alignment = Alignment::default();
     let mut display_failed = true;
     if plan.still_private(dir, DisplayCheck::Initial) {
         let mut confirming_display = false;
         display_failed = false;
-        icons.align();
+        alignment.update(&icons, plan.desktop_pixels());
         record(dir, "private");
         let mut confirmed_at = unix_ms();
         report("PRIVATE");
@@ -965,10 +981,11 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                         && unsafe { WaitForSingleObject(engine.as_raw_handle(), 0) }
                             == windows_sys::Win32::Foundation::WAIT_TIMEOUT
                 };
-                let ok = state == State::Playing
-                    && !confirming_display
-                    && allowed()
-                    && plan.resize(dir, request.size, allowed);
+                let ok = if state == State::Playing && !confirming_display && allowed() {
+                    plan.resize(dir, request.size, allowed)
+                } else {
+                    false
+                };
                 request.reply(ok);
             }
             if !plan.still_private(dir, DisplayCheck::Monitoring) {
@@ -1002,11 +1019,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                         break;
                     }
                 }
-                let t = Instant::now();
-                align_passes = [
-                    Some(t + Duration::from_millis(900)),
-                    Some(t + Duration::from_millis(2200)),
-                ];
+                alignment = Alignment::default();
             } else {
                 if confirming_display {
                     confirmed_at = unix_ms();
@@ -1018,12 +1031,7 @@ pub fn run(dir: &Path, engine: Option<u32>) -> Result<(), String> {
                     confirming_display = false;
                 }
                 repair.verified();
-                for slot in &mut align_passes {
-                    if slot.is_some_and(|after| now >= after) {
-                        icons.align();
-                        *slot = None;
-                    }
-                }
+                alignment.update(&icons, plan.desktop_pixels());
             }
             if state == State::Expired {
                 record(dir, "guard_lease_expired");
@@ -1076,11 +1084,21 @@ pub struct Guard {
 }
 impl Guard {
     pub fn start(dir: &Path, engine: BorrowedHandle<'_>, beat: Instant) -> Result<Self, String> {
+        let host = std::env::current_exe().map_err(|e| e.to_string())?;
+        Self::start_with_host(&host, dir, engine, beat)
+    }
+
+    fn start_with_host(
+        host: &Path,
+        dir: &Path,
+        engine: BorrowedHandle<'_>,
+        beat: Instant,
+    ) -> Result<Self, String> {
         let pid = unsafe { GetProcessId(engine.as_raw_handle()) };
         if pid == 0 {
             return Err(io::Error::last_os_error().to_string());
         }
-        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        let mut child = Command::new(host)
             .arg("--privacy-guard")
             .arg(dir)
             .arg(pid.to_string())
@@ -1332,6 +1350,121 @@ pub(crate) fn restore_for_setup(dir: &Path) -> Result<Option<File>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the packaged guard and installed helper, with a disposable
+    /// child standing in for the stream engine. Never give the guard a handle
+    /// to an existing user process. A fresh directory isolates its journal.
+    #[test]
+    #[ignore = "interactive Windows test, temporarily turns off physical displays"]
+    fn reported_layout_after_dynamic_privacy() -> Result<(), String> {
+        use std::os::windows::io::AsHandle;
+        assert_eq!(
+            std::env::var("FLASHLINK_INTERACTIVE_TEST").as_deref(),
+            Ok("yes")
+        );
+        let host = std::env::var_os("FLASHLINK_TEST_HOST").expect("path to built FlashLink.exe");
+        let resize = std::env::var("FLASHLINK_TEST_RESIZE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| VirtualSize::parse(&s).expect("width height"));
+        assert!(privacy_vdd_service::is_ready());
+        assert_eq!(locked(), Some(false));
+        assert_eq!(Topology::privacy_target_available()?, Some(false));
+        let original = Topology::active()?;
+        assert!(original.primary_is_physical());
+        let targets = original.targets()?;
+        let icons = DesktopIcons::capture()?;
+        let dir = std::env::temp_dir().join(format!(
+            "flashlink-guard-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        println!(
+            "Log folder {dir:?}, physical {:?}",
+            original.primary_resolution()
+        );
+        let mut engine = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "privacy::tests::guard_receives_only_its_engine_process",
+            ])
+            .env("FLASHLINK_GUARD_TEST_ROLE", "engine")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let mut guard =
+            Guard::start_with_host(Path::new(&host), &dir, engine.as_handle(), Instant::now())?;
+        // Keep every fallible check inside the closure. Send an explicit End
+        // and wait for visible recovery even if entry or resizing failed.
+        let check = (|| -> Result<(), String> {
+            let started = Instant::now();
+            loop {
+                guard.beat(Instant::now());
+                match guard.messages.recv_timeout(Duration::from_millis(200)) {
+                    Ok(s) if s == "PRIVATE" => break,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                        if started.elapsed() < Duration::from_secs(20) =>
+                    {
+                        ()
+                    }
+                    message => return Err(format!("privacy did not start: {message:?}")),
+                }
+            }
+            for step in std::iter::once(None).chain(resize.map(Some)) {
+                if let Some(size) = step {
+                    guard.beat(Instant::now());
+                    if !guard.resize(size, Instant::now() + VIRTUAL_DESKTOP_TIMEOUT) {
+                        return Err("resize not confirmed".into());
+                    }
+                }
+                for _ in 0..17 {
+                    guard.beat(Instant::now());
+                    thread::sleep(Duration::from_millis(200));
+                }
+                let current = Topology::active()?;
+                let expected = step.map(|s| s.pixels()).or(original.primary_resolution());
+                let report = icons.compare(false)?;
+                println!("Private {:?}, {report:?}", current.primary_resolution());
+                if current.path_count() != 1
+                    || current.primary_is_physical()
+                    || current.primary_resolution() != expected
+                    || report.maximized_changed != 0
+                    || (step.is_none() && (report.icons_moved != 0 || report.windows_moved != 0))
+                {
+                    return Err("unexpected private desktop".into());
+                }
+            }
+            Ok(())
+        })();
+        guard.end_by_user(&dir);
+        let visible = guard.messages.recv_timeout(Duration::from_secs(28));
+        drop(engine.stdin.take());
+        let _ = engine.wait();
+        thread::sleep(Duration::from_millis(500));
+        let report = icons.compare(true)?;
+        println!("Restored {report:?}, guard {visible:?}");
+        // Even on test failure, put the local desktop back before asserting.
+        if (report.windows_moved != 0 || report.icons_moved != 0)
+            && Topology::active()?.targets()? == targets
+        {
+            icons.finish();
+            println!("After independent restore: {:?}", icons.compare(true)?);
+        }
+        assert_eq!(Topology::active()?.targets()?, targets);
+        assert_eq!(Topology::privacy_target_available()?, Some(false));
+        assert!(!dir.join(MARKER).exists());
+        assert_eq!(report.icons, report.icons_expected);
+        assert_eq!(report.icons_moved, 0);
+        assert_eq!(report.windows, report.windows_expected);
+        assert_eq!(report.maximized_changed, 0);
+        assert_eq!(report.windows_moved, 0);
+        check?;
+        assert_eq!(visible.as_deref(), Ok("VISIBLE"));
+        Ok(())
+    }
 
     #[test]
     fn virtual_mode_requests_cannot_outlive_the_confirmed_private_desktop() {

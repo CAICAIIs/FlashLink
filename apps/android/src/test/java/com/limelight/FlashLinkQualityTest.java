@@ -11,7 +11,7 @@ public final class FlashLinkQualityTest {
         assert !previous.equals(new FlashLinkQuality(2280, 1080, 60, 12500));
         assert !previous.equals(new FlashLinkQuality(1920, 1080, 59, 12500));
         assert previous.preset() == FlashLinkQuality.Preset.CUSTOM;
-        assert previous.displayText().equals("自定义（12.5 Mbps） · 2280 × 1080 · 59帧");
+        assert previous.displayText().equals("自定义（12.5 Mbps） · 2280×1080 · 59 帧/秒");
         for (FlashLinkQuality.Preset preset : FlashLinkQuality.Preset.values()) {
             if (preset == FlashLinkQuality.Preset.CUSTOM) continue;
             FlashLinkQuality selected = new FlashLinkQuality(previous.width, previous.height, previous.fps, preset.kbps);
@@ -29,6 +29,19 @@ public final class FlashLinkQualityTest {
         assert frameRate.nextChange(target) == FlashLinkLiveSetting.Kind.RESOLUTION;
         assert new FlashLinkQuality(1920, 1080, 30, 12500).nextChange(target) == FlashLinkLiveSetting.Kind.BITRATE;
         assert target.nextChange(target) == null;
+        FlashLinkQuality live = new FlashLinkQuality(1920, 1080, 60, 20000);
+        FlashLinkQuality queued = new FlashLinkQuality(3840, 2160, 30, 10000);
+        assert queued.liveTarget(live, queued, false).equals(live);
+        assert queued.liveTarget(live, queued, true).width == 3840;
+        FlashLinkQuality bitrateOnly = new FlashLinkQuality(3840, 2160, 30, 40000);
+        assert queued.liveTarget(live, bitrateOnly, false).equals(new FlashLinkQuality(1920, 1080, 60, 40000));
+        assert !queued.equals(live) && queued.liveTarget(live, live, false).equals(live);
+        // Both dialogs start with the same preferences even if the host negotiated 59 FPS.
+        FlashLinkQuality negotiated = new FlashLinkQuality(1920, 1080, 59, 20000);
+        FlashLinkQuality resize = new FlashLinkQuality(2560, 1440, 60, 20000);
+        assert live.liveTarget(negotiated, resize, false).equals(new FlashLinkQuality(2560, 1440, 59, 20000));
+        FlashLinkQuality changeFps = new FlashLinkQuality(1920, 1080, 120, 20000);
+        assert live.liveTarget(negotiated, changeFps, false).equals(changeFps);
         assert target.nextChange(previous) == FlashLinkLiveSetting.Kind.RESOLUTION;
         // Matching the stream requires a virtual display reply with both exact dimensions.
         FlashLinkVideoMode.Desktop virtual = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 1920 1080 VIRTUAL");
@@ -41,7 +54,8 @@ public final class FlashLinkQualityTest {
         assert FlashLinkVideoMode.Desktop.parse("NO") == null;
         assert FlashLinkQuality.mbps(500).equals("0.5");
         assert FlashLinkQuality.mbps(150000).equals("150");
-        assert previous.playbackSummary().equals("自定义 · 2280 × 1080 · 59 帧/秒 · 12.5 Mbps");
+        assert previous.playbackSummary().equals("自定义 · 2280×1080 · 59 帧/秒 · 12.5 Mbps");
+        assert previous.playbackSummary("自动 · 2280×1080").equals("自定义 · 自动 · 2280×1080 · 59 帧/秒 · 12.5 Mbps");
         FlashLinkQuality precise = new FlashLinkQuality(1920, 1080, 60, 12345);
         assert precise.playbackSummary().endsWith("12.345 Mbps");
         String[] rates = {"30", "60", "90", "120"};

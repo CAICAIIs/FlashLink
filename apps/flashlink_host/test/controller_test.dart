@@ -1,11 +1,48 @@
 import 'package:flashlink_host/bridge.dart';
 import 'package:flashlink_host/controller.dart';
 import 'package:flashlink_host/protocol.dart';
+import 'package:flashlink_host/stream_resolution.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes.dart';
 
 void main() {
+  test('every connection path includes only the latest Auto size',
+      () async {
+    final bridge = FakeHostBridge();
+    final controller = HostUiController(bridge: bridge);
+    addTearDown(controller.dispose);
+    await controller.start();
+    bridge.commands.clear();
+    final display = StreamResolutions.forDisplay(2560, 1600);
+    const host = DiscoveredHostInfo(
+      id: 'desktop',
+      name: 'Desktop',
+      address: '192.168.1.8',
+      port: 47989,
+      paired: false,
+    );
+    await controller.clientConnectLan(host, display);
+    await controller.clientConnectManual(host.address, display);
+    await controller.clientConnectPaired(host.id, display);
+    await controller.clientPairWanCode('AB34-CD56', display);
+    await controller.clientRetrySession(StreamResolutions.forDisplay(1920, 1080));
+    expect(bridge.commands.map((c) => c.type), [
+      'client_connect_lan',
+      'client_connect_manual',
+      'client_connect_paired',
+      'client_pair_wan_code',
+      'client_retry_session',
+    ]);
+    for (final command in bridge.commands.take(4)) {
+      expect(command.args['stream_sizes'], {
+        'auto': [2560, 1600],
+      });
+    }
+    expect(bridge.commands.last.args['stream_sizes'],
+        StreamResolutions.forDisplay(1920, 1080).toJson());
+  });
+
   test('start connects and applies the welcome snapshot', () async {
     final bridge = FakeHostBridge();
     final controller = HostUiController(bridge: bridge);

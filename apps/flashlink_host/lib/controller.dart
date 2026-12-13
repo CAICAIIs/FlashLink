@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'bridge.dart';
 import 'protocol.dart';
+import 'stream_resolution.dart';
 import 'window_channel.dart';
 
 /// Whether the UI currently has a working connection to the host backend.
@@ -218,24 +219,32 @@ class HostUiController extends ChangeNotifier {
 
   Future<void> clientScanLan() => send(HostCommand.clientScanLan);
 
-  Future<void> clientConnectLan(DiscoveredHostInfo host) =>
+  Future<void> clientConnectLan(
+    DiscoveredHostInfo host,
+    StreamResolutions sizes,
+  ) =>
       send(HostCommand.clientConnectLan(
         id: host.id,
         name: host.name,
         address: host.address,
         port: host.port,
-      ));
+      ).forDisplay(sizes));
 
-  Future<void> clientConnectManual(String address, {int? port}) =>
-      send(HostCommand.clientConnectManual(address, port));
+  Future<void> clientConnectManual(
+    String address,
+    StreamResolutions sizes, {
+    int? port,
+  }) =>
+      send(HostCommand.clientConnectManual(address, port).forDisplay(sizes));
 
-  Future<void> clientConnectPaired(String id) =>
-      send(HostCommand.clientConnectPaired(id));
+  Future<void> clientConnectPaired(String id, StreamResolutions sizes) =>
+      send(HostCommand.clientConnectPaired(id).forDisplay(sizes));
 
-  Future<void> clientPairWanCode(String code) =>
-      send(HostCommand.clientPairWanCode(code));
+  Future<void> clientPairWanCode(String code, StreamResolutions sizes) =>
+      send(HostCommand.clientPairWanCode(code).forDisplay(sizes));
 
-  Future<void> clientRetrySession() => send(HostCommand.clientRetrySession);
+  Future<void> clientRetrySession(StreamResolutions sizes) =>
+      send(HostCommand.clientRetrySession.forDisplay(sizes));
 
   Future<void> clientCancelSession() => send(HostCommand.clientCancelSession);
 

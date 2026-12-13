@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../controller.dart';
 import '../protocol.dart';
+import '../stream_resolution.dart';
 import '../widgets/client_turn_settings.dart';
 import '../widgets/common.dart';
 
@@ -42,12 +43,13 @@ class _ConnectPageState extends State<ConnectPage> {
       builder: (_) =>
           _ConnectNewDialog(initial: initial, controller: widget.controller),
     );
-    if (result == null) return;
+    if (!mounted || result == null) return;
+    final sizes = StreamResolutions.forView(View.of(context));
     if (result.$1 == _ConnectMethod.wanCode) {
-      unawaited(widget.controller.clientPairWanCode(result.$2));
+      unawaited(widget.controller.clientPairWanCode(result.$2, sizes));
     } else {
       unawaited(
-        widget.controller.clientConnectManual(result.$2, port: result.$3),
+        widget.controller.clientConnectManual(result.$2, sizes, port: result.$3),
       );
     }
   }
@@ -169,8 +171,10 @@ class _ConnectPageState extends State<ConnectPage> {
               filter: _filter,
               busy: busy,
               session: client.session,
-              onConnect: (host) =>
-                  unawaited(widget.controller.clientConnectPaired(host.id)),
+              onConnect: (host) => unawaited(widget.controller.clientConnectPaired(
+                host.id,
+                StreamResolutions.forView(View.of(context)),
+              )),
               onFocusActive: () =>
                   unawaited(widget.controller.clientFocusPlayer()),
               onRename: (host) => unawaited(_showRenameDialog(host)),
@@ -192,8 +196,10 @@ class _ConnectPageState extends State<ConnectPage> {
             hosts: unpairedLan,
             scanning: client.scanning,
             busy: busy,
-            onConnectLan: (host) =>
-                unawaited(widget.controller.clientConnectLan(host)),
+            onConnectLan: (host) => unawaited(widget.controller.clientConnectLan(
+              host,
+              StreamResolutions.forView(View.of(context)),
+            )),
             onScanLan: () => unawaited(widget.controller.clientScanLan()),
             onOpenManualIp: () => unawaited(
               _showConnectNewDialog(initial: _ConnectMethod.manualIp),
@@ -1017,7 +1023,9 @@ class _SessionStatusCard extends StatelessWidget {
                 )
               else if (isError && session.canRetry)
                 FilledButton.icon(
-                  onPressed: () => unawaited(controller.clientRetrySession()),
+                  onPressed: () => unawaited(controller.clientRetrySession(
+                    StreamResolutions.forView(View.of(context)),
+                  )),
                   icon: const Icon(Icons.refresh_rounded, size: 18),
                   label: const Text('重试连接'),
                 ),

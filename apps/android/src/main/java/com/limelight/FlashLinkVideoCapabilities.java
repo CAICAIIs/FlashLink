@@ -4,20 +4,22 @@ package com.limelight;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.os.Build;
-import android.util.Range;
 
 import com.limelight.binding.video.MediaCodecHelper;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiPredicate;
 
 /** Query the platform without initializing the player's process-wide decoder policy before GL is ready. */
 final class FlashLinkVideoCapabilities {
-    private final List<MediaCodecInfo.VideoCapabilities> decoders = new ArrayList<>();
-    int maxWidth;
+    private static final FlashLinkVideoCapabilities PLATFORM = query();
+    private final List<BiPredicate<FlashLinkVideoMode, String>> decoders = new ArrayList<>();
     boolean hevc, av1, hevcHdr, av1Hdr;
 
-    static FlashLinkVideoCapabilities read() {
+    static FlashLinkVideoCapabilities read() { return PLATFORM; }
+
+    private static FlashLinkVideoCapabilities query() {
         FlashLinkVideoCapabilities result = new FlashLinkVideoCapabilities();
         for (MediaCodecInfo codec : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (codec.isEncoder()) continue;
@@ -30,9 +32,9 @@ final class FlashLinkVideoCapabilities {
                 try {
                     MediaCodecInfo.CodecCapabilities caps = codec.getCapabilitiesForType(type);
                     MediaCodecInfo.VideoCapabilities video = caps.getVideoCapabilities();
-                    result.decoders.add(video);
-                    Range<Integer> widths = video.getSupportedWidths();
-                    if (widths.contains(1280)) result.maxWidth = Math.max(result.maxWidth, widths.getUpper());
+                    if (video == null) continue;
+                    result.decoders.add((mode, format) -> FlashLinkVideoMode.codecAllowed(type, format)
+                            && video.isSizeSupported(mode.width, mode.height));
                     if ("video/hevc".equals(type)) {
                         result.hevc = true;
                         result.hevcHdr |= hasProfile(caps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10);
@@ -55,9 +57,9 @@ final class FlashLinkVideoCapabilities {
         return false;
     }
 
-    boolean supportsSize(FlashLinkVideoMode mode) {
-        for (MediaCodecInfo.VideoCapabilities decoder : decoders) {
-            if (decoder.isSizeSupported(mode.width, mode.height)) return true;
+    boolean supportsSize(FlashLinkVideoMode mode, String format) {
+        for (BiPredicate<FlashLinkVideoMode, String> decoder : decoders) {
+            if (decoder.test(mode, format)) return true;
         }
         return false;
     }

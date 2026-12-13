@@ -15,6 +15,24 @@ final class FlashLinkLiveSetting {
 
     enum State { NEW, PROBING, READY, SETTING, VERIFYING, UNKNOWN, UNAVAILABLE, CLOSED }
     enum Result { CURRENT, APPLIED, REJECTED, UNCONFIRMED }
+
+    // Both the encoder reply and the decoded frame can finish an adaptive resize.
+    // Consume the pending action once, whichever callback arrives last.
+    static final class PendingQuality {
+        enum Action { NONE, FIT, OPEN }
+        private Action next = Action.FIT;
+
+        void open() { next = Action.OPEN; }
+        void fit() { if (next != Action.OPEN) next = Action.FIT; }
+        void cancel() { next = Action.NONE; }
+        Action take(boolean busy) {
+            if (busy) return Action.NONE;
+            Action action = next;
+            next = Action.NONE;
+            return action;
+        }
+    }
+
     interface Listener {
         void send(int id, int value);
         void result(Result result, int effectiveValue);
@@ -44,6 +62,12 @@ final class FlashLinkLiveSetting {
         else probe();
     }
 
+    // A new capture display can select a different encoder. Never replace a
+    // pending SET or verification with a capability query.
+    void displayChanged() {
+        if (state == State.UNAVAILABLE) state = State.NEW;
+    }
+
     boolean set(int value) {
         if (state != State.READY || !kind.valid(value)) return false;
         requested = value;
@@ -62,7 +86,9 @@ final class FlashLinkLiveSetting {
         if (status < 0 || status > 3 || (status == 0 && !kind.valid(value))) return;
 
         if (state == State.PROBING) {
-            state = status == 0 ? State.READY : State.UNAVAILABLE;
+            // Busy/invalid queries may occur while the host recreates its
+            // encoder. Retry only on the next explicit probe, never in a loop.
+            state = status == 0 ? State.READY : status == 1 ? State.UNAVAILABLE : State.NEW;
             listener.result(Result.CURRENT, status == 0 ? value : 0);
             return;
         }

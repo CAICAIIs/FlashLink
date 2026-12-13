@@ -28,7 +28,63 @@ public final class FlashLinkPrivacyControlTest {
         return FlashLinkPrivacyControl.readReply(new ByteArrayInputStream(reply.getBytes(StandardCharsets.UTF_8)));
     }
 
+    private static Screen toggleAndCollapse(boolean on) throws IOException {
+        Screen screen = new Screen();
+        screen.control.menu(true);
+        screen.receive(Action.QUERY, on ? "PRIVACY/1 OFF" : "PRIVACY/1 ON");
+        screen.control.set(on);
+        screen.control.menu(false);
+        screen.control.poll();
+        assert screen.requests.size() == 2;
+        screen.receive(on ? Action.ON : Action.OFF, "PRIVACY/1 PREPARING");
+        assert screen.control.canPoll() && !screen.control.canToggle();
+        return screen;
+    }
+
+    private static void checkHiddenPolling() throws IOException {
+        for (boolean on : new boolean[]{true, false}) {
+            Screen hidden = toggleAndCollapse(on);
+            hidden.control.poll();
+            hidden.control.poll(); // Never queue two checks while one is pending.
+            hidden.control.foreground(false);
+            hidden.receive(Action.QUERY, "PRIVACY/1 PREPARING");
+            hidden.control.poll();
+            assert hidden.requests.size() == 3 && !hidden.control.canPoll();
+            hidden.control.foreground(true);
+            hidden.control.poll();
+            hidden.receive(Action.QUERY, on ? "PRIVACY/1 ON" : "PRIVACY/1 OFF");
+            hidden.control.poll();
+            assert !hidden.control.canPoll() && hidden.control.state() == (on ? State.ON : State.OFF);
+            assert hidden.requests.equals(List.of(Action.QUERY, on ? Action.ON : Action.OFF, Action.QUERY, Action.QUERY));
+        }
+        Screen stalled = toggleAndCollapse(true);
+        for (int i = 0; i < FlashLinkPrivacyControl.MAX_HIDDEN_CHECKS; i++) {
+            assert stalled.control.canPoll();
+            stalled.control.poll();
+            stalled.receive(Action.QUERY, "PRIVACY/1 PREPARING");
+        }
+        stalled.control.poll();
+        assert !stalled.control.canPoll() && stalled.requests.size() == 2 + FlashLinkPrivacyControl.MAX_HIDDEN_CHECKS;
+
+        Screen leaving = toggleAndCollapse(false);
+        leaving.control.leave(false);
+        leaving.control.poll();
+        assert leaving.requests.size() == 3 && leaving.requests.get(2) == Action.LEAVE_RESTORE;
+        Screen closed = toggleAndCollapse(true);
+        closed.control.close();
+        closed.control.poll();
+        assert !closed.control.canPoll() && closed.requests.size() == 2;
+
+        Screen observer = new Screen();
+        observer.control.menu(true);
+        observer.receive(Action.QUERY, "PRIVACY/1 PREPARING");
+        observer.control.menu(false);
+        observer.control.poll();
+        assert observer.requests.size() == 1; // A status seen on another device grants no extra checks.
+    }
+
     public static void main(String[] args) throws IOException {
+        checkHiddenPolling();
         Screen s = new Screen();
         s.control.menu(true);
         assert s.requests.get(0) == Action.QUERY && !s.control.canToggle();

@@ -219,6 +219,11 @@ pub struct VirtualPlan {
 }
 
 impl VirtualPlan {
+    /// Last accepted private desktop size, including local changes observed by the guard.
+    pub(crate) fn desktop_pixels(&self) -> (u32, u32) {
+        (self.desktop.source.width, self.desktop.source.height)
+    }
+
     pub fn activate(&mut self, log_dir: &Path) -> Result<()> {
         // When Root\MttVDD is dynamically enabled for this privacy session, Windows CCD
         // may already load the previously saved virtual-only Set-A database topology.
@@ -1781,7 +1786,7 @@ mod tests {
             }
             let start = std::time::Instant::now();
             let mut repair = crate::privacy_time::DisplayRepair::default();
-            let mut align_at = Some(start + std::time::Duration::from_millis(900));
+            let mut alignment = crate::desktop_icons::Alignment::default();
             while start.elapsed().as_secs() < 45 {
                 if !plan.still_private(&dir, DisplayCheck::Monitoring) {
                     if !repair.can_repair(std::time::Instant::now()) {
@@ -1794,15 +1799,11 @@ mod tests {
                     )? {
                         repair.reapplied(std::time::Instant::now());
                     }
-                    align_at =
-                        Some(std::time::Instant::now() + std::time::Duration::from_millis(900));
+                    alignment = crate::desktop_icons::Alignment::default();
                     println!("reapplied at {:.2}s", start.elapsed().as_secs_f64());
                 } else {
                     repair.verified();
-                    if align_at.is_some_and(|t| std::time::Instant::now() >= t) {
-                        icons.align();
-                        align_at = None;
-                    }
+                    alignment.update(&icons, plan.desktop_pixels());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
@@ -1822,6 +1823,7 @@ mod tests {
             {
                 restored = true;
                 icons.finish();
+                println!("Restored layout: {:?}", icons.compare(true).unwrap());
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(350));

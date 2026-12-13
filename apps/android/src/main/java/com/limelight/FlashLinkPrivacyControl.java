@@ -34,8 +34,12 @@ final class FlashLinkPrivacyControl {
         void disconnected(Reply hostReply);
     }
 
+    // A toggle can outlive the open menu. Only its read-only status checks may continue.
+    static final int MAX_HIDDEN_CHECKS = 8;
     private final Listener listener;
     private boolean menu, closed;
+    private boolean foreground = true;
+    private int hiddenChecks;
     private Action pending;
     private State state = State.CHECKING;
     private String reason = "";
@@ -43,9 +47,15 @@ final class FlashLinkPrivacyControl {
     FlashLinkPrivacyControl(Listener listener) { this.listener = listener; }
     State state() { return state; }
     String reason() { return reason; }
-    boolean canToggle() { return menu && !closed && pending != Action.ON && pending != Action.OFF
+    boolean canToggle() { return foreground && menu && !closed && pending != Action.ON && pending != Action.OFF
             && (state == State.ON || state == State.OFF); }
     boolean leaving() { return pending != null && pending.leaving(); }
+
+    void foreground(boolean active) {
+        if (closed || foreground == active) return;
+        foreground = active;
+        listener.changed();
+    }
 
     void menu(boolean visible) {
         if (closed || menu == visible) return;
@@ -60,13 +70,21 @@ final class FlashLinkPrivacyControl {
         }
     }
 
+    boolean canPoll() {
+        return foreground && !closed && pending == null && state != State.LEGACY
+                && (menu || (state == State.PREPARING && hiddenChecks > 0));
+    }
+
     void poll() {
-        if (menu && !closed && pending == null && state != State.LEGACY) request(Action.QUERY);
+        if (!canPoll()) return;
+        if (!menu) hiddenChecks--;
+        request(Action.QUERY);
     }
 
     void set(boolean on) {
         if (!canToggle() || on == (state == State.ON)) return;
         state = State.PREPARING;
+        hiddenChecks = MAX_HIDDEN_CHECKS;
         reason = "";
         request(on ? Action.ON : Action.OFF);
         listener.changed();
@@ -100,6 +118,7 @@ final class FlashLinkPrivacyControl {
             state = reply.state;
             reason = reply.reason;
         }
+        if (state != State.PREPARING) hiddenChecks = 0;
         listener.changed();
     }
 

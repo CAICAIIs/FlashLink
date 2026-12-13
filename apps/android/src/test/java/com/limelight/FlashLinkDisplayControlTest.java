@@ -24,6 +24,13 @@ public final class FlashLinkDisplayControlTest implements FlashLinkDisplayContro
         String rows = "internal-1 内置屏幕\next_2 Dell 外接显示器\n";
         FlashLinkDisplayControl.Reply two = parse("DISPLAYS/1 OK internal-1 2\n" + rows);
         FlashLinkDisplayControl.Reply external = parse("DISPLAYS/1 OK ext_2 2\n" + rows);
+        FlashLinkVideoMode.Desktop primary = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 2560 1600 PRIMARY");
+        assert primary.forCapture(two) == null && primary.forCapture(external) == null;
+        assert primary.forCapture(parse("DISPLAYS/1 OK - 1\nd 屏幕\n")) == null;
+        assert primary.forCapture(null) == null && primary.forCapture(parse("DISPLAYS/1 UNAVAILABLE\n")) == null;
+        assert primary.forCapture(parse("DISPLAYS/1 OK d 1\nd 主屏\n")) == primary;
+        FlashLinkVideoMode.Desktop vdd = FlashLinkVideoMode.Desktop.parse("DESKTOP/1 OK 2560 1600 VIRTUAL");
+        assert vdd.forCapture(parse("DISPLAYS/1 PRIVATE\n")) == vdd && vdd.forCapture(null) == vdd;
         assert parse("DISPLAYS/1 OK - 1\nd 屏\u202e幕\n").names.get("d").equals("屏 幕");
         assert parse("NO\n").status == FlashLinkDisplayControl.Status.LEGACY;
         assert parse("DISPLAYS/1 PRIVATE\n").names.isEmpty();

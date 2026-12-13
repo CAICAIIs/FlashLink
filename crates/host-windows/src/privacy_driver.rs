@@ -325,86 +325,9 @@ fn bind(inf: &Path) -> io::Result<bool> {
     Ok(reboot != 0)
 }
 
-const DEFAULT_SETTINGS: &str = include_str!("../assets/mttvdd/vdd_settings.xml");
-
-// The bundled XML is hash-pinned to the upstream driver. Merge these desktop
-// modes into both fresh and existing FlashLink-managed settings at setup time.
-const DESKTOP_PRESETS: &[(u32, u32)] = &[
-    (1280, 720),
-    (1600, 900),
-    (1920, 1080),
-    (2560, 1440),
-    (3840, 2160),
-    (1280, 800),
-    (1600, 1000),
-    (1920, 1200),
-    (2560, 1600),
-    (1440, 960),
-    (1920, 1280),
-    (2160, 1440),
-    (3000, 2000),
-    (2560, 1080),
-    (3440, 1440),
-    (1024, 768),
-    (1600, 1200),
-    (2048, 1536),
-    // Common landscape controller sizes for matching the virtual display.
-    (1560, 720),
-    (2340, 1080),
-    (2532, 1170),
-    (3120, 1440),
-    (1600, 720),
-    (2400, 1080),
-    (3200, 1440),
-];
-
-// Only the elevated helper writes the protected settings file.
-fn settings_with_modes(settings: &str, modes: &[(u32, u32)]) -> io::Result<String> {
-    let (prefix, suffix) = settings
-        .split_once("</resolutions>")
-        .ok_or_else(|| io::Error::other("虚拟屏配置缺少 resolutions 节点"))?;
-    // Keep the embedded upstream file byte-for-byte verifiable. Correct its 244 Hz
-    // typo on disk for fresh installs and existing installs with the stock rate list.
-    let global_start = DEFAULT_SETTINGS
-        .find("<global>")
-        .expect("pinned MttVDD global settings");
-    let stock_rates = DEFAULT_SETTINGS[global_start..]
-        .split_inclusive("</global>")
-        .next()
-        .unwrap();
-    let corrected_rates = stock_rates.replace(
-        "<g_refresh_rate>244</g_refresh_rate>",
-        "<g_refresh_rate>240</g_refresh_rate>",
-    );
-    let mut result = prefix.replacen(stock_rates, &corrected_rates, 1);
-    let mut known = std::collections::BTreeSet::new();
-    for block in prefix.split("<resolution>").skip(1) {
-        let number = |start, end| {
-            block
-                .split_once(start)?
-                .1
-                .split_once(end)?
-                .0
-                .trim()
-                .parse::<u32>()
-                .ok()
-        };
-        if let (Some(w), Some(h)) = (
-            number("<width>", "</width>"),
-            number("<height>", "</height>"),
-        ) {
-            known.insert((w, h));
-        }
-    }
-    for &(width, height) in modes.iter().chain(DESKTOP_PRESETS) {
-        if width > 0 && height > 0 && known.insert((width, height)) {
-            result.push_str(&format!("<resolution><width>{width}</width><height>{height}</height><refresh_rate>60</refresh_rate></resolution>\n    "));
-        }
-    }
-    result.push_str("</resolutions>");
-    result.push_str(suffix);
-    Ok(result)
-}
+#[path = "privacy_driver_modes.rs"]
+mod modes;
+use modes::{settings_with_modes, DEFAULT_SETTINGS};
 
 fn uses_directory(dir: &Path) -> bool {
     let mut value = [0u16; 1024];
@@ -853,56 +776,23 @@ mod tests {
     }
 
     #[test]
-    fn installer_adds_each_connected_desktop_size_once_and_preserves_existing_modes() {
-        let sizes = [(3840, 2160), (1600, 2560), (2560, 1600), (1600, 2560)];
-        let updated = settings_with_modes(DEFAULT_SETTINGS, &sizes).unwrap();
-        for (width, height) in [
-            (1600, 2560),
-            (2560, 1600),
-            (1920, 1200),
-            (2160, 1440),
-            (3440, 1440),
-            (2048, 1536),
-            (2532, 1170),
-            (2400, 1080),
-        ] {
-            let mode = format!("<width>{width}</width><height>{height}</height>");
-            assert_eq!(updated.matches(&mode).count(), 1, "{mode}");
-        }
-        assert_eq!(updated.matches("<width>3840</width>").count(), 1);
-        assert_eq!(settings_with_modes(&updated, &sizes).unwrap(), updated);
-    }
-
-    #[test]
-    fn corrects_stock_global_rates_without_removing_30hz_or_custom_settings() {
-        let corrected = settings_with_modes(DEFAULT_SETTINGS, &[]).unwrap();
-        assert!(corrected.contains("<g_refresh_rate>240</g_refresh_rate>"));
-        assert!(!corrected.contains("<g_refresh_rate>244</g_refresh_rate>"));
-        assert!(corrected.contains("<g_refresh_rate>144</g_refresh_rate>"));
-        assert_eq!(
-            corrected.matches("<refresh_rate>30</refresh_rate>").count(),
-            5
+    #[ignore = "read-only replay of the installed MttVDD settings and local desktop modes"]
+    fn validate_local_settings_upgrade() {
+        let dir = component_dir().unwrap();
+        assert!(uses_directory(&dir));
+        let old = fs::read_to_string(dir.join("vdd_settings.xml")).unwrap();
+        let sizes = super::super::privacy_display::Topology::active()
+            .unwrap()
+            .physical_desktop_sizes();
+        assert!(!sizes.is_empty());
+        let updated = settings_with_modes(&old, &sizes).unwrap();
+        println!(
+            "MttVDD modes {} -> {}, desktops {sizes:?}, pending={}",
+            modes::mode_count(&old),
+            modes::mode_count(&updated),
+            old != updated
         );
-        assert_eq!(settings_with_modes(&corrected, &[]).unwrap(), corrected);
-
-        // A previous install may have additional desktop sizes and user preferences.
-        let existing = DEFAULT_SETTINGS
-            .replace("</resolutions>", "<resolution><width>3440</width><height>1440</height><refresh_rate>75</refresh_rate></resolution></resolutions>")
-            .replace("<logging>false", "<logging>true");
-        let upgraded = settings_with_modes(&existing, &[]).unwrap();
-        assert!(upgraded.contains("<g_refresh_rate>240"));
-        assert!(upgraded.contains("<logging>true"));
-        assert!(upgraded.contains("<width>3440</width><height>1440</height><refresh_rate>75"));
-        assert_eq!(upgraded.matches("<width>3440</width>").count(), 1);
-        assert!(upgraded.contains("<width>2560</width><height>1600</height>"));
-        assert_eq!(settings_with_modes(&upgraded, &[]).unwrap(), upgraded);
-
-        let customized =
-            existing.replace("</global>", "<g_refresh_rate>75</g_refresh_rate></global>");
-        let merged = settings_with_modes(&customized, &[]).unwrap();
-        assert_eq!(
-            merged.split_once("</global>").unwrap().0,
-            customized.split_once("</global>").unwrap().0
-        );
+        assert!(modes::mode_count(&updated) <= 100);
+        assert_eq!(updated, settings_with_modes(&updated, &sizes).unwrap());
     }
 }

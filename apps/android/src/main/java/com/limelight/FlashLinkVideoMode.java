@@ -3,17 +3,14 @@ package com.limelight;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.function.Predicate;
 
 /** Shared by first launch, playback preferences, and the in-session resolution picker. */
 public final class FlashLinkVideoMode {
-    // Moonlight supplies the original 16:9 choices in resolution_values.
-    static final List<String> EXTRA = Arrays.asList(
+    // Older saved presets are non-native to Moonlight's cutout and rotation policy.
+    // Do not enumerate these in the picker.
+    private static final List<String> EXTRA = Arrays.asList(
             "1600x900",
             "1280x800", "1600x1000", "1920x1200", "2560x1600",
             "1440x960", "1920x1280", "2160x1440", "3000x2000",
@@ -42,37 +39,88 @@ public final class FlashLinkVideoMode {
         return EXTRA.contains(width + "x" + height);
     }
 
-    static List<String> presets(String[] base) {
-        List<String> modes = new ArrayList<>(Arrays.asList(base));
-        modes.addAll(EXTRA);
-        return modes;
-    }
-
-    // Use the Android panel only to seed a new installation. The PC is unknown until paired.
-    String initialResolution(String[] base) {
+    // 1.2.0 always wrote a 16:9 default. Later builds chose the largest matching
+    // preset up to 2560 × 1600. Neither recorded whether the user changed that default.
+    boolean wasDefault(FlashLinkVideoMode legacy) {
+        String previous = width >= 2560 && height >= 1440 ? "2560x1440"
+                : width >= 1920 && height >= 1080 ? "1920x1080" : "1280x720";
+        if (previous.equals(legacy.value())) return true;
+        // Freeze the six original Moonlight resolution_values for this migration. Both
+        // these and EXTRA competed for the largest matching preset in that version.
+        List<String> presets = new ArrayList<>(Arrays.asList(
+                "640x360", "854x480", "1280x720", "1920x1080", "2560x1440", "3840x2160"));
+        presets.addAll(EXTRA);
         int bestPixels = 0;
-        String best = null;
-        for (String entry : presets(base)) {
+        for (String entry : presets) {
             FlashLinkVideoMode mode = parse(entry);
             int pixels = mode.width * mode.height;
             if (mode.width <= width && mode.height <= height && pixels <= 2560 * 1600
                     && pixels > bestPixels && sameAspect(mode)) {
-                best = entry;
+                previous = entry;
                 bestPixels = pixels;
             }
         }
-        if (best != null) return best;
-        if (width >= 2560 && height >= 1440) return "2560x1440";
-        if (width >= 1920 && height >= 1080) return "1920x1080";
-        return "1280x720";
+        return previous.equals(legacy.value());
+    }
+
+    // Match Moonlight's decoder selection before there is an active decoder to consult.
+    static boolean codecAllowed(String mime, String format) {
+        return "video/avc".equals(mime) || ("video/hevc".equals(mime) && !"neverh265".equals(format))
+                || ("video/av01".equals(mime) && "forceav1".equals(format));
+    }
+
+    enum Tier {
+        // Enum names are persisted. Keep existing keys when changing the display order.
+        AUTO(null),
+        P720(new FlashLinkVideoMode(1280, 720)),
+        P1080(new FlashLinkVideoMode(1920, 1080)),
+        P1440(new FlashLinkVideoMode(2560, 1440)),
+        P2160(new FlashLinkVideoMode(3840, 2160));
+
+        final FlashLinkVideoMode fixed;
+
+        Tier(FlashLinkVideoMode fixed) { this.fixed = fixed; }
+
+        static Tier saved(String key) {
+            for (Tier tier : values()) if (tier.name().equals(key)) return tier;
+            return null;
+        }
+    }
+
+    static final class Choice {
+        final Tier tier;
+        final FlashLinkVideoMode size;
+        final boolean matchVirtual;
+
+        Choice(Tier tier, FlashLinkVideoMode size, boolean matchVirtual) {
+            this.tier = tier;
+            this.size = size;
+            this.matchVirtual = matchVirtual;
+        }
+
+        String label() {
+            return tier == Tier.AUTO ? "自动 · " + size.pixels() : size.pixels();
+        }
+
+        boolean selectedBy(Choice current) {
+            if (current.tier == null) return tier != Tier.AUTO && size.sameSize(current.size);
+            return tier == current.tier && matchVirtual == current.matchVirtual;
+        }
+
+        String pickerLabel() { return label() + (matchVirtual ? "（同步虚拟屏）" : ""); }
     }
 
     String value() { return width + "x" + height; }
 
-    String pixels() { return width + " × " + height; }
+    String pixels() { return width + "×" + height; }
+
+    private boolean sameSize(FlashLinkVideoMode other) {
+        return width == other.width && height == other.height;
+    }
 
     boolean liveSize() {
-        return FlashLinkResolution.valid(FlashLinkResolution.pack(width, height));
+        return width > 0 && height > 0 && width <= 4096 && height <= 4096
+                && FlashLinkResolution.valid(FlashLinkResolution.pack(width, height));
     }
 
     boolean sameAspect(FlashLinkVideoMode other) {
@@ -82,54 +130,76 @@ public final class FlashLinkVideoMode {
         return Math.abs(a - b) * 100 <= Math.max(a, b);
     }
 
-    // A screen shortcut targets its actual size. An aspect correction targets the current load.
-    String nearestSize(List<String> sizes, FlashLinkVideoMode target, Predicate<FlashLinkVideoMode> supported) {
-        long distance = Long.MAX_VALUE;
-        String best = null;
-        for (String size : sizes) {
-            FlashLinkVideoMode mode = parse(size);
-            if (mode.width > width || mode.height > height || !sameAspect(mode) || !mode.liveSize()) continue;
-            long delta = Math.abs((long) target.width * target.height - (long) mode.width * mode.height);
-            if (delta < distance && supported.test(mode)) {
-                best = size;
-                distance = delta;
-            }
-        }
-        return best;
+    // Contain the desktop in the controller's landscape display, without upscaling either.
+    // Preserve portrait desktop orientation. Encoders require even dimensions.
+    private FlashLinkVideoMode fit(FlashLinkVideoMode panel, int shortEdge, int longEdge) {
+        int maxWidth = Math.min(panel.width, width >= height ? longEdge : shortEdge) & ~1;
+        int maxHeight = Math.min(panel.height, height > width ? longEdge : shortEdge) & ~1;
+        double scale = Math.min(1, Math.min((double) maxWidth / width, (double) maxHeight / height));
+        return new FlashLinkVideoMode(Math.min(width & ~1, (int) Math.round(width * scale / 2) * 2),
+                Math.min(height & ~1, (int) Math.round(height * scale / 2) * 2));
     }
 
-    private String group() {
-        if (sameAspect(new FlashLinkVideoMode(16, 9))) return "16:9";
-        if (sameAspect(new FlashLinkVideoMode(16, 10))) return "16:10";
-        if (sameAspect(new FlashLinkVideoMode(3, 2))) return "3:2";
-        if (sameAspect(new FlashLinkVideoMode(4, 3))) return "4:3";
-        if (sameAspect(new FlashLinkVideoMode(39, 18))) return "19.5:9";
-        if (sameAspect(new FlashLinkVideoMode(20, 9))) return "20:9";
-        if (sameAspect(new FlashLinkVideoMode(2560, 1080))) return "≈21:9";
-        return "";
+    private static final int[][] LIMITS = {{3840, 2160}, {3200, 1800}, {2560, 1600}, {2560, 1440},
+            {1920, 1080}, {1600, 900}, {1280, 720}, {854, 480}, {640, 360}};
+
+    // Only Auto follows the display and the current decoder. A fixed tier is a request
+    // for the same pixel dimensions on every display, including after reconnecting.
+    FlashLinkVideoMode resolve(Tier tier, Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
+        if (tier != Tier.AUTO) return tier.fixed;
+        FlashLinkVideoMode source = desktop == null ? this : desktop.mode;
+        int last = 0;
+        for (int[] limit : LIMITS) {
+            FlashLinkVideoMode size = source.fit(this, limit[1], limit[0]);
+            int packed = FlashLinkResolution.pack(size.width, size.height);
+            if (packed == last) continue;
+            last = packed;
+            if (size.liveSize() && supported.test(size)) return size;
+        }
+        return null;
     }
 
-    String aspect() {
-        String group = group();
-        return group.isEmpty() ? String.format(Locale.ROOT, "%.2f:1", (double) width / height) : group;
+    // When no ranges are advertised, keep Auto selectable at Moonlight's baseline.
+    // A background live fit calls resolve() directly and skips any unsupported request.
+    private FlashLinkVideoMode requestedSize(Tier tier, Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
+        FlashLinkVideoMode target = resolve(tier, desktop, supported);
+        return target == null ? Tier.P720.fixed : target;
     }
 
-    String label() { return pixels() + "  ·  " + aspect(); }
+    List<Choice> choices(Desktop desktop, Predicate<FlashLinkVideoMode> supported) {
+        return choices(desktop, supported, null);
+    }
 
-    // Keep discovery order separate from Moonlight's indices for native-size warnings.
-    static Map<String, List<String>> groups(List<String> sizes, String selected, Desktop desktop) {
-        Map<String, List<String>> groups = new LinkedHashMap<>();
-        if (desktop != null) groups.put(desktop.mode.group(), new ArrayList<>());
-        if (sizes.contains(selected)) groups.put(parse(selected).group(), new ArrayList<>());
-        for (String size : sizes) {
-            List<String> group = groups.computeIfAbsent(parse(size).group(), key -> new ArrayList<>());
-            if (!group.contains(size)) group.add(size);
+    List<Choice> choices(Desktop desktop, Predicate<FlashLinkVideoMode> supported, FlashLinkVideoMode confirmedAuto) {
+        List<Choice> choices = new ArrayList<>();
+        FlashLinkVideoMode match = desktop == null ? null : desktop.virtualMatch(this, supported);
+        for (Tier tier : Tier.values()) {
+            // The picker explicitly marks a virtual sync. Background resolution and fixed
+            // choices never request a desktop change. Equal pixel values are distinct policies.
+            boolean sync = tier == Tier.AUTO && match != null;
+            FlashLinkVideoMode size = tier == Tier.AUTO && confirmedAuto != null
+                    ? confirmedAuto : requestedSize(tier, desktop, supported);
+            choices.add(new Choice(tier, sync ? match : size, sync));
         }
-        groups.values().removeIf(List::isEmpty);
-        for (List<String> group : groups.values()) {
-            group.sort(Comparator.comparingInt(size -> parse(size).width));
+        return choices;
+    }
+
+    Choice startup(String tierKey, String saved, Predicate<FlashLinkVideoMode> supported) {
+        Tier tier = Tier.saved(tierKey);
+        if (tier == null) {
+            FlashLinkVideoMode legacy = legacySize(saved, supported);
+            if (legacy != null && (tierKey != null || !wasDefault(legacy))) return new Choice(null, legacy, false);
+            tier = Tier.AUTO;
         }
-        return groups;
+        return new Choice(tier, requestedSize(tier, null, supported), false);
+    }
+
+    // Before tiers existed the saved size could be a deliberate custom setting. Preserve
+    // playable values until the user picks a tier. Never feed malformed dimensions to Moonlight.
+    static FlashLinkVideoMode legacySize(String saved, Predicate<FlashLinkVideoMode> supported) {
+        if (saved == null || !saved.matches("[1-9][0-9]{1,3}x[1-9][0-9]{1,3}")) return null;
+        FlashLinkVideoMode mode = parse(saved);
+        return mode.liveSize() && supported.test(mode) ? mode : null;
     }
 
     static final class Desktop {
@@ -146,18 +216,27 @@ public final class FlashLinkVideoMode {
             return virtual && mode.width == width && mode.height == height;
         }
 
-        // Prefer modes the driver actually enumerated, including custom ones. The host validates
-        // again when applying. A missing/truncated list must not prevent a manual stream choice.
-        String localShortcut(FlashLinkVideoMode panel, List<String> sizes, Predicate<FlashLinkVideoMode> supported) {
-            if (!virtualSizes.isEmpty()) {
-                String match = panel.nearestSize(virtualSizes, panel, supported);
-                if (match != null) return match;
-            }
-            return panel.nearestSize(sizes, panel, supported);
+        // DESKTOP/1 PRIMARY always describes the Windows primary, even when Sunshine is
+        // capturing another monitor. DISPLAYS/1 has neither primary flags nor per-screen
+        // dimensions, so a list position or friendly name cannot identify the primary.
+        Desktop forCapture(FlashLinkDisplayControl.Reply displays) {
+            if (virtual) return this;
+            return displays != null && displays.status == FlashLinkDisplayControl.Status.OK
+                    && displays.names.size() == 1 && displays.names.containsKey(displays.current) ? this : null;
         }
 
-        boolean canSuggestSync(String size) {
-            return virtual && (virtualSizes.isEmpty() || virtualSizes.contains(size));
+        // A change is only useful if Windows currently letterboxes the controller. Ignore
+        // missing driver lists and never guess a custom VDD mode on an older host.
+        FlashLinkVideoMode virtualMatch(FlashLinkVideoMode panel, Predicate<FlashLinkVideoMode> supported) {
+            if (!virtual || panel.sameAspect(mode)) return null;
+            FlashLinkVideoMode best = null;
+            for (String size : virtualSizes) {
+                FlashLinkVideoMode candidate = FlashLinkVideoMode.parse(size);
+                if (candidate.width > Math.min(panel.width, 3840) || candidate.height > Math.min(panel.height, 2160)
+                        || !panel.sameAspect(candidate) || !supported.test(candidate)) continue;
+                if (best == null || candidate.width * candidate.height > best.width * best.height) best = candidate;
+            }
+            return best;
         }
 
         static Desktop parse(String reply) {

@@ -569,7 +569,7 @@ pub fn run(options: Options, experimental_wan: bool) -> Result<(), String> {
                 | ClientMsg::ClientConnectManual { .. }
                 | ClientMsg::ClientConnectPaired { .. }
                 | ClientMsg::ClientPairWanCode { .. }
-                | ClientMsg::ClientRetrySession
+                | ClientMsg::ClientRetrySession { .. }
                 | ClientMsg::ClientCancelSession
                 | ClientMsg::ClientRemovePaired { .. }
                 | ClientMsg::ClientRenamePaired { .. }

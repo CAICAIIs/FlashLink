@@ -6,6 +6,8 @@ library;
 
 import 'dart:convert';
 
+import 'stream_resolution.dart';
+
 /// The protocol version this UI speaks.
 const int hostProtocolVersion = 1;
 
@@ -524,6 +526,7 @@ class ClientTurnInfo {
 
 class ClientStreamSettings {
   const ClientStreamSettings({
+    this.resolutionMode = StreamResolutionMode.auto,
     this.width = 1920,
     this.height = 1080,
     this.fps = 60,
@@ -540,9 +543,18 @@ class ClientStreamSettings {
     final rawScale = _string(map['scale_mode']);
     final scaleMode =
         rawScale == 'fill' || rawScale == 'original' ? rawScale : 'fit';
+    final width = _intOrNull(map['width']) ?? 1920;
+    final height = _intOrNull(map['height']) ?? 1080;
+    final mode = map['resolution_mode'];
+    final oldDefault =
+        (mode == null || mode == 'legacy') && (width, height) == (1920, 1080);
     return ClientStreamSettings(
-      width: _intOrNull(map['width']) ?? 1920,
-      height: _intOrNull(map['height']) ?? 1080,
+      // Older non-default choices keep their exact saved dimensions.
+      resolutionMode: mode == 'auto' || oldDefault
+          ? StreamResolutionMode.auto
+          : StreamResolutionMode.fixed,
+      width: width,
+      height: height,
       fps: _intOrNull(map['fps']) ?? 60,
       bitrateKbps: _intOrNull(map['bitrate_kbps']) ?? 15000,
       relayBitrateKbps: _intOrNull(map['relay_bitrate_kbps']) ?? 6000,
@@ -555,6 +567,7 @@ class ClientStreamSettings {
     );
   }
 
+  final StreamResolutionMode resolutionMode;
   final int width;
   final int height;
   final int fps;
@@ -566,6 +579,7 @@ class ClientStreamSettings {
   final String scaleMode;
 
   ClientStreamSettings copyWith({
+    StreamResolutionMode? resolutionMode,
     int? width,
     int? height,
     int? fps,
@@ -577,6 +591,7 @@ class ClientStreamSettings {
     String? scaleMode,
   }) =>
       ClientStreamSettings(
+        resolutionMode: resolutionMode ?? this.resolutionMode,
         width: width ?? this.width,
         height: height ?? this.height,
         fps: fps ?? this.fps,
@@ -1089,6 +1104,7 @@ class HostCommand {
       HostCommand('client_save_stream_settings', <String, Object?>{
         'width': s.width,
         'height': s.height,
+        'resolution_mode': s.resolutionMode.name,
         'fps': s.fps,
         'bitrate_kbps': s.bitrateKbps,
         'relay_bitrate_kbps': s.relayBitrateKbps,
@@ -1101,6 +1117,9 @@ class HostCommand {
 
   final String type;
   final Map<String, Object?> args;
+
+  HostCommand forDisplay(StreamResolutions sizes) =>
+      HostCommand(type, {...args, 'stream_sizes': sizes.toJson()});
 
   Map<String, Object?> toJson() => <String, Object?>{'type': type, ...args};
 

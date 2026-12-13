@@ -21,7 +21,61 @@ public final class FlashLinkLiveSettingTest {
         }
     }
 
+    private static void retryAfterCaptureChange(FlashLinkLiveSetting.Kind kind, int current, int next) {
+        Host host = new Host(kind);
+        for (int transientStatus : new int[]{2, 3}) {
+            host.control.probe();
+            int id = host.id;
+            host.control.response(id, transientStatus, 0);
+            assert host.control.state() == FlashLinkLiveSetting.State.NEW;
+            assert host.id == id; // No retry loop in the response handler.
+        }
+        host.control.probe();
+        int oldId = host.id;
+        host.control.response(oldId, 1, 0);
+        host.control.probe();
+        assert host.control.state() == FlashLinkLiveSetting.State.UNAVAILABLE && host.sends == 3;
+        host.control.displayChanged();
+        host.control.probe();
+        host.control.displayChanged();
+        host.control.probe();
+        assert host.sends == 4 && host.target == 0;
+        host.control.response(oldId, 1, 0);
+        host.control.response(host.id, 0, current);
+        assert host.control.set(next);
+        host.control.displayChanged();
+        host.control.probe();
+        assert host.sends == 5 && host.target == next;
+        host.control.response(host.id, 0, next);
+        assert host.last == FlashLinkLiveSetting.Result.APPLIED;
+        host.control.close();
+        host.control.displayChanged();
+        host.control.probe();
+        assert host.control.state() == FlashLinkLiveSetting.State.CLOSED && host.sends == 5;
+    }
+
+    private static void pendingQualityEditor() {
+        FlashLinkLiveSetting.PendingQuality pending = new FlashLinkLiveSetting.PendingQuality();
+        assert pending.take(true) == FlashLinkLiveSetting.PendingQuality.Action.NONE;
+        assert pending.take(false) == FlashLinkLiveSetting.PendingQuality.Action.FIT;
+        pending.open();
+        pending.open(); // Rapid taps during the same resize.
+        pending.fit(); // Even a display transition cannot supersede the user's request.
+        assert pending.take(true) == FlashLinkLiveSetting.PendingQuality.Action.NONE;
+        assert pending.take(false) == FlashLinkLiveSetting.PendingQuality.Action.OPEN;
+        assert pending.take(false) == FlashLinkLiveSetting.PendingQuality.Action.NONE;
+        pending.open();
+        pending.cancel();
+        assert pending.take(false) == FlashLinkLiveSetting.PendingQuality.Action.NONE;
+    }
+
     public static void main(String[] args) {
+        retryAfterCaptureChange(FlashLinkLiveSetting.Kind.BITRATE, 26000, 20000);
+        retryAfterCaptureChange(FlashLinkLiveSetting.Kind.FRAME_RATE, 120, 60);
+        retryAfterCaptureChange(FlashLinkLiveSetting.Kind.RESOLUTION,
+                FlashLinkResolution.pack(2374, 1080), FlashLinkResolution.pack(1920, 1080));
+        pendingQualityEditor();
+
         Host host = new Host();
         host.control.probe();
         assert host.target == 0;

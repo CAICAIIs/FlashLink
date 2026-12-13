@@ -1146,27 +1146,41 @@ impl Session {
                 name,
                 address,
                 port,
+                stream_sizes,
             } => {
-                self.client.dispatch(crate::client::ClientAction::ConnectLan {
-                    id,
-                    name,
-                    address,
-                    port,
-                });
+                self.client.dispatch_for_display(
+                    crate::client::ClientAction::ConnectLan {
+                        id,
+                        name,
+                        address,
+                        port,
+                    },
+                    stream_sizes,
+                );
             }
-            ClientMsg::ClientConnectManual { address, port } => {
-                self.client
-                    .dispatch(crate::client::ClientAction::ConnectManual { address, port });
+            ClientMsg::ClientConnectManual {
+                address,
+                port,
+                stream_sizes,
+            } => {
+                self.client.dispatch_for_display(
+                    crate::client::ClientAction::ConnectManual { address, port },
+                    stream_sizes,
+                );
             }
-            ClientMsg::ClientConnectPaired { id } => {
-                self.client
-                    .dispatch(crate::client::ClientAction::ConnectPaired { id });
+            ClientMsg::ClientConnectPaired { id, stream_sizes } => {
+                self.client.dispatch_for_display(
+                    crate::client::ClientAction::ConnectPaired { id },
+                    stream_sizes,
+                );
             }
-            ClientMsg::ClientPairWanCode { code } => {
-                self.client
-                    .dispatch(crate::client::ClientAction::PairWanCode { code });
+            ClientMsg::ClientPairWanCode { code, stream_sizes } => {
+                self.client.dispatch_for_display(
+                    crate::client::ClientAction::PairWanCode { code },
+                    stream_sizes,
+                );
             }
-            ClientMsg::ClientRetrySession => self.client.retry(),
+            ClientMsg::ClientRetrySession { stream_sizes } => self.client.retry(stream_sizes),
             ClientMsg::ClientCancelSession => {
                 self.client
                     .dispatch(crate::client::ClientAction::CancelSession);
@@ -1211,6 +1225,7 @@ impl Session {
             ClientMsg::ClientSaveStreamSettings {
                 width,
                 height,
+                resolution_mode,
                 fps,
                 bitrate_kbps,
                 relay_bitrate_kbps,
@@ -1222,6 +1237,7 @@ impl Session {
                 let settings = crate::client::turn::ClientStreamSettings {
                     width,
                     height,
+                    resolution_mode,
                     fps,
                     bitrate_kbps,
                     relay_bitrate_kbps,

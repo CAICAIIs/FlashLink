@@ -2,10 +2,7 @@
 package com.limelight;
 
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.os.Bundle;
-import android.preference.PreferenceManager;
-import android.view.Display;
 
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
@@ -47,19 +44,6 @@ public final class FlashLinkActivity extends FlutterActivity {
         super.onCreate(savedInstanceState);
         FlashLinkWanRoute.cleanupAbandoned(this);
         updates = new FlashLinkUpdates(this, savedInstanceState);
-        seedDisplayResolution();
-    }
-
-    private void seedDisplayResolution() {
-        // Moonlight reads this key in PreferenceConfiguration and its settings screen.
-        SharedPreferences settings = PreferenceManager.getDefaultSharedPreferences(this);
-        if (settings.contains("list_resolution")) {
-            return;
-        }
-        Display.Mode panel = getWindowManager().getDefaultDisplay().getMode();
-        String resolution = FlashLinkVideoMode.landscape(panel.getPhysicalWidth(), panel.getPhysicalHeight())
-                .initialResolution(getResources().getStringArray(R.array.resolution_values));
-        settings.edit().putString("list_resolution", resolution).apply();
     }
 
     @Override

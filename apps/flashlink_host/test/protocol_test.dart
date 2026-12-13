@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flashlink_host/protocol.dart';
+import 'package:flashlink_host/stream_resolution.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const Map<String, Object?> _welcomeJson = <String, Object?>{
@@ -362,6 +363,18 @@ void main() {
     expect(withTurn.client?.turn.enabled, isTrue);
     expect(withTurn.client?.turn.relayOnly, isFalse);
     expect(withTurn.client?.streamSettings.width, 2560);
+    expect(withTurn.client?.streamSettings.resolutionMode,
+        StreamResolutionMode.fixed);
+    expect(ClientStreamSettings.fromJson({}).resolutionMode,
+        StreamResolutionMode.auto);
+    for (final mode in ['fixed', 'smooth', 'hd', 'ultra']) {
+      final settings = ClientStreamSettings.fromJson({
+        'resolution_mode': mode,
+        'width': 1920,
+        'height': 1080,
+      });
+      expect(settings.resolutionMode, StreamResolutionMode.fixed);
+    }
     expect(withTurn.client?.streamSettings.fps, 120);
     expect(withTurn.client?.streamSettings.relayBitrateKbps, 8000);
     expect(withTurn.client?.streamSettings.captureSystemKeys, isFalse);
@@ -394,7 +407,7 @@ void main() {
           scaleMode: 'fill',
         ),
       ).encode(),
-      '{"type":"client_save_stream_settings","width":1920,"height":1080,"fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true,"start_fullscreen":true,"show_stats_hud":true,"scale_mode":"fill"}\n',
+      '{"type":"client_save_stream_settings","width":1920,"height":1080,"resolution_mode":"auto","fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true,"start_fullscreen":true,"show_stats_hud":true,"scale_mode":"fill"}\n',
     );
     expect(
       HostCommand.clientRenamePaired('host-1', '工作室台式机').encode(),

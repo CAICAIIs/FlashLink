@@ -8,6 +8,7 @@ pub mod wan_client;
 
 use crate::windows_job::KillOnClose;
 use discovery::FoundHost;
+use flashlink_host_core::ui_protocol::ClientStreamSizes;
 use gamestream::{confirmation_code, hex_upper, random_hex, GameStreamClient, GameStreamError};
 use identity::{cert_fingerprint, encode_cert_pem, parse_cert_pem, ClientIdentity};
 use serde::{Deserialize, Serialize};
@@ -270,6 +271,14 @@ impl ClientManager {
     }
 
     pub fn dispatch(&self, action: ClientAction) {
+        self.dispatch_for_display(action, None);
+    }
+
+    pub fn dispatch_for_display(
+        &self,
+        action: ClientAction,
+        stream_sizes: Option<ClientStreamSizes>,
+    ) {
         let retry = retry_action(&action);
         match action {
             ClientAction::ScanLan => self.start_scan(),
@@ -306,29 +315,29 @@ impl ClientManager {
                 address,
                 port,
             } => {
-                self.start_session(retry, move |ctx| {
+                self.start_session(retry, stream_sizes, move |ctx| {
                     ctx.connect_lan(&id, &name, &address, port);
                 });
             }
             ClientAction::ConnectManual { address, port } => {
-                self.start_session(retry, move |ctx| {
+                self.start_session(retry, stream_sizes, move |ctx| {
                     ctx.connect_manual(&address, port);
                 });
             }
             ClientAction::ConnectPaired { id } => {
-                self.start_session(retry, move |ctx| {
+                self.start_session(retry, stream_sizes, move |ctx| {
                     ctx.connect_paired(&id);
                 });
             }
             ClientAction::PairWanCode { code } => {
-                self.start_session(retry, move |ctx| {
+                self.start_session(retry, stream_sizes, move |ctx| {
                     ctx.pair_wan_code(&code);
                 });
             }
         }
     }
 
-    pub fn retry(&self) {
+    pub fn retry(&self, stream_sizes: Option<ClientStreamSizes>) {
         let action = {
             let state = self.state.lock().unwrap();
             if state.session.phase != ClientSessionPhase::Failed {
@@ -337,7 +346,7 @@ impl ClientManager {
             state.retry.clone()
         };
         if let Some(action) = action {
-            self.dispatch(action);
+            self.dispatch_for_display(action, stream_sizes);
         }
     }
 
@@ -402,6 +411,7 @@ impl ClientManager {
     fn start_session(
         &self,
         retry: Option<ClientAction>,
+        stream_sizes: Option<ClientStreamSizes>,
         task: impl FnOnce(SessionContext) + Send + 'static,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -421,6 +431,7 @@ impl ClientManager {
         }
 
         let ctx = SessionContext {
+            stream_sizes,
             state: self.state.clone(),
             on_change: self.on_change.clone(),
             host_dir: self.host_dir.clone(),
@@ -435,6 +446,7 @@ impl ClientManager {
 }
 
 struct SessionContext {
+    stream_sizes: Option<ClientStreamSizes>,
     state: Arc<Mutex<ClientInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     host_dir: PathBuf,
@@ -536,7 +548,8 @@ impl SessionContext {
     }
 
     fn stream_settings(&self) -> ClientStreamSettings {
-        self.state.lock().unwrap().stream_settings.clone()
+        let settings = self.state.lock().unwrap().stream_settings.clone();
+        settings.for_display(self.stream_sizes)
     }
 
     fn load_identity(&self) -> Result<ClientIdentity, String> {

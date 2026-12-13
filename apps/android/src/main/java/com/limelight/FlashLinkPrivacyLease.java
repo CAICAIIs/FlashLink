@@ -149,7 +149,9 @@ final class FlashLinkPrivacyLease {
     FlashLinkVideoMode.Desktop desktopMode() throws Exception {
         String reply = exchange(tls(), host, base, "FLASHLINK_DESKTOP/1 query",
                 FlashLinkDisplayControl::readLine, 2500, FlashLinkDiscovery.resolveBinding(app, route, host));
-        return FlashLinkVideoMode.Desktop.parse(reply);
+        FlashLinkVideoMode.Desktop desktop = FlashLinkVideoMode.Desktop.parse(reply);
+        if (desktop == null || desktop.virtual) return desktop;
+        return desktop.forCapture(displays(null));
     }
 
     boolean matchVirtualMode(int width, int height) throws Exception {
