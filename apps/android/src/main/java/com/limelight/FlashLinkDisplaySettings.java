@@ -14,8 +14,17 @@ import java.util.function.Predicate;
 final class FlashLinkDisplaySettings {
     private static final String TIER = "flashlink_resolution_tier";
     private static final String SIZE = "list_resolution";
+    private static final String AUTO_BITRATE = "flashlink_auto_bitrate";
 
     private FlashLinkDisplaySettings() {}
+
+    static boolean autoBitrate(Activity activity) {
+        return PreferenceManager.getDefaultSharedPreferences(activity).getBoolean(AUTO_BITRATE, false);
+    }
+
+    static void setAutoBitrate(Activity activity, boolean enabled) {
+        PreferenceManager.getDefaultSharedPreferences(activity).edit().putBoolean(AUTO_BITRATE, enabled).apply();
+    }
 
     // Both editors show the user's targets. The active encoder can report
     // different values (for example 59 FPS for a requested 60 FPS).

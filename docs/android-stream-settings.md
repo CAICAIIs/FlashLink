@@ -11,10 +11,21 @@
 | `list_resolution`、`flashlink_resolution_tier` | 分别保存视频像素和档位。播放设置与悬浮球共用目标参数。「自动」显示实际适配的尺寸，固定尺寸为 1280×720、1920×1080、2560×1440、3840×2160。防窥期间需明确选择「同步虚拟屏」并应用才会临时改变虚拟桌面。 |
 | `list_fps` | 请求目标帧率。实际渲染帧率受采集、解码、屏幕及帧同步策略影响。 |
 | `seekbar_bitrate_kbps` | 保存总目标码率，范围 0.5–150 Mbps。Sunshine 扣除纠错、音频和协议开销后分配视频码率。 |
+| `flashlink_auto_bitrate` | 默认关闭。开启后以用户选择的总码率为上限，在支持实时调参的会话内临时降档和回升。 |
 | `flashlink_audio_route` | `FlashLinkAudio` 选择两端、仅本机或仅电脑。播放器控制本机静音，主机通过音频控制通道或兼容模式处理。 |
 | `flashlink_audio_after` | `FlashLinkPrivacyLease` 发送断开后同步音量或静音的选择。需 Windows 音频控制通道，兼容模式不生效。 |
 | `flashlink_touchscreen_trackpad` | `Game.setTouchscreenTrackpad` 切换直接触控和触控板。控制中心写回同一键。 |
 | `flashlink_trackpad_sensitivity_tenths` | `FlashLinkTrackpadSlider` 和 `FlashLinkTrackpadMotion` 共用 0.3×–6.0× 的指针速度，影响触控板移动和拖动。 |
+
+## 自动码率与验证
+
+[会话控制器](../apps/android/src/main/java/com/limelight/FlashLinkAdaptiveBitrate.java) 只处理首帧后的新视频窗口。直连和经过桥的会话共用同一逻辑。固定模式记录建议值，自动模式在主机确认支持后才发送。画面设置打开或其他编码变更尚未完成时，暂停自动调整。请求超时沿用原有查询核验，结果未知时暂停，直到用户重新打开设置并成功核验。重连会重新探测能力、建立 RTT 基线。
+
+首版参数待真机校准。连续两个约一秒的窗口出现明显帧损失，或活跃画面下 RTT 持续高于本次会话基线，建议降至主机确认值的 60%，最低 0.5 Mbps。解码过慢时需要额外网络证据。连续八个活跃窗口无损失且延迟恢复后才小步上调。成功调节后至少间隔四秒，主机拒绝后退避三十秒。静止画面、低渲染帧率或单次弱网通知本身不会触发降档。
+
+用同一台 Windows 主机、同一部 Android 手机和同一段持续运动的画面，固定路径，设置 40 Mbps，交替测试关闭和开启自动调节。链路按 **40 → 10 → 40 Mbps** 限速，分别记录降档和恢复用时、画面冻结总时长、音频欠载增量、控制超时率与 P95 延迟、点击到画面反馈时间。另测短时丢包和抖动。关闭浮窗复测，降档时手动改码率并断线重连，检查用户设置及桌面尺寸。
+
+在 `adb logcat -v epoch -s FlashLinkSession:D` 中对齐 `STREAM_PATH`、`STREAM_RTT`、`VIDEO`、`STREAM_BITRATE` 和 `AUTO_BITRATE_RESULT`。`video_rx_kbps` 只计交给解码器的视频数据，控制器中的码率是音视频总预算。`audio_underruns` 是本机 AudioTrack 累计欠载次数，-1 表示不可用。主机实际发送量和队龄需另行采集。冻结、断音时长和点击反馈需配合录制或外部测量。
 
 ## 外设与手柄
 

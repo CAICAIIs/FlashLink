@@ -3,6 +3,10 @@ package com.limelight;
 
 public final class FlashLinkStreamMetricsTest {
     public static void main(String[] args) {
+        FlashLinkStreamMetrics.VideoWindow sample =
+                new FlashLinkStreamMetrics.VideoWindow(1250, 75, 74, 0, 150, 1250000);
+        assert sample.videoKbps == 8000 && sample.renderedFps() == 59;
+
         FlashLinkStreamMetrics badge = new FlashLinkStreamMetrics(1000);
         assert "—".equals(badge.latencyText());
         assert "—".equals(badge.frameRateText(1000));

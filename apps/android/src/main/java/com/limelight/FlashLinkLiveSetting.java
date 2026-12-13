@@ -57,6 +57,14 @@ final class FlashLinkLiveSetting {
         else if (state == State.UNKNOWN) issue(State.VERIFYING, 0);
     }
 
+    // A newer user choice supersedes the timed-out SET. The next query
+    // may refresh the session, but cannot confirm that old edit for saving.
+    void supersedeUnconfirmed() {
+        if (state != State.UNKNOWN) return;
+        requested = 0;
+        state = State.NEW;
+    }
+
     void refresh() {
         if (state == State.READY) issue(State.PROBING, 0);
         else probe();

@@ -30,6 +30,8 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
@@ -58,7 +60,7 @@ public final class FlashLinkGame extends Game {
     private String startupDiagnostic;
     private FlashLinkStreamTools tools;
     private FlashLinkVirtualKeyboard virtualKeyboard;
-    private volatile FlashLinkStreamStatus streamStatus;
+    private FlashLinkStreamStatus streamStatus;
     private boolean poorConnection;
     private boolean desktopRestricted;
     private FlashLinkStreamTouch streamTouch;
@@ -129,8 +131,10 @@ public final class FlashLinkGame extends Game {
     private FlashLinkQuality activeQuality;
     private FlashLinkQuality requestedQuality;
 
-    private final ExecutorService settingSender = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService settingSender = Executors.newSingleThreadScheduledExecutor();
     private final FlashLinkLiveSetting liveBitrate = newSetting(FlashLinkLiveSetting.Kind.BITRATE);
+    private final FlashLinkAdaptiveBitrate adaptiveBitrate = new FlashLinkAdaptiveBitrate(liveBitrate);
+    private int deferredOversizedFrame;
     private final FlashLinkLiveSetting liveFps = newSetting(FlashLinkLiveSetting.Kind.FRAME_RATE);
     private final FlashLinkLiveSetting liveSize = newSetting(FlashLinkLiveSetting.Kind.RESOLUTION);
     private final FlashLinkCursor cursor = new FlashLinkCursor(new FlashLinkCursor.Listener() {
@@ -228,6 +232,7 @@ public final class FlashLinkGame extends Game {
     private void onSettingResult(boolean fps, FlashLinkLiveSetting.Result result, int value) {
         String label = fps ? "帧率" : "画质";
         boolean applied = result == FlashLinkLiveSetting.Result.APPLIED;
+        boolean temporary = !fps && adaptiveBitrate.onResult(SystemClock.uptimeMillis(), result, value);
         if (value > 0 && activeQuality != null) {
             if (fps) {
                 // An initial query often reports 59 while the user's saved target is 60.
@@ -235,9 +240,18 @@ public final class FlashLinkGame extends Game {
                 activeQuality = new FlashLinkQuality(activeQuality.width, activeQuality.height,
                         value, activeQuality.bitrateKbps);
             } else {
-                updateStreamBitrate(value, applied);
+                updateStreamBitrate(value, applied && !temporary);
                 activeQuality = new FlashLinkQuality(activeQuality.width, activeQuality.height, activeQuality.fps, value);
             }
+        }
+        if (temporary) {
+            Log.i(LOG, "AUTO_BITRATE_RESULT " + result + " kbps=" + value);
+            if (deferredOversizedFrame != 0) {
+                int size = deferredOversizedFrame;
+                deferredOversizedFrame = 0;
+                recoverOversizedStream(size);
+            }
+            return;
         }
         switch (result) {
             case APPLIED:
@@ -320,6 +334,7 @@ public final class FlashLinkGame extends Game {
 
     void showQualitySettings() {
         ++fitGeneration;
+        adaptiveBitrate.resetWindows();
         if (qualityOpen || liveBitrate.state() == FlashLinkLiveSetting.State.CLOSED) return;
         if (virtualMatchTask != null) {
             notifySetting("正在确认防窥虚拟屏分辨率…");
@@ -471,6 +486,12 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected void recoverOversizedStream(int size) {
+        // A late decoder rollback is also an encoder SET. Serialize it
+        // behind a bitrate change, including the bounded verification query.
+        if (adaptiveBitrate.pending() != 0 && liveBitrate.waiting()) {
+            deferredOversizedFrame = size;
+            return;
+        }
         if (resolution.inputTooSmall(size)) {
             cancelVirtualMatch();
             requestedQuality = null;
@@ -480,7 +501,8 @@ public final class FlashLinkGame extends Game {
     }
 
     private void streamReady() {
-        if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()) return;
+        if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()
+                || settingSender.isShutdown()) return;
         FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "first_frame_presented");
         FlashLinkWanSettings.record(this, getIntent().getStringExtra(FlashLinkActivity.ID),
                 getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
@@ -500,7 +522,9 @@ public final class FlashLinkGame extends Game {
         tools.attachDock();
         tools.setVisible(!isInPictureInPictureMode());
         refreshCursor();
+        adaptiveBitrate.configure(FlashLinkDisplaySettings.autoBitrate(this), activeQuality.bitrateKbps);
         probeQuality();
+        startStreamSampling();
         refreshGamepadStatus();
     }
 
@@ -655,13 +679,57 @@ public final class FlashLinkGame extends Game {
         }
     }
 
-    @Override public void onRenderedFrameRate(int fps) {
-        FlashLinkStreamStatus status = streamStatus;
-        if (status != null) status.onSample(fps);
+    private void startStreamSampling() {
+        // The session owns the sampler even on a direct path with the badge
+        // hidden. The owner-checked JNI call can block during native teardown.
+        Log.i(LOG, "STREAM_PATH " + (getIntent().hasExtra(WAN_BRIDGE) ? "bridge"
+                : getIntent().getBooleanExtra(PUBLIC_DIRECT, false) ? "public_direct" : "direct"));
+        settingSender.scheduleWithFixedDelay(() -> {
+            long packed = MoonBridge.getEstimatedRttInfo(this);
+            long now = SystemClock.uptimeMillis();
+            int underruns = audioRenderer == null ? -1 : audioRenderer.underruns();
+            timer.post(() -> {
+                if (settingSender.isShutdown()) return;
+                adaptiveBitrate.updateRtt(now, packed);
+                if (streamStatus != null) streamStatus.onRtt(packed);
+                Log.d(LOG, "STREAM_RTT ms=" + FlashLinkStreamMetrics.unpackRtt(packed)
+                        + " poor=" + poorConnection + " audio_underruns=" + underruns);
+            });
+        }, 0, 1, TimeUnit.SECONDS);
+    }
+
+    @Override public void onVideoWindow(long windowMs, int received, int rendered, int lost,
+                                        long decodeMs, long videoBytes) {
+        long sampledAt = SystemClock.uptimeMillis();
+        timer.post(() -> {
+            if (settingSender.isShutdown() || tools == null) return;
+            FlashLinkStreamMetrics.VideoWindow window = new FlashLinkStreamMetrics.VideoWindow(
+                    windowMs, received, rendered, lost, decodeMs, videoBytes);
+            if (streamStatus != null) streamStatus.onSample(window.renderedFps(), sampledAt);
+            boolean busy = !foreground || isFinishing() || isDestroyed() || switchingToIce || desktopRestricted
+                    || privacy.leaving() || privacy.state() == FlashLinkPrivacyControl.State.PREPARING
+                    || displays.pending() || qualityOpen || requestedQuality != null || waitingForSetting()
+                    || SystemClock.uptimeMillis() - sampledAt >= 1000;
+            int recommended = adaptiveBitrate.onWindow(sampledAt, window, activeQuality.fps, poorConnection, busy);
+            Log.d(LOG, "STREAM_BITRATE video_rx_kbps=" + window.videoKbps
+                    + " auto=" + adaptiveBitrate.enabled() + " ceiling=" + adaptiveBitrate.ceiling()
+                    + " confirmed=" + adaptiveBitrate.confirmed() + " recommended=" + recommended
+                    + " pending=" + adaptiveBitrate.pending());
+        });
+    }
+
+    boolean liveBitrateAvailable() {
+        return liveBitrate.state() == FlashLinkLiveSetting.State.READY;
+    }
+
+    int autoBitrateCeiling() { return adaptiveBitrate.enabled() ? adaptiveBitrate.ceiling() : 0; }
+
+    void configureAutoBitrate(boolean enabled) {
+        adaptiveBitrate.edit(enabled, FlashLinkDisplaySettings.quality(this).bitrateKbps);
     }
 
     @Override public void connectionStatusUpdate(int connectionStatus) {
-        // FlashLink indicates weak networks in the optional badge over the video.
+        // This notification is edge-triggered. Only fresh video windows drive adjustments.
         runOnUiThread(() -> {
             poorConnection = connectionStatus == MoonBridge.CONN_STATUS_POOR;
             if (streamStatus != null) streamStatus.setPoorConnection(poorConnection);
@@ -1196,6 +1264,7 @@ public final class FlashLinkGame extends Game {
     }
     @Override protected void onPause() {
         foreground = false;
+        adaptiveBitrate.resetWindows();
         privacy.foreground(false);
         controlMenuChanged();
         refreshStatusOverlay();

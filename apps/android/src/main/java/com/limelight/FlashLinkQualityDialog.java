@@ -29,6 +29,7 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -100,6 +101,9 @@ final class FlashLinkQualityDialog {
         LinearLayout customRow = row("码率 (Mbps)", custom);
         customRow.setVisibility(active.preset() == FlashLinkQuality.Preset.CUSTOM ? View.VISIBLE : View.GONE);
 
+        boolean savedAuto = FlashLinkDisplaySettings.autoBitrate(activity);
+        Switch auto = autoBitrateSwitch(savedAuto);
+
         FlashLinkVideoMode panel = FlashLinkDisplaySettings.panel(activity);
         FlashLinkVideoMode.Tier saved = FlashLinkDisplaySettings.tier(activity);
         FlashLinkVideoMode savedSize = new FlashLinkVideoMode(active.width, active.height);
@@ -153,9 +157,11 @@ final class FlashLinkQualityDialog {
         Runnable updateAction = () -> {
             resolution.setText(openPickerWhenReady ? "正在读取…" : selected.pickerLabel() + "  ›");
             FlashLinkQuality target = selection.get();
-            boolean nextSession = game != null && target != null && game.liveQualityRestriction(liveTarget(target, saved)) != null;
+            boolean nextSession = game != null && target != null
+                    && game.liveQualityRestriction(liveTarget(target, saved, auto.isChecked())) != null;
             apply.setText(nextSession ? "下次连接生效" : "应用");
-            apply.setEnabled(selected.matchVirtual || selected.tier != saved || !active.equals(target));
+            apply.setEnabled(auto.isChecked() != savedAuto || selected.matchVirtual
+                    || selected.tier != saved || !active.equals(target));
         };
         Runnable openPicker = () -> {
             List<FlashLinkVideoMode.Choice> choices = panel.choices(desktop, supported,
@@ -181,7 +187,9 @@ final class FlashLinkQualityDialog {
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         };
         fps.setOnItemSelectedListener(changed);
+        auto.setOnCheckedChangeListener((button, checked) -> updateAction.run());
         quality.setOnCheckedChangeListener((group, id) -> {
+            auto.setChecked(false);
             boolean customSelected = group.findViewById(id).getTag() == FlashLinkQuality.Preset.CUSTOM;
             if (!customSelected && custom.hasFocus()) {
                 activity.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(custom.getWindowToken(), 0);
@@ -191,7 +199,10 @@ final class FlashLinkQualityDialog {
             updateAction.run();
         });
         custom.addTextChangedListener(new TextWatcher() {
-            @Override public void afterTextChanged(Editable text) { updateAction.run(); }
+            @Override public void afterTextChanged(Editable text) {
+                auto.setChecked(false);
+                updateAction.run();
+            }
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
         });
@@ -220,7 +231,8 @@ final class FlashLinkQualityDialog {
                 custom.setError("请输入 0.5–150 Mbps，最多三位小数");
                 return;
             }
-            FlashLinkQuality live = game == null ? null : liveTarget(target, saved);
+            boolean automatic = auto.isChecked();
+            FlashLinkQuality live = game == null ? null : liveTarget(target, saved, automatic);
             boolean nextSession = game != null && game.liveQualityRestriction(live) != null;
             if ((nextSession || game == null) && selected.tier != null && selected.tier.fixed != null
                     && (target.width != active.width || target.height != active.height)
@@ -229,11 +241,18 @@ final class FlashLinkQualityDialog {
                 return;
             }
             dialog.dismiss();
+            if (automatic != savedAuto) FlashLinkDisplaySettings.setAutoBitrate(activity, automatic);
             if (game != null) {
                 saveDeferredEdits(target, saved, nextSession);
+                if (automatic != savedAuto || target.bitrateKbps != active.bitrateKbps) {
+                    // A deferred bitrate belongs to the next connection only.
+                    game.configureAutoBitrate(automatic && !nextSession);
+                }
                 if (nextSession) Toast.makeText(activity, "已保存，下次连接生效", Toast.LENGTH_SHORT).show();
-                else game.applyQuality(live, selected);
-            } else {
+                else if (selected.matchVirtual || selected.tier != saved || !game.currentQuality().equals(live)) {
+                    game.applyQuality(live, selected);
+                }
+            } else if (selected.tier != saved || !active.equals(target)) {
                 save.accept(target);
                 if (selected.tier != null) FlashLinkDisplaySettings.remember(activity, selected.tier);
             }
@@ -241,8 +260,31 @@ final class FlashLinkQualityDialog {
         return dialog;
     }
 
-    private FlashLinkQuality liveTarget(FlashLinkQuality target, FlashLinkVideoMode.Tier saved) {
-        return active.liveTarget(game.currentQuality(), target, selected.matchVirtual || selected.tier != saved);
+    private Switch autoBitrateSwitch(boolean enabled) {
+        Switch toggle = new Switch(builder.getContext());
+        toggle.setText("自动调节码率");
+        toggle.setTextSize(14);
+        toggle.setTextColor(palette.ink);
+        toggle.setMinHeight(dp(48));
+        toggle.setChecked(enabled);
+        form.addView(toggle);
+        TextView hint = new TextView(builder.getContext());
+        hint.setTextSize(13);
+        hint.setTextColor(palette.muted);
+        String text = "以所选码率为上限，网络拥堵时自动降低。手动修改码率会关闭自动调节。";
+        if (game != null) {
+            text += game.liveBitrateAvailable()
+                    ? "\n主机确认的目标码率 " + FlashLinkQuality.mbps(game.currentQuality().bitrateKbps) + " Mbps"
+                    : "\n当前连接无法实时调节，将保持固定码率。";
+        }
+        hint.setText(text);
+        form.addView(hint);
+        return toggle;
+    }
+
+    private FlashLinkQuality liveTarget(FlashLinkQuality target, FlashLinkVideoMode.Tier saved, boolean automatic) {
+        return active.liveTarget(game.currentQuality(), target, selected.matchVirtual || selected.tier != saved,
+                automatic, game.autoBitrateCeiling());
     }
 
     // A change back to the current live value cancels a deferred edit without

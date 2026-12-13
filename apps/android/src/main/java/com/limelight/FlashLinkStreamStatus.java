@@ -14,17 +14,9 @@ import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
-import com.limelight.nvstream.jni.MoonBridge;
-
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-
-/** Read-only badge. Network RTT continues to refresh when video frames stop arriving. */
+/** Read-only badge. The player owns sampling independently of visibility. */
 final class FlashLinkStreamStatus extends TextView {
-    private final FlashLinkGame owner;
     private final int warningColor;
-    private volatile ScheduledExecutorService sampler;
     private FlashLinkStreamMetrics metrics;
     private boolean poorConnection;
     private boolean restricted;
@@ -32,7 +24,6 @@ final class FlashLinkStreamStatus extends TextView {
 
     FlashLinkStreamStatus(FlashLinkGame activity) {
         super(activity);
-        owner = activity;
         FlashLinkDesign.Palette palette = FlashLinkDesign.overVideo(activity);
         warningColor = palette.danger;
         setVisibility(GONE);
@@ -74,56 +65,43 @@ final class FlashLinkStreamStatus extends TextView {
     void setRestricted(boolean value) {
         if (restricted == value) return;
         restricted = value;
-        setVisibility(restricted || sampler != null ? VISIBLE : GONE);
-        if (restricted || sampler != null) render();
+        setVisibility(restricted || metrics != null ? VISIBLE : GONE);
+        if (restricted || metrics != null) render();
         if (restricted) requestApplyInsets();
     }
 
     void setShown(boolean shown) {
-        if ((sampler != null) == shown) return;
+        if ((metrics != null) == shown) return;
         removeCallbacks(frameTimeout);
         setVisibility(shown || restricted ? View.VISIBLE : View.GONE);
         if (!shown) {
-            ScheduledExecutorService session = sampler;
-            sampler = null;
-            session.shutdownNow();
+            metrics = null;
             return;
         }
         metrics = new FlashLinkStreamMetrics(SystemClock.uptimeMillis());
         render();
         requestApplyInsets();
         postDelayed(frameTimeout, FlashLinkStreamMetrics.FRAME_TIMEOUT_MS);
-
-        ScheduledExecutorService session = Executors.newSingleThreadScheduledExecutor(
-                task -> new Thread(task, "FlashLink stream RTT"));
-        sampler = session;
-        session.scheduleWithFixedDelay(() -> {
-            long packedRtt = MoonBridge.getEstimatedRttInfo(owner);
-            post(() -> {
-                if (sampler != session) return;
-                metrics.updateRtt(packedRtt);
-                render();
-            });
-        }, 0, 1, TimeUnit.SECONDS);
     }
 
-    void onSample(int renderedFps) {
-        ScheduledExecutorService session = sampler;
-        if (session == null) return;
-        long sampledAt = SystemClock.uptimeMillis();
-        post(() -> {
-            if (sampler != session) return;
-            metrics.updateFrames(renderedFps, sampledAt);
-            render();
-            removeCallbacks(frameTimeout);
-            long expiresAt = sampledAt + FlashLinkStreamMetrics.FRAME_TIMEOUT_MS;
-            postDelayed(frameTimeout, Math.max(0, expiresAt - SystemClock.uptimeMillis()));
-        });
+    void onRtt(long packedRtt) {
+        if (metrics == null) return;
+        metrics.updateRtt(packedRtt);
+        render();
+    }
+
+    void onSample(int renderedFps, long sampledAt) {
+        if (metrics == null) return;
+        metrics.updateFrames(renderedFps, sampledAt);
+        render();
+        removeCallbacks(frameTimeout);
+        long expiresAt = sampledAt + FlashLinkStreamMetrics.FRAME_TIMEOUT_MS;
+        postDelayed(frameTimeout, Math.max(0, expiresAt - SystemClock.uptimeMillis()));
     }
 
     void setPoorConnection(boolean poor) {
         poorConnection = poor;
-        if (sampler != null) render();
+        if (metrics != null) render();
     }
 
     @Override protected void onDetachedFromWindow() {

@@ -47,10 +47,20 @@ final class FlashLinkQuality {
     // Send only edits to the encoder. A pending size for the next connection
     // must not prevent an independent live bitrate or frame rate change.
     FlashLinkQuality liveTarget(FlashLinkQuality live, FlashLinkQuality edit, boolean explicitSize) {
+        return liveTarget(live, edit, explicitSize, false, 0);
+    }
+
+    FlashLinkQuality liveTarget(FlashLinkQuality live, FlashLinkQuality edit, boolean explicitSize,
+                                boolean automatic, int liveCeilingKbps) {
         boolean resize = explicitSize || edit.width != width || edit.height != height;
+        // Enabling auto must honor a previously deferred lower limit immediately.
+        // A lower live rate can recover gradually. Unrelated edits leave it alone.
+        boolean enforceLimit = automatic && liveCeilingKbps == 0 && live.bitrateKbps > bitrateKbps;
+        boolean restore = !automatic && liveCeilingKbps == bitrateKbps;
+        boolean setRate = edit.bitrateKbps != bitrateKbps || enforceLimit || restore;
         return new FlashLinkQuality(resize ? edit.width : live.width, resize ? edit.height : live.height,
                 edit.fps == fps ? live.fps : edit.fps,
-                edit.bitrateKbps == bitrateKbps ? live.bitrateKbps : edit.bitrateKbps);
+                setRate ? edit.bitrateKbps : live.bitrateKbps);
     }
 
     // Lower the rate before enlarging the picture. Raise it only after the new size is on screen.

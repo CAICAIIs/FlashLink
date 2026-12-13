@@ -196,6 +196,20 @@ diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/l
          }
      }
  
+diff --git a/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java b/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java
+--- a/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java
++++ b/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java
+@@ -26,6 +26,10 @@
+         this.enableAudioFx = enableAudioFx;
+     }
+ 
++    public synchronized int underruns() {
++        return track == null ? -1 : track.getUnderrunCount();
++    }
++
+     public synchronized void setMuted(boolean muted) {
+         this.muted = muted;
+         if (track != null) {
 diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
 --- a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
 +++ b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
@@ -448,17 +462,29 @@ diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRend
                                      break;
                                  default:
                                      break;
-@@ -1446,7 +1507,8 @@
+@@ -1413,6 +1474,8 @@
+         }
+     }
+ 
++    private long windowVideoBytes;
++
+     @SuppressWarnings("deprecation")
+     @Override
+     public int submitDecodeUnit(byte[] decodeUnitData, int decodeUnitLength, int decodeUnitType,
+@@ -1446,7 +1509,11 @@
          if (SystemClock.uptimeMillis() >= activeWindowVideoStats.measurementStartTimestamp + 1000) {
              // Sample the same completed window as the on-screen overlay, even with the UI hidden.
              long windowMs = SystemClock.uptimeMillis() - activeWindowVideoStats.measurementStartTimestamp;
-+            perfListener.onRenderedFrameRate(Math.round(activeWindowVideoStats.totalFramesRendered * 1000f / windowMs));
++            perfListener.onVideoWindow(windowMs, activeWindowVideoStats.totalFramesReceived,
++                    activeWindowVideoStats.totalFramesRendered, activeWindowVideoStats.framesLost,
++                    activeWindowVideoStats.decoderTimeMs, windowVideoBytes);
++            windowVideoBytes = 0;
 -            android.util.Log.i("FlashLinkSession", "VIDEO width=" + initialWidth + " height=" + initialHeight
 +            android.util.Log.i("FlashLinkSession", "VIDEO width=" + (presentedSize >>> 16) + " height=" + (presentedSize & 0xffff)
                      + " window_ms=" + windowMs + " received=" + activeWindowVideoStats.totalFramesReceived
                      + " rendered=" + activeWindowVideoStats.totalFramesRendered + " lost=" + activeWindowVideoStats.framesLost
                      + " decode_ms_total=" + activeWindowVideoStats.decoderTimeMs);
-@@ -1470,7 +1531,7 @@
+@@ -1470,7 +1536,7 @@
                  float decodeTimeMs = (float)lastTwo.decoderTimeMs / lastTwo.totalFramesReceived;
                  long rttInfo = MoonBridge.getEstimatedRttInfo();
                  StringBuilder sb = new StringBuilder();
@@ -467,7 +493,15 @@ diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRend
                  sb.append(context.getString(R.string.perf_overlay_decoder, decoder)).append('\n');
                  sb.append(context.getString(R.string.perf_overlay_incomingfps, fps.receivedFps)).append('\n');
                  sb.append(context.getString(R.string.perf_overlay_renderingfps, fps.renderedFps)).append('\n');
-@@ -1512,29 +1573,11 @@
+@@ -1489,6 +1555,7 @@
+             activeWindowVideoStats.clear();
+             activeWindowVideoStats.measurementStartTimestamp = SystemClock.uptimeMillis();
+         }
++        windowVideoBytes += decodeUnitLength;
+ 
+         boolean csdSubmittedForThisFrame = false;
+ 
+@@ -1512,29 +1579,11 @@
                  // Annex B NALUs (including NALUs with escape sequences)
                  SeqParameterSet sps = H264Utils.readSPS(spsBuf);
  
@@ -502,7 +536,7 @@ diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRend
                  }
  
                  // TI OMAP4 requires a reference frame count of 1 to decode successfully. Exynos 4
-@@ -1759,6 +1802,14 @@
+@@ -1759,6 +1808,14 @@
          numFramesIn++;
  
          if (decodeUnitLength > nextInputBuffer.limit() - nextInputBuffer.position()) {
@@ -517,7 +551,7 @@ diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRend
              IllegalArgumentException exception = new IllegalArgumentException(
                      "Decode unit length "+decodeUnitLength+" too large for input buffer "+nextInputBuffer.limit());
              if (!reportedCrash) {
-@@ -1771,6 +1822,7 @@
+@@ -1771,6 +1828,7 @@
          // Copy data from our buffer list into the input buffer
          nextInputBuffer.put(decodeUnitData, 0, decodeUnitLength);
  
@@ -709,11 +743,12 @@ diff --git a/app/src/main/jni/moonlight-core/callbacks.c b/app/src/main/jni/moon
 diff --git a/app/src/main/java/com/limelight/binding/video/PerfOverlayListener.java b/app/src/main/java/com/limelight/binding/video/PerfOverlayListener.java
 --- a/app/src/main/java/com/limelight/binding/video/PerfOverlayListener.java
 +++ b/app/src/main/java/com/limelight/binding/video/PerfOverlayListener.java
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,10 @@
  package com.limelight.binding.video;
  
  public interface PerfOverlayListener {
-+    default void onRenderedFrameRate(int fps) {}
++    default void onVideoWindow(long windowMs, int received, int rendered, int lost,
++                               long decodeMs, long videoBytes) {}
 +    void onStreamSizeChanged(int width, int height);
 +    void onOversizedStreamFrame(int size);
      void onFirstFrameSubmitted(int width, int height, int fps);

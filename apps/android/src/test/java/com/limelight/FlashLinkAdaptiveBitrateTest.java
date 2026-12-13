@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package com.limelight;
+
+import com.limelight.FlashLinkStreamMetrics.VideoWindow;
+
+/** Deterministic decoder windows and real live-setting transactions, without an Activity or badge. */
+public final class FlashLinkAdaptiveBitrateTest {
+    private static final class Session implements FlashLinkLiveSetting.Listener {
+        final FlashLinkLiveSetting live = new FlashLinkLiveSetting(FlashLinkLiveSetting.Kind.BITRATE, this);
+        final FlashLinkAdaptiveBitrate auto = new FlashLinkAdaptiveBitrate(live);
+        int id, target, sets, saved;
+        long now;
+
+        Session(int ceiling, boolean enabled) {
+            saved = ceiling;
+            auto.configure(enabled, ceiling);
+            live.probe();
+        }
+
+        @Override public void send(int id, int value) {
+            this.id = id;
+            target = value;
+            if (value != 0) sets++;
+        }
+
+        @Override public void result(FlashLinkLiveSetting.Result result, int value) {
+            boolean temporary = auto.onResult(now, result, value);
+            if (result == FlashLinkLiveSetting.Result.APPLIED && !temporary) saved = value;
+        }
+
+        void confirm(int kbps) { live.response(id, 0, kbps); }
+
+        int window(int rtt, int lost, boolean busy) {
+            now += 1000;
+            auto.updateRtt(now, rtt < 0 ? -1 : (long)rtt << 32);
+            VideoWindow video = new VideoWindow(1000, 50, 50, lost, 100, 1000000);
+            return auto.onWindow(now, video, 60, false, busy);
+        }
+
+        int loss() { return window(30, 10, false); }
+        int good() { return window(30, 0, false); }
+    }
+
+    private static void sustainedOverloadAndRecovery() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        assert s.loss() == 0;
+        assert s.good() == 0; // A spike does not count towards the next burst.
+        assert s.loss() == 0;
+        assert s.loss() == 24000;
+        assert s.auto.pending() == 24000 && s.auto.confirmed() == 40000;
+        assert s.loss() == 0 && s.loss() == 0 && s.sets == 1;
+        s.confirm(24000);
+        assert s.auto.pending() == 0 && s.auto.confirmed() == 24000;
+        for (int target : new int[]{14400, 8640}) {
+            for (int i = 0; i < 3; i++) assert s.loss() == 0;
+            assert s.loss() == target;
+            s.confirm(target);
+        }
+        for (int i = 0; i < 7; i++) assert s.good() == 0;
+        assert s.loss() == 0; // Restart the longer recovery interval.
+        int current = 8640;
+        while (current < 40000) {
+            for (int i = 0; i < 7; i++) assert s.good() == 0;
+            int probe = s.good();
+            assert probe > current && probe <= current + 2000 && probe <= 40000;
+            s.confirm(probe);
+            current = probe;
+        }
+        for (int i = 0; i < 10; i++) assert s.good() == 0;
+        assert s.saved == 40000 && s.auto.ceiling() == 40000;
+
+        Session low = new Session(750, true);
+        low.confirm(750);
+        assert low.loss() == 0 && low.loss() == 500;
+        low.confirm(500);
+        for (int i = 0; i < 10; i++) assert low.loss() == 0;
+        assert low.saved == 750;
+    }
+
+    private static void independentSignals() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        // A healthy WAN with a large base RTT, then an idle desktop and a slow decoder.
+        for (int i = 0; i < 5; i++) assert s.window(110, 0, false) == 0;
+        for (int i = 0; i < 3; i++) {
+            s.now += 1000;
+            s.auto.updateRtt(s.now, 110L << 32);
+            // Decoder queue overflow can produce frame gaps without network loss.
+            VideoWindow overflow = new VideoWindow(1000, 45, 40, 15, 1125, 2500000);
+            assert s.auto.onWindow(s.now, overflow, 60, false, false) == 0;
+        }
+        for (int i = 0; i < 6; i++) {
+            s.now += 1000;
+            s.auto.updateRtt(s.now, 220L << 32);
+            VideoWindow idle = new VideoWindow(1000, 2, 2, 0, 5, 10000);
+            assert s.auto.onWindow(s.now, idle, 60, true, false) == 0;
+        }
+        for (int i = 0; i < 6; i++) {
+            s.now += 1000;
+            s.auto.updateRtt(s.now, 220L << 32);
+            VideoWindow slow = new VideoWindow(1000, 60, 20, 0, 1500, 2500000);
+            assert s.auto.onWindow(s.now, slow, 60, false, false) == 0;
+        }
+        assert s.window(220, 0, false) == 0;
+        s.now += 1000;
+        VideoWindow motion = new VideoWindow(1000, 50, 50, 0, 100, 1000000);
+        assert s.auto.onWindow(s.now, motion, 60, false, false) == 0;
+        assert s.window(220, 0, false) == 0;
+        s.now += 4000; // No frames. Never reuse the old burst.
+        assert s.window(220, 0, false) == 0;
+        assert s.window(220, 0, false) == 24000;
+        s.confirm(24000);
+        for (int i = 0; i < 10; i++) {
+            s.now += 1000;
+            s.auto.updateRtt(s.now, 110L << 32);
+            VideoWindow still = new VideoWindow(1000, 50, 50, 0, 100, 10000);
+            assert s.auto.onWindow(s.now, still, 60, false, false) == 0;
+        }
+        for (int i = 0; i < 12; i++) assert s.window(-1, 0, false) == 0;
+        assert s.window(-1, 10, false) == 0;
+        assert s.window(-1, 10, false) == 14400; // Loss is available even without an RTT.
+    }
+
+    private static void manualPriority() {
+        Session s = new Session(40000, false);
+        s.confirm(40000);
+        assert s.loss() == 0 && s.loss() == 24000;
+        assert s.sets == 0 && s.auto.pending() == 0; // Fixed mode only logs suggestions.
+        s.auto.edit(true, 40000);
+        for (int i = 0; i < 8; i++) assert s.window(30, 10, true) == 0; // Editor or other encoder SET.
+        assert s.loss() == 0 && s.loss() == 24000;
+        assert !s.live.set(12000); // Wait for the automatic SET before opening the editor.
+        s.confirm(24000);
+        assert s.saved == 40000;
+        s.auto.edit(false, s.saved);
+        assert s.live.set(12000);
+        assert s.auto.ceiling() == 40000; // Not confirmed yet.
+        s.confirm(12000);
+        assert s.saved == 12000 && s.auto.confirmed() == 12000;
+        for (int i = 0; i < 12; i++) s.loss();
+        assert s.sets == 2;
+        s.auto.edit(true, 12000);
+        assert s.loss() == 0 && s.loss() == 7200;
+        s.confirm(7200);
+        assert s.saved == 12000;
+        s.auto.edit(false, 12000);
+        assert s.live.set(12000);
+        s.live.response(s.id, 3, 7200);
+        s.auto.edit(true, 12000); // A failed restore must not ratchet down the ceiling.
+        assert s.auto.ceiling() == 12000;
+        s.auto.edit(true, 7200); // User explicitly saves the already applied value.
+        assert s.auto.ceiling() == 7200;
+    }
+
+    private static void deferredEdits() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        assert s.loss() == 0 && s.loss() == 24000;
+        s.confirm(24000);
+        s.auto.edit(false, s.saved);
+        assert s.live.set(40000); // Restore after turning auto off.
+        s.live.timeout(s.id);
+        s.live.timeout(s.id);
+        assert s.live.state() == FlashLinkLiveSetting.State.UNKNOWN;
+        s.saved = 10000; // New manual choice saved for the next session.
+        s.auto.edit(false, s.saved);
+        s.live.probe();
+        s.confirm(40000);
+        assert s.auto.confirmed() == 40000 && s.saved == 10000;
+        s.auto.edit(true, s.saved);
+        assert s.auto.ceiling() == 10000;
+        s.now += 30000;
+        assert s.loss() == 0 && s.loss() == 10000;
+        assert s.target == 10000;
+    }
+
+    private static void decoderOverflowWithOneRttSpike() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        VideoWindow overflow = new VideoWindow(1000, 45, 40, 15, 1125, 2500000);
+        s.auto.updateRtt(1000, 110L << 32);
+        s.auto.updateRtt(2000, 220L << 32);
+        assert s.auto.onWindow(2000, overflow, 60, false, false) == 0;
+        assert s.auto.onWindow(3000, overflow, 60, false, false) == 0;
+        assert s.sets == 0;
+        s.auto.updateRtt(4000, 220L << 32);
+        assert s.auto.onWindow(4000, overflow, 60, false, false) == 0;
+        s.auto.updateRtt(5000, 220L << 32);
+        assert s.auto.onWindow(5000, overflow, 60, false, false) == 24000;
+    }
+
+    private static void unsupportedAndRejected() {
+        Session legacy = new Session(20000, true);
+        legacy.live.timeout(legacy.id);
+        legacy.confirm(20000); // Late probe.
+        assert legacy.loss() == 0 && legacy.loss() == 0 && legacy.sets == 0;
+        legacy.live.probe();
+        legacy.live.response(legacy.id, 1, 0);
+        for (int i = 0; i < 32; i++) assert legacy.loss() == 0;
+        assert legacy.sets == 0 && legacy.id == 2;
+
+        Session s = new Session(20000, true);
+        s.confirm(20000);
+        assert s.loss() == 0 && s.loss() == 12000;
+        s.live.response(s.id, 3, 18000); // Use the actual host budget after rejection.
+        assert s.auto.confirmed() == 18000 && s.saved == 20000;
+        for (int i = 0; i < 29; i++) assert s.loss() == 0;
+        assert s.loss() == 10800;
+        s.live.response(s.id, 1, 0);
+        for (int i = 0; i < 32; i++) assert s.loss() == 0;
+        assert s.sets == 2 && s.saved == 20000;
+    }
+
+    private static void verificationAndReconnect() {
+        for (boolean timeoutAgain : new boolean[]{false, true}) {
+            Session s = new Session(20000, true);
+            s.confirm(20000);
+            assert s.loss() == 0 && s.loss() == 12000;
+            int setId = s.id;
+            s.live.timeout(setId);
+            assert s.target == 0 && s.id != setId;
+            s.live.response(setId, 0, 12000);
+            assert s.auto.confirmed() == 20000;
+            if (timeoutAgain) {
+                s.live.timeout(s.id);
+                assert s.live.state() == FlashLinkLiveSetting.State.UNKNOWN;
+                for (int i = 0; i < 32; i++) assert s.loss() == 0;
+                s.live.probe(); // User reopens the editor after a lost verification.
+                assert s.live.state() == FlashLinkLiveSetting.State.VERIFYING;
+                assert s.auto.pending() == 12000; // No intervening edit superseded it.
+            }
+            s.confirm(12000);
+            assert s.auto.confirmed() == 12000 && s.saved == 20000;
+            assert s.auto.pending() == 0;
+            assert s.live.set(18000);
+            s.confirm(18000);
+            assert s.saved == 18000;
+        }
+
+        Session first = new Session(20000, true);
+        first.confirm(20000);
+        assert first.loss() == 0 && first.loss() == 12000;
+        first.live.close();
+        Session next = new Session(first.saved, true);
+        first.confirm(12000);
+        first.live.timeout(first.id);
+        assert first.auto.confirmed() == 20000 && first.loss() == 0;
+        assert next.auto.pending() == 0 && next.auto.confirmed() == 0;
+        next.confirm(20000);
+        assert next.loss() == 0 && next.loss() == 12000;
+    }
+
+    public static void main(String[] args) {
+        sustainedOverloadAndRecovery();
+        independentSignals();
+        manualPriority();
+        deferredEdits();
+        decoderOverflowWithOneRttSpike();
+        unsupportedAndRejected();
+        verificationAndReconnect();
+        System.out.println("Android adaptive bitrate checks passed");
+    }
+}
