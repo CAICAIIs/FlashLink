@@ -48,6 +48,13 @@ final class FlashLinkWanDiagnostics {
         return preferences(context).getString("report-" + host, "");
     }
 
+    // A native authenticated connection has no coordinator nonce or ICE candidates.
+    static synchronized void direct(Context context, String host, boolean local) {
+        String path = local ? "lan" : "known_public";
+        preferences(context).edit().putString("report-" + host,
+                "FlashLink android\npath=" + path + " transport=native fallback=none\n").apply();
+    }
+
     synchronized String failureMessage() {
         return FlashLinkWanProbe.failureMessage(seen);
     }

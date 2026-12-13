@@ -1,3 +1,4 @@
+use flashlink_wan_signaling::transport::{Negotiation, BRIDGE};
 use flashlink_wan_signaling::{lower_hex, unix_time};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
@@ -53,6 +54,18 @@ impl Trace {
             }
         }
     }
+}
+
+pub(super) fn transport_event(route: &str, selection: &Negotiation) -> Option<String> {
+    let path = match route.trim() {
+        "direct" | "ipv4" | "ipv6" => "ice_direct",
+        "relay" => "personal_turn",
+        _ => return None,
+    };
+    Some(format!(
+        "bridge_ready path={path} transport={BRIDGE} fallback={}",
+        selection.fallback()
+    ))
 }
 
 // The bridge and its linked libraries may emit other JSON or free-form text.
@@ -122,6 +135,26 @@ pub fn native_event(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reports_the_nominated_path_and_bounded_transport_labels() {
+        let choice = Negotiation::from_offer(concat!(
+            "v=0\r\na=x-flashlink-transport:1 offer quic-v2,bridge-v1\r\n",
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=x-flashlink-client-turn:1\r\n"
+        ))
+        .unwrap();
+        for route in ["direct", "ipv4", "ipv6"] {
+            assert_eq!(
+                transport_event(route, &choice).as_deref(),
+                Some("bridge_ready path=ice_direct transport=bridge-v1 fallback=quic_unavailable")
+            );
+        }
+        assert_eq!(
+            transport_event("relay", &choice).as_deref(),
+            Some("bridge_ready path=personal_turn transport=bridge-v1 fallback=quic_unavailable")
+        );
+        assert!(transport_event("relay\n192.0.2.1", &choice).is_none());
+    }
 
     #[test]
     fn logs_only_stage_and_candidate_enums() {

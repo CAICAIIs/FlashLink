@@ -44,6 +44,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
         Failure(String message, Throwable cause) { super(message, cause); }
     }
 
+    // A rejected identity, session or selection must not enter network recovery.
+    static final class Rejected extends Exception {
+        Rejected(String message, Throwable cause) { super(message, cause); }
+    }
+
     private enum Wait {
         OFFER(35000, "收集手机的连接地址"), ANSWER(60000, "从协调服务取回电脑应答"),
         CHANNEL(125000, "与电脑建立加密串流通道");
@@ -52,7 +57,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         Wait(int timeout, String description) { this.timeout = timeout; this.description = description; }
         long deadline() { return SystemClock.elapsedRealtime() + timeout; }
     }
-    private static final int MAX_SDP = 32 * 1024;
+    private static final int MAX_SDP = FlashLinkWanTransport.MAX_SDP;
     private final Context app;
     private final X509Certificate hostCert;
     private final LimelightCryptoProvider identity;
@@ -139,7 +144,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         Future<?> previous = pendingShutdown;
         if (previous != null) previous.get();
         startBridge(config.stun, config.alternate, base, turn);
-        String offer = FlashLinkWanProbe.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
+        String offer = FlashLinkWanTransport.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
         diagnostic.mark("offer_collected");
         exchange("offer", offer);
         diagnostic.mark("offer_accepted");
@@ -155,12 +160,19 @@ final class FlashLinkWanRoute implements AutoCloseable {
             description = verifiedAnswer(answer);
         } catch (Exception e) {
             diagnostic.mark("answer_verification_failed");
-            throw new Failure("已收到电脑应答，但配对身份、签名或有效时间验证失败。", e);
+            throw new Rejected("已收到电脑应答，但配对身份、签名或有效时间验证失败。", e);
         }
         diagnostic.mark("answer_verified");
         if (FlashLinkWanProbe.hasRelayCandidate(description)) {
             diagnostic.mark("unexpected_host_relay");
-            throw new Failure("电脑提供了旧版中转线路。请更新 Windows 端后重试。", null);
+            throw new Rejected("电脑提供了旧版中转线路。请更新 Windows 端后重试。", null);
+        }
+        FlashLinkWanTransport.Selection selection;
+        try {
+            selection = FlashLinkWanTransport.selection(dataHash(offer), description);
+        } catch (IllegalArgumentException invalid) {
+            diagnostic.mark("answer_transport_rejected");
+            throw new Rejected("电脑应答中的传输方式无效或与本次请求不匹配。", invalid);
         }
         synchronized (this) {
             checkOpen();
@@ -179,10 +191,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         if (!FlashLinkWanProbe.allowsRoute(selected, turn)) {
             diagnostic.mark("unexpected_route");
-            throw new Failure("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
+            throw new Rejected("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
         }
         selectedRoute = FlashLinkWanProbe.routeLabel(selected);
-        diagnostic.mark("bridge_ready");
+        diagnostic.mark(selection.readyEvent(selected));
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
@@ -298,20 +310,25 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     return new JSONObject(read(in, 96 * 1024));
                 } catch (org.json.JSONException malformed) {
                     diagnostic.mark(op + "_invalid_json");
-                    throw new Failure("协调服务返回了无法解析的连接信息。", malformed);
+                    throw new Rejected("协调服务返回了无法解析的连接信息。", malformed);
                 }
             }
             diagnostic.mark(op + "_http_" + status);
             if (status == 404) {
-                throw new Failure("当前信令服务器找不到这台已配对电脑。请确认电脑在线、两端选择了同一信令服务，并检查手机授权。", null);
+                throw new Rejected("当前信令服务器找不到这台已配对电脑。请确认电脑在线、两端选择了同一信令服务，并检查手机授权。", null);
             }
-            if (status == 401) {
-                throw new Failure("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
+            if (status == 400 || status == 409) {
+                throw new Rejected("信令服务器拒绝了本次协商，请检查两端的连接设置。", null);
+            }
+            if (status == 401 || status == 403) {
+                throw new Rejected("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
             }
             throw new IOException("Coordinator returned " + status);
-        } catch (Failure e) {
-            throw e;
         } catch (IOException e) {
+            if (FlashLinkWanProbe.identityFailure(e)) {
+                diagnostic.mark("coordinator_identity_rejected");
+                throw new Rejected("无法核实信令服务器身份，请检查信令设置。", e);
+            }
             diagnostic.mark(op + "_io_failure");
             throw new Failure("无法连接信令服务器。请检查网络连接和信令设置后重试。", e);
         } finally { connection.disconnect(); }
@@ -337,8 +354,12 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return data;
     }
 
+    private static String dataHash(String data) throws Exception {
+        return FlashLinkConsent.hex(MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)));
+    }
+
     private byte[] signedBytes(String op, long time, String data) throws Exception {
-        String hash = FlashLinkConsent.hex(MessageDigest.getInstance("SHA-256").digest(data.getBytes(StandardCharsets.UTF_8)));
+        String hash = dataHash(data);
         return ("FlashLink-WAN/2\n" + op + "\n" + host + "\n" + client + "\n" + session + "\n" + time + "\n" + hash)
                 .getBytes(StandardCharsets.UTF_8);
     }

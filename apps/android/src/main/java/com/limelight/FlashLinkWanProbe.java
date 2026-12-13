@@ -2,7 +2,9 @@
 package com.limelight;
 
 import java.net.URI;
+import java.security.cert.CertificateException;
 import java.util.Set;
+import javax.net.ssl.SSLException;
 
 final class FlashLinkWanProbe {
     private FlashLinkWanProbe() {}
@@ -19,6 +21,19 @@ final class FlashLinkWanProbe {
 
     static boolean tryKnownAddresses(boolean retryWithIce, FlashLinkTurn turn) {
         return !retryWithIce && (turn == null || !turn.relayOnly);
+    }
+
+    // The HTTP client and control socket may wrap a failed TLS handshake in an IOException.
+    static boolean identityFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SSLException || cause instanceof CertificateException) return true;
+        }
+        return false;
+    }
+
+    static String pathFallback(boolean retryWithIce, FlashLinkTurn turn) {
+        if (turn != null && turn.relayOnly) return "path_fallback=none";
+        return retryWithIce ? "path_fallback=public_stream_unreachable" : "path_fallback=known_unavailable";
     }
 
     static boolean allowsRoute(String route, FlashLinkTurn turn) {

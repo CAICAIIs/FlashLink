@@ -6,10 +6,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod transport;
+
 pub const CLOCK_SKEW_SECS: u64 = 90;
 pub const MAX_DATA: usize = 32 * 1024;
 pub const PROTOCOL_VERSION: u8 = 2;
-pub const SERVER_CAPABILITIES: &[&str] = &["paired-v2", "client-turn", "pair-code-v1"];
+pub const SERVER_CAPABILITIES: &[&str] = &[
+    "paired-v2",
+    "client-turn",
+    "pair-code-v1",
+    "paired-transport-v1",
+];
 pub const PAIR_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const PAIR_CODE_LEN: usize = 8;
 pub const UNPAIRED_HOST_SENTINEL: &str =

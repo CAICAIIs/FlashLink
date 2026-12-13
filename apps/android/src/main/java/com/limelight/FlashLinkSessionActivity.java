@@ -47,6 +47,7 @@ import java.security.cert.X509Certificate;
 
 public final class FlashLinkSessionActivity extends Activity {
     private static final int PLAY_DESKTOP = 71;
+    private static final String REVOKED = "此电脑已取消授权。请回到同一局域网后重新配对。";
 
     private enum Phase { CONNECTING, PAIRING, ERROR }
 
@@ -609,27 +610,36 @@ public final class FlashLinkSessionActivity extends Activity {
                     boolean custom = candidate.equals(manual);
                     setStage(custom ? "验证指定的公网地址" : "尝试已知地址直连");
                     http = client(candidate, candidate.port - 5, uid, trusted);
+                    ComputerDetails checked;
                     try {
-                        ComputerDetails checked = http.getComputerDetails(http.getAuthenticatedServerInfo());
-                        if (!saved.uuid.equals(checked.uuid)) continue;
+                        checked = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                        if (!saved.uuid.equals(checked.uuid)) throw new CertificateException("Unexpected paired computer");
                         // Port forwarding can make the engine reachable while the authenticated
                         // controls still have no route. Keep looking before committing to this peer.
-                        if (custom || !localLink) {
-                            if (checked.pairState != PairingManager.PairState.PAIRED) continue;
+                        if (checked.pairState == PairingManager.PairState.PAIRED && (custom || !localLink)) {
                             int caps = FlashLinkPrivacyLease.audioCapability(this, candidate.address,
                                     candidate.port, trusted.getEncoded(), null);
                             if (caps < 1) continue;
                             verifiedCapability = caps;
                         }
-                        details = checked;
                     } catch (HostHttpResponseException e) {
                         if (e.getErrorCode() != 401 && e.getErrorCode() != 403) throw e;
-                        revoked = true;
-                        break;
+                        checked = null;
                     } catch (IOException unreachable) {
                         if (stopped) return;
-                        continue; // Every subsequent route is pinned to the same host.
+                        if (FlashLinkWanProbe.identityFailure(unreachable)) throw unreachable;
+                        continue;
                     }
+                    if (checked == null || checked.pairState != PairingManager.PairState.PAIRED) {
+                        // Stop this paired attempt. Only a fresh local connection can request
+                        // a new approval, with rediscovery and a PIN on this same address below.
+                        if (custom || !localLink || recovery.deadline > 0) throw new UserVisibleError(REVOKED);
+                        revoked = true;
+                        address = candidate;
+                        break;
+                    }
+                    details = checked;
+                    FlashLinkWanDiagnostics.direct(this, digest, localLink && !custom);
                     route = custom ? "指定地址直连" : localLink ? "局域网直连" : "公网地址直连";
                     activeRoute = (custom || !localLink) ? null : candidateRoute;
                     rememberAddress = address.equals(candidate);
@@ -640,6 +650,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     stage = "协商跨网连接";
                     setStage(stage);
                     FlashLinkWanRoute attempt = newWanRoute(trusted);
+                    attempt.diagnostic.mark(FlashLinkWanProbe.pathFallback(useIce, turn));
                     address = attempt.open(turn);
                     bridged = true;
                     activeRoute = null;
@@ -648,7 +659,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     http = client(address, address.port - 5, uid, trusted);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
                     if (details.pairState != PairingManager.PairState.PAIRED) {
-                        throw new UserVisibleError("此电脑已取消授权。请回到同一局域网后重新配对。");
+                        throw new UserVisibleError(REVOKED);
                     }
                 }
                 if (details != null && !saved.uuid.equals(details.uuid)) {
@@ -765,10 +776,8 @@ public final class FlashLinkSessionActivity extends Activity {
                 capability = verifiedCapability >= 0 ? verifiedCapability :
                         FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port,
                                 trusted.getEncoded(), activeRoute);
-            } catch (javax.net.ssl.SSLException identityError) {
-                throw identityError;
             } catch (IOException unavailable) {
-                if (recovery.deadline > 0) throw unavailable;
+                if (recovery.deadline > 0 || FlashLinkWanProbe.identityFailure(unavailable)) throw unavailable;
                 boolean allowCompatibility = !FlashLinkAudio.knownManaged(this, digest);
                 runOnUiThread(() -> audioUnavailable(game, allowCompatibility));
                 return;
@@ -779,14 +788,16 @@ public final class FlashLinkSessionActivity extends Activity {
             runOnUiThread(() -> { if (!stopped) { ready = game; openIfResumed(); } });
         } catch (Exception e) {
             if (stopped) return;
+            boolean identityFailure = FlashLinkWanProbe.identityFailure(e);
             if (recovery.deadline > 0 && e instanceof IOException
-                    && !(e instanceof javax.net.ssl.SSLException) && !(e instanceof HostHttpResponseException)) {
+                    && !identityFailure && !(e instanceof HostHttpResponseException)) {
                 runOnUiThread(this::scheduleRecovery);
                 return;
             }
             android.util.Log.w("FlashLink", stage + " · " + e.getClass().getSimpleName());
-            String message = e instanceof UserVisibleError || e instanceof FlashLinkWanRoute.Failure ? e.getMessage()
-                    : e instanceof javax.net.ssl.SSLException || e instanceof CertificateException
+            String message = e instanceof UserVisibleError || e instanceof FlashLinkWanRoute.Failure
+                    || e instanceof FlashLinkWanRoute.Rejected ? e.getMessage()
+                    : identityFailure
                     ? "无法核实电脑身份，请重新搜索并核对电脑。"
                     : "协商跨网连接".equals(stage)
                     ? "无法启动跨网连接，请确认两端已经更新 FlashLink。"

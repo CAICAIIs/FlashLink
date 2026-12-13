@@ -4,7 +4,7 @@ use crate::config::Limits;
 use crate::pairing::PairingDirectory;
 use crate::rooms::{lower_hex, valid_sdp};
 use bytes::Bytes;
-use flashlink_wan_signaling::{Envelope, Operation};
+use flashlink_wan_signaling::{transport::Negotiation, Envelope, Operation, MAX_DATA};
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -21,6 +21,7 @@ struct Host {
 
 struct Session {
     offer: Envelope,
+    transport: Negotiation,
     client_turn: bool,
     answer: Option<Envelope>,
     created: Instant,
@@ -167,7 +168,7 @@ impl Directory {
             && host.relay_supported
             && flashlink_wan_signaling::uses_personal_turn(&message.data);
         if matches!(op, Operation::Offer | Operation::Answer)
-            && (message.data.len() > 32 * 1024 || !valid_sdp(message.data.as_bytes(), client_turn))
+            && (message.data.len() > MAX_DATA || !valid_sdp(message.data.as_bytes(), client_turn))
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -184,6 +185,9 @@ impl Directory {
                             return Err(StatusCode::CONFLICT);
                         }
                     } else {
+                        room.transport
+                            .check_answer(&message.data)
+                            .map_err(|_| StatusCode::BAD_REQUEST)?;
                         trace_session(&message.session, unix, "answer_accepted");
                         room.answer = Some(message);
                     }
@@ -221,11 +225,16 @@ impl Directory {
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        // Check the signed attributes without rewriting either SDP. A legacy
+        // coordinator can forward the same messages without understanding them.
+        let transport =
+            Negotiation::from_offer(&message.data).map_err(|_| StatusCode::BAD_REQUEST)?;
         trace_session(&message.session, unix, "offer_accepted");
         self.sessions.insert(
             id,
             Session {
                 offer: message,
+                transport,
                 client_turn,
                 answer: None,
                 created: now,
@@ -392,6 +401,7 @@ mod tests {
         host.op = "poll-turn".into();
         dir.exchange(host.clone(), now, 100).unwrap();
         let sdp = format!("{SDP}a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n")
+            .replace("m=", "a=x-flashlink-transport:1 offer bridge-v1\r\nm=")
             .replace("typ host", "typ relay");
         let offer = msg("offer", 101, &sdp);
         dir.exchange(offer.clone(), now, 101).unwrap();
@@ -406,7 +416,8 @@ mod tests {
             dir.exchange(relay_answer, now, 103),
             Err(StatusCode::BAD_REQUEST)
         );
-        let answer = msg("answer", 103, SDP);
+        let selection = Negotiation::from_offer(&sdp).unwrap();
+        let answer = msg("answer", 103, &selection.answer(SDP).unwrap());
         assert_eq!(dir.exchange(answer.clone(), now, 103), Ok(None));
         let read = dir
             .exchange(msg("read", 104, ""), now, 104)
@@ -472,6 +483,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!((answer.op.as_str(), answer.data.as_str()), ("answer", SDP));
+    }
+
+    #[test]
+    fn paired_transport_survives_mixed_versions_and_rejects_cross_offer_answers() {
+        let now = Instant::now();
+        let extended = SDP.replace("m=", "a=x-flashlink-transport:1 offer bridge-v1\r\nm=");
+        for client in [SDP, extended.as_str()] {
+            for modern_host in [false, true] {
+                let mut d = Directory::default();
+                d.exchange(poll(100), now, 100).unwrap();
+                let bad = extended.replace("bridge-v1", "quic-v2");
+                assert_eq!(
+                    d.exchange(msg("offer", 101, &bad), now, 101),
+                    Err(StatusCode::BAD_REQUEST)
+                );
+                let offer = msg("offer", 101, client);
+                d.exchange(offer.clone(), now, 101).unwrap();
+                let delivered = d.exchange(poll(102), now, 102).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Envelope>(&delivered).unwrap().data,
+                    client
+                );
+
+                let other = Negotiation::from_offer(&extended.replace("45000", "45001")).unwrap();
+                let wrong = other.answer(SDP).unwrap();
+                assert_eq!(
+                    d.exchange(msg("answer", 103, &wrong), now, 103),
+                    Err(StatusCode::BAD_REQUEST)
+                );
+                let answer = if modern_host {
+                    Negotiation::from_offer(client)
+                        .unwrap()
+                        .answer(SDP)
+                        .unwrap()
+                } else {
+                    SDP.to_owned()
+                };
+                assert_eq!(answer != SDP, client != SDP && modern_host);
+                for _ in 0..2 {
+                    assert_eq!(d.exchange(msg("answer", 103, &answer), now, 103), Ok(None));
+                }
+                let read = d.exchange(msg("read", 104, ""), now, 104).unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Envelope>(&read).unwrap().data,
+                    answer
+                );
+                d.exchange(msg("poll", 105, "47989"), now, 105).unwrap();
+                d.exchange(poll(106), now, 106).unwrap();
+                assert_eq!(
+                    d.exchange(msg("read", 107, ""), now, 107),
+                    Err(StatusCode::NOT_FOUND)
+                );
+            }
+        }
     }
 
     #[test]

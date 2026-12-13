@@ -35,6 +35,14 @@ public final class FlashLinkWanProbeTest {
         assert FlashLinkWanProbe.tryKnownAddresses(false, optional);
         assert !FlashLinkWanProbe.tryKnownAddresses(false, required);
         assert !FlashLinkWanProbe.tryKnownAddresses(true, optional);
+        assert FlashLinkWanProbe.pathFallback(false, null).equals("path_fallback=known_unavailable");
+        assert FlashLinkWanProbe.pathFallback(true, optional).equals("path_fallback=public_stream_unreachable");
+        assert FlashLinkWanProbe.pathFallback(false, required).equals("path_fallback=none");
+        assert FlashLinkWanProbe.pathFallback(true, required).equals("path_fallback=none");
+        assert !FlashLinkWanProbe.identityFailure(new java.net.SocketTimeoutException());
+        assert FlashLinkWanProbe.identityFailure(new javax.net.ssl.SSLHandshakeException("rejected"));
+        assert FlashLinkWanProbe.identityFailure(new java.io.IOException(new java.security.cert.CertificateException()));
+        assert FlashLinkWanProbe.identityFailure(new java.io.IOException(new javax.net.ssl.SSLPeerUnverifiedException("pin")));
         for (String direct : new String[]{"direct", "ipv4", "ipv6"}) {
             assert FlashLinkWanProbe.allowsRoute(direct, null);
             assert FlashLinkWanProbe.allowsRoute(direct, optional);

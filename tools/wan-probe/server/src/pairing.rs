@@ -7,7 +7,7 @@
 use crate::config::Limits;
 use crate::paired::{json, trace_session, Reply};
 use crate::rooms::valid_sdp;
-use flashlink_wan_signaling::{Envelope, Operation};
+use flashlink_wan_signaling::{transport::is_plain, Envelope, Operation};
 use hyper::StatusCode;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -368,7 +368,7 @@ impl PairingDirectory {
             .ok_or(StatusCode::NOT_FOUND)?;
         let client_turn =
             slot.relay_supported && flashlink_wan_signaling::uses_personal_turn(sdp);
-        if sdp.len() > 32 * 1024 || !valid_sdp(sdp.as_bytes(), client_turn) {
+        if !is_plain(sdp) || !valid_sdp(sdp.as_bytes(), client_turn) {
             return Err(StatusCode::BAD_REQUEST);
         }
         if let Some(existing) = &slot.offer {
@@ -387,7 +387,7 @@ impl PairingDirectory {
     }
 
     fn pair_answer(&mut self, message: Envelope, now: Instant, unix: u64) -> Reply {
-        if message.data.len() > 32 * 1024 || !valid_sdp(message.data.as_bytes(), false) {
+        if !is_plain(&message.data) || !valid_sdp(message.data.as_bytes(), false) {
             return Err(StatusCode::BAD_REQUEST);
         }
         let slot = self
@@ -477,6 +477,9 @@ mod tests {
         assert_eq!(located["relaySupported"], true);
         assert!(located.get("platform").is_none());
 
+        let extended = SDP.replace("m=", "a=x-flashlink-transport:1 offer bridge-v1\r\nm=");
+        let invalid = msg("pair-offer", unix, &format!("{code}\n{extended}"));
+        assert_eq!(d.exchange(invalid, now, unix), Err(StatusCode::BAD_REQUEST));
         let offer = msg("pair-offer", unix, &format!("{code}\n{SDP}"));
         assert_eq!(d.exchange(offer.clone(), now, unix), Ok(None));
 
@@ -503,6 +506,10 @@ mod tests {
         assert_eq!(delivered.client, "b".repeat(64));
 
         // Host posts pair-answer, client reads it.
+        assert_eq!(
+            d.exchange(msg("pair-answer", unix + 2, &extended), now, unix + 2),
+            Err(StatusCode::BAD_REQUEST)
+        );
         let answer = msg("pair-answer", unix + 2, SDP);
         assert_eq!(d.exchange(answer.clone(), now, unix + 2), Ok(None));
         let read: Envelope = serde_json::from_slice(

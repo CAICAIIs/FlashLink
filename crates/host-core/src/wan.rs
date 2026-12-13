@@ -6,6 +6,7 @@ pub use diagnostics::native_event;
 use crate::lan::{SessionControls, SessionListener};
 use crate::wan_http::{Coordinator, OfferResponse};
 use diagnostics::Trace;
+use flashlink_wan_signaling::transport::{is_plain, Negotiation};
 use flashlink_wan_signaling::{
     fingerprint, format_pair_code, unix_time, uses_personal_turn, valid_sdp, Envelope, Identity,
     CLOCK_SKEW_SECS, MAX_DATA, PAIR_CODE_ALPHABET, PAIR_CODE_LEN,
@@ -236,6 +237,15 @@ impl BridgePurpose {
     fn completes_code(self, seq: u64, ready: bool) -> bool {
         self == Self::Pair(seq) || (self == Self::Restore(seq) && ready)
     }
+
+    // Both code flows use pair-offer/pair-answer, even when restoring a known client.
+    fn negotiate(self, sdp: &str) -> Result<Option<Negotiation>, &'static str> {
+        match self {
+            Self::Paired => Negotiation::from_offer(sdp).map(Some),
+            Self::Pair(_) | Self::Restore(_) if is_plain(sdp) => Ok(None),
+            _ => Err("unexpected pairing transport"),
+        }
+    }
 }
 
 struct Session {
@@ -243,6 +253,8 @@ struct Session {
     output: Option<thread::JoinHandle<()>>,
     client: String,
     purpose: BridgePurpose,
+    negotiation: Option<Negotiation>,
+    path_reported: bool,
     drain_until: Option<Instant>,
     signal: SignalDir,
     listener: SessionListener,
@@ -286,6 +298,12 @@ impl Session {
         purpose: BridgePurpose,
         trace: Trace,
     ) -> io::Result<Self> {
+        // Both call sites have verified the signed offer and checked the ICE candidates.
+        // Reject invalid or incompatible capabilities before opening any listener.
+        let negotiation = purpose.negotiate(remote_sdp).map_err(|e| {
+            trace.record("offer_transport_rejected");
+            io::Error::other(e)
+        })?;
         let listener = if matches!(purpose, BridgePurpose::Pair(_)) {
             controls.listen_for_pairing()?
         } else {
@@ -339,6 +357,8 @@ impl Session {
             output: Some(output),
             client: client_id.to_owned(),
             purpose,
+            negotiation,
+            path_reported: false,
             drain_until: None,
             signal,
             listener,
@@ -374,7 +394,27 @@ impl Session {
         if sdp.len() > MAX_DATA {
             return Err(io::Error::other("oversized local SDP"));
         }
-        Ok(sdp)
+        match &self.negotiation {
+            Some(selection) => selection.answer(&sdp).map_err(io::Error::other),
+            None => Ok(sdp),
+        }
+    }
+
+    fn report_path(&mut self) {
+        let Some(selection) = &self.negotiation else {
+            return;
+        };
+        if self.path_reported || !self.signal.0.join("ready").is_file() {
+            return;
+        }
+        // Native publishes the nominated route before ready. TURN configuration
+        // or relay candidates alone do not tell us which path won.
+        if let Ok(route) = fs::read_to_string(self.signal.0.join("route")) {
+            if let Some(event) = diagnostics::transport_event(&route, selection) {
+                self.trace.record(&event);
+                self.path_reported = true;
+            }
+        }
     }
 }
 
@@ -641,6 +681,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 now,
             );
             let reason = if keep {
+                session.report_path();
                 session.end_reason()
             } else {
                 Some("pairing_revoked")
@@ -679,10 +720,22 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         Ok(Some(_)) => session
                             .trace
                             .record("answer_post_failed reason=unexpected_body"),
-                        Err(e) => session.trace.record(&format!(
-                            "answer_post_failed reason={}",
-                            crate::wan_http::failure_category(&e)
-                        )),
+                        Err(e) => {
+                            session.trace.record(&format!(
+                                "answer_post_failed reason={}",
+                                crate::wan_http::failure_category(&e)
+                            ));
+                            // Never retry a rejected selection, identity or revoked room.
+                            if event.op == "answer"
+                                && matches!(
+                                    crate::wan_http::http_status(&e),
+                                    Some(400 | 401 | 403 | 404 | 409)
+                                )
+                            {
+                                sessions.remove(&event.session);
+                                continue;
+                            }
+                        }
                     }
                     session.next_post = now + Duration::from_secs(2);
                 }
@@ -1008,6 +1061,30 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_paired_stream_negotiates_and_it_still_requires_authorization() {
+        let plain = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        let offer = plain.replace("m=", "a=x-flashlink-transport:1 offer bridge-v1\r\nm=");
+        for purpose in [BridgePurpose::Pair(1), BridgePurpose::Restore(1)] {
+            assert!(purpose.negotiate(plain).unwrap().is_none());
+            assert!(purpose.negotiate(&offer).is_err());
+        }
+
+        let paired = BridgePurpose::Paired;
+        let legacy = paired.negotiate(plain).unwrap().unwrap();
+        assert_eq!(legacy.answer(plain).unwrap(), plain);
+        assert_eq!(legacy.fallback(), "legacy_peer");
+        let selected = paired.negotiate(&offer).unwrap().unwrap();
+        assert!(selected
+            .answer(plain)
+            .unwrap()
+            .contains("selected=bridge-v1"));
+        assert!(paired
+            .negotiate(&offer.replace("bridge-v1", "quic-v2"))
+            .is_err());
+        assert!(!keep_session(paired, false, None, None, Instant::now()));
+    }
 
     #[test]
     fn pairing_reports_if_the_signaling_worker_has_stopped() {

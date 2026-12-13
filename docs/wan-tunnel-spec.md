@@ -96,8 +96,50 @@ foreach ($impl in 'legacy-bridge','wan-tunnel') {
 
 视频源确认启动后才开始计时。接收端按序号去重，持续到收齐或负载结束后 2 秒。结合 `video_sent_packets`、`host_video`、`client_video_received_packets` 和 `video_received_packets` 区分本地丢弃和端到端缺包。控制 RTT 只统计已收到的回显，必须同时看回显到达率，无样本时输出 null。QUIC 路径判丢数可能包含乱序误判，不能直接当作应用丢包数。
 
-## 6. 演进与兼容性边界
+## 6. 已配对会话的传输协商（v1.3.0 · Phase 2A）
 
-- **Phase 0 / Phase 1（当前）**：独立 `crates/wan-tunnel` 核心库、本规范与可重复弱网压测基线，不改动现有线上 `wan_bridge` 行为，零破坏性。
-- **Phase 2（后续）**：在信令协议中增加传输能力协商（如 `quic-v2`），与现有 ICE/打洞、异步路由器映射、长轮询信令及个人中继集成；过渡期内未升级对端自动回退旧桥接通道。
-- **Phase 3（后续）**：将 Sidecar 1.8s 短连接心跳合并为 `session` 持久控制流，并将 `TelemetrySnapshot` 接入 #98 的弱网码率/路径自适应策略。
+Windows 主机通过 `host-core` 处理已配对的 Android 串流请求。本阶段两端接通的跨网承载只有 `bridge-v1`（`wan_bridge` 的 WebRTC DataChannel）。前文的 QUIC 实现仍用于独立隧道与基准。双端均不发布或选择 `quic-v2`。
+
+### 6.1 签名与选择
+
+沿用 `/v2/exchange`、严格的 `Envelope` 和 `FlashLink-WAN/2` 签名。仅在 `offer` 和 `answer` 的 SDP 中各插入一行，置于首个 `m=application` 之前，以免旧桥把媒体级未知属性回显到应答。两行分别由客户端和主机签名。
+
+```text
+a=x-flashlink-transport:1 offer bridge-v1
+a=x-flashlink-transport:1 answer bridge-v1 selected=bridge-v1 offer-sha256=<64 位小写十六进制>
+```
+
+- `1` 是协商格式版本。操作后跟本端能力列表，逗号分隔，最多 8 个不重复的 `[a-z0-9-]{1,32}` 标识。字段间为单个 ASCII 空格。允许附带未知能力，必须有共同可用的承载。
+- 原签名绑定操作、主机与客户端证书指纹、随机会话号、时间及完整 `data` 的 SHA-256。主机验证授权、签名、90 秒时间窗及候选后才启动桥。应答还绑定原始 offer 的 UTF-8 字节摘要，含行尾、候选和个人 TURN 标记。双方都保留 32 KiB 上限。
+- Android 用已配对主机证书验签并核对本次会话，再检查能力、选择和摘要，通过后才向桥提交应答。重复、位置错误、版本未知、无交集或非法选择均终止协商。签名、证书、身份校验失败或授权撤销时不尝试其他承载或路径。重新授权需要新的配对确认，旧会话保持失效。
+- 首次配对和用配对码恢复授权仍使用原 `pair-*` 流程，禁止携带传输协商属性。临时桥的 HTTP 配对端口不会开放给已配对串流。
+
+### 6.2 滚动升级
+
+| Android | 主机 | 已验签的交换 | 新端诊断 |
+| --- | --- | --- | --- |
+| 新 | 新 | 能力与显式选择 | `fallback=none` |
+| 新 | 旧 | 扩展请求，旧主机返回普通 SDP | `fallback=legacy_peer` |
+| 旧 | 新 | 普通请求，主机保持原应答 | `fallback=legacy_peer` |
+| 旧 | 旧 | 保持原格式 | 保持原诊断 |
+
+表中各组合均可使用 v1.2.0 自建协调端或新版协调端。新版在 `/v2/capabilities` 列出 `paired-transport-v1`，只表示能校验此属性。端点无需探测服务版本。协调端原样转交已签名的 SDP，不替对端选承载，不转发媒体。只有完整、通过认证的旧格式才允许兼容。对端同时列出 QUIC 和旧桥时，本端仍选旧桥并记录 `fallback=quic_unavailable`。
+
+### 6.3 如何核对实际链路
+
+Android 最近连接诊断和主机 `wan-diagnostics.log` 在桥就绪后，按最终 ICE 候选对记录 `bridge_ready path=ice_direct transport=bridge-v1 fallback=none` 或 `path=personal_turn`。强制个人 TURN 跳过所有已知地址，缺少中继支持或实际选中直连时终止。普通模式的 TURN 配置和候选本身不能证明用了中继。
+
+Android 另记 `path_fallback=known_unavailable` 或 `public_stream_unreachable`，说明为何从已知地址改走 ICE。局域网和已知公网地址通过认证后直接记录 `path=lan` 或 `path=known_public`，均为 `transport=native`。诊断字段只取固定枚举，不记录 SDP、地址、证书、摘要或凭据。
+
+在仓库根目录运行本机 HTTPS 兼容测试。需要 Python 和 OpenSSL，可在末尾追加 v1.2.0 协调端可执行文件的路径。脚本使用临时 RSA 身份，检查四种端点组合、签名篡改和撤销后重授权。
+
+```powershell
+cargo build --locked --manifest-path tools/wan-probe/server/Cargo.toml
+python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/target/debug/wan-coordinator.exe
+```
+
+## 7. QUIC 实际承载的后续工作
+
+1. 在实验开关下接通 Windows 与 Android 的 QUIC 生命周期、可达 UDP 端点、双向证书固定和按会话取消。真实设备验证首帧、音频、输入、重连、撤销与退出后再声明能力。
+2. 让 QUIC 复用打洞后的双向数据报路径、原 socket 和收包分发。个人 TURN 需保留分配、续租与转发封装。复制 ICE 地址无法保证保留 NAT 映射。
+3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询和自适应。
