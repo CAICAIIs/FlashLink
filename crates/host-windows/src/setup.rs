@@ -31,6 +31,8 @@ struct Choices {
     #[serde(default, skip_serializing)]
     purge: bool,
     #[serde(default, skip_serializing)]
+    purge_client: bool,
+    #[serde(default, skip_serializing)]
     remove_vigem: bool,
 }
 impl Default for Choices {
@@ -40,6 +42,7 @@ impl Default for Choices {
             menu: true,
             tray: false,
             purge: false,
+            purge_client: false,
             remove_vigem: false,
         }
     }

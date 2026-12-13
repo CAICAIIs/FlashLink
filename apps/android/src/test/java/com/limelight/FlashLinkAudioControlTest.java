@@ -102,6 +102,18 @@ public final class FlashLinkAudioControlTest {
     public static void main(String[] args) throws IOException {
         preflightLifecycle();
         liveDesktopReports();
+        FlashLinkAudioControl.Session lease = new FlashLinkAudioControl.Session(0, false);
+        assert !lease.canQueryPrivacy(0);
+        lease.liveReply(Reply.OK, 10);
+        assert lease.canQueryPrivacy(11) && lease.canQueryPrivacy(3509);
+        assert !lease.canQueryPrivacy(3510); // Polling cannot extend the heartbeat.
+        lease.liveReply(Reply.NO, 3600);
+        assert !lease.canQueryPrivacy(3600);
+        lease.liveReply(Reply.AUDIO_ROUTE_IN_USE, 3700);
+        assert lease.canQueryPrivacy(3701);
+        assert lease.finish("drop");
+        lease.liveReply(Reply.OK, 3800);
+        assert !lease.canQueryPrivacy(3801);
         assert reply("OK\n") == Reply.OK;
         assert reply("NO\n") == Reply.NO;
         for (String truncated : new String[]{"", "O", "NO", "XX\n", "AUDIO_ROUTE_IN_USE", "AUDIO_ROUTE_IN_USE_\n"}) {

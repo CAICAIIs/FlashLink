@@ -40,6 +40,7 @@ const LICENSES: usize = 1006;
 const YES: usize = 1004;
 const NO: usize = 1005;
 const GAMEPAD: usize = 1007;
+const ENABLE_HOST: usize = 1008;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -256,7 +257,7 @@ struct ButtonColors {
 fn button_spec(id: usize) -> (ButtonKind, u32) {
     match id {
         YES => (ButtonKind::Primary, PAPER),
-        RETRY | desktop_menu::PRIVACY => (ButtonKind::Primary, WHITE),
+        RETRY | ENABLE_HOST | desktop_menu::PRIVACY => (ButtonKind::Primary, WHITE),
         FIREWALL | GAMEPAD => (ButtonKind::Tinted, WHITE),
         NO | desktop_menu::HOST_MENU => (ButtonKind::Secondary, PAPER),
         desktop_menu::DEVICES | desktop_menu::REPORT | LOG | LICENSES | desktop_menu::UPDATE => {
@@ -756,9 +757,10 @@ pub fn window(options: Options) -> Result<(), String> {
             io::Error::last_os_error()
         ));
     }
+    let mut state = ui_bridge::State::for_profile(&dir);
+    let initial = state.snapshot();
     if let Some(exe) = ui_bridge::frontend_path() {
-        let state = ui_bridge::State::new(ui_bridge::host_name());
-        if let Ok((bridge, frontend)) = ui_bridge::Bridge::start(&exe, state.snapshot()) {
+        if let Ok((bridge, frontend)) = ui_bridge::Bridge::start(&exe, initial.clone()) {
             return bridge_loop(main, options, state, bridge, frontend, &exe);
         }
     }
@@ -768,10 +770,6 @@ pub fn window(options: Options) -> Result<(), String> {
     let small = Font::new(14, false);
     let heading = Font::new(28, true);
     let title = Font::new(20, true);
-    let name = std::env::var("COMPUTERNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "FlashLink PC".into());
     child(
         main,
         "STATIC",
@@ -818,7 +816,7 @@ pub fn window(options: Options) -> Result<(), String> {
     child(
         main,
         "STATIC",
-        &name,
+        &initial.host_name,
         PAGE_TITLE as _,
         (204, 17, 408, 40),
         &heading,
@@ -845,7 +843,7 @@ pub fn window(options: Options) -> Result<(), String> {
     let phase = child(
         main,
         "STATIC",
-        "正在启动串流引擎…",
+        &initial.engine.title,
         PANEL_TITLE as _,
         (257, 112, 443, 45),
         &title,
@@ -853,7 +851,11 @@ pub fn window(options: Options) -> Result<(), String> {
     let details = child(
         main,
         "STATIC",
-        "正在检查本机端口和连接身份，请保持桌面解锁。",
+        if initial.host_enabled {
+            &initial.engine.details
+        } else {
+            "控制面板未能打开。本机仍不接受远程连接。要使用控制端，请退出并重新打开 FlashLink。"
+        },
         PANEL_TEXT as _,
         (217, 158, 485, 74),
         &normal,
@@ -874,6 +876,15 @@ pub fn window(options: Options) -> Result<(), String> {
         (382, 239, 108, 34),
         &button_bold,
     );
+    let enable_host = child(
+        main,
+        "BUTTON",
+        "开启被控",
+        ENABLE_HOST,
+        (382, 239, 108, 34),
+        &button_bold,
+    );
+    visible(enable_host, !initial.host_enabled);
     child(
         main,
         "STATIC",
@@ -885,7 +896,7 @@ pub fn window(options: Options) -> Result<(), String> {
     let note = child(
         main,
         "STATIC",
-        "防窥模式默认关闭。开启后，桌面只在已连接的远程设备上显示。",
+        &initial.privacy.message,
         PANEL_TEXT as _,
         (217, 350, 486, 62),
         &normal,
@@ -909,7 +920,7 @@ pub fn window(options: Options) -> Result<(), String> {
     let gamepad_note = child(
         main,
         "STATIC",
-        "正在检查虚拟手柄驱动…",
+        &initial.gamepad.message,
         PANEL_TEXT as _,
         (217, 513, 486, 52),
         &normal,
@@ -992,7 +1003,8 @@ pub fn window(options: Options) -> Result<(), String> {
     SHELL_RESTARTED.with(|id| id.set(tray.shell_restarted));
     visible(main, !crate::setup::tray_start() || !tray.available);
     let (event_tx, event_rx) = mpsc::channel();
-    let (mut commands, mut worker) = start(options.clone(), event_tx.clone());
+    let (mut commands, mut worker) =
+        state.start_if_enabled(|| start(options.clone(), event_tx.clone()));
     let mut pending = None;
     let mut connection = None;
     let mut firewall_active = false;
@@ -1147,7 +1159,7 @@ pub fn window(options: Options) -> Result<(), String> {
                 Err(error) => notice(&format!("无法导出诊断报告：{error}")),
             }
         }
-        let stopped = worker.is_finished();
+        let stopped = worker.as_ref().is_none_or(thread::JoinHandle::is_finished);
         if !updater.needs_idle() {
             update_idle = false;
         } else if !stopped && std::time::Instant::now() >= next_idle_probe {
@@ -1281,13 +1293,40 @@ pub fn window(options: Options) -> Result<(), String> {
                         set_text(phase, "正在确认配对…");
                     }
                 }
-                Input::Button(RETRY) => {
+                Input::Button(id)
+                    if (id == ENABLE_HOST && worker.is_none())
+                        || (id == RETRY
+                            && worker.as_ref().is_some_and(thread::JoinHandle::is_finished)) =>
+                {
+                    if id == ENABLE_HOST {
+                        if unsafe {
+                            MessageBoxW(
+                                main,
+                                wide("允许其他设备连接本机？已授权的设备可以重新连接。此设置将在下次启动时保留。").as_ptr(),
+                                wide("开启本机被控").as_ptr(),
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                            )
+                        } != IDYES
+                        {
+                            continue;
+                        }
+                        if let Err(e) = state.save_host_mode(&dir, true) {
+                            notice(&format!("无法保存被控模式设置：{e}"));
+                            continue;
+                        }
+                        visible(enable_host, false);
+                    }
                     visible(retry, false);
                     enable(firewall, false);
                     connection = None;
-                    set_text(phase, "正在启动串流引擎…");
-                    set_text(details, "正在检查端口与本机身份。");
-                    (commands, worker) = start(options.clone(), event_tx.clone());
+                    state.restarting();
+                    let pending_start = state.snapshot();
+                    set_text(phase, &pending_start.engine.title);
+                    set_text(details, &pending_start.engine.details);
+                    set_text(note, &pending_start.privacy.message);
+                    set_text(gamepad_note, &pending_start.gamepad.message);
+                    (commands, worker) =
+                        state.start_if_enabled(|| start(options.clone(), event_tx.clone()));
                 }
                 Input::Button(FIREWALL) if !firewall_active => {
                     if let Some((engine, base)) = connection.clone() {
@@ -1338,7 +1377,9 @@ pub fn window(options: Options) -> Result<(), String> {
         DestroyWindow(consent);
         DestroyWindow(main);
     }
-    let _ = worker.join();
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
     if handoff {
         updater
             .launch()
@@ -1369,7 +1410,7 @@ fn bridge_loop(
     child(
         main,
         "STATIC",
-        "主机仍在运行。可以重新打开控制面板。",
+        "FlashLink 仍在运行。可以重新打开控制面板。",
         0,
         (16, 16, 356, 28),
         &font,

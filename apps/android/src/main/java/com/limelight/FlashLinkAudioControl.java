@@ -46,6 +46,7 @@ final class FlashLinkAudioControl {
         private long sequence;
         private String phase;
         private long muteConfirmedAt = -1;
+        private long liveConfirmedAt = -1;
 
         Session(long id, boolean prepare) {
             this.id = id;
@@ -62,6 +63,17 @@ final class FlashLinkAudioControl {
 
         boolean canStart(long now) {
             return preparing() && muteConfirmedAt >= 0 && now - muteConfirmedAt <= 3000;
+        }
+
+        void liveReply(Reply reply, long now) {
+            // A route conflict rejects audio only. The host still recorded the live heartbeat.
+            liveConfirmedAt = reply == Reply.NO ? -1 : now;
+        }
+
+        boolean canQueryPrivacy(long now) {
+            // Older hosts count a status read as a lease renewal. A query must never
+            // sustain the lease on its own if the independent heartbeat worker stops.
+            return phase.equals("live") && liveConfirmedAt >= 0 && now - liveConfirmedAt < 3500;
         }
 
         void connected() {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const FILE_NAME: &str = "paired-hosts.json";
+pub(crate) const FILE_NAME: &str = "paired-hosts.json";
 
 // Serialize all read-modify-write sequences across threads/sessions so concurrent
 // updates never race on the file or clobber each other's writes.

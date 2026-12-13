@@ -134,6 +134,11 @@ final class FlashLinkPrivacyLease {
     }
 
     FlashLinkPrivacyControl.Reply privacy(FlashLinkPrivacyControl.Action action) throws Exception {
+        if (action == FlashLinkPrivacyControl.Action.QUERY) {
+            synchronized (this) {
+                if (!session.canQueryPrivacy(android.os.SystemClock.elapsedRealtime())) return null;
+            }
+        }
         return exchange(tls(), host, base, "FLASHLINK_PRIVACY/1 " + action.value,
                 FlashLinkPrivacyControl::readReply,
                 FlashLinkDiscovery.resolveBinding(app, route, host));
@@ -228,6 +233,11 @@ final class FlashLinkPrivacyLease {
                     }
                 } catch (IOException ignored) {
                     // The next beat retries live state. Final messages retry the same sequence.
+                }
+                if (phase.equals("live")) {
+                    synchronized (this) {
+                        session.liveReply(reply, android.os.SystemClock.elapsedRealtime());
+                    }
                 }
                 if (phase.equals("prepare")) {
                     // A duplicate prepare can be in flight while the UI promotes this lease to live.

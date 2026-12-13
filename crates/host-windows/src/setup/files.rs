@@ -1,7 +1,12 @@
 //! Per-user install state. Never run package extraction or user-directory cleanup
 //! inside the elevated component helper.
 use super::Choices;
-use crate::{bundle, gui::desktop_menu, host_update, setup_components, stream_runtime};
+use crate::{
+    bundle,
+    client::{identity, store, turn},
+    gui::desktop_menu,
+    host_update, setup_components, stream_runtime,
+};
 use std::{
     env, fs, io,
     os::windows::{fs::MetadataExt, process::CommandExt},
@@ -20,6 +25,16 @@ use windows_sys::Win32::{
 };
 
 const RECORD: &str = ".flashlink-install.json";
+const CLIENT_FILES: &[&str] = &[
+    identity::IDENTITY_FILE,
+    identity::IDENTITY_LOCK,
+    identity::LEGACY_KEY,
+    identity::LEGACY_CERT,
+    identity::LEGACY_ID,
+    store::FILE_NAME,
+    turn::TURN_FILE,
+    turn::STREAM_FILE,
+];
 pub(super) const HOST: &str = "Application/FlashLink.exe";
 const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\FlashLink";
 
@@ -108,6 +123,10 @@ pub(super) fn validate(root: &Path) -> io::Result<()> {
     for name in [
         "Application",
         "DemoHost",
+        "DemoHost/host-mode.json",
+        "DemoHost/gamepad",
+        "Client",
+        "theme_accent.txt",
         "Engines",
         "Engines/Current",
         "Updates",
@@ -116,6 +135,9 @@ pub(super) fn validate(root: &Path) -> io::Result<()> {
         HOST,
     ] {
         regular(&root.join(name))?;
+    }
+    for name in CLIENT_FILES {
+        regular(&root.join("Client").join(name))?;
     }
     Ok(())
 }
@@ -131,9 +153,79 @@ fn regular(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(super) fn retained_profile(root: &Path) -> bool {
+// Some preference filenames are generic. Check the format before treating a
+// lone file as evidence of an existing installation in a custom directory.
+fn small_preference(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || meta.len() > 8192
+    {
+        return Ok(None);
+    }
+    fs::read(path).map(Some)
+}
+
+fn client_identity(path: &Path) -> io::Result<bool> {
+    Ok(small_preference(path)?.is_some_and(|bytes| identity::is_saved_identity(&bytes)))
+}
+
+fn preference(path: &Path) -> serde_json::Value {
+    small_preference(path)
+        .ok()
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn known_theme(root: &Path) -> bool {
+    small_preference(&root.join("theme_accent.txt"))
+        .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|s| {
+            matches!(
+                s.trim(),
+                "pink" | "blue" | "yellow" | "green" | "mono" | "black" | "white"
+            )
+        })
+}
+
+fn stream_settings(path: &Path) -> bool {
+    let data = preference(path);
+    let Some(fields) = data.as_object() else {
+        return false;
+    };
+    // Legacy profiles can contain just width and height. Deserialization alone
+    // accepts arbitrary objects because every field has a default.
+    let schema = serde_json::to_value(turn::ClientStreamSettings::default()).unwrap_or_default();
+    fields.keys().all(|key| schema.get(key).is_some())
+        && ((data["width"].is_u64() && data["height"].is_u64())
+            || (data["bitrate_kbps"].is_u64() && data["capture_system_keys"].is_boolean()))
+        && serde_json::from_value::<turn::ClientStreamSettings>(data)
+            .is_ok_and(|settings| settings.validate().is_ok())
+}
+
+fn retained_host(root: &Path) -> bool {
     root.join("DemoHost/flashlink-demo.conf").is_file()
         || root.join("DemoHost/flashlink-cert.pem").is_file()
+        || root.join("DemoHost/flashlink-state.json").is_file()
+        || root.join("DemoHost/stream-runtime-setup").is_file()
+        || preference(&root.join("DemoHost/host-mode.json"))["host_enabled"].is_boolean()
+}
+
+fn retained_client(root: &Path) -> bool {
+    let dir = root.join("Client");
+    // Neither a generic Client folder nor identity.json alone identifies FlashLink.
+    dir.join(store::FILE_NAME).is_file()
+        || dir.join(turn::TURN_FILE).is_file()
+        || stream_settings(&dir.join(turn::STREAM_FILE))
+        || client_identity(&dir.join(identity::IDENTITY_FILE)).unwrap_or(false)
+        || (dir.join(identity::LEGACY_CERT).is_file() && dir.join(identity::LEGACY_KEY).is_file())
+}
+
+pub(super) fn retained_profile(root: &Path) -> bool {
+    retained_host(root) || retained_client(root) || known_theme(root)
 }
 
 pub(super) fn check_target(root: &Path, known: bool) -> io::Result<()> {
@@ -146,16 +238,23 @@ pub(super) fn check_target(root: &Path, known: bool) -> io::Result<()> {
     if saved(root).is_some() {
         return Ok(());
     }
-    let retained = retained_profile(root);
-    let default_root = bundle::default_root().is_ok_and(|path| root == path);
+    check_contents(root, bundle::default_root().is_ok_and(|path| root == path))
+}
+
+fn check_contents(root: &Path, default_root: bool) -> io::Result<()> {
+    let host = retained_host(root);
+    let retained = host || retained_client(root);
     for entry in fs::read_dir(root)? {
         let name = entry?.file_name();
-        // The desktop client shares the default parent. It is never part
-        // of the host installation or its cleanup.
-        if (retained || default_root) && (name == "Client" || name == "theme_accent.txt") {
+        // The portable client shares the default parent. At a custom location
+        // the client profile may be all that remains after removing host data.
+        if (retained || default_root) && name == "Client" {
             continue;
         }
-        if retained && name == "DemoHost" {
+        if name == "theme_accent.txt" && (retained || default_root || known_theme(root)) {
+            continue;
+        }
+        if host && name == "DemoHost" {
             continue;
         }
         // The portable build also caches its verified UI and updates in
@@ -371,7 +470,7 @@ pub(super) fn cleanup(root: &Path, choices: &Choices) -> io::Result<()> {
     if saved(root).is_none() || registered().as_deref() != Some(root) {
         return Err(io::Error::other("找不到与目录匹配的安装记录，已停止清理。"));
     }
-    remove_caches(root, choices.purge)?;
+    remove_caches(root, choices)?;
     let dir = root.join("Application");
     for name in ["OpenSourceNotices.txt", "install.lock"] {
         remove(&dir.join(name), false)?;
@@ -390,13 +489,178 @@ pub(super) fn cleanup(root: &Path, choices: &Choices) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_caches(root: &Path, purge: bool) -> io::Result<()> {
+// Unlike disposable package caches, both data directories can contain files
+// added by the user. Never recursively remove either one, even on a full purge.
+const HOST_FILES: &[&str] = &[
+    "flashlink-demo.conf",
+    "flashlink-demo.lock",
+    "flashlink-cert.pem",
+    "flashlink-key.pem",
+    "flashlink-state.json",
+    "flashlink-gui-auth.json",
+    "flashlink-apps.json",
+    "flashlink-pending-unmutes.json",
+    "flashlink-pending-unmutes.tmp",
+    "flashlink-sunshine.log",
+    "flashlink-sunshine-previous.log",
+    "first-launch.notice",
+    "host-mode.json",
+    "privacy-display.log",
+    "privacy-events.log",
+    "privacy-guard.lock",
+    "privacy-local-restore.request",
+    "stream-roster-sha256",
+    "stream-runtime-setup",
+    "wan-diagnostics.log",
+    "wan-diagnostics.log.1",
+    "wan-signaling.json",
+];
+
+fn remove_empty(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+// Interrupted atomic writes may still contain identities or TURN passwords.
+fn atomic_temp(name: &str, files: &[&str]) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(3, '.');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(seq), Some(pid), Some(file))
+        if seq.parse::<u64>().is_ok() && pid.parse::<u32>().is_ok()
+            && file.ends_with(".json") && files.contains(&file))
+}
+
+fn hex_temp(name: &str, prefix: &str, digits: usize) -> bool {
+    name.strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .is_some_and(|id| id.len() == digits && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn purge_gamepad_download(dir: &Path) -> io::Result<()> {
+    regular(dir)?;
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let installer = crate::gamepad::INSTALLER_URL.rsplit('/').next().unwrap();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name == installer || hex_temp(name, "installer-", 32))
+        {
+            remove(&entry.path(), false)?;
+        }
+    }
+    remove_empty(dir)
+}
+
+enum Profile {
+    Host,
+    Client,
+}
+
+fn purge_profile(dir: &Path, profile: Profile) -> io::Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let (files, session_prefix) = match profile {
+        Profile::Host => {
+            purge_gamepad_download(&dir.join("gamepad"))?;
+            (HOST_FILES, "wan-")
+        }
+        Profile::Client => (CLIENT_FILES, "wan-client-"),
+    };
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        let host_temp = matches!(profile, Profile::Host)
+            && (hex_temp(name, "stream-roster-", 24)
+                || name
+                    .strip_prefix("wan-signaling-")
+                    .and_then(|s| s.strip_suffix(".tmp"))
+                    .is_some_and(|pid| pid.parse::<u32>().is_ok()));
+        if files.contains(&name) || atomic_temp(name, files) || host_temp {
+            regular(&path)?;
+            // Even an unsuccessful load of a foreign identity.json creates a lock.
+            // Check the record itself and report read failures during cleanup.
+            if (name == identity::IDENTITY_FILE && !client_identity(&path)?)
+                || (name == identity::IDENTITY_LOCK && entry.metadata()?.len() != 0)
+                || (name == turn::STREAM_FILE && !stream_settings(&path))
+            {
+                continue;
+            }
+            remove(&path, false)?;
+        } else if name
+            .strip_prefix(session_prefix)
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            // A crash can leave a session's temporary copy of turn.json behind.
+            regular(&path)?;
+            if entry.file_type()?.is_dir() {
+                for signal in [
+                    "turn.json",
+                    "answer.tmp",
+                    "local.sdp",
+                    "local.sdp.tmp",
+                    "remote.sdp",
+                    "route",
+                    "route.tmp",
+                    "ready",
+                    "ready.tmp",
+                    "stop",
+                    "mapping-status",
+                    "mapping-status.tmp",
+                ] {
+                    remove(&path.join(signal), false)?;
+                }
+                remove_empty(&path)?;
+            }
+        }
+    }
+    remove_empty(dir)
+}
+
+fn remove_caches(root: &Path, choices: &Choices) -> io::Result<()> {
     for name in ["UI", "Engines", "Updates"] {
         remove(&root.join(name), true)?;
     }
-    if purge {
-        remove(&root.join("DemoHost"), true)?;
-        remove(&root.join("theme_accent.txt"), false)?;
+    if choices.purge {
+        purge_profile(&root.join("DemoHost"), Profile::Host)?;
+        if known_theme(root) {
+            remove(&root.join("theme_accent.txt"), false)?;
+        }
+    }
+    let client = root.join("Client");
+    if choices.purge_client {
+        purge_profile(&client, Profile::Client)?;
+    } else {
+        // Startup can leave an empty Client directory or an empty lock after
+        // an interrupted first pairing. Neither contains a reusable identity.
+        let lock = client.join(identity::IDENTITY_LOCK);
+        if !client.join(identity::IDENTITY_FILE).try_exists()?
+            && lock
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 0)
+        {
+            remove(&lock, false)?;
+        }
+        remove_empty(&client)?;
     }
     Ok(())
 }
@@ -451,16 +715,18 @@ mod tests {
         identity(&root).unwrap();
         let options = Choices {
             purge: true,
+            purge_client: true,
             remove_vigem: true,
             ..Default::default()
         };
         fs::write(root.join(RECORD), serde_json::to_vec(&options).unwrap()).unwrap();
         let saved = saved(&root).unwrap();
-        assert!(!saved.purge && !saved.remove_vigem && saved.desktop && saved.menu && !saved.tray);
+        assert!(!saved.purge && !saved.purge_client && !saved.remove_vigem);
+        assert!(saved.desktop && saved.menu && !saved.tray);
         fs::remove_file(root.join(RECORD)).unwrap();
         fs::create_dir(root.join("Client")).unwrap();
         fs::write(root.join("Client/settings.json"), b"unchanged").unwrap();
-        remove_caches(&root, saved.purge).unwrap();
+        remove_caches(&root, &saved).unwrap();
         assert!(retained_profile(&root));
         check_target(&root, false).unwrap();
         assert_eq!(fs::read(cert).unwrap(), b"identity");
@@ -468,12 +734,218 @@ mod tests {
             fs::read(profile.join("flashlink-state.json")).unwrap(),
             b"paired"
         );
-        remove_caches(&root, true).unwrap();
+        remove_caches(&root, &options).unwrap();
         assert!(!retained_profile(&root));
         assert_eq!(
             fs::read(root.join("Client/settings.json")).unwrap(),
             b"unchanged"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn each_uninstall_choice_permits_reinstall_at_default_and_custom_locations() {
+        let seed = env::temp_dir().join(format!("身份-{}", bundle::nonce().unwrap()));
+        identity::ClientIdentity::load_or_create(&seed).unwrap();
+        let identity_bytes = fs::read(seed.join(identity::IDENTITY_FILE)).unwrap();
+        fs::remove_dir_all(seed).unwrap();
+        for purge in [false, true] {
+            for purge_client in [false, true] {
+                let root = env::temp_dir().join(format!("重装-{}", bundle::nonce().unwrap()));
+                let host = root.join("DemoHost");
+                let client = root.join("Client");
+                fs::create_dir_all(&host).unwrap();
+                fs::create_dir_all(&client).unwrap();
+                let choices: Choices = serde_json::from_value(serde_json::json!({
+                    "desktop": true, "menu": true, "tray": false,
+                    "purge": purge, "purge_client": purge_client
+                }))
+                .unwrap();
+                fs::write(root.join("theme_accent.txt"), "pink").unwrap();
+                for name in HOST_FILES {
+                    fs::write(host.join(name), b"host").unwrap();
+                }
+                for name in CLIENT_FILES {
+                    let contents: &[u8] = match *name {
+                        identity::IDENTITY_FILE => &identity_bytes,
+                        identity::IDENTITY_LOCK => b"",
+                        store::FILE_NAME | turn::STREAM_FILE => continue,
+                        _ => b"client",
+                    };
+                    fs::write(client.join(name), contents).unwrap();
+                }
+                turn::ClientConfigStore::new(&client)
+                    .save_stream_settings(Default::default())
+                    .unwrap();
+                let pairs = store::PairedHostStore::new(&client);
+                pairs
+                    .upsert(store::PairedHost {
+                        id: "paired".into(),
+                        name: "电脑".into(),
+                        uuid: "uuid".into(),
+                        address: "192.168.1.50".into(),
+                        port: 47989,
+                        remote_address: None,
+                        cert_pem: "certificate".into(),
+                        last_route: None,
+                        last_connected_unix: 0,
+                    })
+                    .unwrap();
+                remove_caches(&root, &choices).unwrap();
+                assert_eq!(pairs.load().unwrap().len(), usize::from(!purge_client));
+                assert_eq!(client.exists(), !purge_client);
+                assert_eq!(host.exists(), !purge);
+                assert_eq!(root.join("theme_accent.txt").exists(), !purge);
+                for name in CLIENT_FILES {
+                    assert_eq!(client.join(name).exists(), !purge_client);
+                }
+                for name in HOST_FILES {
+                    assert_eq!(host.join(name).exists(), !purge);
+                }
+                assert_eq!(retained_profile(&root), !purge || !purge_client);
+                check_target(&root, false).unwrap();
+                check_contents(&root, true).unwrap();
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn client_only_reinstall_requires_a_recognizable_profile() {
+        let root = env::temp_dir().join(format!("控制端-{}", bundle::nonce().unwrap()));
+        let client = root.join("Client");
+        fs::create_dir_all(&client).unwrap();
+        fs::write(client.join("identity.json"), b"unrelated").unwrap();
+        fs::write(client.join("stream-settings.json"), b"unrelated").unwrap();
+        assert!(identity::ClientIdentity::load_or_create(&client).is_err());
+        assert!(client.join(identity::IDENTITY_LOCK).is_file());
+        assert!(check_target(&root, false).is_err());
+        fs::write(client.join("paired-hosts.json"), br#"{"hosts":[]}"#).unwrap();
+        check_target(&root, false).unwrap();
+        fs::create_dir(root.join("DemoHost")).unwrap();
+        assert!(check_target(&root, false).is_err());
+        remove_caches(
+            &root,
+            &Choices {
+                purge_client: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!client.join(store::FILE_NAME).exists());
+        for name in [identity::IDENTITY_FILE, turn::STREAM_FILE] {
+            assert_eq!(fs::read(client.join(name)).unwrap(), b"unrelated");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_profiles_do_not_block_reinstall() {
+        let root = env::temp_dir().join(format!("轻量安装-{}", bundle::nonce().unwrap()));
+        fs::create_dir_all(root.join("Client")).unwrap();
+        fs::write(root.join("Client/identity.lock"), b"").unwrap();
+        remove_caches(&root, &Choices::default()).unwrap();
+        assert!(!root.join("Client").exists());
+        check_target(&root, false).unwrap();
+        fs::write(root.join("theme_accent.txt"), "green").unwrap();
+        check_target(&root, false).unwrap();
+        fs::create_dir(root.join("DemoHost")).unwrap();
+        fs::write(
+            root.join("DemoHost/host-mode.json"),
+            br#"{"host_enabled":false}"#,
+        )
+        .unwrap();
+        check_target(&root, false).unwrap();
+        remove_caches(
+            &root,
+            &Choices {
+                purge: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        turn::ClientConfigStore::new(&root.join("Client"))
+            .save_stream_settings(Default::default())
+            .unwrap();
+        check_target(&root, false).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_stream_settings_support_reinstall_and_explicit_cleanup() {
+        let root = env::temp_dir().join(format!("旧串流配置-{}", bundle::nonce().unwrap()));
+        let client = root.join("Client");
+        let path = client.join(turn::STREAM_FILE);
+        let purge = Choices {
+            purge_client: true,
+            ..Default::default()
+        };
+        for settings in [
+            r#"{"width":2240,"height":1400}"#,
+            r#"{"width":1920,"height":1080,"fps":90}"#,
+            r#"{"resolution_mode":"hd","width":1728,"height":1080}"#,
+        ] {
+            fs::create_dir_all(&client).unwrap();
+            fs::write(&path, settings).unwrap();
+            check_target(&root, false).unwrap();
+            remove_caches(&root, &purge).unwrap();
+            assert!(!client.exists());
+        }
+        let unrelated = r#"{"width":1920,"height":1080,"owner":"other"}"#;
+        fs::create_dir_all(&client).unwrap();
+        fs::write(&path, unrelated).unwrap();
+        assert!(check_target(&root, false).is_err());
+        remove_caches(&root, &purge).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), unrelated);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn full_purge_removes_interrupted_writes_without_touching_other_files() {
+        let root = env::temp_dir().join(format!("清理-{}", bundle::nonce().unwrap()));
+        let session = "Client/wan-client-0123456789abcdef0123456789abcdef";
+        fs::create_dir_all(root.join(session)).unwrap();
+        fs::create_dir_all(root.join("DemoHost/gamepad")).unwrap();
+        fs::create_dir_all(root.join("Client/wan-client-backup")).unwrap();
+        let keep = [
+            "notes.txt",
+            "DemoHost/photos.zip",
+            "Client/identity.json.backup.tmp",
+            "Client/wan-client-backup/turn.json",
+            "Client/other.json.1.2.tmp",
+            "Client/stream-settings.json",
+            "DemoHost/gamepad/readme.txt",
+            "DemoHost/stream-roster-backup.tmp",
+        ];
+        for name in keep {
+            fs::write(root.join(name), b"keep").unwrap();
+        }
+        fs::write(root.join(session).join("turn.json"), b"password").unwrap();
+        let owned = [
+            "Client/personal-turn.json.33.8.tmp",
+            "DemoHost/stream-roster-0123456789abcdef01234567.tmp",
+            "DemoHost/wan-signaling-44.tmp",
+            "DemoHost/gamepad/ViGEmBus_1.22.0_x64_x86_arm64.exe",
+            "DemoHost/gamepad/installer-0123456789abcdef0123456789abcdef.tmp",
+        ];
+        for name in owned {
+            fs::write(root.join(name), b"owned").unwrap();
+        }
+        let choices = Choices {
+            purge: true,
+            purge_client: true,
+            ..Default::default()
+        };
+        remove_caches(&root, &choices).unwrap();
+        assert!(!root.join(session).exists());
+        for name in owned {
+            assert!(!root.join(name).exists());
+        }
+        for name in keep {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"keep");
+        }
+        assert!(check_target(&root, false).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

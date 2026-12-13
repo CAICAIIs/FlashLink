@@ -108,7 +108,11 @@ class SetupPage extends StatefulWidget {
 class _SetupPageState extends State<SetupPage> {
   final _path = TextEditingController();
   late final StreamSubscription<Frame> _sub;
-  final _options = <String, bool>{'purge': false, 'remove_vigem': false};
+  final _options = <String, bool>{
+    'purge': false,
+    'purge_client': false,
+    'remove_vigem': false,
+  };
   final _results = <String, Frame>{};
   Frame? _config;
   Frame? _summary;
@@ -223,9 +227,9 @@ class _SetupPageState extends State<SetupPage> {
 
   String get _intro {
     if (!_started) {
-      if (_remove) return '将断开串流并恢复实体屏，移除主程序、专用驱动、服务和防火墙规则。';
+      if (_remove) return '请先保存远程工作。授权后将断开串流、恢复实体屏，并移除程序、专用驱动、服务和防火墙规则。';
       if (_upgrade) return '已找到现有安装。将先关闭主机并在原目录更新，保留已配对设备与配置。';
-      if (_reinstall) return '发现上次保留的主机数据。安装到此目录可沿用配置和已配对设备，也可以选择其他目录。';
+      if (_reinstall) return '发现上次保留的 FlashLink 数据。安装到此目录可继续使用这些数据，也可以选择其他目录。';
       return '选择安装位置。程序、配对记录、配置和日志将保存在同一目录下。';
     }
     if (_busy) {
@@ -239,11 +243,14 @@ class _SetupPageState extends State<SetupPage> {
       return '可以重试失败项，或稍后在设置中修复安装。';
     }
     if (_remove) {
-      return _options['purge']!
-          ? '主机和本地数据已移除。'
-          : '已保留配置、配对记录和日志，重新安装到原目录即可继续使用。';
+      final host =
+          _options['purge']! ? '已删除被控端身份、设备授权、配置和日志。' : '已保留被控端身份、设备授权、配置和日志。';
+      final client = _options['purge_client']!
+          ? '已删除控制端身份、配对电脑、中继和串流设置。'
+          : '已保留控制端身份、配对电脑、中继和串流设置。';
+      return '$host\n$client';
     }
-    if (_upgrade || _reinstall) return '已保留原有配置和配对记录。打开主机后，可从原设备尝试连接。';
+    if (_upgrade || _reinstall) return '已保留此目录中原有的 FlashLink 数据。';
     return '要让其他设备连接，请确认「本机被控」已开启。仅作控制端可跳过网络设置。';
   }
 
@@ -409,7 +416,10 @@ class _SetupPageState extends State<SetupPage> {
                   ]),
                   const SizedBox(height: 10),
                   if (_remove) ...[
-                    _check('purge', '同时删除配置、已配对设备与日志', '删除后无法恢复，再次使用需要重新配对。'),
+                    _check('purge', '删除被控端身份、设备授权、配置和日志',
+                        '其他设备再次连接本机时需要重新配对。主题色也将重置。'),
+                    _check('purge_client', '删除控制端身份、配对电脑、中继和串流设置',
+                        '同时删除本机保存的个人中继密码。再次连接其他电脑时需要重新配对。'),
                     if (_config!['vigem'] == true)
                       _check('remove_vigem', '同时卸载 ViGEmBus 虚拟手柄驱动',
                           '若 DS4Windows、Sunshine 等软件也在使用，建议保留。'),
@@ -423,7 +433,7 @@ class _SetupPageState extends State<SetupPage> {
         _note(
             Icons.info_outline,
             _remove
-                ? '卸载需要管理员权限。请先保存远程电脑上的工作。'
+                ? '默认保留两端数据，重装到原目录可继续使用。勾选删除后无法恢复。'
                 : '需要管理员授权以安装防窥虚拟屏、系统串流服务和虚拟手柄，并配置专用网络防火墙。手柄驱动可能需要联网下载。',
             p.muted),
       ]);

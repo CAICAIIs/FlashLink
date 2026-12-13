@@ -34,10 +34,25 @@ final class FlashLinkPrivacyControl {
         void disconnected(Reply hostReply);
     }
 
-    // A toggle can outlive the open menu. Only its read-only status checks may continue.
+    enum Notice {
+        NONE("", false),
+        VISIBLE("实体屏已恢复，旁人可能看到桌面", true),
+        NOT_ENABLED("防窥未开启，旁人可能看到桌面", true),
+        UNCERTAIN("防窥状态待确认，旁人可能看到桌面", false);
+
+        final String message;
+        final boolean retry;
+        Notice(String message, boolean retry) { this.message = message; this.retry = retry; }
+    }
+
+    // Keep the user's expectation separate from the latest (possibly lost) host reply.
+    private enum Expectation { NONE, REQUESTED, CONFIRMED }
+
+    // Only a local toggle gets a burst of fast checks after the menu is closed.
     static final int MAX_HIDDEN_CHECKS = 8;
     private final Listener listener;
-    private boolean menu, closed;
+    private boolean menu, closed, staleQuery;
+    private Expectation expectation = Expectation.NONE;
     private boolean foreground = true;
     private int hiddenChecks;
     private Action pending;
@@ -47,6 +62,14 @@ final class FlashLinkPrivacyControl {
     FlashLinkPrivacyControl(Listener listener) { this.listener = listener; }
     State state() { return state; }
     String reason() { return reason; }
+    Notice notice() {
+        if (!foreground || closed || leaving() || expectation == Expectation.NONE || state == State.ON)
+            return Notice.NONE;
+        if (state == State.OFF)
+            return expectation == Expectation.CONFIRMED ? Notice.VISIBLE : Notice.NOT_ENABLED;
+        if (menu && state == State.PREPARING && expectation == Expectation.REQUESTED) return Notice.NONE;
+        return Notice.UNCERTAIN;
+    }
     boolean canToggle() { return foreground && menu && !closed && pending != Action.ON && pending != Action.OFF
             && (state == State.ON || state == State.OFF); }
     boolean leaving() { return pending != null && pending.leaving(); }
@@ -54,6 +77,8 @@ final class FlashLinkPrivacyControl {
     void foreground(boolean active) {
         if (closed || foreground == active) return;
         foreground = active;
+        if (!active && pending == Action.QUERY) staleQuery = true;
+        if (active && state == State.ON) state = State.CHECKING;
         listener.changed();
     }
 
@@ -61,28 +86,45 @@ final class FlashLinkPrivacyControl {
         if (closed || menu == visible) return;
         menu = visible;
         if (visible && !leaving()) {
-            if ((pending == null || pending == Action.QUERY) && state != State.LEGACY) {
+            if (expectation == Expectation.NONE && (pending == null || pending == Action.QUERY)
+                    && state != State.LEGACY) {
                 state = State.CHECKING;
                 reason = "";
             }
             poll();
-            listener.changed();
         }
+        listener.changed();
     }
 
     boolean canPoll() {
-        return foreground && !closed && pending == null && state != State.LEGACY
-                && (menu || (state == State.PREPARING && hiddenChecks > 0));
+        return foreground && !closed && pending == null && state != State.LEGACY;
+    }
+
+    int pollDelayMs() {
+        if (state == State.CHECKING) return 0;
+        if (state == State.PREPARING && (menu || hiddenChecks > 0)) return 700;
+        // A PC or another controller may enable privacy while our controls are hidden.
+        return menu || expectation != Expectation.NONE ? 2000 : 10000;
     }
 
     void poll() {
         if (!canPoll()) return;
-        if (!menu) hiddenChecks--;
+        if (!menu && hiddenChecks > 0) hiddenChecks--;
         request(Action.QUERY);
     }
 
     void set(boolean on) {
         if (!canToggle() || on == (state == State.ON)) return;
+        switchPrivacy(on);
+    }
+
+    void reenable() {
+        if (notice().retry) switchPrivacy(true);
+    }
+
+    private void switchPrivacy(boolean on) {
+        if (!on) expectation = Expectation.NONE;
+        else if (expectation == Expectation.NONE) expectation = Expectation.REQUESTED;
         state = State.PREPARING;
         hiddenChecks = MAX_HIDDEN_CHECKS;
         reason = "";
@@ -92,6 +134,7 @@ final class FlashLinkPrivacyControl {
 
     void leave(boolean lock) {
         if (closed || leaving()) return;
+        if (expectation != Expectation.NONE && state != State.ON) lock = true;
         state = State.LEAVING;
         reason = "";
         request(lock ? Action.LEAVE_LOCK : Action.LEAVE_RESTORE);
@@ -99,8 +142,18 @@ final class FlashLinkPrivacyControl {
     }
 
     private void request(Action action) {
+        staleQuery = false;
         pending = action;
         listener.send(action);
+    }
+
+    void slowQuery() {
+        // Leave the request pending. A delayed TLS exchange must not queue duplicate polls.
+        if (pending == Action.QUERY && expectation != Expectation.NONE && state != State.UNAVAILABLE) {
+            state = State.UNAVAILABLE;
+            reason = "未能确认电脑的防窥状态，请检查连接。";
+            listener.changed();
+        }
     }
 
     void complete(Action action, Reply reply) {
@@ -111,13 +164,18 @@ final class FlashLinkPrivacyControl {
             listener.disconnected(reply);
             return;
         }
-        if (reply == null || reply.state == State.LEAVING) {
+        if (staleQuery) {
+            // A read started before the Activity paused cannot confirm the resumed desktop.
+            state = State.CHECKING;
+            reason = "";
+        } else if (reply == null || reply.state == State.LEAVING) {
             state = State.UNAVAILABLE;
             reason = "未能确认电脑的防窥状态，请检查连接。";
         } else {
             state = reply.state;
             reason = reply.reason;
         }
+        if (state == State.ON) expectation = Expectation.CONFIRMED;
         if (state != State.PREPARING) hiddenChecks = 0;
         listener.changed();
     }

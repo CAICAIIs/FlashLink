@@ -195,6 +195,7 @@ void main() {
     await tester.tap(find.text('确认卸载'));
     await tester.pump();
     expect(sent.single['choices'], containsPair('purge', false));
+    expect(sent.single['choices'], containsPair('purge_client', false));
     expect(sent.single['choices'], containsPair('remove_vigem', false));
     expect(find.text('虚拟手柄 · ViGEmBus'), findsNothing);
     events.add(
@@ -204,9 +205,36 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('局域网连接检测'), findsNothing);
     expect(find.text('卸载未完成'), findsOneWidget);
+    expect(find.textContaining('已保留控制端'), findsNothing);
     expect(find.text('打开 FlashLink'), findsNothing);
     expect(find.text('重试失败项'), findsOneWidget);
   });
+
+  for (final host in [false, true]) {
+    for (final client in [false, true]) {
+      testWidgets('uninstall reports both choices (host $host, client $client)',
+          (tester) async {
+        await open(tester, remove: true);
+        expect(find.textContaining('个人中继密码'), findsOneWidget);
+        expect(find.textContaining('默认保留两端数据'), findsOneWidget);
+        if (host) await tester.tap(find.textContaining('删除被控端身份'));
+        if (client) await tester.tap(find.textContaining('删除控制端身份'));
+        await tester.tap(find.text('确认卸载'));
+        await tester.pump();
+        expect(sent.single['choices'], containsPair('purge', host));
+        expect(sent.single['choices'], containsPair('purge_client', client));
+        expect(sent.single['choices'], containsPair('remove_vigem', false));
+        events.add(
+            {'type': 'result', 'id': 'cleanup', 'ok': true, 'message': ''});
+        events.add({'type': 'complete', 'installed': false});
+        await tester.pumpAndSettle();
+        expect(find.text('卸载完成'), findsOneWidget);
+        expect(find.textContaining(host ? '已删除被控端' : '已保留被控端'), findsOneWidget);
+        expect(
+            find.textContaining(client ? '已删除控制端' : '已保留控制端'), findsOneWidget);
+      });
+    }
+  }
 
   testWidgets('upgrade locks the original directory and restores preferences',
       (tester) async {
@@ -222,12 +250,12 @@ void main() {
       (tester) async {
     await open(tester, retained: true);
     expect(find.text('重新安装 FlashLink'), findsOneWidget);
-    expect(find.textContaining('沿用配置和已配对设备'), findsOneWidget);
+    expect(find.textContaining('可继续使用这些数据'), findsOneWidget);
     expect(tester.widget<TextField>(find.byType(TextField)).readOnly, isFalse);
     await tester.enterText(find.byType(TextField), r'D:\其他目录');
     await tester.pump();
     expect(find.text('安装 FlashLink'), findsOneWidget);
-    expect(find.textContaining('沿用配置和已配对设备'), findsNothing);
+    expect(find.textContaining('可继续使用这些数据'), findsNothing);
   });
 
   testWidgets('bad install path remains editable and cannot launch',

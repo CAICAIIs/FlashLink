@@ -12,8 +12,8 @@ use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const TURN_FILE: &str = "personal-turn.json";
-const STREAM_FILE: &str = "stream-settings.json";
+pub(crate) const TURN_FILE: &str = "personal-turn.json";
+pub(crate) const STREAM_FILE: &str = "stream-settings.json";
 const MAX_CONFIG_BYTES: usize = 8 * 1024;
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());

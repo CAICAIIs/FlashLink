@@ -67,6 +67,11 @@ fn caller(
     Ok(*session)
 }
 
+// Periodic status reads must not extend the viewer's lock-on-loss grace period.
+fn renews_lease(op: PrivacyOp) -> bool {
+    matches!(op, PrivacyOp::Enable | PrivacyOp::Disable)
+}
+
 fn heartbeat(nearby: &Nearby, session: &MediaSession) -> Option<Instant> {
     nearby
         .heartbeat(&session.owner)
@@ -357,7 +362,7 @@ impl<'a> PrivacySession<'a> {
                         );
                     }
                 };
-                if !matches!(op, PrivacyOp::LeaveVisible | PrivacyOp::LeaveLocked) {
+                if renews_lease(op) {
                     self.nearby.privacy_beat(session.owner, request.received_at);
                 }
                 match op {
@@ -426,6 +431,15 @@ impl<'a> PrivacySession<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_queries_and_departures_never_renew_privacy() {
+        assert!(!renews_lease(PrivacyOp::Status));
+        assert!(!renews_lease(PrivacyOp::LeaveLocked));
+        assert!(!renews_lease(PrivacyOp::LeaveVisible));
+        assert!(renews_lease(PrivacyOp::Enable));
+        assert!(renews_lease(PrivacyOp::Disable));
+    }
 
     #[test]
     fn desktop_reply_distinguishes_main_and_current_private_desktop() {

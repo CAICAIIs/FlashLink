@@ -45,6 +45,9 @@ final class FlashLinkStreamTools {
     private Page page;
     private Switch cursorSwitch;
     private Switch privacySwitch;
+    private final LinearLayout privacyBanner;
+    private final TextView privacyMessage;
+    private final TextView reenablePrivacy;
     private LinearLayout displayChoices;
     private TextView privacyReason;
     private CheckBox lockOnExit;
@@ -54,6 +57,29 @@ final class FlashLinkStreamTools {
     FlashLinkStreamTools(FlashLinkGame game) {
         this.game = game;
         palette = FlashLinkDesign.overVideo(game);
+        // Keep the warning above the video even with the menu and metrics badge hidden.
+        privacyBanner = new LinearLayout(game);
+        privacyBanner.setGravity(Gravity.CENTER_VERTICAL);
+        privacyBanner.setPadding(dp(12), dp(4), dp(4), dp(4));
+        privacyBanner.setBackground(FlashLinkDesign.outlined(palette.surface, palette.danger,
+                FlashLinkDesign.RADIUS_MD, game));
+        privacyBanner.setElevation(dp(10));
+        privacyBanner.setClickable(true);
+        privacyBanner.setFocusable(false);
+        privacyBanner.setVisibility(View.GONE);
+        privacyMessage = label("", 14, palette.danger);
+        privacyMessage.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        privacyMessage.setMaxWidth(dp(256));
+        privacyMessage.setPadding(0, 0, dp(8), 0);
+        privacyMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
+        privacyBanner.addView(privacyMessage, new LinearLayout.LayoutParams(WRAP, WRAP, 1f));
+        reenablePrivacy = button("重新开启", game.privacy()::reenable);
+        reenablePrivacy.setTextColor(palette.accentText);
+        privacyBanner.addView(reenablePrivacy, new LinearLayout.LayoutParams(dp(76), dp(48)));
+        TextView disconnect = button("断开连接", game::leaveStream);
+        LinearLayout.LayoutParams exit = new LinearLayout.LayoutParams(dp(76), dp(48));
+        exit.leftMargin = dp(4);
+        privacyBanner.addView(disconnect, exit);
         panel = new LinearLayout(game);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(12), dp(6), dp(12), dp(6));
@@ -100,6 +126,19 @@ final class FlashLinkStreamTools {
 
     void attachDock() {
         game.addContentView(layer, new FrameLayout.LayoutParams(MATCH, MATCH));
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(WRAP, WRAP,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        position.setMargins(dp(8), dp(40), dp(8), 0);
+        game.addContentView(privacyBanner, position);
+        privacyBanner.setOnApplyWindowInsetsListener((view, insets) -> {
+            int[] safe = FlashLinkDesign.safeInsets(insets);
+            int left = safe[0] + dp(8), top = safe[1] + dp(40), right = safe[2] + dp(8);
+            if (position.leftMargin != left || position.topMargin != top || position.rightMargin != right) {
+                position.setMargins(left, top, right, 0);
+                view.setLayoutParams(position);
+            }
+            return insets;
+        });
     }
 
     void showViewReset(boolean zoomed) {
@@ -214,6 +253,7 @@ final class FlashLinkStreamTools {
             dismissCustomDialog();
         }
         layer.setVisibility(visible ? View.VISIBLE : View.GONE);
+        refreshPrivacy();
         customOverlay.setLayerVisible(visible);
         gamepadOverlay.setLayerVisible(visible);
     }
@@ -390,8 +430,19 @@ final class FlashLinkStreamTools {
     }
 
     void refreshPrivacy() {
-        if (privacySwitch == null) return;
         FlashLinkPrivacyControl control = game.privacy();
+        FlashLinkPrivacyControl.Notice notice = control.notice();
+        if (notice == FlashLinkPrivacyControl.Notice.NONE || layer.getVisibility() != View.VISIBLE) {
+            privacyBanner.setVisibility(View.GONE);
+        } else {
+            if (!notice.message.contentEquals(privacyMessage.getText())) privacyMessage.setText(notice.message);
+            reenablePrivacy.setVisibility(notice.retry ? View.VISIBLE : View.GONE);
+            if (privacyBanner.getVisibility() != View.VISIBLE) {
+                privacyBanner.setVisibility(View.VISIBLE);
+                privacyBanner.requestApplyInsets();
+            }
+        }
+        if (privacySwitch == null) return;
         boolean on = control.state() == FlashLinkPrivacyControl.State.ON;
         privacySwitch.setOnCheckedChangeListener(null);
         privacySwitch.setChecked(on);

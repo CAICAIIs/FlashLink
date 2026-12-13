@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import static com.limelight.FlashLinkPrivacyControl.Action;
+import static com.limelight.FlashLinkPrivacyControl.Notice;
 import static com.limelight.FlashLinkPrivacyControl.State;
 
 public final class FlashLinkPrivacyControlTest {
@@ -53,18 +54,19 @@ public final class FlashLinkPrivacyControlTest {
             hidden.control.foreground(true);
             hidden.control.poll();
             hidden.receive(Action.QUERY, on ? "PRIVACY/1 ON" : "PRIVACY/1 OFF");
-            hidden.control.poll();
-            assert !hidden.control.canPoll() && hidden.control.state() == (on ? State.ON : State.OFF);
+            assert hidden.control.canPoll() && hidden.control.state() == (on ? State.ON : State.OFF);
+            assert hidden.control.notice() == Notice.NONE;
+            assert hidden.control.pollDelayMs() == (on ? 2000 : 10000);
             assert hidden.requests.equals(List.of(Action.QUERY, on ? Action.ON : Action.OFF, Action.QUERY, Action.QUERY));
         }
         Screen stalled = toggleAndCollapse(true);
         for (int i = 0; i < FlashLinkPrivacyControl.MAX_HIDDEN_CHECKS; i++) {
-            assert stalled.control.canPoll();
+            assert stalled.control.canPoll() && stalled.control.pollDelayMs() == 700;
             stalled.control.poll();
             stalled.receive(Action.QUERY, "PRIVACY/1 PREPARING");
         }
-        stalled.control.poll();
-        assert !stalled.control.canPoll() && stalled.requests.size() == 2 + FlashLinkPrivacyControl.MAX_HIDDEN_CHECKS;
+        assert stalled.control.pollDelayMs() == 2000 && stalled.control.notice() == Notice.UNCERTAIN;
+        assert stalled.requests.size() == 2 + FlashLinkPrivacyControl.MAX_HIDDEN_CHECKS;
 
         Screen leaving = toggleAndCollapse(false);
         leaving.control.leave(false);
@@ -79,12 +81,123 @@ public final class FlashLinkPrivacyControlTest {
         observer.control.menu(true);
         observer.receive(Action.QUERY, "PRIVACY/1 PREPARING");
         observer.control.menu(false);
-        observer.control.poll();
-        assert observer.requests.size() == 1; // A status seen on another device grants no extra checks.
+        assert observer.control.pollDelayMs() == 10000; // No burst for someone else's toggle.
+    }
+
+    private static void firstEnableFailed() throws IOException {
+        Screen s = new Screen();
+        s.control.menu(true);
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        s.control.set(true);
+        s.control.menu(false);
+        s.receive(Action.ON, "PRIVACY/1 UNAVAILABLE 显示配置不稳定，实体屏已恢复。");
+        assert s.control.notice() == Notice.UNCERTAIN && s.control.pollDelayMs() == 2000;
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        assert s.control.notice() == Notice.NOT_ENABLED;
+        s.control.reenable();
+        assert s.requests.get(s.requests.size() - 1) == Action.ON;
+        s.receive(Action.ON, "PRIVACY/1 ON");
+        assert s.control.notice() == Notice.NONE;
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        assert s.control.notice() == Notice.VISIBLE;
+        s.control.leave(false);
+        assert s.requests.get(s.requests.size() - 1) == Action.LEAVE_LOCK;
+    }
+
+    private static void unexpectedRestore() throws IOException {
+        // No control center or performance badge. Another device enables and then disables privacy.
+        Screen s = new Screen();
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        assert s.control.notice() == Notice.NONE;
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 ON");
+        assert s.control.notice() == Notice.NONE && s.control.pollDelayMs() == 2000;
+        for (int i = 0; i < 30; i++) {
+            s.control.poll();
+            s.control.poll();
+            assert s.requests.size() == 3 + i;
+            s.receive(Action.QUERY, "PRIVACY/1 OFF");
+            assert s.control.notice() == Notice.VISIBLE;
+        }
+        s.control.menu(true);
+        s.control.menu(false);
+        assert s.control.notice() == Notice.VISIBLE;
+        s.control.reenable();
+        s.control.reenable();
+        assert s.requests.size() == 34 && s.requests.get(33) == Action.ON;
+        s.receive(Action.QUERY, "PRIVACY/1 OFF"); // Superseded by the explicit retry.
+        assert s.control.notice() == Notice.UNCERTAIN;
+        s.receive(Action.ON, "PRIVACY/1 PREPARING");
+        assert s.control.notice() == Notice.UNCERTAIN;
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 ON");
+        assert s.control.notice() == Notice.NONE;
+        s.control.reenable();
+        assert s.requests.size() == 35;
+
+        // A failed display repair temporarily reports UNAVAILABLE before the host confirms OFF.
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 UNAVAILABLE 显示配置不稳定，实体屏已恢复。");
+        assert s.control.notice() == Notice.UNCERTAIN && s.control.pollDelayMs() == 2000;
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 OFF");
+        assert s.control.notice() == Notice.VISIBLE;
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 ON"); // A second viewer fixed it.
+        assert s.control.notice() == Notice.NONE;
+    }
+
+    private static void confirmationLoss() throws IOException {
+        Screen s = toggleAndCollapse(true);
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 ON");
+        s.control.poll();
+        s.control.slowQuery();
+        assert s.control.notice() == Notice.UNCERTAIN && !s.control.canPoll();
+        s.receive(Action.QUERY, "PRIVACY/1 ON");
+        assert s.control.notice() == Notice.NONE;
+        s.control.foreground(false);
+        s.control.poll();
+        assert s.requests.size() == 4;
+        s.control.foreground(true);
+        assert s.control.notice() == Notice.UNCERTAIN && s.control.pollDelayMs() == 0;
+        s.control.poll();
+        s.control.complete(Action.QUERY, null);
+        assert s.control.notice() == Notice.UNCERTAIN && s.control.canPoll();
+        s.control.poll();
+        s.receive(Action.QUERY, "PRIVACY/1 ON");
+        assert s.control.notice() == Notice.NONE;
+        s.control.poll();
+        s.control.foreground(false);
+        s.control.foreground(true);
+        s.receive(Action.QUERY, "PRIVACY/1 ON"); // Started before the pause.
+        assert s.control.notice() == Notice.UNCERTAIN && s.control.pollDelayMs() == 0;
+        s.control.poll();
+        s.control.complete(Action.QUERY, null);
+        s.control.leave(false);
+        assert s.requests.get(s.requests.size() - 1) == Action.LEAVE_LOCK;
+        assert s.control.notice() == Notice.NONE && !s.control.canPoll();
+        s.receive(Action.LEAVE_LOCK, "PRIVACY/1 LEAVING");
+        assert s.exits == 1 && !s.control.canPoll();
+
+        Screen legacy = new Screen();
+        legacy.control.poll();
+        legacy.receive(Action.QUERY, "NO");
+        legacy.control.menu(true);
+        legacy.control.foreground(false);
+        legacy.control.foreground(true);
+        legacy.control.poll();
+        assert legacy.requests.size() == 1 && legacy.control.notice() == Notice.NONE;
     }
 
     public static void main(String[] args) throws IOException {
         checkHiddenPolling();
+        firstEnableFailed();
+        unexpectedRestore();
+        confirmationLoss();
         Screen s = new Screen();
         s.control.menu(true);
         assert s.requests.get(0) == Action.QUERY && !s.control.canToggle();
@@ -106,8 +219,7 @@ public final class FlashLinkPrivacyControlTest {
         assert !s.control.canToggle() && s.control.state() == State.UNAVAILABLE;
         s.control.menu(false);
         int sent = s.requests.size();
-        s.control.poll();
-        assert s.requests.size() == sent;
+        assert s.control.notice() == Notice.NONE && s.control.pollDelayMs() == 10000;
         s.control.menu(true);
         s.receive(Action.QUERY, "PRIVACY/1 UNAVAILABLE 请先在电脑上允许安装显示驱动。");
         assert !s.control.canToggle() && s.control.reason().contains("显示驱动");

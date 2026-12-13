@@ -15,6 +15,12 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) const IDENTITY_FILE: &str = "identity.json";
+pub(crate) const IDENTITY_LOCK: &str = "identity.lock";
+pub(crate) const LEGACY_KEY: &str = "client-key.pem";
+pub(crate) const LEGACY_CERT: &str = "client-cert.pem";
+pub(crate) const LEGACY_ID: &str = "client-id.txt";
+
 struct OsRng;
 
 impl RngCore for OsRng {
@@ -59,8 +65,12 @@ struct SavedIdentity {
 }
 
 impl SavedIdentity {
+    fn valid_id(&self) -> bool {
+        self.id.len() == 16 && self.id.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
     fn load(self) -> io::Result<ClientIdentity> {
-        if self.id.len() != 16 || !self.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !self.valid_id() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "无效的客户端设备 ID",
@@ -74,6 +84,15 @@ impl SavedIdentity {
     }
 }
 
+// Setup must identify an existing record without creating an identity or lock.
+pub(crate) fn is_saved_identity(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<SavedIdentity>(bytes).is_ok_and(|saved| {
+        saved.valid_id()
+            && saved.key.starts_with("-----BEGIN PRIVATE KEY-----")
+            && saved.cert.starts_with("-----BEGIN CERTIFICATE-----")
+    })
+}
+
 impl ClientIdentity {
     pub fn load_or_create(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
@@ -82,9 +101,9 @@ impl ClientIdentity {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join("identity.lock"))?;
+            .open(dir.join(IDENTITY_LOCK))?;
         lock.lock()?;
-        let path = dir.join("identity.json");
+        let path = dir.join(IDENTITY_FILE);
         match fs::read(&path) {
             Ok(bytes) => {
                 let saved: SavedIdentity = serde_json::from_slice(&bytes)?;
@@ -93,9 +112,9 @@ impl ClientIdentity {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let key = dir.join("client-key.pem");
-        let cert = dir.join("client-cert.pem");
-        let uid = dir.join("client-id.txt");
+        let key = dir.join(LEGACY_KEY);
+        let cert = dir.join(LEGACY_CERT);
+        let uid = dir.join(LEGACY_ID);
         if key.try_exists()? || cert.try_exists()? {
             let saved = SavedIdentity {
                 key: fs::read_to_string(key)?,

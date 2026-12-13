@@ -97,7 +97,18 @@ fn engine_info(state: EngineState, title: &str, details: &str) -> EngineInfo {
 }
 
 impl State {
-    pub fn new(host_name: String) -> Self {
+    /// Resolve the preference before the first panel snapshot, even if the panel
+    /// never completes the handshake and we fall back to the native window.
+    pub fn for_profile(dir: &Path) -> Self {
+        let mut state = Self::new(host_name());
+        state.host_enabled = load_host_enabled(dir);
+        if !state.host_enabled {
+            state.stopped();
+        }
+        state
+    }
+
+    fn new(host_name: String) -> Self {
         Self {
             signaling: None,
             wan: None,
@@ -121,6 +132,25 @@ impl State {
             firewall_busy: false,
             report_busy: false,
             dirty: true,
+        }
+    }
+
+    pub fn save_host_mode(&mut self, dir: &Path, enabled: bool) -> Result<(), String> {
+        save_host_enabled(dir, enabled).map_err(|e| e.to_string())?;
+        self.host_enabled = enabled;
+        Ok(())
+    }
+
+    pub fn start_if_enabled(
+        &self,
+        start: impl FnOnce() -> (mpsc::Sender<Action>, thread::JoinHandle<()>),
+    ) -> (mpsc::Sender<Action>, Option<thread::JoinHandle<()>>) {
+        if self.host_enabled {
+            let (commands, worker) = start();
+            (commands, Some(worker))
+        } else {
+            // Keep the UI loop alive with a disconnected command channel.
+            (mpsc::channel().0, None)
         }
     }
 
@@ -759,7 +789,7 @@ pub struct Session {
     bridge: Option<Bridge>,
     frontend: Option<Frontend>,
     commands: mpsc::Sender<Action>,
-    worker: thread::JoinHandle<()>,
+    worker: Option<thread::JoinHandle<()>>,
     event_tx: mpsc::Sender<Event>,
     events: mpsc::Receiver<Event>,
     client: crate::client::ClientManager,
@@ -802,8 +832,6 @@ impl Session {
     ) -> Self {
         let (event_tx, events) = mpsc::channel();
         let profile = crate::service::profile_dir(&options).ok();
-        let host_enabled = profile.as_deref().is_some_and(load_host_enabled);
-        state.host_enabled = host_enabled;
         state.signaling = profile
             .as_deref()
             .map(crate::wan_http::SignalSettings::load);
@@ -817,13 +845,8 @@ impl Session {
             },
         );
         state.set_client(client.snapshot());
-        let (commands, worker) = if host_enabled {
-            start(options.clone(), event_tx.clone())
-        } else {
-            state.stopped();
-            let (tx, _rx) = mpsc::channel();
-            (tx, thread::spawn(|| {}))
-        };
+        let (commands, worker) =
+            state.start_if_enabled(|| start(options.clone(), event_tx.clone()));
         let (fw_tx, fw_rx) = mpsc::channel();
         let (report_tx, report_rx) = mpsc::channel();
         Self {
@@ -978,7 +1001,10 @@ impl Session {
     }
 
     fn poll_update(&mut self) {
-        let stopped = self.worker.is_finished();
+        let stopped = self
+            .worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished);
         if !self.updater.needs_idle() {
             self.update_idle = false;
         } else if !stopped && Instant::now() >= self.next_idle_probe {
@@ -1061,8 +1087,9 @@ impl Session {
 
     fn halt_worker(&mut self) {
         let _ = self.commands.send(Action::Stop);
-        let old = std::mem::replace(&mut self.worker, thread::spawn(|| {}));
-        let _ = old.join();
+        if let Some(old) = self.worker.take() {
+            let _ = old.join();
+        }
         self.update_idle = false;
         self.drain_events();
     }
@@ -1415,15 +1442,15 @@ impl Session {
     }
 
     fn restart_engine(&mut self) {
-        self.state.host_enabled = true;
-        if let Ok(dir) = crate::service::profile_dir(&self.options) {
-            let _ = save_host_enabled(&dir, true);
+        if !self.state.host_enabled {
+            self.error("host_mode", "请先开启「允许其他设备连接本机」。");
+            return;
         }
         self.halt_worker();
         self.state.restarting();
-        let (commands, worker) = crate::gui::start(self.options.clone(), self.event_tx.clone());
-        self.commands = commands;
-        self.worker = worker;
+        (self.commands, self.worker) = self
+            .state
+            .start_if_enabled(|| crate::gui::start(self.options.clone(), self.event_tx.clone()));
     }
 
     fn stop_engine(&mut self) {
@@ -1437,12 +1464,11 @@ impl Session {
             return;
         }
         if let Err(e) = crate::service::profile_dir(&self.options)
-            .and_then(|dir| save_host_enabled(&dir, enabled).map_err(|e| e.to_string()))
+            .and_then(|dir| self.state.save_host_mode(&dir, enabled))
         {
             self.error("host_mode", &format!("无法保存被控模式设置：{e}"));
             return;
         }
-        self.state.host_enabled = enabled;
         if enabled {
             self.restart_engine();
         } else {
@@ -1505,7 +1531,9 @@ impl Session {
             frontend.finish(Duration::from_secs(3));
         }
         let _ = self.commands.send(Action::Stop);
-        let _ = self.worker.join();
+        if let Some(worker) = self.worker {
+            let _ = worker.join();
+        }
         if self.handoff {
             self.updater
                 .launch()
@@ -1597,20 +1625,72 @@ mod tests {
     }
 
     #[test]
+    fn disabled_profile_starts_neither_panel_nor_fallback_worker() {
+        let root = temp_dir("disabled-host");
+        let dir = root.join("DemoHost");
+        save_host_enabled(&dir, false).unwrap();
+        let state = State::for_profile(&dir);
+        let welcome = state.snapshot();
+        assert!(!welcome.host_enabled);
+        assert_eq!(welcome.engine.state, EngineState::Stopped);
+
+        // A failed handshake reaches the native startup with the same state.
+        let (tx, worker) = state.start_if_enabled(|| panic!("unexpected fallback worker"));
+        assert!(worker.is_none());
+        assert!(tx.send(Action::Stop).is_err());
+
+        let options = Options {
+            state_dir: Some(dir.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::start_host(options, state, |_, _| panic!("unexpected worker"));
+        session.handle(ClientMsg::WindowVisibility { visible: false });
+        session.handle(ClientMsg::RestartEngine);
+        assert!(session.worker.is_none());
+        assert!(!session.state.snapshot().host_enabled);
+        assert!(!load_host_enabled(&dir));
+        session.finish().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enabling_requires_a_saved_preference_and_survives_relaunch() {
+        let dir = temp_dir("enable-host");
+        let pref = dir.join(HOST_MODE_FILE);
+        fs::create_dir(&pref).unwrap();
+        let mut state = State::for_profile(&dir);
+        assert!(state.save_host_mode(&dir, true).is_err());
+        assert!(!state.snapshot().host_enabled);
+        fs::remove_dir(pref).unwrap();
+        state.save_host_mode(&dir, true).unwrap();
+        for enabled in [state, State::for_profile(&dir)] {
+            let (_, worker) =
+                enabled.start_if_enabled(|| (mpsc::channel().0, thread::spawn(|| {})));
+            worker.unwrap().join().unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_lost_panel_keeps_the_worker_until_an_explicit_quit() {
-        let mut session =
-            Session::start_host(Options::default(), State::new("pc".into()), |_, events| {
-                let (commands, rx) = mpsc::channel();
-                let worker = thread::spawn(move || {
-                    events.send(online()).unwrap();
-                    while let Ok(command) = rx.recv() {
-                        if matches!(command, Action::Stop) {
-                            break;
-                        }
+        let root = temp_dir("lost-panel");
+        let dir = root.join("DemoHost");
+        let options = Options {
+            state_dir: Some(dir.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::start_host(options, State::for_profile(&dir), |_, events| {
+            let (commands, rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                events.send(online()).unwrap();
+                while let Ok(command) = rx.recv() {
+                    if matches!(command, Action::Stop) {
+                        break;
                     }
-                });
-                (commands, worker)
+                }
             });
+            (commands, worker)
+        });
         // Simulate EOF with the final incoming messages already in the reader's queue.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -1625,12 +1705,13 @@ mod tests {
         });
         assert!(!session.tick());
         assert!(session.bridge.is_none());
-        assert!(!session.worker.is_finished());
+        assert!(!session.worker.as_ref().unwrap().is_finished());
         assert!(!session.needs_launcher(true));
         assert!(session.needs_launcher(false));
         session.tray(TrayAction::Exit);
         assert!(session.tick());
         session.finish().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

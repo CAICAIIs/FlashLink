@@ -75,6 +75,7 @@ public final class FlashLinkGame extends Game {
     private final Runnable privacyPoll = () -> {
         if (foreground && !isFinishing() && !isDestroyed() && !switchingToIce) privacy().poll();
     };
+    private final Runnable privacyTimeout = () -> privacy().slowQuery();
     private final ExecutorService displaySender = Executors.newSingleThreadExecutor();
     private Future<?> displayTask;
     // A display list refresh can supersede another refresh, never an explicit virtual mode request.
@@ -113,7 +114,7 @@ public final class FlashLinkGame extends Game {
                 captureDisplayChanged();
             }
             if (tools != null && privacy().canPoll())
-                timer.postDelayed(privacyPoll, privacy().state() == FlashLinkPrivacyControl.State.PREPARING ? 700 : 2000);
+                timer.postDelayed(privacyPoll, privacy().pollDelayMs());
         }
         @Override public void disconnected(FlashLinkPrivacyControl.Reply reply) {
             privacySender.shutdownNow();
@@ -386,6 +387,7 @@ public final class FlashLinkGame extends Game {
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
+        timer.removeCallbacks(privacyTimeout);
         pendingQuality.cancel();
         cursor.close();
         liveBitrate.close();
@@ -521,6 +523,8 @@ public final class FlashLinkGame extends Game {
         virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
         tools.attachDock();
         tools.setVisible(!isInPictureInPictureMode());
+        // Another viewer may already have enabled privacy before our first frame.
+        timer.postDelayed(privacyPoll, 2000);
         refreshCursor();
         adaptiveBitrate.configure(FlashLinkDisplaySettings.autoBitrate(this), activeQuality.bitrateKbps);
         probeQuality();
@@ -618,7 +622,10 @@ public final class FlashLinkGame extends Game {
     }
 
     private void sendPrivacy(FlashLinkPrivacyControl.Action action) {
-        if (action != FlashLinkPrivacyControl.Action.QUERY) {
+        timer.removeCallbacks(privacyTimeout);
+        if (action == FlashLinkPrivacyControl.Action.QUERY) {
+            timer.postDelayed(privacyTimeout, 3000);
+        } else {
             ++fitGeneration;
             adaptAfterPrivacy = !action.leaving();
             cancelVirtualMatch();
@@ -634,7 +641,10 @@ public final class FlashLinkGame extends Game {
                 Log.d(LOG, "Privacy request unavailable: " + error.getClass().getSimpleName());
             }
             FlashLinkPrivacyControl.Reply reply = result;
-            timer.post(() -> privacy.complete(action, reply));
+            timer.post(() -> {
+                timer.removeCallbacks(privacyTimeout);
+                privacy.complete(action, reply);
+            });
         });
     }
 

@@ -33,7 +33,9 @@ public final class FlashLinkAdaptiveBitrateTest {
         int window(int rtt, int lost, boolean busy) {
             now += 1000;
             auto.updateRtt(now, rtt < 0 ? -1 : (long)rtt << 32);
-            VideoWindow video = new VideoWindow(1000, 50, 50, lost, 100, 1000000);
+            int received = 60 - lost;
+            VideoWindow video = new VideoWindow(1000, received, received, lost,
+                    received * 3L, auto.confirmed() * 1000L / 16);
             return auto.onWindow(now, video, 60, false, busy);
         }
 
@@ -76,6 +78,56 @@ public final class FlashLinkAdaptiveBitrateTest {
         low.confirm(500);
         for (int i = 0; i < 10; i++) assert low.loss() == 0;
         assert low.saved == 750;
+    }
+
+    private static void stablePathChange() {
+        for (int initialRtt : new int[]{80, 30}) {
+            Session s = new Session(20000, true);
+            s.confirm(20000);
+            for (int i = 0; i < 5; i++) assert s.window(initialRtt, 0, false) == 0;
+            int cuts = 0;
+            long lastChangeAt = 0;
+            for (int i = 0; i < 120; i++) {
+                int before = s.auto.confirmed();
+                int target = s.window(80, 0, false);
+                if (target == 0) continue;
+                if (target < before) {
+                    cuts++;
+                    assert cuts == 1 && target == 12000;
+                } else {
+                    assert s.now - lastChangeAt >= 8000;
+                    assert target > before && target <= before + 1000 && target <= 20000;
+                }
+                lastChangeAt = s.now;
+                assert s.auto.pending() == target;
+                s.confirm(target);
+                assert s.saved == 20000 && s.auto.ceiling() == 20000;
+            }
+            assert cuts == (initialRtt == 80 ? 0 : 1);
+            assert s.auto.confirmed() == 20000 && s.saved == 20000 && s.auto.pending() == 0;
+            // A genuinely new rise still matters after the old path returns.
+            for (int i = 0; i < 8; i++) assert s.good() == 0;
+            assert s.window(80, 0, false) == 0 && s.window(80, 0, false) == 12000;
+        }
+    }
+
+    private static void lossOnSlowerPath() {
+        Session s = new Session(20000, true);
+        s.confirm(20000);
+        assert s.good() == 0;
+        assert s.window(80, 10, false) == 0 && s.window(80, 10, false) == 12000;
+        s.confirm(12000);
+        // Unchanged RTT must not mask continuing loss or bypass the cooldown.
+        for (int i = 0; i < 3; i++) assert s.window(80, 10, false) == 0;
+        assert s.window(80, 10, false) == 7200;
+        s.confirm(7200);
+        for (int i = 0; i < 150; i++) {
+            int target = s.window(80 + i % 3, 0, false);
+            if (target == 0) continue;
+            assert target > s.auto.confirmed() && target <= 20000;
+            s.confirm(target);
+        }
+        assert s.auto.confirmed() == 20000 && s.saved == 20000;
     }
 
     private static void independentSignals() {
@@ -253,6 +305,8 @@ public final class FlashLinkAdaptiveBitrateTest {
 
     public static void main(String[] args) {
         sustainedOverloadAndRecovery();
+        stablePathChange();
+        lossOnSlowerPath();
         independentSignals();
         manualPriority();
         deferredEdits();
