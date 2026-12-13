@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flashlink/design.dart';
 import 'package:flashlink/device_cover.dart';
@@ -33,7 +34,40 @@ class ConnectPage extends StatefulWidget {
 
 class _ConnectPageState extends State<ConnectPage> {
   static const double _maxWidth = 1180;
+  final _scrollController = ScrollController();
   var _filter = _HostFilter.all;
+  ClientSessionPhase _lastSessionPhase = ClientSessionPhase.idle;
+  double? _savedScrollOffset;
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _syncSessionScroll(ClientSessionPhase phase) {
+    final wasIdle = _lastSessionPhase == ClientSessionPhase.idle;
+    final isIdle = phase == ClientSessionPhase.idle;
+    if (wasIdle && !isIdle) {
+      if (_scrollController.hasClients) {
+        _savedScrollOffset = _scrollController.offset;
+      }
+    } else if (!wasIdle && isIdle) {
+      final target = _savedScrollOffset;
+      _savedScrollOffset = null;
+      if (target != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_scrollController.hasClients) return;
+          final clamped =
+              target.clamp(0.0, _scrollController.position.maxScrollExtent);
+          if ((_scrollController.offset - clamped).abs() > 0.5) {
+            _scrollController.jumpTo(clamped);
+          }
+        });
+      }
+    }
+    _lastSessionPhase = phase;
+  }
 
   Future<void> _showConnectNewDialog({
     _ConnectMethod initial = _ConnectMethod.wanCode,
@@ -100,22 +134,77 @@ class _ConnectPageState extends State<ConnectPage> {
     final snapshot = widget.controller.snapshot;
     final client = snapshot?.client;
     final pad = widget.layout.pagePadding;
+    final phase = client?.session.phase ?? ClientSessionPhase.idle;
+    _syncSessionScroll(phase);
+    final hasSessionBanner = client != null && phase != ClientSessionPhase.idle;
 
-    return SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(pad.left, 4, pad.right, pad.bottom),
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: _maxWidth),
-          child: client == null
-              ? const FlEmptyState(
-                  icon: Icons.desktop_windows_rounded,
-                  title: '正在准备远程桌面',
-                  message: '正在读取本机信息和已配对的电脑。',
-                  busy: true,
-                )
-              : _buildBody(context, client),
-        ),
-      ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Pairing and recovery actions take priority over the device list.
+        // Let the card use its natural height even with enlarged system text.
+        final needsAction = phase == ClientSessionPhase.pairing ||
+            phase == ClientSessionPhase.failed;
+        final available = math.max(0.0, constraints.maxHeight - 4 - FlSpace.md);
+        final maxBannerHeight = needsAction
+            ? available
+            : math.min(available, math.max(220.0, constraints.maxHeight * 0.58));
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (hasSessionBanner)
+              Padding(
+                padding: EdgeInsets.fromLTRB(pad.left, 4, pad.right, FlSpace.md),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: _maxWidth,
+                      maxHeight: maxBannerHeight,
+                    ),
+                    child: SingleChildScrollView(
+                      key: const ValueKey<String>('session-status-pinned'),
+                      reverse: needsAction,
+                      child: FlEntrance(
+                        index: 0,
+                        child: _SessionStatusCard(
+                          controller: widget.controller,
+                          session: client.session,
+                          turn: client.turn,
+                          onNewCode: () => unawaited(_showConnectNewDialog()),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Expanded(
+              child: SingleChildScrollView(
+                key: const ValueKey<String>('connect-list-scroll'),
+                controller: _scrollController,
+                padding: EdgeInsets.fromLTRB(
+                  pad.left,
+                  hasSessionBanner ? 0 : 4,
+                  pad.right,
+                  pad.bottom,
+                ),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: _maxWidth),
+                    child: client == null
+                        ? const FlEmptyState(
+                            icon: Icons.desktop_windows_rounded,
+                            title: '正在准备远程桌面',
+                            message: '正在读取本机信息和已配对的电脑。',
+                            busy: true,
+                          )
+                        : _buildBody(context, client),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -135,18 +224,6 @@ class _ConnectPageState extends State<ConnectPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (client.session.phase != ClientSessionPhase.idle) ...[
-          FlEntrance(
-            index: 0,
-            child: _SessionStatusCard(
-              controller: widget.controller,
-              session: client.session,
-              turn: client.turn,
-              onNewCode: () => unawaited(_showConnectNewDialog()),
-            ),
-          ),
-          const SizedBox(height: FlSpace.lg),
-        ],
         if (client.paired.isNotEmpty) ...[
           FlEntrance(
             index: 1,
@@ -408,6 +485,7 @@ class _PairedHostsSection extends StatelessWidget {
                 : 1;
         final cardWidth =
             (constraints.maxWidth - gap * (columns - 1)) / columns;
+        final compact = columns == 1;
         return Wrap(
           spacing: gap,
           runSpacing: gap,
@@ -418,6 +496,7 @@ class _PairedHostsSection extends StatelessWidget {
                 child: _PairedHostCard(
                   host: host,
                   busy: busy,
+                  compact: compact,
                   isStreamingThis:
                       session.phase == ClientSessionPhase.streaming &&
                           session.hostId == host.id,
@@ -439,6 +518,7 @@ class _PairedHostCard extends StatelessWidget {
   const _PairedHostCard({
     required this.host,
     required this.busy,
+    required this.compact,
     required this.isStreamingThis,
     required this.route,
     required this.onConnect,
@@ -449,12 +529,97 @@ class _PairedHostCard extends StatelessWidget {
 
   final PairedHostInfo host;
   final bool busy;
+  final bool compact;
   final bool isStreamingThis;
   final String? route;
   final VoidCallback onConnect;
   final VoidCallback onFocusActive;
   final VoidCallback onRename;
   final VoidCallback onRemove;
+
+  Widget _buildMenuButton(FlPalette palette, {required bool dark}) {
+    return Material(
+      color: palette.surface.withValues(alpha: dark ? .78 : .86),
+      shape: const CircleBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: PopupMenuButton<String>(
+        tooltip: '更多操作',
+        icon: Icon(
+          Icons.more_horiz_rounded,
+          size: 18,
+          color: palette.ink,
+        ),
+        padding: const EdgeInsets.all(6),
+        constraints: const BoxConstraints(
+          minWidth: 32,
+          minHeight: 32,
+        ),
+        onSelected: (value) {
+          if (value == 'rename') onRename();
+          if (value == 'remove') onRemove();
+        },
+        itemBuilder: (_) => [
+          const PopupMenuItem<String>(
+            value: 'rename',
+            child: Row(
+              children: [
+                Icon(Icons.edit_outlined, size: 18),
+                SizedBox(width: 8),
+                Text('重命名备注'),
+              ],
+            ),
+          ),
+          PopupMenuItem<String>(
+            value: 'remove',
+            enabled: !busy,
+            child: Row(
+              children: [
+                Icon(
+                  Icons.delete_outline_rounded,
+                  size: 18,
+                  color: palette.danger,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '移除配对',
+                  style: TextStyle(color: palette.danger),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatusBadge(FlPalette palette) {
+    return _CoverBadge(
+      label: isStreamingThis
+          ? '正在控制'
+          : host.onlineLan
+              ? '局域网在线'
+              : '已配对',
+      dotColor: isStreamingThis || host.onlineLan ? palette.online : null,
+      icon: !isStreamingThis && !host.onlineLan ? Icons.link_rounded : null,
+    );
+  }
+
+  Widget _buildActionButton(FlPalette palette) {
+    return FilledButton.icon(
+      style: isStreamingThis
+          ? null
+          : FilledButton.styleFrom(
+              backgroundColor: palette.pinkSoft,
+              foregroundColor: palette.ink,
+            ),
+      onPressed: isStreamingThis ? onFocusActive : (busy ? null : onConnect),
+      icon: Icon(
+        isStreamingThis ? Icons.open_in_new_rounded : Icons.play_arrow_rounded,
+        size: 19,
+      ),
+      label: Text(isStreamingThis ? '回到串流窗口' : '进入桌面'),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -467,6 +632,83 @@ class _PairedHostCard extends StatelessWidget {
             : host.lastRoute == null
                 ? '尚无连接记录'
                 : '上次连接 · ${host.lastRoute}';
+
+    if (compact) {
+      return FlPressable(
+        enabled: !busy || isStreamingThis,
+        child: FlCard(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: const SizedBox(
+                      width: 88,
+                      height: 54,
+                      child: DeviceCover(),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.desktop_windows_rounded,
+                                  size: 16,
+                                  color: host.onlineLan || isStreamingThis
+                                      ? palette.pink
+                                      : palette.muted,
+                                ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    host.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style:
+                                        Theme.of(context).textTheme.titleMedium,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            _buildStatusBadge(palette),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12, color: palette.muted),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  _buildMenuButton(palette, dark: dark),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _buildActionButton(palette),
+            ],
+          ),
+        ),
+      );
+    }
 
     return FlPressable(
       enabled: !busy || isStreamingThis,
@@ -499,76 +741,12 @@ class _PairedHostCard extends StatelessWidget {
                   Positioned(
                     left: 10,
                     top: 10,
-                    child: _CoverBadge(
-                      label: isStreamingThis
-                          ? '正在控制'
-                          : host.onlineLan
-                              ? '局域网在线'
-                              : '已配对',
-                      dotColor: isStreamingThis || host.onlineLan
-                          ? palette.online
-                          : null,
-                      icon: !isStreamingThis && !host.onlineLan
-                          ? Icons.link_rounded
-                          : null,
-                    ),
+                    child: _buildStatusBadge(palette),
                   ),
                   Positioned(
                     right: 6,
                     top: 6,
-                    child: Material(
-                      color:
-                          palette.surface.withValues(alpha: dark ? .78 : .86),
-                      shape: const CircleBorder(),
-                      clipBehavior: Clip.antiAlias,
-                      child: PopupMenuButton<String>(
-                        tooltip: '更多操作',
-                        icon: Icon(
-                          Icons.more_horiz_rounded,
-                          size: 18,
-                          color: palette.ink,
-                        ),
-                        padding: const EdgeInsets.all(6),
-                        constraints: const BoxConstraints(
-                          minWidth: 32,
-                          minHeight: 32,
-                        ),
-                        onSelected: (value) {
-                          if (value == 'rename') onRename();
-                          if (value == 'remove') onRemove();
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem<String>(
-                            value: 'rename',
-                            child: Row(
-                              children: [
-                                Icon(Icons.edit_outlined, size: 18),
-                                SizedBox(width: 8),
-                                Text('重命名备注'),
-                              ],
-                            ),
-                          ),
-                          PopupMenuItem<String>(
-                            value: 'remove',
-                            enabled: !busy,
-                            child: Row(
-                              children: [
-                                Icon(
-                                  Icons.delete_outline_rounded,
-                                  size: 18,
-                                  color: palette.danger,
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  '移除配对',
-                                  style: TextStyle(color: palette.danger),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    child: _buildMenuButton(palette, dark: dark),
                   ),
                 ],
               ),
@@ -606,24 +784,7 @@ class _PairedHostCard extends StatelessWidget {
                     style: TextStyle(fontSize: 12, color: palette.muted),
                   ),
                   const SizedBox(height: 14),
-                  FilledButton.icon(
-                    style: isStreamingThis
-                        ? null
-                        : FilledButton.styleFrom(
-                            backgroundColor: palette.pinkSoft,
-                            foregroundColor: palette.ink,
-                          ),
-                    onPressed: isStreamingThis
-                        ? onFocusActive
-                        : (busy ? null : onConnect),
-                    icon: Icon(
-                      isStreamingThis
-                          ? Icons.open_in_new_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 19,
-                    ),
-                    label: Text(isStreamingThis ? '回到串流窗口' : '进入桌面'),
-                  ),
+                  _buildActionButton(palette),
                 ],
               ),
             ),
@@ -738,10 +899,12 @@ class _NearbyLanSection extends StatelessWidget {
                       onPressed: scanning ? null : onScanLan,
                       icon: scanning
                           ? const SizedBox.square(
-                              dimension: 15,
-                              child: CircularProgressIndicator(strokeWidth: 2))
+                              dimension: 18,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, semanticsLabel: '扫描中'))
                           : const Icon(Icons.refresh_rounded, size: 18),
-                      label: Text(scanning ? '扫描中…' : '扫描局域网'),
+                      // Keep this row's width stable across scan refreshes.
+                      label: const Text('扫描局域网'),
                     ),
                   ]),
                 ],
@@ -898,7 +1061,9 @@ class _SessionStatusCard extends StatelessWidget {
                                       : '正在连接 ${session.hostName ?? "远程电脑"}',
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
-                        if (isError && session.hostName != null)
+                        if ((isError || isPairing) &&
+                            session.hostName != null &&
+                            session.hostName!.isNotEmpty)
                           Text('目标 · ${session.hostName}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,

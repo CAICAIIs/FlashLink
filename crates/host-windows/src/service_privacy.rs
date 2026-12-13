@@ -78,6 +78,60 @@ fn heartbeat(nearby: &Nearby, session: &MediaSession) -> Option<Instant> {
         .filter(|t| *t >= session.started_by && t.elapsed() < STALE)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionSupport {
+    Unknown,
+    NoViewer,
+    UnsupportedViewerOnly,
+    Supported {
+        total_viewers: usize,
+        supported_viewers: usize,
+    },
+}
+
+pub(super) fn evaluate_session_support<F>(
+    online: &[MediaSession],
+    mut has_heartbeat: F,
+) -> SessionSupport
+where
+    F: FnMut(&MediaSession) -> bool,
+{
+    if online.is_empty() {
+        return SessionSupport::NoViewer;
+    }
+    let supported_viewers = online.iter().filter(|s| has_heartbeat(s)).count();
+    if supported_viewers == 0 {
+        SessionSupport::UnsupportedViewerOnly
+    } else {
+        SessionSupport::Supported {
+            total_viewers: online.len(),
+            supported_viewers,
+        }
+    }
+}
+
+fn availability_notice(support: SessionSupport) -> (bool, &'static str) {
+    match support {
+        SessionSupport::Unknown => (false, "暂时无法确认当前会话或授权状态，正在重试。"),
+        SessionSupport::NoViewer => (
+            false,
+            "尚无远程设备连接。请先用支持防窥心跳的已授权设备（如 Android 版 FlashLink）打开桌面。",
+        ),
+        SessionSupport::UnsupportedViewerOnly => (
+            false,
+            "当前没有收到防窥心跳。仅有 Windows 控制端时，请同时用已授权的 Android 版 FlashLink 打开桌面。",
+        ),
+        SessionSupport::Supported { total_viewers, .. } if total_viewers > 1 => (
+            true,
+            "当前多设备观看中，已有支持防窥心跳的已授权设备在线。",
+        ),
+        SessionSupport::Supported { .. } => (
+            true,
+            "当前会话已连接支持防窥心跳的已授权设备。",
+        ),
+    }
+}
+
 fn sole_viewer(online: &[MediaSession], request: &MediaSession, received_at: Instant) -> bool {
     matches!(online, [current] if key(current) == key(request) && received_at >= current.started_by)
 }
@@ -115,6 +169,7 @@ pub(super) struct PrivacySession<'a> {
     pub(super) requested_owner: Option<SessionKey>,
     pub(super) confirmed: bool,
     pub(super) last_error: Option<(String, Instant)>,
+    last_support: Option<SessionSupport>,
 }
 
 impl<'a> PrivacySession<'a> {
@@ -136,7 +191,37 @@ impl<'a> PrivacySession<'a> {
             requested_owner: None,
             confirmed: false,
             last_error: None,
+            last_support: None,
         }
+    }
+
+    pub(super) fn invalidate_availability(&mut self) {
+        self.last_support = None;
+    }
+
+    pub(super) fn sync_availability(&mut self, setup: &PrivacySetup) {
+        if self.guard.is_some()
+            || self.requested_owner.is_some()
+            || !matches!(setup, PrivacySetup::Checked(Ok(Readiness::Ready) | Err(_)))
+        {
+            self.last_support = None;
+            return;
+        }
+        let support = match self.running() {
+            Ok(online) => {
+                evaluate_session_support(&online, |s| heartbeat(self.nearby, s).is_some())
+            }
+            Err(_) => SessionSupport::Unknown,
+        };
+        if self.last_support == Some(support) {
+            return;
+        }
+        self.last_support = Some(support);
+        let (supported, condition) = availability_notice(support);
+        let _ = self.ui.send(Event::PrivacyAvailability {
+            can_enable: supported && matches!(setup, PrivacySetup::Checked(Ok(Readiness::Ready))),
+            condition: condition.into(),
+        });
     }
 
     fn running(&mut self) -> Result<Vec<MediaSession>, String> {
@@ -166,6 +251,7 @@ impl<'a> PrivacySession<'a> {
         self.guard = Some(Guard::start(self.dir, self.engine.as_handle(), beat)?);
         self.confirmed = false;
         self.last_error = None;
+        self.last_support = None;
         self.show(PrivacyControl::Busy, "正在切换到防窥模式…");
         Ok(())
     }
@@ -237,9 +323,11 @@ impl<'a> PrivacySession<'a> {
         });
         if matches!(setup, PrivacySetup::Checked(Ok(Readiness::Ready))) {
             if let Err(e) = owner.and_then(|s| self.start_for(&s, pairing)) {
+                self.last_support = None;
                 self.show(PrivacyControl::Enable, &e);
             }
         } else {
+            self.last_support = None;
             self.requested_owner = owner.ok().as_ref().map(key);
             setup.start(SetupAction::Enable);
             setup.show(self.ui);
@@ -253,7 +341,7 @@ impl<'a> PrivacySession<'a> {
                 Err("驱动已安装，请先重启电脑。".into())
             }
             PrivacySetup::Checked(Err(e)) => {
-                Err(format!("{e} 请在 Windows 主机上点击“开启防窥模式”。"))
+                Err(format!("{e} 请在 Windows 主机上点击“准备防窥组件”。"))
             }
             PrivacySetup::Checking(SetupAction::Enable, _) => {
                 Err("电脑正在准备防窥组件，请在本机确认 Windows 管理员授权。".into())
@@ -513,5 +601,74 @@ mod tests {
         let (one, two) = (stream(1, 1, now), stream(1, 2, now));
         assert!(caller(&[one, two], one.owner, now).is_err());
         assert_eq!(caller(&[two], two.owner, now), Ok(two));
+    }
+
+    #[test]
+    fn unavailable_viewer_data_never_permits_activation() {
+        let (can_enable, reason) = availability_notice(SessionSupport::Unknown);
+        assert!(!can_enable);
+        assert!(reason.contains("重试"));
+    }
+
+    #[test]
+    fn session_support_tracks_windows_only_android_only_and_multi_device_transitions() {
+        let now = Instant::now();
+        let windows = stream(1, 10, now);
+        let android = stream(2, 20, now);
+        let paired = [windows.owner, android.owner];
+        let mut viewers = Viewers::default();
+
+        // 1. No viewers connected.
+        let none = evaluate_session_support(&[], |_| false);
+        assert_eq!(none, SessionSupport::NoViewer);
+        let (can_enable, condition) = availability_notice(none);
+        assert!(!can_enable);
+        assert!(condition.contains("防窥心跳"));
+
+        // 2. Only Windows client connected (no privacy heartbeat).
+        let win_only = viewers.active(vec![windows], &paired);
+        let support = evaluate_session_support(&win_only, |s| s.owner == android.owner);
+        assert_eq!(support, SessionSupport::UnsupportedViewerOnly);
+        let (can_enable, condition) = availability_notice(support);
+        assert!(!can_enable);
+        assert!(condition.contains("Windows"));
+        assert!(condition.contains("Android"));
+
+        // 3. Multi-device viewing: Windows + Android simultaneously.
+        let multi = viewers.active(vec![windows, android], &paired);
+        let support = evaluate_session_support(&multi, |s| s.owner == android.owner);
+        assert_eq!(
+            support,
+            SessionSupport::Supported {
+                total_viewers: 2,
+                supported_viewers: 1,
+            }
+        );
+        let (can_enable, condition) = availability_notice(support);
+        assert!(can_enable);
+        assert!(condition.contains("多设备"));
+
+        // 4. Android leaves while Windows stays connected -> reverts to unsupported.
+        assert!(!viewers.leave(key(&android), &multi));
+        let remaining = viewers.active(vec![windows, android], &paired);
+        let support = evaluate_session_support(&remaining, |s| s.owner == android.owner);
+        assert_eq!(support, SessionSupport::UnsupportedViewerOnly);
+        let (can_enable, _) = availability_notice(support);
+        assert!(!can_enable);
+
+        // 5. Only Android connected -> supported.
+        let mut solo_viewers = Viewers::default();
+        let solo_android = solo_viewers.active(vec![android], &paired);
+        let support = evaluate_session_support(&solo_android, |s| s.owner == android.owner);
+        assert_eq!(
+            support,
+            SessionSupport::Supported {
+                total_viewers: 1,
+                supported_viewers: 1,
+            }
+        );
+        let (can_enable, condition) = availability_notice(support);
+        assert!(can_enable);
+        assert!(condition.contains("支持防窥心跳"));
     }
 }

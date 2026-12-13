@@ -83,6 +83,36 @@ public final class FlashLinkQualityTest {
         assert FlashLinkQuality.fromArray(null) == null;
         assert FlashLinkQuality.fromArray(new int[]{1920, 1080, 60}) == null;
         assert FlashLinkQuality.fromArray(new int[]{1920, 1080, 60, 0}) == null;
+
+        // Only the active mode belongs on the shortcut. The dialog retains bitrate details.
+        FlashLinkQuality savedHigh = new FlashLinkQuality(1920, 1080, 60, 20000);
+        FlashLinkQuality steppedDown = new FlashLinkQuality(1920, 1080, 60, 12000);
+        assert steppedDown.shortcutMode(FlashLinkLiveSetting.State.READY, 20000).equals("自动");
+        assert savedHigh.shortcutMode(FlashLinkLiveSetting.State.READY, 20000).equals("自动");
+        for (FlashLinkLiveSetting.State state : new FlashLinkLiveSetting.State[]{
+                FlashLinkLiveSetting.State.NEW, FlashLinkLiveSetting.State.PROBING,
+                FlashLinkLiveSetting.State.SETTING, FlashLinkLiveSetting.State.VERIFYING,
+                FlashLinkLiveSetting.State.UNKNOWN}) {
+            assert steppedDown.shortcutMode(state, 20000).equals("自动");
+            String hint = FlashLinkQuality.autoBitrateHint(steppedDown, state, 20000);
+            assert hint.contains("当前目标码率尚未确认");
+            assert hint.contains("上限 20 Mbps");
+        }
+        FlashLinkQuality manualSmooth = new FlashLinkQuality(1920, 1080, 60, 10000);
+        FlashLinkQuality manualUltra = new FlashLinkQuality(1920, 1080, 60, 40000);
+        assert manualSmooth.shortcutMode(FlashLinkLiveSetting.State.READY, 0).equals("流畅");
+        assert savedHigh.shortcutMode(FlashLinkLiveSetting.State.READY, 0).equals("高清");
+        assert manualUltra.shortcutMode(FlashLinkLiveSetting.State.READY, 0).equals("超清");
+        assert steppedDown.shortcutMode(FlashLinkLiveSetting.State.READY, 0).equals("自定义");
+        assert savedHigh.shortcutMode(FlashLinkLiveSetting.State.UNAVAILABLE, 20000).equals("高清");
+        assert steppedDown.shortcutMode(FlashLinkLiveSetting.State.UNAVAILABLE, 20000).equals("自定义");
+        assert FlashLinkQuality.autoBitrateHint(steppedDown, FlashLinkLiveSetting.State.READY, 20000)
+                .contains("主机确认的目标码率 12 / 上限 20 Mbps");
+        assert FlashLinkQuality.autoBitrateHint(manualSmooth, FlashLinkLiveSetting.State.READY, 0)
+                .contains("主机确认的目标码率 10 Mbps");
+        assert FlashLinkQuality.autoBitrateHint(savedHigh, FlashLinkLiveSetting.State.UNAVAILABLE, 20000)
+                .contains("当前连接无法实时调节");
+
         System.out.println("Android stream quality checks passed");
     }
 }

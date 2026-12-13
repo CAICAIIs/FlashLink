@@ -60,7 +60,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Timer? _poll;
   var _tab = _Tab.devices;
   var _filter = _Filter.all;
-  bool _showOnline = true, _showMissing = true;
+  bool _showPaired = true, _showNearby = true, _showMissing = true;
   String? _selected;
 
   @override
@@ -158,12 +158,20 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         : saved != null || controller.discoveryError != null
             ? FlStatus.uncertain
             : FlStatus.offline;
+    final statusLabel = online != null
+        ? '局域网在线'
+        : saved != null
+            ? '已配对'
+            : null;
+    final statusIcon = online == null && saved != null
+        ? Icons.link_rounded
+        : null;
     return FlEntrance(
       key: ValueKey(device.id),
       child:
           Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
-          FlStatusPill(status),
+          FlStatusPill(status, label: statusLabel, icon: statusIcon),
           const SizedBox(width: 8),
           Expanded(
               child: Text(online?.name ?? device.name,
@@ -391,9 +399,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Widget _devices(FlPalette p, bool wide, EdgeInsets padding) {
-    final nearby = controller.nearby;
-    final missing = controller.unavailable;
-    final filtered = [...nearby, if (_filter == _Filter.all) ...missing];
+    final pairedAll = controller.pairedDevices;
+    final visiblePaired = _filter == _Filter.online
+        ? pairedAll
+            .where((d) => controller.isOnlineOnLan(d.id))
+            .toList(growable: false)
+        : pairedAll;
+    final nearbyNew = controller.nearbyUnpaired;
+    final missingUnpaired = _filter == _Filter.all
+        ? controller.previouslySeenUnpaired
+        : const <NearbyDevice>[];
+    final filtered = [...visiblePaired, ...nearbyNew, ...missingUnpaired];
     final selected = filtered.where((d) => d.id == _selected).firstOrNull ??
         filtered.firstOrNull;
     var index = 0;
@@ -409,18 +425,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.add_rounded)),
         PopupMenuButton<_Filter>(
-            tooltip: '筛选设备',
+            tooltip: '按局域网可见性筛选',
             initialValue: _filter,
             onSelected: (v) => setState(() => _filter = v),
             itemBuilder: (_) => const [
                   PopupMenuItem(value: _Filter.all, child: Text('全部设备')),
-                  PopupMenuItem(value: _Filter.online, child: Text('仅在线设备'))
+                  PopupMenuItem(value: _Filter.online, child: Text('仅局域网可见'))
                 ],
             child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 7),
                 child: FlChip(
                     icon: Icons.filter_list_rounded,
-                    label: _filter == _Filter.all ? '全部设备' : '仅在线设备'))),
+                    label: _filter == _Filter.all ? '全部设备' : '仅局域网可见'))),
         IconButton(
             tooltip: '刷新设备',
             icon: const Icon(Icons.refresh_rounded, size: 21),
@@ -428,26 +444,96 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             onPressed: controller.scanning ? null : controller.discover),
       ]),
       const SizedBox(height: 4),
+      if (pairedAll.isNotEmpty) ...[
+        _Group(
+            label: '已配对电脑',
+            count: visiblePaired.length,
+            expanded: _showPaired,
+            onTap: () => setState(() => _showPaired = !_showPaired)),
+        if (_showPaired) ...[
+          if (visiblePaired.isEmpty && _filter == _Filter.online)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: FlCard(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('局域网内暂未发现已配对电脑',
+                        style: TextStyle(
+                            color: p.ink,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 4),
+                    Text('当前筛选仅显示局域网可见设备。切换到「全部设备」即可尝试远程连接。',
+                        style: TextStyle(
+                            color: p.muted, fontSize: 13, height: 1.45)),
+                    const SizedBox(height: 6),
+                    TextButton(
+                      onPressed: () => setState(() => _filter = _Filter.all),
+                      style: TextButton.styleFrom(
+                          padding: EdgeInsets.zero,
+                          minimumSize: const Size(0, 36)),
+                      child: const Text('查看全部设备'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          for (final device in visiblePaired)
+            FlEntrance(
+              key: ValueKey('paired-${device.id}'),
+              index: index++,
+              child: _DeviceRow(
+                  device: device,
+                  online: controller.isOnlineOnLan(device.id),
+                  paired: true,
+                  cover: controller.coverFor(device.id),
+                  playMotion:
+                      controller.canPlayCover && !wide && filtered.length == 1,
+                  selected: wide && selected?.id == device.id,
+                  opening: controller.activeDevice == device.id,
+                  onConnect: controller.phase == SessionPhase.idle
+                      ? () => _showResult(controller.connect(device))
+                      : null,
+                  onDetails: () => _openDetail(device, wide)),
+            ),
+        ],
+        const SizedBox(height: 8),
+      ],
       _Group(
-          label: '在线设备',
-          count: nearby.length,
-          expanded: _showOnline,
-          onTap: () => setState(() => _showOnline = !_showOnline)),
-      if (_showOnline) ...[
-        if (nearby.isEmpty &&
-            (_filter == _Filter.online || missing.every((d) => controller.coverFor(d.id) == null)))
+          label: '附近的新设备',
+          count: nearbyNew.length,
+          expanded: _showNearby,
+          onTap: () => setState(() => _showNearby = !_showNearby)),
+      if (_showNearby) ...[
+        if (nearbyNew.isEmpty && pairedAll.isEmpty)
           _Empty(
               scanning: !controller.scanned || controller.scanning,
               failure: controller.discoveryError,
-              onHelp: () => _selectTab(_Tab.help)),
-        for (final device in nearby)
+              onHelp: () => _selectTab(_Tab.help))
+        else if (nearbyNew.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
+            child: Text(
+              controller.scanning
+                  ? '正在扫描局域网内的新电脑…'
+                  : controller.discoveryError != null
+                      ? '当前网络未开启局域网扫描，已配对电脑仍可直接尝试远程连接。'
+                      : '局域网内暂未发现未配对的新电脑。',
+              style: TextStyle(color: p.muted, fontSize: 13, height: 1.45),
+            ),
+          ),
+        for (final device in nearbyNew)
           FlEntrance(
-            key: ValueKey('online-${device.id}'),
+            key: ValueKey('nearby-${device.id}'),
             index: index++,
             child: _DeviceRow(
                 device: device,
                 online: true,
-                cover: controller.coverFor(device.id),
+                paired: false,
+                cover: null,
                 playMotion:
                     controller.canPlayCover && !wide && filtered.length == 1,
                 selected: wide && selected?.id == device.id,
@@ -458,28 +544,26 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 onDetails: () => _openDetail(device, wide)),
           ),
       ],
-      if (_filter == _Filter.all && missing.isNotEmpty) ...[
+      if (missingUnpaired.isNotEmpty) ...[
         const SizedBox(height: 12),
         _Group(
             label: '此前发现',
-            count: missing.length,
+            count: missingUnpaired.length,
             expanded: _showMissing,
             onTap: () => setState(() => _showMissing = !_showMissing)),
         if (_showMissing)
-          for (final device in missing)
+          for (final device in missingUnpaired)
             FlEntrance(
               key: ValueKey('missing-${device.id}'),
               index: index++,
               child: _DeviceRow(
                   device: device,
                   online: false,
-                  cover: controller.coverFor(device.id),
+                  paired: false,
+                  cover: null,
                   selected: wide && selected?.id == device.id,
                   opening: controller.activeDevice == device.id,
-                  onConnect: controller.coverFor(device.id) != null &&
-                          controller.phase == SessionPhase.idle
-                      ? () => _showResult(controller.connect(device))
-                      : null,
+                  onConnect: null,
                   uncertain: controller.discoveryError != null,
                   onDetails: () => _openDetail(device, wide)),
             ),
@@ -539,7 +623,7 @@ class _ConnectLabel extends StatelessWidget {
                   ? '正在连接…'
                   : online
                       ? '进入桌面'
-                      : saved ? '连接已配对电脑' : '设备不可用',
+                      : saved ? '尝试远程连接' : '设备不可用',
               style: TextStyle(
                   color: fg,
                   fontSize: 16,
@@ -628,6 +712,7 @@ class _DeviceRow extends StatelessWidget {
   const _DeviceRow(
       {required this.device,
       required this.online,
+      required this.paired,
       required this.onDetails,
       this.cover,
       this.playMotion = false,
@@ -638,21 +723,35 @@ class _DeviceRow extends StatelessWidget {
   final NearbyDevice device;
   final PairedDeviceCover? cover;
   final bool playMotion;
-  final bool online, opening, uncertain, selected;
+  final bool online, paired, opening, uncertain, selected;
   final VoidCallback? onConnect;
   final VoidCallback onDetails;
   @override
   Widget build(BuildContext context) {
     final p = FlPalette.of(context);
+    final connectable = online || paired;
     final status = online
         ? FlStatus.online
-        : cover != null || uncertain
+        : paired || uncertain
             ? FlStatus.uncertain
             : FlStatus.offline;
+    final statusLabel = online
+        ? '局域网在线'
+        : paired
+            ? '已配对'
+            : null;
+    final statusIcon = !online && paired ? Icons.link_rounded : null;
+    final actionText = opening
+        ? '正在连接…'
+        : online
+            ? (paired ? '局域网在线 · 点击进入桌面' : '局域网发现 · 点击首次配对')
+            : paired
+                ? '尝试远程连接'
+                : 'Windows';
     return Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: FlPressable(
-          enabled: online || cover != null ? onConnect != null : true,
+          enabled: connectable ? onConnect != null : true,
           child: AnimatedContainer(
             duration: FlMotion.of(context, FlMotion.medium),
             decoration: BoxDecoration(
@@ -668,9 +767,9 @@ class _DeviceRow extends StatelessWidget {
                   child: Semantics(
                       button: true,
                       label:
-                          online || cover != null ? '连接 ${device.name}' : '查看 ${device.name}',
+                          connectable ? '连接 ${device.name}' : '查看 ${device.name}',
                       child: InkWell(
-                          onTap: online || cover != null ? onConnect : onDetails,
+                          onTap: connectable ? onConnect : onDetails,
                           child: Row(children: [
                             SizedBox(
                                 width: MediaQuery.sizeOf(context).width < 350
@@ -685,7 +784,8 @@ class _DeviceRow extends StatelessWidget {
                                   Positioned(
                                       left: 5,
                                       top: 5,
-                                      child: FlStatusPill(status))
+                                      child: FlStatusPill(status,
+                                          label: statusLabel, icon: statusIcon))
                                 ])),
                             const SizedBox(width: 14),
                             Expanded(
@@ -699,21 +799,28 @@ class _DeviceRow extends StatelessWidget {
                                       style: TextStyle(
                                           fontSize: 17,
                                           fontWeight: FontWeight.w600,
-                                          color: online ? p.ink : p.muted)),
+                                          color: connectable ? p.ink : p.muted)),
                                   const SizedBox(height: 5),
                                   Row(children: [
-                                    Icon(Icons.desktop_windows_outlined,
+                                    Icon(
+                                        !online && paired
+                                            ? Icons.public_rounded
+                                            : Icons.desktop_windows_outlined,
                                         size: 15,
                                         color: opening ? p.pink : p.blue),
                                     const SizedBox(width: 4),
                                     Expanded(
-                                        child: Text(
-                                            opening ? '正在连接…' : 'Windows',
+                                        child: Text(actionText,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
                                                 fontSize: 12,
-                                                color: p.muted)))
+                                                color: !online && paired
+                                                    ? p.actionText
+                                                    : p.muted,
+                                                fontWeight: !online && paired
+                                                    ? FontWeight.w500
+                                                    : FontWeight.normal)))
                                   ])
                                 ])),
                           ])))),

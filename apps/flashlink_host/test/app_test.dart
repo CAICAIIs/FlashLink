@@ -1,4 +1,5 @@
 import 'package:flashlink/design.dart';
+import 'package:flashlink/device_cover.dart';
 import 'package:flashlink_host/app.dart';
 import 'package:flashlink_host/controller.dart';
 import 'package:flashlink_host/protocol.dart';
@@ -846,6 +847,231 @@ void main() {
     expect(saved.args['resolution_mode'], 'auto');
     expect(saved.args['fps'], 120);
     expect(saved.args['bitrate_kbps'], 40000);
+
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final (label, size, pairedCount, scale) in [
+    ('desktop 1180x780 content area', const Size(1180, 780), 3, 1.0),
+    ('narrow 640x610 single column', const Size(640, 610), 2, 1.0),
+    ('narrow with 125% text', const Size(640, 610), 2, 1.25),
+  ]) {
+    testWidgets(
+        'pairing code, target host, cancel and retry stay visible without scrolling ($label)',
+        (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final paired = List<PairedHostInfo>.generate(
+        pairedCount,
+        (i) => PairedHostInfo(
+          id: 'paired-$i',
+          name: 'Workstation-$i',
+          address: '192.168.1.${10 + i}',
+          port: 47989,
+          lastRoute: '局域网直连',
+          onlineLan: i == 0,
+        ),
+      );
+      const nearby = <DiscoveredHostInfo>[
+        DiscoveredHostInfo(
+          id: 'nearby-1',
+          name: 'DESKTOP-1234567',
+          address: '192.168.1.99',
+          port: 47989,
+          paired: false,
+        ),
+      ];
+      ClientSnapshot makeClient({
+        bool scanning = false,
+        ClientSessionInfo session = const ClientSessionInfo(),
+      }) =>
+          ClientSnapshot(
+            deviceName: 'FlashLink Windows LAPTOP-12345678',
+            scanning: scanning,
+            paired: paired,
+            discovered: nearby,
+            session: session,
+          );
+
+      final (_, bridge) = await _pumpConnected(
+        tester,
+        sampleSnapshot(client: makeClient()),
+      );
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+      await tester.pumpAndSettle();
+
+      // Single-column narrow windows should shrink duplicated default covers.
+      if (size.width <= 640) {
+        final firstCover =
+            tester.getSize(find.byType(DeviceCover).first);
+        expect(firstCover.height, lessThan(80));
+      }
+
+      final scrollFinder =
+          find.byKey(const ValueKey<String>('connect-list-scroll'));
+      final scrollView = tester.widget<SingleChildScrollView>(scrollFinder);
+      final scrollCtrl = scrollView.controller!;
+
+      // Scroll to the bottom to interact with the nearby LAN host.
+      expect(scrollCtrl.position.maxScrollExtent, greaterThan(0));
+      scrollCtrl.jumpTo(scrollCtrl.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      final offsetBeforePairing = scrollCtrl.offset;
+      expect(offsetBeforePairing, greaterThan(0));
+
+      // Normal status refreshes must not steal the user's scroll position.
+      bridge.emit(
+          SnapshotMessage(snapshot: sampleSnapshot(client: makeClient(scanning: true))));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(scrollCtrl.offset, closeTo(offsetBeforePairing, 1.0));
+
+      final pairBtn = find.text('配对并连接');
+      await tester.ensureVisible(pairBtn);
+      await tester.pump();
+      final offsetAtClick = scrollCtrl.offset;
+      await tester.tap(pairBtn);
+      await tester.pump();
+      expect(bridge.commands.last.type, 'client_connect_lan');
+
+      // Enter pairing phase: target host, code, and cancel must all be visible in viewport.
+      bridge.emit(SnapshotMessage(
+        snapshot: sampleSnapshot(
+          client: makeClient(
+            session: const ClientSessionInfo(
+              phase: ClientSessionPhase.pairing,
+              hostId: 'nearby-1',
+              hostName: 'DESKTOP-1234567',
+              route: '局域网直连',
+              stage: '本机名称为「FlashLink Windows LAPTOP-12345678」。'
+                  '确认两端的确认码一致后，在被控电脑上选择「允许连接」。',
+              pairingCode: 'ABCD 1234 789A 2345',
+            ),
+          ),
+        ),
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      final codeFinder = find.text('ABCD 1234 789A 2345');
+      final targetFinder = find.text('目标 · DESKTOP-1234567');
+      final cancelFinder = find.text('取消连接');
+      expect(codeFinder, findsOneWidget);
+      expect(targetFinder, findsOneWidget);
+      expect(cancelFinder, findsOneWidget);
+
+      final banner = tester.getRect(
+          find.byKey(const ValueKey<String>('session-status-pinned')));
+      for (final item in [targetFinder, codeFinder, cancelFinder]) {
+        final rect = tester.getRect(item);
+        expect(rect.top, greaterThanOrEqualTo(banner.top));
+        expect(rect.bottom, lessThanOrEqualTo(banner.bottom));
+      }
+      expect(cancelFinder.hitTestable(), findsOneWidget);
+
+      await tester.tap(cancelFinder);
+      await tester.pump();
+      expect(bridge.commands.last.type, 'client_cancel_session');
+
+      // Failure state keeps retry button visible and tappable without scrolling.
+      bridge.emit(SnapshotMessage(
+        snapshot: sampleSnapshot(
+          client: makeClient(
+            session: const ClientSessionInfo(
+              phase: ClientSessionPhase.failed,
+              hostId: 'nearby-1',
+              hostName: 'DESKTOP-1234567',
+              stage: '配对未完成',
+              failureCategory: FailureCategory.pairingFailed,
+              errorMessage: '电脑未确认本次连接。',
+              canRetry: true,
+            ),
+          ),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final retryFinder = find.text('重试连接');
+      expect(retryFinder.hitTestable(), findsOneWidget);
+      final retryRect = tester.getRect(retryFinder);
+      expect(retryRect.top, greaterThanOrEqualTo(0));
+      expect(retryRect.bottom, lessThanOrEqualTo(size.height));
+      await tester.tap(retryFinder);
+      await tester.pump();
+      expect(bridge.commands.last.type, 'client_retry_session');
+
+      // Returning to idle restores the user's previous scroll position.
+      bridge.emit(SnapshotMessage(snapshot: sampleSnapshot(client: makeClient())));
+      await tester.pumpAndSettle();
+      expect(scrollCtrl.offset, closeTo(offsetAtClick, 1.0));
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets(
+      'privacy card displays live session support conditions across Windows-only, Android, and multi-device sessions',
+      (tester) async {
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(
+        privacy: const PrivacyInfo(
+          control: PrivacyControl.enable,
+          active: false,
+          canEnable: false,
+          condition:
+              '当前仅连接了不支持防窥心跳的设备（如 Windows 控制端），需至少一台已授权的 Android 版 FlashLink 同时观看后才能开启。',
+          message: '当前远程会话不含支持防窥心跳的设备，暂无法开启防窥模式。',
+        ),
+      ),
+    );
+
+    final toggleFinder = find.byKey(const ValueKey<String>('privacy-toggle'));
+    expect(find.text('未开启 · 暂不满足开启条件'), findsOneWidget);
+    expect(find.textContaining('不支持防窥心跳的设备（如 Windows 控制端）'), findsOneWidget);
+    expect(tester.widget<Switch>(toggleFinder).onChanged, isNull);
+
+    // An Android device joins alongside Windows -> multi-device supported, switch enables.
+    bridge.emit(SnapshotMessage(
+      snapshot: sampleSnapshot(
+        privacy: const PrivacyInfo(
+          control: PrivacyControl.enable,
+          active: false,
+          canEnable: true,
+          condition: '当前多设备观看中，已有支持防窥心跳的已授权设备在线，可开启防窥模式。',
+          message: '防窥模式已就绪，当前多设备会话中已有支持防窥心跳的设备在线，可随时开启。',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('未开启 · 当前会话可开启'), findsOneWidget);
+    expect(find.textContaining('当前多设备观看中'), findsOneWidget);
+    expect(tester.widget<Switch>(toggleFinder).onChanged, isNotNull);
+
+    // Clicking the switch now sends toggle_privacy.
+    await tester.ensureVisible(toggleFinder);
+    await tester.tap(toggleFinder);
+    await tester.pump();
+    expect(bridge.commands.last.type, 'toggle_privacy');
+
+    // Android leaves while Windows stays connected -> switch disables again with updated reason.
+    bridge.emit(SnapshotMessage(
+      snapshot: sampleSnapshot(
+        privacy: const PrivacyInfo(
+          control: PrivacyControl.enable,
+          active: false,
+          canEnable: false,
+          condition:
+              '当前仅连接了不支持防窥心跳的设备（如 Windows 控制端），需至少一台已授权的 Android 版 FlashLink 同时观看后才能开启。',
+          message: '当前远程会话不含支持防窥心跳的设备，暂无法开启防窥模式。',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('未开启 · 暂不满足开启条件'), findsOneWidget);
+    expect(tester.widget<Switch>(toggleFinder).onChanged, isNull);
 
     await tester.pumpWidget(const SizedBox());
   });

@@ -296,7 +296,8 @@ void main() {
       await tester.pumpWidget(FlashLinkApp(controller: controller));
       await tester.pumpAndSettle();
       expect(player.scans, 1);
-      expect(find.text('在线设备 1'), findsOneWidget);
+      expect(find.text('附近的新设备 1'), findsOneWidget);
+      expect(find.text('局域网在线'), findsWidgets);
       await tester.tap(find.text('书房电脑').first);
       await tester.pump();
       expect(core.requested, device.host);
@@ -428,9 +429,9 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(find.text('此前发现 1'), findsOneWidget);
-    await tester.tap(find.byTooltip('筛选设备'));
+    await tester.tap(find.byTooltip('按局域网可见性筛选'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('仅在线设备'));
+    await tester.tap(find.text('仅局域网可见'));
     await tester.pumpAndSettle();
     expect(find.text('此前发现 1'), findsNothing);
     expect(find.text('暂未发现电脑'), findsOneWidget);
@@ -438,6 +439,71 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('核对配对码'), findsOneWidget);
     expect(find.textContaining('配置自己的 TURN 中继'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'paired hosts stay prioritized over nearby devices and remain one-tap connectable off Wi-Fi',
+      (tester) async {
+    tester.view.physicalSize = const Size(412, 860);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const nearbyNew = NearbyDevice(
+      id: 'new-lan-pc',
+      name: '客厅新电脑',
+      host: '192.168.1.88:47989',
+    );
+    final player = FakePlayer()
+      ..paired = [const PairedDeviceCover(device)]
+      ..devices = [device, nearbyNew];
+    final controller = ConnectionController(FakeCore.new, player);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // Paired PC is listed first under "已配对电脑" and nearby unpaired PC under "附近的新设备".
+    expect(find.text('已配对电脑 1'), findsOneWidget);
+    expect(find.text('附近的新设备 1'), findsOneWidget);
+    expect(find.text('在线设备 0'), findsNothing);
+    expect(find.text('局域网在线'), findsNWidgets(2));
+    expect(
+      tester.getTopLeft(find.text('已配对电脑 1')).dy,
+      lessThan(tester.getTopLeft(find.text('附近的新设备 1')).dy),
+    );
+
+    // Simulate switching off LAN / Wi-Fi to cellular.
+    player
+      ..devices = []
+      ..fail = PlatformException(code: 'no_wifi');
+    await controller.discover();
+    await tester.pumpAndSettle();
+
+    // Paired PC must NOT fall into "此前发现" or show "待确认" / "在线设备 0".
+    expect(find.text('已配对电脑 1'), findsOneWidget);
+    expect(find.text('此前发现 1'), findsOneWidget); // only the unpaired nearby PC
+    expect(find.text('在线设备 0'), findsNothing);
+    expect(find.text('已配对'), findsOneWidget);
+    expect(find.text('尝试远程连接'), findsOneWidget);
+
+    // Filter clarifies LAN visibility only, and can reset to show all devices.
+    await tester.tap(find.byTooltip('按局域网可见性筛选'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('仅局域网可见'));
+    await tester.pumpAndSettle();
+    expect(find.text('已配对电脑 0'), findsOneWidget);
+    expect(find.text('局域网内暂未发现已配对电脑'), findsOneWidget);
+    await tester.tap(find.text('查看全部设备'));
+    await tester.pumpAndSettle();
+    expect(find.text('已配对电脑 1'), findsOneWidget);
+
+    // Default list lets the user connect to the paired PC with a single tap.
+    await tester.tap(find.text(device.name).first);
+    await tester.pump();
+    expect(player.launched[2], device.id);
+    player.exit.complete();
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 }

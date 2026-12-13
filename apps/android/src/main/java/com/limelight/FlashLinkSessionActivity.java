@@ -415,9 +415,13 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void setStage(String stage) {
+        setProgressDetail("正在" + stage + "…");
+    }
+
+    private void setProgressDetail(String text) {
         runOnUiThread(() -> {
             if (!stopped && phase != Phase.PAIRING && phase != Phase.ERROR) {
-                setDetail("正在" + stage + "…");
+                setDetail(text);
             }
         });
     }
@@ -702,10 +706,10 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
                 if (details == null && !revoked) {
                     stage = "协商跨网连接";
-                    setStage(stage);
+                    setProgressDetail("正在查找电脑…");
                     FlashLinkWanRoute attempt = newWanRoute(trusted, identity);
                     attempt.diagnostic.mark(FlashLinkWanProbe.pathFallback(useIce, turn));
-                    address = attempt.open(turn, signal);
+                    address = attempt.open(turn, signal, this::setProgressDetail);
                     bridged = true;
                     activeRoute = null;
                     route = attempt.selectedRoute();

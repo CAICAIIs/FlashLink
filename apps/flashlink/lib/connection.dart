@@ -29,6 +29,25 @@ final class ConnectionController extends ChangeNotifier {
 
   bool get canPlayCover => _devicesPageActive && phase == SessionPhase.idle;
   PairedDeviceCover? coverFor(String id) => _paired[id];
+  bool isPaired(String id) => _paired.containsKey(id);
+  bool isOnlineOnLan(String id) => _visible.contains(id);
+
+  List<NearbyDevice> get pairedDevices => [
+        for (final entry in _paired.entries)
+          if (_visible.contains(entry.key))
+            _known[entry.key] ?? entry.value.device,
+        for (final entry in _paired.entries)
+          if (!_visible.contains(entry.key))
+            _known[entry.key] ?? entry.value.device,
+      ];
+
+  List<NearbyDevice> get nearbyUnpaired => _known.values
+      .where((d) => _visible.contains(d.id) && !_paired.containsKey(d.id))
+      .toList();
+
+  List<NearbyDevice> get previouslySeenUnpaired => _known.values
+      .where((d) => !_visible.contains(d.id) && !_paired.containsKey(d.id))
+      .toList();
 
   void setDevicesPageActive(bool active) {
     if (_devicesPageActive == active) return;

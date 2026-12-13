@@ -37,6 +37,10 @@ pub enum Event {
     StoppedForUpdate,
     Paused(Desktop),
     Privacy(PrivacyControl, String),
+    PrivacyAvailability {
+        can_enable: bool,
+        condition: String,
+    },
     Gamepad(GamepadControl, String),
     Devices(Result<Vec<super::management::PairedDevice>, String>),
     Status(String),
@@ -72,6 +76,7 @@ pub enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PrivacyControl {
+    Install,
     Enable,
     Disable,
     Busy,
@@ -131,7 +136,7 @@ impl PrivacySetup {
     }
 
     fn show(&self, ui: &Sender<Event>) {
-        use PrivacyControl::{Busy, Enable};
+        use PrivacyControl::{Busy, Enable, Install};
         let (control, message) = match self {
             Self::New | Self::Checking(SetupAction::Startup, _) => (
                 Busy,
@@ -141,15 +146,12 @@ impl PrivacySetup {
                 Busy,
                 "正在检查防窥虚拟屏。若 Windows 请求 FlashLink 的管理员授权，请确认以配置显示驱动和服务。".into(),
             ),
-            Self::Checked(Ok(Readiness::Ready)) => (
-                Enable,
-                "防窥模式已就绪，当前为普通模式。连接远程桌面后即可开启。".into(),
-            ),
+            Self::Checked(Ok(Readiness::Ready)) => (Enable, String::new()),
             Self::Checked(Ok(Readiness::RestartRequired)) => (
                 Busy,
                 "驱动已安装，Windows 要求重启电脑。重启后可开启防窥，当前仍可普通串流。".into(),
             ),
-            Self::Checked(Err(e)) => (Enable, format!("{e}\r\n可在 Windows 主机上点击“开启防窥模式”重试。")),
+            Self::Checked(Err(e)) => (Install, format!("{e}\r\n请点击“准备防窥组件”重试。若已有支持防窥心跳的已授权设备连接，准备完成后将自动开启防窥。")),
         };
         let _ = ui.send(Event::Privacy(control, message));
     }
@@ -771,6 +773,7 @@ fn run_engine(
             }
             if exited {
                 privacy.guard = None;
+                privacy.invalidate_availability();
                 let _ = ui.send(Event::Privacy(
                     PrivacyControl::Enable,
                     guard_outcome
@@ -896,6 +899,8 @@ fn run_engine(
             return pause_engine(&engine_handle);
         }
         privacy.heartbeat();
+        // Only the scheduled poll reads the engine and roster for the UI.
+        privacy.sync_availability(setup);
         if privacy.guard.is_none()
             && Instant::now() >= next_deferred
             && super::privacy::reconcile_deferred_restore(dir)
@@ -1143,7 +1148,7 @@ mod tests {
             let Event::Privacy(control, text) = events.recv().unwrap() else {
                 panic!("missing privacy state")
             };
-            assert_eq!(control == PrivacyControl::Enable, can_retry);
+            assert_eq!(control == PrivacyControl::Install, can_retry);
             assert!(text.contains(if can_retry { "重试" } else { "重启" }));
             if !can_retry {
                 assert!(text.contains("普通串流"));

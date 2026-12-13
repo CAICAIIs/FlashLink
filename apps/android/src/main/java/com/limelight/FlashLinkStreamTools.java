@@ -52,6 +52,8 @@ final class FlashLinkStreamTools {
     private TextView privacyReason;
     private CheckBox lockOnExit;
     private TextView gamepadStatusBanner;
+    private View qualityTile;
+    private TextView qualityValue;
     private boolean zoomed;
 
     FlashLinkStreamTools(FlashLinkGame game) {
@@ -164,6 +166,8 @@ final class FlashLinkStreamTools {
         privacySwitch = null;
         displayChoices = null;
         gamepadStatusBanner = null;
+        qualityTile = null;
+        qualityValue = null;
         LinearLayout header = row();
         if (page != Page.HOME) {
             TextView back = button("‹", () -> open(Page.HOME));
@@ -225,6 +229,8 @@ final class FlashLinkStreamTools {
         privacySwitch = null;
         displayChoices = null;
         gamepadStatusBanner = null;
+        qualityTile = null;
+        qualityValue = null;
         layer.setPanelOpen(false);
         game.controlMenuChanged();
         game.restoreStreamFocus();
@@ -282,11 +288,11 @@ final class FlashLinkStreamTools {
             layer.showModeHint(game.isTouchscreenTrackpad());
         });
         if (game.currentQuality() != null) {
-            String preset = FlashLinkDisplaySettings.quality(game).presetLabel();
-            primary(first, "画面设置", preset, R.drawable.fl_display, () -> {
+            qualityValue = primary(first, "画面设置", game.qualityShortcutMode(), R.drawable.fl_display, () -> {
                 collapse();
                 game.showQualitySettings();
             });
+            qualityTile = (View) qualityValue.getParent();
         }
         LinearLayout actions = row();
         tool(actions, "快捷键", R.drawable.fl_keys, () -> open(Page.KEYS));
@@ -466,7 +472,15 @@ final class FlashLinkStreamTools {
         cursorSwitch.setOnCheckedChangeListener((v, checked) -> game.setDirectCursorVisible(checked));
     }
 
-    private void primary(LinearLayout row, String title, String value, int icon, Runnable action) {
+    void refreshQuality() {
+        if (qualityValue == null || game.currentQuality() == null) return;
+        String mode = game.qualityShortcutMode();
+        if (mode.contentEquals(qualityValue.getText())) return;
+        qualityValue.setText(mode);
+        if (qualityTile != null) qualityTile.setContentDescription("画面设置，" + mode);
+    }
+
+    private TextView primary(LinearLayout row, String title, String value, int icon, Runnable action) {
         LinearLayout tile = new LinearLayout(game);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER_VERTICAL);
@@ -480,9 +494,12 @@ final class FlashLinkStreamTools {
         name.setCompoundDrawablePadding(dp(5));
         tile.addView(name);
         TextView selection = label(value, 16, palette.accent);
+        selection.setMaxLines(1);
+        selection.setEllipsize(TextUtils.TruncateAt.END);
         selection.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         tile.addView(selection);
         addCell(row, tile, 62);
+        return selection;
     }
 
     private TextView tool(LinearLayout row, String title, int icon, Runnable action) {

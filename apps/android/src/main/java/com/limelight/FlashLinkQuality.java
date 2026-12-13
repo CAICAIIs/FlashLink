@@ -124,6 +124,30 @@ final class FlashLinkQuality {
         return BigDecimal.valueOf(kbps, 3).stripTrailingZeros().toPlainString();
     }
 
+    // The saved preset may be deferred until the next session. Always label this stream.
+    String shortcutMode(FlashLinkLiveSetting.State state, int autoCeilingKbps) {
+        return autoCeilingKbps > 0 && state != FlashLinkLiveSetting.State.UNAVAILABLE
+                ? "自动" : presetLabel();
+    }
+
+    static String autoBitrateHint(FlashLinkQuality live, FlashLinkLiveSetting.State state,
+                                  int autoCeilingKbps) {
+        String text = "以所选码率为上限，网络拥堵时自动降低。手动修改码率会关闭自动调节。";
+        if (live == null) return text;
+        if (state == FlashLinkLiveSetting.State.UNAVAILABLE) {
+            return text + "\n当前连接无法实时调节，将保持固定码率。";
+        }
+        String ceiling = autoCeilingKbps > 0 ? " / 上限 " + mbps(autoCeilingKbps) : "";
+        if (state != FlashLinkLiveSetting.State.READY) {
+            String mode = live.shortcutMode(state, autoCeilingKbps);
+            String detail = state == FlashLinkLiveSetting.State.NEW || state == FlashLinkLiveSetting.State.PROBING
+                    ? "目标待确认" + (ceiling.isEmpty() ? "" : ceiling + " Mbps")
+                    : "上次确认 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
+            return text + "\n当前目标码率尚未确认。\n" + mode + " · " + detail;
+        }
+        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
+    }
+
     @Override public boolean equals(Object obj) {
         if (!(obj instanceof FlashLinkQuality)) return false;
         FlashLinkQuality other = (FlashLinkQuality)obj;

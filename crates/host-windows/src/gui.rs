@@ -687,6 +687,7 @@ fn enable(w: HWND, v: bool) {
 }
 fn privacy_control(window: HWND, button: HWND, control: PrivacyControl) {
     let label = match control {
+        PrivacyControl::Install => "准备防窥组件",
         PrivacyControl::Enable => "开启防窥模式",
         PrivacyControl::Disable => "关闭防窥模式",
         PrivacyControl::Busy => "防窥模式",
@@ -1002,6 +1003,7 @@ pub fn window(options: Options) -> Result<(), String> {
         &button_bold,
     );
     let mut privacy = PrivacyControl::Busy;
+    let mut privacy_result = String::new();
     privacy_control(main, privacy_button, privacy);
     let mut gamepad = GamepadControl::Busy;
     gamepad_control(gamepad_button, gamepad);
@@ -1096,9 +1098,35 @@ pub fn window(options: Options) -> Result<(), String> {
                     enable(firewall, true);
                 }
                 Event::Privacy(control, text) => {
-                    privacy = control;
+                    privacy_result = text;
+                    privacy = if control == PrivacyControl::Enable {
+                        PrivacyControl::Busy
+                    } else {
+                        control
+                    };
                     privacy_control(main, privacy_button, privacy);
-                    set_text(note, &text);
+                    set_text(note, &privacy_result);
+                }
+                Event::PrivacyAvailability {
+                    can_enable,
+                    condition,
+                } => {
+                    if privacy != PrivacyControl::Disable {
+                        if privacy != PrivacyControl::Install {
+                            privacy = if can_enable {
+                                PrivacyControl::Enable
+                            } else {
+                                PrivacyControl::Busy
+                            };
+                        }
+                        privacy_control(main, privacy_button, privacy);
+                        let text = if privacy_result.is_empty() {
+                            condition
+                        } else {
+                            format!("{privacy_result}\r\n{condition}")
+                        };
+                        set_text(note, &text);
+                    }
                 }
                 Event::Gamepad(control, text) => {
                     gamepad = control;
@@ -1243,7 +1271,7 @@ pub fn window(options: Options) -> Result<(), String> {
                     if connection.is_some() && privacy != PrivacyControl::Busy =>
                 {
                     if commands
-                        .send(Action::SetPrivacy(privacy == PrivacyControl::Enable))
+                        .send(Action::SetPrivacy(privacy != PrivacyControl::Disable))
                         .is_ok()
                     {
                         privacy = PrivacyControl::Busy;

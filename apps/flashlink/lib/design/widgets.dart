@@ -82,8 +82,10 @@ enum FlStatus { online, uncertain, offline }
 
 /// Compact status pill for use on top of cover art.
 class FlStatusPill extends StatelessWidget {
-  const FlStatusPill(this.status, {super.key});
+  const FlStatusPill(this.status, {super.key, this.label, this.icon});
   final FlStatus status;
+  final String? label;
+  final IconData? icon;
 
   @override
   Widget build(BuildContext context) {
@@ -98,23 +100,27 @@ class FlStatusPill extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-          AnimatedContainer(
-            duration: FlMotion.of(context, FlMotion.medium),
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: online ? p.online : p.offline),
-          ),
+          if (icon != null)
+            Icon(icon, size: 11, color: p.blue)
+          else
+            AnimatedContainer(
+              duration: FlMotion.of(context, FlMotion.medium),
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: online ? p.online : p.offline),
+            ),
           const SizedBox(width: 4),
           Text(
-              switch (status) {
-                FlStatus.online => '在线',
-                FlStatus.uncertain => '待确认',
-                FlStatus.offline => '未发现',
-              },
+              label ??
+                  switch (status) {
+                    FlStatus.online => '在线',
+                    FlStatus.uncertain => '待确认',
+                    FlStatus.offline => '未发现',
+                  },
               style: TextStyle(
-                  color: online ? p.ink : p.muted,
+                  color: online || icon != null ? p.ink : p.muted,
                   fontSize: 11,
                   fontWeight: FontWeight.w500,
                   height: 1.2)),

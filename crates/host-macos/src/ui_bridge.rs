@@ -164,6 +164,8 @@ impl HostState {
                 control: ControlKind::Busy,
                 active: false,
                 message: "macOS 端暂不启用防窥模式。".into(),
+                can_enable: false,
+                condition: None,
             },
             gamepad: GamepadInfo {
                 control: GamepadKind::Busy,

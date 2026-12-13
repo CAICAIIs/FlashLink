@@ -62,11 +62,13 @@ enum EngineState {
 
 /// What the privacy control allows next.
 enum PrivacyControl {
+  install,
   enable,
   disable,
   busy;
 
   static PrivacyControl parse(Object? value) => switch (value) {
+        'install' => install,
         'disable' => disable,
         'busy' => busy,
         _ => enable,
@@ -186,20 +188,30 @@ class PrivacyInfo {
     required this.control,
     required this.active,
     required this.message,
+    this.canEnable = true,
+    this.condition,
   });
 
   factory PrivacyInfo.fromJson(Map<String, Object?>? json) {
     final data = json ?? const <String, Object?>{};
+    final rawCondition = data['condition'];
+    final condition =
+        rawCondition is String && rawCondition.isNotEmpty ? rawCondition : null;
     return PrivacyInfo(
       control: PrivacyControl.parse(data['control']),
       active: _bool(data['active']),
       message: _string(data['message']),
+      canEnable:
+          data.containsKey('can_enable') ? _bool(data['can_enable']) : true,
+      condition: condition,
     );
   }
 
   final PrivacyControl control;
   final bool active;
   final String message;
+  final bool canEnable;
+  final String? condition;
 
   bool get busy => control == PrivacyControl.busy;
 }

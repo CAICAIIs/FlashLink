@@ -203,6 +203,7 @@ public final class FlashLinkGame extends Game {
         return new FlashLinkLiveSetting(kind, new FlashLinkLiveSetting.Listener() {
             @Override public void send(int id, int value) {
                 FlashLinkLiveSetting setting = size ? liveSize : fps ? liveFps : liveBitrate;
+                if (!size && !fps && tools != null) tools.refreshQuality();
                 settingSender.execute(() -> {
                     boolean queued;
                     if (size || fps) {
@@ -245,6 +246,7 @@ public final class FlashLinkGame extends Game {
                 activeQuality = new FlashLinkQuality(activeQuality.width, activeQuality.height, activeQuality.fps, value);
             }
         }
+        if (!fps && tools != null) tools.refreshQuality();
         if (temporary) {
             Log.i(LOG, "AUTO_BITRATE_RESULT " + result + " kbps=" + value);
             if (deferredOversizedFrame != 0) {
@@ -420,7 +422,10 @@ public final class FlashLinkGame extends Game {
     }
 
     @Override protected void showConnectionProgress() {
-        connectingScreen = new FlashLinkConnectionScreen(this, getIntent().getLongExtra(DEADLINE, 0) > 0);
+        connectingScreen = new FlashLinkConnectionScreen(
+                this,
+                getIntent().getLongExtra(DEADLINE, 0) > 0,
+                getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         connectingScreen.show();
     }
 
@@ -727,14 +732,17 @@ public final class FlashLinkGame extends Game {
         });
     }
 
-    boolean liveBitrateAvailable() {
-        return liveBitrate.state() == FlashLinkLiveSetting.State.READY;
-    }
+    FlashLinkLiveSetting.State bitrateState() { return liveBitrate.state(); }
 
     int autoBitrateCeiling() { return adaptiveBitrate.enabled() ? adaptiveBitrate.ceiling() : 0; }
 
+    String qualityShortcutMode() {
+        return activeQuality.shortcutMode(bitrateState(), autoBitrateCeiling());
+    }
+
     void configureAutoBitrate(boolean enabled) {
         adaptiveBitrate.edit(enabled, FlashLinkDisplaySettings.quality(this).bitrateKbps);
+        if (tools != null) tools.refreshQuality();
     }
 
     @Override public void connectionStatusUpdate(int connectionStatus) {
@@ -1009,7 +1017,7 @@ public final class FlashLinkGame extends Game {
                 (lease, restricted) -> runOnUiThread(() -> {
                     if (privacyLease != lease || isFinishing() || isDestroyed()) return;
                     desktopRestricted = restricted;
-                    if (connectingScreen != null) connectingScreen.awaitFirstFrame(restricted);
+                    if (connectingScreen != null && startedAt != 0) connectingScreen.awaitFirstFrame(restricted);
                     refreshStatusOverlay();
                 }));
     }

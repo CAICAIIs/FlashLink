@@ -24,9 +24,11 @@ import android.widget.TextView;
 /** Covers the player until it has a desktop frame, while its SurfaceView starts underneath. */
 final class FlashLinkConnectionScreen extends Dialog {
     private final TextView detail;
+    private final String routeLabel;
 
-    FlashLinkConnectionScreen(FlashLinkGame game, boolean reconnecting) {
+    FlashLinkConnectionScreen(FlashLinkGame game, boolean reconnecting, String routeLabel) {
         super(game, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        this.routeLabel = routeLabel;
         Window window = getWindow();
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
@@ -62,7 +64,7 @@ final class FlashLinkConnectionScreen extends Dialog {
         content.addView(wordmark);
 
         detail = new TextView(game);
-        detail.setText(reconnecting ? "正在恢复连接…" : "正在连接电脑…");
+        detail.setText(FlashLinkConnectionProgress.preparingStreamDetail(reconnecting, routeLabel));
         detail.setTextSize(15);
         detail.setGravity(Gravity.CENTER);
         detail.setTextColor(palette.muted);
@@ -94,7 +96,8 @@ final class FlashLinkConnectionScreen extends Dialog {
     }
 
     void awaitFirstFrame(boolean restricted) {
-        detail.setText(restricted ? getContext().getString(R.string.fl_desktop_restricted) : "已连接，正在等待桌面画面…");
+        detail.setText(FlashLinkConnectionProgress.awaitingFirstFrameDetail(
+                restricted, getContext().getString(R.string.fl_desktop_restricted), routeLabel));
     }
 
     static GradientDrawable backdrop(FlashLinkDesign.Palette palette) {

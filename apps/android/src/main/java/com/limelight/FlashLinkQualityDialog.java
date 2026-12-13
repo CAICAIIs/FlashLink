@@ -271,12 +271,10 @@ final class FlashLinkQualityDialog {
         TextView hint = new TextView(builder.getContext());
         hint.setTextSize(13);
         hint.setTextColor(palette.muted);
-        String text = "以所选码率为上限，网络拥堵时自动降低。手动修改码率会关闭自动调节。";
-        if (game != null) {
-            text += game.liveBitrateAvailable()
-                    ? "\n主机确认的目标码率 " + FlashLinkQuality.mbps(game.currentQuality().bitrateKbps) + " Mbps"
-                    : "\n当前连接无法实时调节，将保持固定码率。";
-        }
+        String text = FlashLinkQuality.autoBitrateHint(
+                game == null ? null : game.currentQuality(),
+                game == null ? null : game.bitrateState(),
+                game == null ? 0 : game.autoBitrateCeiling());
         hint.setText(text);
         form.addView(hint);
         return toggle;

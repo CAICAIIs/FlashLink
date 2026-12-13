@@ -31,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
@@ -69,6 +70,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private SSLSocketFactory tls;
     private Process child;
     private Thread bridgeOutput;
+    private volatile HttpsURLConnection activeHttp;
     private volatile boolean closed;
     private String selectedRoute = "P2P 直连";
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
@@ -127,27 +129,38 @@ final class FlashLinkWanRoute implements AutoCloseable {
         diagnostic = new FlashLinkWanDiagnostics(app, host, session);
     }
 
-    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn, FlashLinkSignalProfile config) throws Exception {
+    ComputerDetails.AddressTuple open(FlashLinkTurn savedTurn, FlashLinkSignalProfile config,
+                                      Consumer<String> onProgress) throws Exception {
         if (config == null) {
             throw new Rejected("信令配置无效。请在高级连接设置中重新导入，或选择官方信令。", null);
         }
+        FlashLinkConnectionProgress progress = new FlashLinkConnectionProgress(savedTurn != null && savedTurn.relayOnly);
+        Consumer<String> emitProgress = detail -> {
+            if (!closed) onProgress.accept(detail);
+        };
         endpoint = config.origin.resolve("/v2/exchange").toURL();
         tls = pinnedService(config.pin);
         if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
+        progress.onMilestone("locating");
+        emitProgress.accept(progress.detailText());
         JSONObject location = exchange("locate", "");
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         recovery.located();
         diagnostic.mark("host_online");
         FlashLinkTurn turn = personalTurn(location, savedTurn);
+        progress.onMilestone("host_online");
+        emitProgress.accept(progress.detailText());
         // A previous player can still be releasing its loopback ports and TURN allocation.
         Future<?> previous = pendingShutdown;
         if (previous != null) previous.get();
-        startBridge(config.stun, config.alternate, base, turn);
+        startBridge(config.stun, config.alternate, base, turn, progress, emitProgress);
         String offer = FlashLinkWanTransport.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
         diagnostic.mark("offer_collected");
         exchange("offer", offer);
         diagnostic.mark("offer_accepted");
+        progress.onMilestone("offer_accepted");
+        emitProgress.accept(progress.detailText());
         long deadline = Wait.ANSWER.deadline();
         JSONObject answer;
         while ((answer = exchange("read", "")) == null) {
@@ -181,6 +194,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
             if (!pending.renameTo(new File(directory, "remote.sdp"))) throw new IOException("ICE handoff failed");
         }
         diagnostic.mark("answer_handed_to_bridge");
+        progress.onMilestone("answer_handed_to_bridge");
+        emitProgress.accept(progress.detailText());
         if (!("127.0.0.1:" + base).equals(waitFile("ready", Wait.CHANNEL, 128).trim())) {
             throw new IOException("Unexpected bridge endpoint");
         }
@@ -194,6 +209,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Rejected("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
         }
         selectedRoute = FlashLinkWanProbe.routeLabel(selected);
+        progress.onRouteSelected(selected);
+        emitProgress.accept(progress.detailText());
         diagnostic.mark(selection.readyEvent(selected));
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
@@ -214,7 +231,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return saved;
     }
 
-    private synchronized void startBridge(String stun, String alternateStun, int base, FlashLinkTurn turn) throws Exception {
+    private synchronized void startBridge(String stun, String alternateStun, int base, FlashLinkTurn turn,
+                                          FlashLinkConnectionProgress progress, Consumer<String> emitProgress)
+            throws Exception {
         checkOpen();
         if (!directory.mkdir()) throw new IOException("Cannot create private session directory");
         if (turn != null) {
@@ -236,10 +255,31 @@ final class FlashLinkWanRoute implements AutoCloseable {
             try (BufferedReader in = new BufferedReader(new InputStreamReader(
                     process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
-                while ((line = in.readLine()) != null) diagnostic.nativeEvent(line);
+                while ((line = in.readLine()) != null) {
+                    diagnostic.nativeEvent(line);
+                    observeBridgeProgress(line, progress, emitProgress);
+                }
             } catch (IOException ignored) { }
         }, "FlashLink WAN bridge");
         bridgeOutput.start();
+    }
+
+    private void observeBridgeProgress(String line, FlashLinkConnectionProgress progress,
+                                       Consumer<String> emitProgress) {
+        if (line.length() > 512 || !line.startsWith("{")) return;
+        try {
+            JSONObject item = new JSONObject(line);
+            String event = item.optString("event");
+            synchronized (progress) {
+                FlashLinkConnectionProgress.Stage before = progress.stage();
+                if ("wan_trace".equals(event)) {
+                    progress.onMilestone(item.optString("stage"));
+                } else if ("connected".equals(event)) {
+                    progress.onNativeConnected(item.optString("local_candidate"), item.optString("remote_candidate"));
+                }
+                if (progress.stage() != before) emitProgress.accept(progress.detailText());
+            }
+        } catch (org.json.JSONException ignored) { }
     }
 
     private String waitFile(String name, Wait stage, int limit) throws Exception {
@@ -272,7 +312,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
             throw new Failure(stage.description + "超时。可复制连接诊断。", null);
         }
-        Thread.sleep(Math.min(millis, remaining));
+        long sleepEnd = SystemClock.elapsedRealtime() + Math.min(millis, remaining);
+        while (true) {
+            checkOpen();
+            long left = sleepEnd - SystemClock.elapsedRealtime();
+            if (left <= 0) break;
+            Thread.sleep(Math.min(150, left));
+        }
     }
 
     private void checkOpen() throws IOException {
@@ -293,7 +339,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 .put("cert", Base64.encodeToString(identity.getClientCertificate().getEncoded(), Base64.NO_WRAP))
                 .put("sig", Base64.encodeToString(signature.sign(), Base64.NO_WRAP));
         HttpsURLConnection connection = (HttpsURLConnection) endpoint.openConnection();
+        activeHttp = connection;
         try {
+            checkOpen();
             connection.setSSLSocketFactory(tls);
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(4500);
@@ -342,7 +390,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
             diagnostic.mark(op + "_io_failure");
             throw new Failure("无法连接信令服务器。请检查网络连接和信令设置后重试。", e);
-        } finally { connection.disconnect(); }
+        } finally {
+            if (activeHttp == connection) activeHttp = null;
+            connection.disconnect();
+        }
     }
 
     private String verifiedAnswer(JSONObject answer) throws Exception {
@@ -409,6 +460,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
     @Override public synchronized void close() {
         if (closed) return;
         closed = true;
+        HttpsURLConnection http = activeHttp;
+        activeHttp = null;
+        if (http != null) http.disconnect();
         Process process = child;
         pendingShutdown = shutdown.submit(() -> stopBridge(process, directory));
     }

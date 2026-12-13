@@ -78,6 +78,8 @@ fn busy_privacy(message: &str) -> PrivacyInfo {
         control: ControlKind::Busy,
         active: false,
         message: message.into(),
+        can_enable: false,
+        condition: None,
     }
 }
 
@@ -301,13 +303,32 @@ impl State {
             Event::Privacy(control, text) => {
                 self.privacy = PrivacyInfo {
                     control: match control {
+                        PrivacyControl::Install => ControlKind::Install,
                         PrivacyControl::Enable => ControlKind::Enable,
                         PrivacyControl::Disable => ControlKind::Disable,
                         PrivacyControl::Busy => ControlKind::Busy,
                     },
                     active: *control == PrivacyControl::Disable,
                     message: text.clone(),
+                    // Wait for a verified viewer before allowing a new activation.
+                    can_enable: false,
+                    condition: None,
                 };
+            }
+            Event::PrivacyAvailability {
+                can_enable,
+                condition,
+            } => {
+                // A periodic update must never erase a recovery warning or change a
+                // pending, setup or disable action into a new enable request.
+                if matches!(
+                    self.privacy.control,
+                    ControlKind::Enable | ControlKind::Install
+                ) {
+                    self.privacy.can_enable =
+                        *can_enable && self.privacy.control == ControlKind::Enable;
+                    self.privacy.condition = Some(condition.clone());
+                }
             }
             Event::Gamepad(control, text) => {
                 self.gamepad = GamepadInfo {
@@ -1324,7 +1345,10 @@ impl Session {
         if !self.state.is_online() || control == ControlKind::Busy {
             return;
         }
-        let enable = control == ControlKind::Enable;
+        let enable = control != ControlKind::Disable;
+        if control == ControlKind::Enable && !self.state.privacy.can_enable {
+            return;
+        }
         if self.commands.send(Action::SetPrivacy(enable)).is_ok() {
             self.state.privacy.control = ControlKind::Busy;
             self.state.mark_dirty();
@@ -1972,7 +1996,69 @@ mod tests {
         assert_eq!(state.privacy_control(), ControlKind::Disable);
         state.apply(&Event::Privacy(PrivacyControl::Enable, String::new()));
         assert!(!state.snapshot().privacy.active);
+        assert!(!state.snapshot().privacy.can_enable);
         assert_eq!(state.privacy_control(), ControlKind::Enable);
+
+        state.apply(&Event::PrivacyAvailability {
+            can_enable: false,
+            condition: "仅连接了 Windows 控制端".into(),
+        });
+        let blocked = state.snapshot().privacy;
+        assert_eq!(blocked.control, ControlKind::Enable);
+        assert!(!blocked.active);
+        assert!(!blocked.can_enable);
+        assert_eq!(
+            blocked.condition.as_deref(),
+            Some("仅连接了 Windows 控制端")
+        );
+
+        state.apply(&Event::PrivacyAvailability {
+            can_enable: true,
+            condition: "已有支持防窥心跳的设备在线".into(),
+        });
+        let ready = state.snapshot().privacy;
+        assert!(ready.can_enable);
+        assert_eq!(
+            ready.condition.as_deref(),
+            Some("已有支持防窥心跳的设备在线")
+        );
+    }
+
+    #[test]
+    fn viewer_refresh_preserves_privacy_recovery_setup_and_disable_actions() {
+        let mut state = State::new("PC".into());
+        let available = Event::PrivacyAvailability {
+            can_enable: true,
+            condition: "已收到防窥心跳".into(),
+        };
+        let blocked = Event::PrivacyAvailability {
+            can_enable: false,
+            condition: "无法确认授权".into(),
+        };
+        let warning = "已自动关闭防窥模式，实体屏已恢复，串流继续。";
+        state.apply(&Event::Privacy(PrivacyControl::Enable, warning.into()));
+        state.apply(&available);
+        let snapshot = state.take_snapshot().unwrap();
+        assert_eq!(snapshot.privacy.message, warning);
+        assert!(snapshot.privacy.can_enable);
+        state.apply(&blocked);
+        assert_eq!(state.privacy.message, warning);
+        assert!(!state.privacy.can_enable);
+
+        state.apply(&Event::Privacy(PrivacyControl::Install, "待补装".into()));
+        state.apply(&available);
+        assert_eq!(state.privacy.control, ControlKind::Install);
+        assert!(!state.privacy.can_enable);
+        assert_eq!(state.privacy.message, "待补装");
+        assert_eq!(state.privacy.condition.as_deref(), Some("已收到防窥心跳"));
+
+        for control in [PrivacyControl::Busy, PrivacyControl::Disable] {
+            state.apply(&Event::Privacy(control, "处理中".into()));
+            let before = state.snapshot().privacy;
+            state.apply(&blocked);
+            state.apply(&available);
+            assert_eq!(state.snapshot().privacy, before);
+        }
     }
 
     #[test]

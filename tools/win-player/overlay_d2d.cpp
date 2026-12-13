@@ -18,6 +18,7 @@ constexpr int ID_PIN = 6;
 constexpr int ID_MINIMIZE = 7;
 constexpr int ID_FULLSCREEN = 8;
 constexpr int ID_DISCONNECT = 9;
+constexpr int ID_MENU_MORE = 10;
 
 constexpr int ID_SCALE_FIT = 101;
 constexpr int ID_SCALE_FILL = 102;
@@ -38,6 +39,27 @@ constexpr int ID_KEY_ALTTAB = 305;
 constexpr int ID_KEY_SCREENSHOT = 306;
 
 constexpr int ID_AUDIO_MUTE = 401;
+
+constexpr int ID_MORE_PERF = 501;
+constexpr int ID_MORE_DISPLAY = 502;
+constexpr int ID_MORE_CONTROL = 503;
+constexpr int ID_MORE_SHORTCUTS = 504;
+constexpr int ID_MORE_AUDIO = 505;
+constexpr int ID_MORE_PIN = 506;
+constexpr int ID_MORE_MINIMIZE = 507;
+
+int more_item_id_for(int bar_id) {
+    switch (bar_id) {
+        case ID_PERF: return ID_MORE_PERF;
+        case ID_MENU_DISPLAY: return ID_MORE_DISPLAY;
+        case ID_MENU_CONTROL: return ID_MORE_CONTROL;
+        case ID_MENU_SHORTCUTS: return ID_MORE_SHORTCUTS;
+        case ID_MENU_AUDIO: return ID_MORE_AUDIO;
+        case ID_PIN: return ID_MORE_PIN;
+        case ID_MINIMIZE: return ID_MORE_MINIMIZE;
+        default: return 0;
+    }
+}
 
 D2D1_COLOR_F rgba(uint32_t rgb, float a = 1.0f) {
     return D2D1::ColorF(
@@ -304,10 +326,11 @@ void PlayerOverlay::ensure_text_formats(IDWriteFactory* dwrite) {
     make_fmt(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.8f, fmt_mono_);
 }
 
-PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_dip) const {
+PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_dip) {
     Layout l{};
-    const float clamped_w = std::max(320.0f, w_dip);
-    const float center_x = std::max(80.0f, std::min(clamped_w - 80.0f, clamped_w * handle_x_frac_));
+    const float clamped_w = std::max(1.0f, w_dip);
+    const float inset = std::min(80.0f, clamped_w * 0.5f);
+    const float center_x = std::clamp(clamped_w * handle_x_frac_, inset, clamped_w - inset);
 
     // Collapsed top handle pill.
     const float hw = handle_hovered_ ? 104.0f : 92.0f;
@@ -317,44 +340,127 @@ PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_
     // Expanded pill toolbar.
     const float bar_h = 40.0f;
     const float bar_top = 10.0f;
-    const float grip_w = 112.0f;
+    const float full_grip_w = 112.0f;
     const float perf_w = 96.0f;
     const float btn_w = 54.0f;
+    const bool tiny = clamped_w < 192.0f;
+    const float margin = tiny ? 2.0f : 8.0f;
+    const float more_w = tiny ? std::clamp(clamped_w - 80.0f, 0.0f, 44.0f) : 50.0f;
     const float icon_w = 30.0f;
     const float gap = 4.0f;
-    const float pad_x = 10.0f;
-    const float total_w = pad_x * 2 + grip_w + 8.0f + perf_w + gap +
-                          btn_w * 4.0f + gap * 4.0f + icon_w + 10.0f + icon_w * 3.0f + gap * 2.0f;
-    const float bar_w = std::min(total_w, clamped_w - 16.0f);
-    float bar_left = center_x - bar_w * 0.5f;
-    bar_left = std::max(8.0f, std::min(clamped_w - bar_w - 8.0f, bar_left));
-    l.bar_rect = D2D1::RectF(bar_left, bar_top, bar_left + bar_w, bar_top + bar_h);
+    const float pad_x = tiny ? 4.0f : 10.0f;
+    const float grip_gap = tiny ? 0.0f : 8.0f;
+    const float group_gap = tiny ? 0.0f : 6.0f;
+    const float full_total_w = pad_x * 2 + full_grip_w + grip_gap + perf_w + gap +
+                               btn_w * 4.0f + gap * 4.0f + icon_w + (gap + group_gap) +
+                               icon_w * 3.0f + gap * 2.0f;
+    const float max_bar_w = clamped_w - margin * 2;
 
-    float x = bar_left + pad_x;
-    const float item_top = bar_top + 5.0f;
-    const float item_bot = bar_top + bar_h - 5.0f;
-    l.grip_rect = D2D1::RectF(x, item_top, x + grip_w, item_bot);
-    x += grip_w + 8.0f;
-
-    auto add_bar = [&](int id, float w, bool danger = false) {
-        if (x + w <= l.bar_rect.right - 4.0f) {
-            l.bar_items.push_back(HitItem{D2D1::RectF(x, item_top, x + w, item_bot), id, danger});
-        }
-        x += w + gap;
+    struct BarEntry {
+        int id;
+        float w;
+    };
+    const BarEntry secondary[] = {
+        {ID_PERF, perf_w},
+        {ID_MENU_DISPLAY, btn_w},
+        {ID_MENU_CONTROL, btn_w},
+        {ID_MENU_SHORTCUTS, btn_w},
+        {ID_MENU_AUDIO, btn_w},
+        {ID_PIN, icon_w},
+        {ID_MINIMIZE, icon_w},
     };
 
-    add_bar(ID_PERF, perf_w);
-    add_bar(ID_MENU_DISPLAY, btn_w);
-    add_bar(ID_MENU_CONTROL, btn_w);
-    add_bar(ID_MENU_SHORTCUTS, btn_w);
-    add_bar(ID_MENU_AUDIO, btn_w);
-    add_bar(ID_PIN, icon_w);
-    x += 6.0f;
-    add_bar(ID_MINIMIZE, icon_w);
-    add_bar(ID_FULLSCREEN, icon_w);
-    add_bar(ID_DISCONNECT, icon_w, true);
+    const float item_top = bar_top + 5.0f;
+    const float item_bot = bar_top + bar_h - 5.0f;
+
+    if (full_total_w <= max_bar_w) {
+        const float bar_w = full_total_w;
+        float bar_left = center_x - bar_w * 0.5f;
+        bar_left = std::clamp(bar_left, margin, clamped_w - bar_w - margin);
+        l.bar_rect = D2D1::RectF(bar_left, bar_top, bar_left + bar_w, bar_top + bar_h);
+
+        float x = bar_left + pad_x;
+        l.grip_rect = D2D1::RectF(x, item_top, x + full_grip_w, item_bot);
+        x += full_grip_w + grip_gap;
+
+        auto add_bar = [&](int id, float w, bool danger = false) {
+            l.bar_items.push_back(HitItem{D2D1::RectF(x, item_top, x + w, item_bot), id, danger});
+            x += w + gap;
+        };
+
+        add_bar(ID_PERF, perf_w);
+        add_bar(ID_MENU_DISPLAY, btn_w);
+        add_bar(ID_MENU_CONTROL, btn_w);
+        add_bar(ID_MENU_SHORTCUTS, btn_w);
+        add_bar(ID_MENU_AUDIO, btn_w);
+        add_bar(ID_PIN, icon_w);
+        x += group_gap;
+        add_bar(ID_MINIMIZE, icon_w);
+        add_bar(ID_FULLSCREEN, icon_w);
+        add_bar(ID_DISCONNECT, icon_w, true);
+    } else {
+        // Reserve right-side critical controls (Fullscreen + Disconnect) and a "More"
+        // overflow button first, then place as many secondary controls as fit.
+        float grip_w = full_grip_w;
+        if (max_bar_w < 340.0f) {
+            grip_w = tiny ? 0.0f : 24.0f;
+            l.compact_grip = true;
+        } else if (max_bar_w < 420.0f) {
+            grip_w = 76.0f;
+        }
+
+        const float right_w = icon_w + gap + icon_w;
+        const float fixed_w = pad_x * 2 + grip_w + grip_gap + more_w + (gap + group_gap) + right_w;
+        const float middle_budget = std::max(0.0f, max_bar_w - fixed_w);
+
+        std::vector<BarEntry> visible_secondary;
+        float used_middle = 0.0f;
+        bool overflowing = false;
+        for (const auto& entry : secondary) {
+            const float needed = entry.w + gap;
+            if (!overflowing && used_middle + needed <= middle_budget + 0.01f) {
+                visible_secondary.push_back(entry);
+                used_middle += needed;
+            } else {
+                overflowing = true;
+                l.overflow_ids.push_back(entry.id);
+            }
+        }
+
+        const float bar_w = std::min(max_bar_w, fixed_w + used_middle);
+        float bar_left = center_x - bar_w * 0.5f;
+        bar_left = std::clamp(bar_left, margin, clamped_w - bar_w - margin);
+        l.bar_rect = D2D1::RectF(bar_left, bar_top, bar_left + bar_w, bar_top + bar_h);
+
+        float x = bar_left + pad_x;
+        l.grip_rect = D2D1::RectF(x, item_top, x + grip_w, item_bot);
+        x += grip_w + grip_gap;
+
+        for (const auto& entry : visible_secondary) {
+            l.bar_items.push_back(HitItem{D2D1::RectF(x, item_top, x + entry.w, item_bot), entry.id, false});
+            x += entry.w + gap;
+        }
+
+        if (!l.overflow_ids.empty()) {
+            l.bar_items.push_back(HitItem{D2D1::RectF(x, item_top, x + more_w, item_bot), ID_MENU_MORE, false});
+        }
+
+        const float disc_left = l.bar_rect.right - pad_x - icon_w;
+        const float full_left = disc_left - gap - icon_w;
+        l.bar_items.push_back(HitItem{D2D1::RectF(full_left, item_top, full_left + icon_w, item_bot), ID_FULLSCREEN, false});
+        l.bar_items.push_back(HitItem{D2D1::RectF(disc_left, item_top, disc_left + icon_w, item_bot), ID_DISCONNECT, true});
+    }
 
     // Dropdown panel anchored under active menu button.
+    // A resize can remove the overflow button while its menu is open.
+    // Drop the hidden menu so it cannot block auto-hide or reappear later.
+    if (open_menu_ == MenuKind::More && l.overflow_ids.empty()) {
+        open_menu_ = MenuKind::None;
+        if (!pointer_inside_overlay_ && !has_hover_out_) {
+            has_hover_out_ = true;
+            last_hover_out_ = std::chrono::steady_clock::now();
+        }
+    }
     if (expanded_ && open_menu_ != MenuKind::None) {
         int anchor_id = ID_MENU_DISPLAY;
         float menu_w = 228.0f;
@@ -380,16 +486,32 @@ PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_
                 menu_w = 236.0f;
                 menu_h = 108.0f;
                 break;
+            case MenuKind::More:
+                anchor_id = ID_MENU_MORE;
+                menu_w = 220.0f;
+                menu_h = 38.0f + static_cast<float>(l.overflow_ids.size()) * 35.0f;
+                break;
             case MenuKind::None:
                 break;
         }
         float anchor_cx = (l.bar_rect.left + l.bar_rect.right) * 0.5f;
+        bool anchored = false;
         for (const auto& item : l.bar_items) {
             if (item.id == anchor_id) {
                 anchor_cx = (item.rect.left + item.rect.right) * 0.5f;
+                anchored = true;
                 break;
             }
         }
+        if (!anchored) {
+            for (const auto& item : l.bar_items) {
+                if (item.id == ID_MENU_MORE) {
+                    anchor_cx = (item.rect.left + item.rect.right) * 0.5f;
+                    break;
+                }
+            }
+        }
+        menu_w = std::min(menu_w, clamped_w - 16.0f);
         float ml = anchor_cx - menu_w * 0.5f;
         ml = std::max(8.0f, std::min(clamped_w - menu_w - 8.0f, ml));
         const float mt = l.bar_rect.bottom + 8.0f;
@@ -442,6 +564,23 @@ PlayerOverlay::Layout PlayerOverlay::compute_layout_locked(float w_dip, float h_
             l.menu_items.push_back({D2D1::RectF(inner_l, my, inner_r, my + rh), ID_AUDIO_MUTE, false});
             my += rh + 24.0f;
             l.volume_track_rect = D2D1::RectF(inner_l + 6.0f, my, inner_r - 6.0f, my + 24.0f);
+        } else if (open_menu_ == MenuKind::More) {
+            // In short split-screen windows, distribute the rows inside the
+            // actual panel instead of clipping the bottom actions off-screen.
+            const float available = l.menu_rect.bottom - mt;
+            l.compact_more = available < menu_h;
+            my = mt + (l.compact_more ? 4.0f : 28.0f);
+            const float pitch = l.compact_more
+                ? std::max(0.0f, available - 8.0f) / static_cast<float>(l.overflow_ids.size())
+                : 35.0f;
+            const float rh = std::max(0.0f, pitch - (l.compact_more ? 1.0f : 3.0f));
+            for (int bar_id : l.overflow_ids) {
+                const int more_id = more_item_id_for(bar_id);
+                if (more_id != 0) {
+                    l.menu_items.push_back({D2D1::RectF(inner_l, my, inner_r, my + rh), more_id, false});
+                    my += pitch;
+                }
+            }
         }
     }
 
@@ -479,7 +618,7 @@ bool PlayerOverlay::on_mouse_move(int px, int py, int client_w, int client_h, fl
 
         if (dragging_bar_) {
             const float dx = x - drag_start_x_dip_;
-            const float next = std::max(0.15f, std::min(0.85f, drag_start_frac_ + dx / std::max(320.0f, w_dip)));
+            const float next = std::max(0.15f, std::min(0.85f, drag_start_frac_ + dx / std::max(1.0f, w_dip)));
             if (std::fabs(next - handle_x_frac_) > 0.0005f) {
                 handle_x_frac_ = next;
                 needs_redraw = true;
@@ -519,7 +658,8 @@ bool PlayerOverlay::on_mouse_move(int px, int py, int client_w, int client_h, fl
                 const D2D1_RECT_F bar_hover_zone = D2D1::RectF(
                     l.bar_rect.left - 10.0f, 0.0f, l.bar_rect.right + 10.0f, l.bar_rect.bottom + 10.0f);
                 const bool in_bar = rect_contains(bar_hover_zone, x, y);
-                const bool in_menu = (open_menu_ != MenuKind::None) && rect_contains(l.menu_rect, x, y);
+                const bool menu_open = (open_menu_ != MenuKind::None) && (l.menu_rect.right > l.menu_rect.left);
+                const bool in_menu = menu_open && rect_contains(l.menu_rect, x, y);
                 inside = in_bar || in_menu;
                 handle_hovered_ = false;
 
@@ -530,7 +670,7 @@ bool PlayerOverlay::on_mouse_move(int px, int py, int client_w, int client_h, fl
                         break;
                     }
                 }
-                if (hit_id == 0 && open_menu_ != MenuKind::None) {
+                if (hit_id == 0 && menu_open) {
                     for (const auto& item : l.menu_items) {
                         if (rect_contains(item.rect, x, y)) {
                             hit_id = item.id;
@@ -594,7 +734,7 @@ bool PlayerOverlay::on_mouse_down(int px, int py, int client_w, int client_h, fl
             return false;
         }
 
-        if (rect_contains(l.grip_rect, x, y)) {
+        if (l.grip_rect.right > l.grip_rect.left && rect_contains(l.grip_rect, x, y)) {
             dragging_bar_ = true;
             drag_start_x_dip_ = x;
             drag_start_frac_ = handle_x_frac_;
@@ -612,7 +752,7 @@ bool PlayerOverlay::on_mouse_down(int px, int py, int client_w, int client_h, fl
             }
         }
 
-        if (!consumed && open_menu_ != MenuKind::None) {
+        if (!consumed && open_menu_ != MenuKind::None && l.menu_rect.right > l.menu_rect.left) {
             if (open_menu_ == MenuKind::Audio && rect_contains(l.volume_track_rect, x, y)) {
                 dragging_volume_ = true;
                 const bool was_muted = state_.audio_muted;
@@ -644,7 +784,7 @@ bool PlayerOverlay::on_mouse_down(int px, int py, int client_w, int client_h, fl
         }
 
         // Clicking outside an open dropdown dismisses the dropdown.
-        if (!consumed && open_menu_ != MenuKind::None) {
+        if (!consumed && open_menu_ != MenuKind::None && l.menu_rect.right > l.menu_rect.left) {
             open_menu_ = MenuKind::None;
             if (!pinned_) {
                 expanded_ = false;
@@ -730,6 +870,41 @@ void PlayerOverlay::dispatch_hit_locked(int id, std::function<void()>& deferred)
             break;
         case ID_MENU_AUDIO:
             open_menu_ = (open_menu_ == MenuKind::Audio) ? MenuKind::None : MenuKind::Audio;
+            break;
+        case ID_MENU_MORE:
+            open_menu_ = (open_menu_ == MenuKind::More) ? MenuKind::None : MenuKind::More;
+            break;
+        case ID_MORE_PERF: {
+            open_menu_ = MenuKind::None;
+            const bool next = !state_.show_stats_hud;
+            state_.show_stats_hud = next;
+            if (actions_.set_show_stats_hud) {
+                deferred = [cb = actions_.set_show_stats_hud, next] { cb(next); };
+            }
+            break;
+        }
+        case ID_MORE_DISPLAY:
+            open_menu_ = MenuKind::Display;
+            break;
+        case ID_MORE_CONTROL:
+            open_menu_ = MenuKind::Control;
+            break;
+        case ID_MORE_SHORTCUTS:
+            open_menu_ = MenuKind::Shortcuts;
+            break;
+        case ID_MORE_AUDIO:
+            open_menu_ = MenuKind::Audio;
+            break;
+        case ID_MORE_PIN:
+            open_menu_ = MenuKind::None;
+            pinned_ = !pinned_;
+            toast_text_ = pinned_ ? L"已固定顶部控制栏" : L"已恢复顶部控制栏自动收起";
+            toast_until_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
+            toast_visible_ = true;
+            break;
+        case ID_MORE_MINIMIZE:
+            open_menu_ = MenuKind::None;
+            if (actions_.minimize_window) deferred = actions_.minimize_window;
             break;
         case ID_PIN:
             pinned_ = !pinned_;
@@ -916,24 +1091,29 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
             dc->DrawRoundedRectangle(D2D1::RoundedRect(l.bar_rect, bar_rad, bar_rad), brush.Get(), 1.0f);
 
             // Brand badge + host name (draggable grip).
-            const float gy = (l.grip_rect.top + l.grip_rect.bottom) * 0.5f;
-            brush->SetColor(palette_.accent);
-            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(l.grip_rect.left + 12.0f, gy), 9.5f, 9.5f), brush.Get());
-            brush->SetColor(palette_.on_accent);
-            draw_lightning(dc, l.grip_rect.left + 12.0f, gy, 10.0f, brush.Get());
+            if (l.grip_rect.right > l.grip_rect.left) {
+                const float gy = (l.grip_rect.top + l.grip_rect.bottom) * 0.5f;
+                brush->SetColor(palette_.accent);
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(l.grip_rect.left + 12.0f, gy), 9.5f, 9.5f), brush.Get());
+                brush->SetColor(palette_.on_accent);
+                draw_lightning(dc, l.grip_rect.left + 12.0f, gy, 10.0f, brush.Get());
 
-            brush->SetColor(palette_.ink);
-            const std::wstring host_w = truncate_wide(
-                state_.host_name.empty() ? L"远程电脑" : utf8_to_wide(state_.host_name), 9);
-            draw_text_left(dc, fmt_bold_.Get(), host_w,
-                           D2D1::RectF(l.grip_rect.left + 26.0f, l.grip_rect.top, l.grip_rect.right, l.grip_rect.bottom),
-                           brush.Get());
+                if (!l.compact_grip) {
+                    brush->SetColor(palette_.ink);
+                    const size_t max_chars = (l.grip_rect.right - l.grip_rect.left) < 90.0f ? 4 : 9;
+                    const std::wstring host_w = truncate_wide(
+                        state_.host_name.empty() ? L"远程电脑" : utf8_to_wide(state_.host_name), max_chars);
+                    draw_text_left(dc, fmt_bold_.Get(), host_w,
+                                   D2D1::RectF(l.grip_rect.left + 26.0f, l.grip_rect.top, l.grip_rect.right, l.grip_rect.bottom),
+                                   brush.Get());
+                }
 
-            // Subtle divider after grip.
-            brush->SetColor(palette_.outline);
-            dc->DrawLine(D2D1::Point2F(l.grip_rect.right + 3.0f, l.bar_rect.top + 10.0f),
-                         D2D1::Point2F(l.grip_rect.right + 3.0f, l.bar_rect.bottom - 10.0f),
-                         brush.Get(), 1.0f);
+                // Subtle divider after grip.
+                brush->SetColor(palette_.outline);
+                dc->DrawLine(D2D1::Point2F(l.grip_rect.right + 3.0f, l.bar_rect.top + 10.0f),
+                             D2D1::Point2F(l.grip_rect.right + 3.0f, l.bar_rect.bottom - 10.0f),
+                             brush.Get(), 1.0f);
+            }
 
             // Toolbar buttons.
             for (const auto& item : l.bar_items) {
@@ -944,6 +1124,17 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
                 else if (item.id == ID_MENU_CONTROL) active = (open_menu_ == MenuKind::Control);
                 else if (item.id == ID_MENU_SHORTCUTS) active = (open_menu_ == MenuKind::Shortcuts);
                 else if (item.id == ID_MENU_AUDIO) active = (open_menu_ == MenuKind::Audio) || state_.audio_muted;
+                else if (item.id == ID_MENU_MORE) {
+                    active = (open_menu_ == MenuKind::More) ||
+                             (open_menu_ == MenuKind::Display &&
+                              std::find(l.overflow_ids.begin(), l.overflow_ids.end(), ID_MENU_DISPLAY) != l.overflow_ids.end()) ||
+                             (open_menu_ == MenuKind::Control &&
+                              std::find(l.overflow_ids.begin(), l.overflow_ids.end(), ID_MENU_CONTROL) != l.overflow_ids.end()) ||
+                             (open_menu_ == MenuKind::Shortcuts &&
+                              std::find(l.overflow_ids.begin(), l.overflow_ids.end(), ID_MENU_SHORTCUTS) != l.overflow_ids.end()) ||
+                             (open_menu_ == MenuKind::Audio &&
+                              std::find(l.overflow_ids.begin(), l.overflow_ids.end(), ID_MENU_AUDIO) != l.overflow_ids.end());
+                }
                 else if (item.id == ID_PIN) active = pinned_;
 
                 const float irad = 14.0f;
@@ -987,6 +1178,9 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
                 } else if (item.id == ID_MENU_AUDIO) {
                     brush->SetColor(state_.audio_muted ? palette_.danger : (active ? palette_.accent : palette_.ink));
                     draw_text_centered(dc, fmt_regular_.Get(), state_.audio_muted ? L"已静音" : L"声音", item.rect, brush.Get());
+                } else if (item.id == ID_MENU_MORE) {
+                    brush->SetColor(active ? palette_.accent : palette_.ink);
+                    draw_text_centered(dc, fmt_regular_.Get(), L"更多", item.rect, brush.Get());
                 } else if (item.id == ID_PIN) {
                     brush->SetColor(pinned_ ? palette_.accent : palette_.muted);
                     draw_pin_icon(dc, item.rect, pinned_, brush.Get());
@@ -1024,6 +1218,13 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
                     } else if (hov) {
                         brush->SetColor(with_alpha(palette_.ink, palette_.dark ? 0.09f : 0.05f));
                         dc->FillRoundedRectangle(D2D1::RoundedRect(hi.rect, 9.0f, 9.0f), brush.Get());
+                    }
+                    // At tiny widths give the label the entire row; the
+                    // highlighted background still indicates selected items.
+                    if (hi.rect.right - hi.rect.left < 170.0f) {
+                        brush->SetColor(selected ? palette_.accent : palette_.ink);
+                        draw_text_centered(dc, fmt_small_.Get(), label, hi.rect, brush.Get());
+                        return;
                     }
                     const float cy = (hi.rect.top + hi.rect.bottom) * 0.5f;
                     if (selected) {
@@ -1118,13 +1319,28 @@ void PlayerOverlay::render(ID2D1DeviceContext* dc, IDWriteFactory* dwrite,
                     dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knob_x, ty), 7.0f, 7.0f), brush.Get());
                     brush->SetColor(palette_.surface);
                     dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knob_x, ty), 3.0f, 3.0f), brush.Get());
+                } else if (open_menu_ == MenuKind::More) {
+                    if (!l.compact_more) {
+                        brush->SetColor(palette_.muted);
+                        draw_text_left(dc, fmt_small_.Get(), L"更多控制项",
+                                       D2D1::RectF(inner_l, title_top, inner_r, title_top + 16.0f), brush.Get());
+                    }
+                    for (const auto& hi : l.menu_items) {
+                        if (hi.id == ID_MORE_PERF) draw_row(hi, L"角落性能监控", state_.show_stats_hud ? L"已开启" : L"关闭", state_.show_stats_hud);
+                        else if (hi.id == ID_MORE_DISPLAY) draw_row(hi, L"画面", L"›", false);
+                        else if (hi.id == ID_MORE_CONTROL) draw_row(hi, L"操控", L"›", false);
+                        else if (hi.id == ID_MORE_SHORTCUTS) draw_row(hi, L"组合键", L"›", false);
+                        else if (hi.id == ID_MORE_AUDIO) draw_row(hi, L"声音", state_.audio_muted ? L"已静音 ›" : L"›", state_.audio_muted);
+                        else if (hi.id == ID_MORE_PIN) draw_row(hi, L"固定顶部控制栏", pinned_ ? L"已固定" : L"自动收起", pinned_);
+                        else if (hi.id == ID_MORE_MINIMIZE) draw_row(hi, L"最小化窗口", L"", false);
+                    }
                 }
             }
         }
     }
 
     // 4. Centered Top Toast Notification.
-    if (toast_visible_ && !toast_text_.empty()) {
+    if (toast_visible_ && !toast_text_.empty() && open_menu_ != MenuKind::More) {
         const float tw = std::min(w_dip - 40.0f, std::max(180.0f, static_cast<float>(toast_text_.size()) * 11.5f + 44.0f));
         const float th = 34.0f;
         const float ty = (expanded_ && !state_.relative_mouse) ? 62.0f : 22.0f;
