@@ -71,7 +71,7 @@ Android 通过同一条双向 TLS 控制通道查询和切换防窥。Windows �
 
 Windows 的 Intel Quick Sync 会话使用独立的 D3D 设备在后台准备替换编码器。码率、帧率和尺寸请求共用一个待处理位置。新编码器输出与当前帧序号一致的关键帧后，主机才切换编码器并确认参数。准备失败或超时则继续使用原编码器。只有尺寸改变才更新指针映射，只有帧率改变才调整采集节奏。音频、输入和防窥心跳继续使用原会话。
 
-Android 分别探测各项能力，按请求编号匹配回执。打开画面设置时会重试临时失败的查询，切换显示器或防窥状态后重新探测。设置请求超时后会查询实际值。一次应用多项设置时，降帧先于调整尺寸，升帧在尺寸切换后执行，最后调整码率。每步完成后才发下一条请求。当前会话不支持切换时可将设置保存至下次连接。[Sunshine 补丁](../integrations/sunshine/live-settings.patch) · [Moonlight 控制通道](../apps/android/moonlight-common-live-settings.patch) · [Android 请求处理](../apps/android/src/main/java/com/limelight/FlashLinkLiveSetting.java)
+Android 分别探测各项能力，按请求编号匹配回执。打开画面设置时会重试临时失败的查询，切换显示器或防窥状态后重新探测。设置请求超时后会查询实际值。一次应用多项设置时，降帧先于调整尺寸，升帧在尺寸切换后执行，最后调整码率。每步完成后才发下一条请求。当前会话不支持切换时可将设置保存至下次连接。[Sunshine 补丁](../integrations/sunshine/live-settings.patch) · [公共核心控制通道](../engines/client-core/src/ControlStream.c) · [Android 请求处理](../apps/android/src/main/java/com/limelight/FlashLinkLiveSetting.java)
 
 ## 串流中的系统指针
 
@@ -137,4 +137,6 @@ ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机�
 
 Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译定制引擎。引擎嵌入 UTF-8 清单，通过 Windows 宽字符命令行读取路径，文件操作保留 Unicode。主机在普通引擎就绪前持续读取标准输出和标准错误，提前退出时提取本次启动的错误摘要。打包工具校验官方资源包和引擎构建记录，将引擎及归档的 SHA-256 编入 Rust 主程序，再生成单文件 EXE 和便携 ZIP。两种发行格式都内置同一套 Flutter 控制面板。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [引擎补丁](../integrations/sunshine/live-settings.patch) · [启动日志](../crates/host-windows/src/engine_log.rs) · [Windows 打包](../crates/host-windows/bundle.py)
 
-Android 构建脚本从固定提交的 Moonlight Android `v12.1` 应用补丁，将 Flutter AAR、Rust 动态库和 Moonlight 原生库打进同一个 APK。[Android 构建](../apps/android/build.py)
+Android 与 Windows 播放器直接编译 [FlashLink 客户端公共核心](../engines/client-core/README.md)。两个平台共用建流、加密控制消息、端口偏移、音视频收包和纠错实现。Android 通过 [NDK 构建](../engines/client-core/Android.mk) 将静态库链接进 JNI，Windows 通过 [CMake](../tools/win-player/CMakeLists.txt) 将其链接进播放器。平台各自负责解码、渲染和输入适配。
+
+[Android 构建脚本](../apps/android/build.py) 继续对固定版本的 Moonlight Android `v12.1` 外壳应用两份补丁，将 Flutter AAR、Rust 动态库和 JNI 库打进同一个 APK。客户端公共核心与配套 ENet 直接来自仓库，修改协议时无需重建外壳补丁。

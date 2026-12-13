@@ -58,6 +58,7 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             apps/android
+            engines/client-core
             crates
             integrations/sunshine
             release
@@ -76,6 +77,11 @@ jobs:
           for test in "${tests[@]}"; do
             java -ea -cp "$classes" "com.limelight.$(basename "$test" .java)"
           done
+      - name: Test the shared client core
+        run: |
+          cmake -S engines/client-core/tests -B target/client-core-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/client-core-tests --parallel 4
+          ctest --test-dir target/client-core-tests --output-on-failure
       - name: Check changed streaming engine patches
         run: |
           changed() {

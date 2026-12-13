@@ -156,6 +156,7 @@
 
 * [使用说明（docs/usage.md）](docs/usage.md) — 配对、跨网连接、手势表、防窥、排查、卸载与[从源码构建](docs/usage.md#从源码构建)
 * [跨网与服务端部署（tools/wan-probe/README.md）](tools/wan-probe/README.md) — 自建信令服务器与个人 TURN 中继部署指南
+* [客户端公共核心（engines/client-core）](engines/client-core/README.md) — Android 和 Windows 控制端共用的协议源码及测试
 * [技术架构（docs/architecture.md）](docs/architecture.md) — 双端模块、协议与会话控制说明
 * [发布流程（docs/releasing.md）](docs/releasing.md) — 版本管理与签名清单发布流程
 

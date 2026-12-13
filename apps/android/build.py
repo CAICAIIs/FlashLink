@@ -19,8 +19,13 @@ import zipfile
 ANDROID = Path(__file__).resolve().parent
 ROOT = ANDROID.parents[1]
 PIN = "1b1b100e63e8ffcf1496e324ff7b57ee9f2db2a9"
-COMMON_PIN = "8af4562af672dd6b9ed28553ead172984fd9a683"
-COMMON = Path("app/src/main/jni/moonlight-core/moonlight-common-c")
+CLIENT_CORE = ROOT / "engines/client-core"
+CORE_NOTICES = {
+    "client-core-GPLv3.txt": CLIENT_CORE / "LICENSE.txt",
+    "client-core-ENet.txt": CLIENT_CORE / "enet/LICENSE",
+    "client-core-ReedSolomon.txt": CLIENT_CORE / "reedsolomon/LICENSE",
+    "client-core-UPSTREAM.md": CLIENT_CORE / "UPSTREAM.md",
+}
 ORIGIN = "https://github.com/moonlight-stream/moonlight-android.git"
 MODULE = ROOT / "apps/flashlink"
 ANDROID_TARGETS = {
@@ -37,10 +42,10 @@ def run(args, cwd, env=None):
     subprocess.run(list(map(str, args)), cwd=cwd, env=env, check=True)
 
 
-def check_revision(host, expected=PIN):
+def check_revision(host):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=host, text=True).strip()
-    if revision != expected:
-        raise ValueError(f"Unexpected Moonlight revision {revision}; expected {expected}.")
+    if revision != PIN:
+        raise ValueError(f"Unexpected Moonlight revision {revision}; expected {PIN}.")
 
 
 def apply_patch(host, patch, *options):
@@ -64,30 +69,25 @@ def verify_patches(host, *patches):
 
 
 def prepare(output, origin, wan_config=DEFAULT_WAN_CONFIG):
-    android_patch, bridge_patch, common_patch = [
+    # Only the Android shell is cached. ndk-build reads the shared core in place.
+    android_patch, bridge_patch = [
         (ANDROID / name).read_bytes().replace(b"\r\n", b"\n") for name in
-        ("moonlight-v12.1.patch", "moonlight-live-settings.patch", "moonlight-common-live-settings.patch")]
-    suffix = hashlib.sha256(android_patch + bridge_patch + common_patch).hexdigest()[:16]
+        ("moonlight-v12.1.patch", "moonlight-live-settings.patch")]
+    suffix = hashlib.sha256(android_patch + bridge_patch).hexdigest()[:16]
     host = output / f"moonlight-{PIN[:8]}-{suffix}"
     output.mkdir(parents=True, exist_ok=True)
     if host.exists():
         if not (host / ".git/flashlink-generated").is_file():
             raise ValueError(f"Unmanaged source directory: {host}. Choose another --output.")
         check_revision(host)
-        check_revision(host / COMMON, COMMON_PIN)
         verify_patches(host, android_patch, bridge_patch)
-        verify_patches(host / COMMON, common_patch)
     else:
         with tempfile.TemporaryDirectory(dir=output) as tmp:
             checkout = Path(tmp) / "moonlight"
             run(["git", "clone", "--depth", "1", "--branch", "v12.1", origin, checkout], ROOT)
             check_revision(checkout)
-            run(["git", "submodule", "update", "--init", "--recursive"], checkout)
-            common = checkout / COMMON
-            check_revision(common, COMMON_PIN)
             apply_patch(checkout, android_patch)
             apply_patch(checkout, bridge_patch)
-            apply_patch(common, common_patch)
             (checkout / ".git/flashlink-generated").touch()
             checkout.rename(host)
     assets = host / "app/src/main/assets/licenses"
@@ -97,6 +97,8 @@ def prepare(output, origin, wan_config=DEFAULT_WAN_CONFIG):
     shutil.copy2(PLEX_LICENSE, assets)
     shutil.copy2(host / "LICENSE.txt", assets / "Moonlight-GPLv3.txt")
     shutil.copy2(ANDROID / "NOTICE.txt", assets / "FlashLink-Moonlight.txt")
+    for name, source in CORE_NOTICES.items():
+        shutil.copy2(source, assets / name)
     shutil.copy2(ROOT / "release/update-key.der", assets.parent / "flashlink-update-key.der")
     shutil.copy2(wan_config, assets.parent / "wan-service.json")
     return host
@@ -315,7 +317,7 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
     product = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["android"]
     run([gradle, f":app:assembleNonRoot{variant.title()}", f"-PflashlinkNdkVersion={version}",
          f"-PflashlinkVersionName={product['version']}", f"-PflashlinkVersionCode={product['build']}", f"-PflashlinkAbi={abi}",
-         f"-PflashlinkJavaSrc={ANDROID / 'src/main/java'}",
+         f"-PflashlinkJavaSrc={ANDROID / 'src/main/java'}", f"-PflashlinkClientCore={CLIENT_CORE.as_posix()}",
          f"-PflashlinkFlutterArtifact={artifact}", f"-PflashlinkFlutterRepo={repo}"], host)
     suffix = "-unsigned" if signing_config else ""
     apk = host / f"app/build/outputs/apk/nonRoot/{variant}/app-nonRoot-{variant}{suffix}.apk"
@@ -328,6 +330,9 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
             raise ValueError("APK update verification key does not match this release")
         if package.read("assets/wan-service.json") != wan_config.read_bytes():
             raise ValueError("APK WAN service config does not match this release")
+        for name, source in CORE_NOTICES.items():
+            if package.read(f"assets/licenses/{name}") != source.read_bytes():
+                raise ValueError(f"APK client core notice mismatch: {name}")
         for notice in notices.glob("*.txt"):
             if package.read(f"assets/licenses/wan/{notice.name}") != notice.read_bytes():
                 raise ValueError(f"APK WAN license mismatch: {notice.name}")

@@ -20,6 +20,13 @@ IBM Plex Sans SC & IBM Plex Mono fonts
   Version 1.1 (OFL-1.1), reproduced in licenses/IBM-Plex-OFL-1.1.txt.
   Upstream source: https://github.com/IBM/plex.
 
+FlashLink Windows player
+  The player uses FlashLink's shared client core in engines/client-core,
+  derived from moonlight-common-c. See licenses/player/client-core-UPSTREAM.md
+  for source revisions and modifications. The licenses/player directory
+  includes the licenses for moonlight-common-c, ENet, Reed-Solomon, Opus
+  and Mbed TLS.
+
 Sunshine
   Developed by the Sunshine authors and contributors.
   Release: v2026.914.233613

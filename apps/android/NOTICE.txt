@@ -15,7 +15,7 @@ revision as the APK in install/ at https://github.com/RicardoMin/FlashLink.
 FlashLink Android integrates Moonlight Android v12.1 (GPLv3).
 Upstream source and copyright notices:
 https://github.com/moonlight-stream/moonlight-android/tree/1b1b100e63e8ffcf1496e324ff7b57ee9f2db2a9
-Moonlight's pinned moonlight-common-c revision:
+FlashLink's shared client core in engines/client-core/ is based on moonlight-common-c:
 https://github.com/moonlight-stream/moonlight-common-c/tree/8af4562af672dd6b9ed28553ead172984fd9a683
 
 FlashLink modifications, 2026-11-23: use a separate application ID and Flutter launcher,
@@ -34,7 +34,11 @@ bridge and the pinned moonlight-common-c encrypted control stream.
 renderer pacing updates and seamless display refresh requests on Android.
 2026-12-12: replace the Moonlight settings entry with FlashLink playback,
 peripheral and advanced preferences shared with the in-stream controls.
-The integration patches and their build script are under apps/android/.
+2026-12-13: build the shared FlashLink client core directly from engines/client-core/,
+including live controls, port offsets and the RTSP length fix. The Android shell
+patches and build script remain under apps/android/. See assets/licenses/client-core-UPSTREAM.md
+for source revisions, and client-core-GPLv3.txt, client-core-ENet.txt and
+client-core-ReedSolomon.txt in the same directory for license texts.
 FlashLink also supports adaptive H.264 resolution changes and confirms the new
 dimensions when a decoded output buffer is submitted to the display.
 Distributors of the combined APK should provide the complete corresponding source

@@ -139,11 +139,11 @@ def main():
         build = runpy.run_path(str(android / "build.py"))
         check_series(build["ORIGIN"], build["PIN"],
                      [android / "moonlight-v12.1.patch", android / "moonlight-live-settings.patch"],
-                     verify=lambda repository: check_moonlight_tree(repository,
-                                                                                build["MOONLIGHT_BRAND_RESOURCES"]))
+                     verify=lambda repo: check_moonlight_tree(repo, build["MOONLIGHT_BRAND_RESOURCES"]))
         check_brand_resources(build)
-        check_series("https://github.com/moonlight-stream/moonlight-common-c.git", build["COMMON_PIN"],
-                     [android / "moonlight-common-live-settings.patch"])
+        for notice in build["CORE_NOTICES"].values():
+            if not notice.is_file() or not notice.stat().st_size:
+                raise ValueError(f"Missing client core notice: {notice}")
 
 
 if __name__ == "__main__":
