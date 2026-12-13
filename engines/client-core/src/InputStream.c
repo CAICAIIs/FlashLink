@@ -246,7 +246,6 @@ static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
                                                         moreData);
         if (err < 0) {
             Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", (int) err);
-            ListenerCallbacks.connectionTerminated(err);
             return false;
         }
     }
@@ -297,7 +296,6 @@ static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
                                                             moreData);
             if (err < 0) {
                 Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", (int) err);
-                ListenerCallbacks.connectionTerminated(err);
                 return false;
             }
         }

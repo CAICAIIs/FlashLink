@@ -40,6 +40,22 @@ int main(void) {
     assert(sealed != NULL);
     assert(sealedLength == plainLength + (int)sizeof(*sealed));
     assert(BE32(sealed->typeAndLength) == (ENCRYPTED_RTSP_BIT | (uint32_t)plainLength));
+
+    // EOF/truncation before the declared record ends is a transport loss.
+    // A complete record with an invalid authentication tag is terminal.
+    RTSP_MESSAGE response;
+    int error = -1;
+    assert(!unsealRtspMessage(NULL, 0, &response, &error) && error == ECONNRESET);
+    error = -1;
+    assert(!unsealRtspMessage((char*)sealed, sealedLength - 1, &response, &error));
+    assert(error == ECONNRESET);
+    decryptionCtx = PltCreateCryptoContext();
+    assert(decryptionCtx != NULL);
+    error = -1;
+    sealed->tag[0] ^= 1;
+    assert(!unsealRtspMessage((char*)sealed, sealedLength, &response, &error));
+    assert(error == -1);
+    PltDestroyCryptoContext(decryptionCtx);
     free(sealed);
     PltDestroyCryptoContext(encryptionCtx);
     freeMessage(&request);

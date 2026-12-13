@@ -2,14 +2,19 @@
 cmake_minimum_required(VERSION 3.24)
 project(flashlink_win_player LANGUAGES C CXX)
 
-# Keep the foreground keyboard path testable on Windows without downloading
+# Keep keyboard and connection handling testable on Windows without downloading
 # codecs, starting a stream or installing a system keyboard hook.
-option(FLASHLINK_KEYBOARD_TESTS_ONLY "Build just the Windows keyboard tests" OFF)
+option(FLASHLINK_KEYBOARD_TESTS_ONLY "Build just the lightweight Windows player tests" OFF)
+set(client_core "${CMAKE_CURRENT_SOURCE_DIR}/../../engines/client-core")
+add_executable(test_connection_events EXCLUDE_FROM_ALL test_connection_events.cpp)
+target_compile_features(test_connection_events PRIVATE cxx_std_17)
+target_include_directories(test_connection_events PRIVATE "${client_core}/src")
 add_executable(test_keyboard EXCLUDE_FROM_ALL test_keyboard.cpp)
 target_compile_features(test_keyboard PRIVATE cxx_std_17)
 target_compile_definitions(test_keyboard PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(test_keyboard PRIVATE user32 imm32)
 if(MSVC)
+    target_compile_options(test_connection_events PRIVATE /utf-8)
     target_compile_options(test_keyboard PRIVATE /utf-8)
 endif()
 if(FLASHLINK_KEYBOARD_TESTS_ONLY)
@@ -37,7 +42,6 @@ endif()
 FetchContent_MakeAvailable(mbedtls)
 
 set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
-set(client_core "${CMAKE_CURRENT_SOURCE_DIR}/../../engines/client-core")
 add_subdirectory("${client_core}" client-core)
 
 set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)

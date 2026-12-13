@@ -25,6 +25,13 @@ source tree. Port offsets default to zero. Control result callbacks are optional
 The RTSP parser checks the channel count before writing the Opus mapping.
 FlashLink builds the library statically via CMake or ndk-build.
 
+The termination callback keeps its original error code. During that callback
+`LiWasControlStreamLost()` identifies unexpected control transport failures.
+An empty or truncated encrypted RTSP reply reports a connection reset so that
+the player can distinguish transport loss from a failed authentication tag.
+The video receive loop uses a single ten-second budget for the first complete
+key frame, including periods of silence after an incomplete frame.
+
 Review upstream fixes against the pinned revisions above. Keep imports separate
 from local protocol changes, update this record and the packaged notices, and
 test both clients before updating a release. The corresponding source and build

@@ -506,8 +506,7 @@ public final class FlashLinkGame extends Game {
         if (startedAt == 0 || activeQuality == null || tools != null || isFinishing() || isDestroyed()
                 || settingSender.isShutdown()) return;
         FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "first_frame_presented");
-        FlashLinkWanSettings.record(this, getIntent().getStringExtra(FlashLinkActivity.ID),
-                getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
+        FlashLinkWanSettings.record(this, getIntent());
         startupDiagnostic = null;
         dismissConnectionProgress();
         // The connecting screen owned window focus, so pointer capture has to be re-armed.
@@ -921,7 +920,7 @@ public final class FlashLinkGame extends Game {
         boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
         if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
             runOnUiThread(this::switchToIce);
-        } else if (recoveryDeadline > 0 && ports != 0 && (error == 0 || FlashLinkReconnect.transportLost(error))) {
+        } else if (recoveryDeadline > 0 && ports != 0 && FlashLinkReconnect.retryRecoveryHandshake(error)) {
             runOnUiThread(this::transportInterrupted);
         } else {
             timer.removeCallbacks(expire);

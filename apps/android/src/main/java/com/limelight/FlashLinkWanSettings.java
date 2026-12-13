@@ -8,6 +8,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.Intent;
 import android.net.Uri;
 import android.content.SharedPreferences;
 import android.text.InputType;
@@ -27,13 +28,22 @@ final class FlashLinkWanSettings {
         return context.getSharedPreferences("flashlink-wan-routes", Context.MODE_PRIVATE);
     }
 
-    static FlashLinkWanAddress address(Context context, String id, int port) {
-        String value = prefs(context).getString("address-" + id, "");
-        return value.isEmpty() ? null : FlashLinkWanAddress.parse(value, port);
+    static String address(Context context, String id) {
+        return prefs(context).getString("address-" + id, "");
     }
 
-    static void record(Context context, String id, String route) {
-        if (id != null && route != null) prefs(context).edit().putString("last-" + id, route).apply();
+    static String lastEndpoint(Context context, String id) {
+        return prefs(context).getString("endpoint-" + id, "");
+    }
+
+    static void record(Context context, Intent game) {
+        String id = game.getStringExtra(FlashLinkActivity.ID);
+        String route = game.getStringExtra(ROUTE);
+        if (id == null || route == null) return;
+        // A bridge address is a transient loopback listener, never a direct candidate.
+        String endpoint = game.hasExtra(FlashLinkGame.WAN_BRIDGE) ? "" :
+                game.getStringExtra(Game.EXTRA_HOST) + ":" + game.getIntExtra(Game.EXTRA_PORT, 0);
+        prefs(context).edit().putString("last-" + id, route).putString("endpoint-" + id, endpoint).apply();
     }
 
     static void copyDiagnostic(Context context, String id) {

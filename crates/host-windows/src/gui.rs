@@ -764,6 +764,12 @@ pub fn window(options: Options) -> Result<(), String> {
             return bridge_loop(main, options, state, bridge, frontend, &exe);
         }
     }
+    // The native fallback has no controller. A failed panel handshake cannot
+    // complete a controller-only update trial, so let the installer roll back.
+    if std::env::var_os("FLASHLINK_UPDATE_BOOT").is_some() && !ui_bridge::load_host_enabled(&dir) {
+        unsafe { DestroyWindow(main) };
+        return Ok(());
+    }
     let normal = Font::new(16, false);
     let button_font = Font::new(15, false);
     let button_bold = Font::new(15, true);

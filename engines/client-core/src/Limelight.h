@@ -397,6 +397,11 @@ typedef void(*ConnListenerConnectionStarted)(void);
 // to LiStopConnection() or LiInterruptConnection().
 typedef void(*ConnListenerConnectionTerminated)(int errorCode);
 
+// Only true inside a connectionTerminated callback caused by unexpected
+// control transport loss. The callback still receives the original socket
+// error (or -1 for a disconnect), which by itself does not identify the cause.
+bool LiWasControlStreamLost(void);
+
 // This error code is passed to ConnListenerConnectionTerminated() when the stream
 // is being gracefully terminated by the host. It usually means the app on the host
 // PC has exited.

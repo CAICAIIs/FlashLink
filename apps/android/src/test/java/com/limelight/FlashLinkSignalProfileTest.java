@@ -32,6 +32,12 @@ public final class FlashLinkSignalProfileTest {
         FlashLinkSignalProfile ipv6 = new FlashLinkSignalProfile("https://[2001:db8::1]/",
                 stun, "stun:[2001:db8::2]", pin, pem);
         assert ipv6.alternate.equals("stun:[2001:db8::2]");
+        FlashLinkReconnect retry = new FlashLinkReconnect();
+        retry.playbackScope = FlashLinkReconnect.scope("host", "uuid", "client", "uid", first, null, "");
+        assert retry.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid",
+                new FlashLinkSignalProfile(url, stun, "", pin, pem), null, ""));
+        assert !retry.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", ipv6, null, ""));
+        assert !retry.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, null, ""));
         for (String origin : new String[]{"http://signal.example", url + "?x", url + "/path", url + "#x",
                 "https://user@signal.example", "https://example:0", "https://example:65536", "https://example:"})
             reject(origin, stun, "", pin, pem);

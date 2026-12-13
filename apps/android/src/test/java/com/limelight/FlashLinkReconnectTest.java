@@ -3,7 +3,58 @@ package com.limelight;
 
 /** Host-JVM regression test for the exact recovery policy used by the Android APK. */
 public final class FlashLinkReconnectTest {
-    public static void main(String[] args) {
+    private static void registration() throws Exception {
+        FlashLinkReconnect recovery = new FlashLinkReconnect();
+        FlashLinkTurn automatic = new FlashLinkTurn("turn.test", 3478, "user", "secret", false);
+        FlashLinkTurn required = new FlashLinkTurn("turn.test", 3478, "user", "secret", true);
+        byte[] original = FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, automatic, "");
+        assert !recovery.samePlayback(original);
+        recovery.playbackScope = original;
+        assert recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, automatic, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("other", "uuid", "client", "uid", null, automatic, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "new", "client", "uid", null, automatic, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "new", "uid", null, automatic, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "new", null, automatic, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, required, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, null, ""));
+        assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, automatic, "pc.test"));
+
+        assert !recovery.retryLocate("locate", 404, 0, false); // First connection
+        recovery.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        assert !recovery.retryLocate("locate", 404, 750, true); // Cancelled
+        assert !recovery.retryLocate("offer", 404, 750, false);
+        assert !recovery.retryLocate("read", 404, 750, false);
+        for (int status : new int[]{400, 401, 403, 409}) {
+            assert !recovery.retryLocate("locate", status, 750, false);
+        }
+        assert !recovery.waitingForRegistration();
+        long now = 750;
+        for (long expected : new long[]{1500, 3000, 4000, 4000}) {
+            recovery.attempts++;
+            assert recovery.retryLocate("locate", 404, now, false);
+            assert recovery.waitingForRegistration() && recovery.nextDelay(now) == expected;
+            now += expected;
+        }
+        // Host registered on the next 9 s poll. Proceed to a fresh offer within the same budget.
+        recovery.located();
+        assert !recovery.waitingForRegistration() && recovery.deadline == 65000;
+
+        recovery.interrupted(0, 65000);
+        now = 750;
+        for (int i = 0; i < 8; i++) {
+            recovery.attempts++;
+            assert recovery.retryLocate("locate", 404, now, false);
+            now += recovery.nextDelay(now);
+        }
+        assert now < recovery.deadline && !recovery.retryLocate("locate", 404, now, false);
+        recovery.interrupted(0, 15000);
+        recovery.attempts = 3;
+        assert !recovery.retryLocate("locate", 404, 11000, false); // No time for the next backoff
+        assert !recovery.retryLocate("locate", 404, 15000, false);
+    }
+
+    public static void main(String[] args) throws Exception {
+        registration();
         FlashLinkReconnect.PlaybackLoss wan = new FlashLinkReconnect.PlaybackLoss();
         wan.record(5000, 1000, 0, true);
         assert wan.takeDeadline(true) == 70000;
@@ -45,11 +96,18 @@ public final class FlashLinkReconnectTest {
         }
         assert FlashLinkReconnect.retryPublicHandshake(false, true, 110); // ENet timeout
         assert FlashLinkReconnect.retryPublicHandshake(true, false, 111); // RTSP connection refused
-        assert FlashLinkReconnect.retryPublicHandshake(true, false, -1); // Partial encrypted RTSP reply
+        assert FlashLinkReconnect.retryPublicHandshake(true, false, 104); // Truncated encrypted RTSP reply
+        assert !FlashLinkReconnect.retryPublicHandshake(true, false, -1); // Authentication or protocol error
         assert !FlashLinkReconnect.retryPublicHandshake(false, true, -1);
         assert !FlashLinkReconnect.retryPublicHandshake(false, false, 110);
         for (int code : new int[]{0, 401, 403, 500, -101}) {
             assert !FlashLinkReconnect.retryPublicHandshake(true, false, code);
+        }
+        assert FlashLinkReconnect.retryRecoveryHandshake(104);
+        assert FlashLinkReconnect.retryRecoveryHandshake(110);
+        assert FlashLinkReconnect.retryRecoveryHandshake(0);
+        for (int code : new int[]{-1, -101, 401, 403, 500}) {
+            assert !FlashLinkReconnect.retryRecoveryHandshake(code);
         }
         // With only the public video port blocked, audio starts normally. ENet (-1) or
         // the loss-stats sender (EAGAIN) can beat the video thread's timeout (-100).

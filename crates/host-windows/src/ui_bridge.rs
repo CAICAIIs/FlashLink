@@ -767,7 +767,7 @@ struct HostModePref {
     host_enabled: bool,
 }
 
-fn load_host_enabled(dir: &Path) -> bool {
+pub(crate) fn load_host_enabled(dir: &Path) -> bool {
     match fs::read(dir.join(HOST_MODE_FILE)) {
         Ok(bytes) => serde_json::from_slice::<HostModePref>(&bytes).is_ok_and(|p| p.host_enabled),
         Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -1514,6 +1514,16 @@ impl Session {
                 snapshot: Box::new(snapshot),
             });
         }
+        // Controller-only trials have no worker to emit Online or Paused. Confirm
+        // after sending the initialized client snapshot to the authenticated panel.
+        // A failed write closes the bridge, so exit and let the installer roll back.
+        if self.testing_startup && !self.state.host_enabled && !self.quit {
+            if self.state.client.is_some() && self.ui_attached() {
+                self.acknowledge_startup();
+            } else {
+                self.quit = true;
+            }
+        }
         if disconnected {
             self.bridge.take();
             self.frontend.take();
@@ -1581,6 +1591,89 @@ mod tests {
         fs::write(dir.join(HOST_MODE_FILE), b"{").unwrap();
         assert!(!load_host_enabled(&dir));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn update_trial(name: &str, enabled: bool, check: impl FnOnce(&mut Session)) {
+        let root = temp_dir(name);
+        let profile = root.join("DemoHost");
+        save_host_enabled(&profile, enabled).unwrap();
+        let options = Options {
+            state_dir: Some(profile.clone()),
+            ..Options::default()
+        };
+        let mut state = State::new("pc".into());
+        state.host_enabled = load_host_enabled(&profile);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let token = new_token().unwrap();
+        writeln!(peer, "{}", hello(&token, PROTOCOL)).unwrap();
+        let bridge = Bridge::from_stream(
+            listener.accept().unwrap().0,
+            &token,
+            state.snapshot(),
+            HANDSHAKE,
+        )
+        .unwrap();
+        let mut session = Session::start_host(options, state, |_, _| {
+            assert!(enabled, "controller-only trials must not start the host");
+            (mpsc::channel().0, thread::spawn(|| {}))
+        });
+        session.bridge = Some(bridge);
+        session.testing_startup = true;
+        session.ui_visible = false;
+        check(&mut session);
+        session.finish().unwrap();
+        assert!(profile.join(HOST_MODE_FILE).is_file());
+        assert_eq!(load_host_enabled(&profile), enabled);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_trial_controller_acknowledges_without_a_host_event() {
+        update_trial("trial-controller", false, |session| {
+            assert!(session.state.client.is_some());
+            assert!(!session.tick());
+            assert!(!session.testing_startup);
+        });
+    }
+
+    #[test]
+    fn update_trial_controller_keeps_rollback_armed_when_panel_is_lost() {
+        update_trial("trial-disconnected", false, |session| {
+            session
+                .bridge
+                .as_ref()
+                .unwrap()
+                .closed
+                .store(true, Ordering::SeqCst);
+            assert!(session.tick());
+            assert!(session.testing_startup);
+        });
+    }
+
+    #[test]
+    fn update_trial_host_requires_online_or_paused() {
+        for ready in [online(), Event::Paused(Desktop::Locked)] {
+            update_trial("trial-host", true, |session| {
+                assert!(!session.tick());
+                assert!(session.testing_startup);
+                session.event_tx.send(ready).unwrap();
+                assert!(!session.tick());
+                assert!(!session.testing_startup);
+            });
+        }
+    }
+
+    #[test]
+    fn update_trial_failed_host_quits_without_acknowledging() {
+        update_trial("trial-failed", true, |session| {
+            session
+                .event_tx
+                .send(Event::Failed("startup".into()))
+                .unwrap();
+            assert!(session.tick());
+            assert!(session.testing_startup);
+        });
     }
 
     #[test]

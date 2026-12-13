@@ -35,6 +35,7 @@ import com.limelight.computers.ComputerDatabaseManager;
 import com.limelight.computers.IdentityManager;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.HostHttpResponseException;
+import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
@@ -44,6 +45,13 @@ import com.limelight.utils.ServerHelper;
 import java.io.IOException;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 public final class FlashLinkSessionActivity extends Activity {
     private static final int PLAY_DESKTOP = 71;
@@ -81,6 +89,7 @@ public final class FlashLinkSessionActivity extends Activity {
         applyChrome();
         gameOpen = state != null && state.getBoolean("player");
         useIce = state != null && state.getBoolean("useIce");
+        if (state != null) recovery.playbackScope = state.getByteArray("playbackScope");
         if (gameOpen) return; // Android will deliver the result of the existing child.
         if (state != null && state.getBoolean("recovering")) {
             fail("连接已中断，点返回后可重新连接。");
@@ -505,8 +514,9 @@ public final class FlashLinkSessionActivity extends Activity {
 
     // ---- Connection flow --------------------------------------------------
 
-    private NvHTTP client(ComputerDetails.AddressTuple address, int httpsPort, String uid, X509Certificate cert) throws IOException {
-        NvHTTP http = new NvHTTP(address, httpsPort, uid, cert, PlatformBinding.getCryptoProvider(this));
+    private NvHTTP client(ComputerDetails.AddressTuple address, String uid, X509Certificate cert,
+                          LimelightCryptoProvider identity) throws IOException {
+        NvHTTP http = new NvHTTP(address, address.port - 5, uid, cert, identity);
         current = http;
         if (stopped) throw new IOException("Session closed");
         return http;
@@ -519,12 +529,38 @@ public final class FlashLinkSessionActivity extends Activity {
         }
     }
 
-    private synchronized FlashLinkWanRoute newWanRoute(X509Certificate cert) throws Exception {
+    private synchronized FlashLinkWanRoute newWanRoute(X509Certificate cert, LimelightCryptoProvider identity)
+            throws Exception {
         if (stopped) throw new IOException("Session closed");
         closeWan();
-        wan = new FlashLinkWanRoute(this, cert);
+        wan = new FlashLinkWanRoute(this, cert, identity, recovery);
         attemptedWan = true;
         return wan;
+    }
+
+    private List<ComputerDetails.AddressTuple> knownAddresses(String digest, ComputerDetails saved,
+            ComputerDetails.AddressTuple address, FlashLinkHotspot.LocalRoute discoveredRoute,
+            ComputerDetails.AddressTuple manual) {
+        Set<ComputerDetails.AddressTuple> known = new LinkedHashSet<>();
+        known.add(address);
+        if (saved.localAddress != null) known.add(saved.localAddress);
+        if (manual != null) known.add(manual);
+        if (saved.ipv6Address != null) known.add(saved.ipv6Address);
+        if (saved.remoteAddress != null) known.add(saved.remoteAddress);
+
+        String previous = FlashLinkWanSettings.lastEndpoint(this, digest);
+        Map<ComputerDetails.AddressTuple, Integer> priority = new HashMap<>();
+        for (ComputerDetails.AddressTuple candidate : known) {
+            FlashLinkHotspot.LocalRoute link = address.equals(candidate)
+                    ? discoveredRoute : FlashLinkDiscovery.routeFor(digest, candidate.address);
+            // Snapshot only for sorting. Recheck the route before each actual probe.
+            boolean local = FlashLinkDiscovery.onLocalLink(this, candidate.address, candidate.port, link);
+            priority.put(candidate, FlashLinkWanProbe.addressPriority(candidate.address, candidate.port,
+                    local, previous, candidate.equals(manual)));
+        }
+        List<ComputerDetails.AddressTuple> ordered = new ArrayList<>(known);
+        ordered.sort(Comparator.comparingInt(priority::get));
+        return ordered;
     }
 
     private void connect() {
@@ -550,7 +586,40 @@ public final class FlashLinkSessionActivity extends Activity {
             } catch (Exception unreadable) {
                 throw new UserVisibleError("无法读取此电脑的自建中继设置。请在高级连接设置中重新保存凭据或移除中继。");
             }
-            boolean tryKnownAddresses = FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
+            String uid = new IdentityManager(this).getUniqueId();
+            LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(this);
+            String clientId = FlashLinkConsent.fingerprint(identity.getClientCertificate());
+            String configuredAddress = FlashLinkWanSettings.address(this, digest);
+            FlashLinkSignalProfile signal = null;
+            try {
+                signal = FlashLinkSignalStore.active(this, digest);
+            } catch (Exception invalid) {
+                // Offline LAN connections remain independent of coordinator settings.
+            }
+            database = new ComputerDatabaseManager(this);
+            X509Certificate trusted = null;
+            ComputerDetails saved = null;
+            for (ComputerDetails known : database.getAllComputers()) {
+                if (known.serverCert != null && digest.equals(FlashLinkConsent.fingerprint(known.serverCert))) {
+                    trusted = known.serverCert;
+                    saved = known;
+                    break;
+                }
+            }
+            if (recovery.deadline > 0) {
+                if (saved == null) throw new UserVisibleError(REVOKED);
+                if (!recovery.samePlayback(FlashLinkReconnect.scope(digest, saved.uuid, clientId, uid,
+                        signal, turn, configuredAddress))) {
+                    throw new UserVisibleError("配对身份或连接设置已变更，请从设备列表重新连接。");
+                }
+            }
+            if (saved == null && turn != null && turn.relayOnly) {
+                throw new UserVisibleError("使用自建中继需要已配对的电脑。请检查本机配对记录。");
+            }
+            // A locate miss only retries that lookup, without repeating discovery or trying
+            // another route. Reload the pairing and settings even on those retries.
+            boolean tryKnownAddresses = !recovery.waitingForRegistration()
+                    && FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
             if (recovery.attempts > 1 && tryKnownAddresses) {
                 try {
                     for (java.util.Map<String, String> nearby : FlashLinkDiscovery.scan(this, null, digest)) {
@@ -567,20 +636,6 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
             }
             ComputerDetails.AddressTuple address = new ComputerDetails.AddressTuple(host, port);
-            String uid = new IdentityManager(this).getUniqueId();
-            database = new ComputerDatabaseManager(this);
-            X509Certificate trusted = null;
-            ComputerDetails saved = null;
-            for (ComputerDetails known : database.getAllComputers()) {
-                if (known.serverCert != null && digest.equals(FlashLinkConsent.fingerprint(known.serverCert))) {
-                    trusted = known.serverCert;
-                    saved = known;
-                    break;
-                }
-            }
-            if (saved == null && turn != null && turn.relayOnly) {
-                throw new UserVisibleError("使用自建中继需要已配对的电脑。请检查本机配对记录。");
-            }
             NvHTTP http = null;
             ComputerDetails details = null;
             boolean bridged = false;
@@ -591,16 +646,13 @@ public final class FlashLinkSessionActivity extends Activity {
             if (saved != null) {
                 stage = "验证已配对的电脑";
                 setStage(stage);
-                java.util.LinkedHashSet<ComputerDetails.AddressTuple> candidates = new java.util.LinkedHashSet<>();
-                candidates.add(address);
-                if (saved.localAddress != null) candidates.add(saved.localAddress);
-                FlashLinkWanAddress override = FlashLinkWanSettings.address(this, digest, port);
+                FlashLinkWanAddress override = !tryKnownAddresses || configuredAddress.isEmpty() ? null :
+                        FlashLinkWanAddress.parse(configuredAddress, port);
                 ComputerDetails.AddressTuple manual = override == null ? null :
                         new ComputerDetails.AddressTuple(override.host, override.port);
-                if (manual != null) candidates.add(manual);
-                if (saved.ipv6Address != null) candidates.add(saved.ipv6Address);
-                if (saved.remoteAddress != null) candidates.add(saved.remoteAddress);
-                if (!tryKnownAddresses) candidates.clear();
+                List<ComputerDetails.AddressTuple> candidates = tryKnownAddresses
+                        ? knownAddresses(digest, saved, address, discoveredRoute, manual)
+                        : java.util.Collections.emptyList();
                 boolean revoked = false;
                 for (ComputerDetails.AddressTuple candidate : candidates) {
                     FlashLinkHotspot.LocalRoute candidateRoute = address.equals(candidate)
@@ -609,10 +661,12 @@ public final class FlashLinkSessionActivity extends Activity {
                     boolean localLink = FlashLinkDiscovery.onLocalLink(this, candidate.address, candidate.port, candidateRoute);
                     boolean custom = candidate.equals(manual);
                     setStage(custom ? "验证指定的公网地址" : "尝试已知地址直连");
-                    http = client(candidate, candidate.port - 5, uid, trusted);
+                    http = client(candidate, uid, trusted, identity);
                     ComputerDetails checked;
                     try {
-                        checked = http.getComputerDetails(http.getAuthenticatedServerInfo());
+                        // Limit only the TCP connect on known-address probes. Keep normal read
+                        // timeouts and all TLS, paired-host and audio checks intact.
+                        checked = http.getComputerDetails(http.getAuthenticatedServerInfo(custom ? 2500 : 1200));
                         if (!saved.uuid.equals(checked.uuid)) throw new CertificateException("Unexpected paired computer");
                         // Port forwarding can make the engine reachable while the authenticated
                         // controls still have no route. Keep looking before committing to this peer.
@@ -649,14 +703,14 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (details == null && !revoked) {
                     stage = "协商跨网连接";
                     setStage(stage);
-                    FlashLinkWanRoute attempt = newWanRoute(trusted);
+                    FlashLinkWanRoute attempt = newWanRoute(trusted, identity);
                     attempt.diagnostic.mark(FlashLinkWanProbe.pathFallback(useIce, turn));
-                    address = attempt.open(turn);
+                    address = attempt.open(turn, signal);
                     bridged = true;
                     activeRoute = null;
                     route = attempt.selectedRoute();
                     rememberAddress = false;
-                    http = client(address, address.port - 5, uid, trusted);
+                    http = client(address, uid, trusted, identity);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
                     if (details.pairState != PairingManager.PairState.PAIRED) {
                         throw new UserVisibleError(REVOKED);
@@ -701,7 +755,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 stage = "发送加密授权请求";
                 setStage(stage);
                 X509Certificate leaf = consent.queue(this, host, port, activeRoute);
-                http = client(address, port - 5, uid, null);
+                http = client(address, uid, null, identity);
                 stage = "读取电脑串流信息";
                 setStage(stage);
                 String metadata = http.getServerInfo(false);
@@ -723,7 +777,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
                 trusted = manager.getPairedCert();
                 if (!leaf.equals(trusted)) throw new CertificateException("Pairing certificate mismatch");
-                http = client(address, port - 5, uid, trusted);
+                http = client(address, uid, trusted, identity);
                 stage = "验证配对结果";
                 setStage(stage);
                 details = http.getComputerDetails(http.getAuthenticatedServerInfo());
@@ -733,6 +787,10 @@ public final class FlashLinkSessionActivity extends Activity {
                 handler.removeCallbacks(timeout);
             }
             details.serverCert = trusted;
+            if (recovery.deadline == 0) {
+                recovery.playbackScope = FlashLinkReconnect.scope(digest, details.uuid, clientId, uid,
+                        signal, turn, configuredAddress);
+            }
             details.activeAddress = address;
             details.manualAddress = address;
             String displayName = getIntent().getStringExtra(FlashLinkActivity.NAME);
@@ -904,6 +962,10 @@ public final class FlashLinkSessionActivity extends Activity {
         if (delay < 0) return;
         handler.postDelayed(() -> {
             if (stopped || !resumed) return;
+            if (SystemClock.elapsedRealtime() >= recovery.deadline) {
+                expireRecovery();
+                return;
+            }
             recovery.attempts++;
             Log.i(FlashLinkGame.LOG, "RETRY_ATTEMPT");
             new Thread(this::connect, "FlashLink reconnect").start();
@@ -919,6 +981,7 @@ public final class FlashLinkSessionActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("player", gameOpen);
         state.putBoolean("useIce", useIce);
+        state.putByteArray("playbackScope", recovery.playbackScope);
         state.putBoolean("recovering", recovery.deadline > 0);
         super.onSaveInstanceState(state);
     }

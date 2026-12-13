@@ -2,9 +2,30 @@
 
 static int stage = STAGE_NONE;
 static ConnListenerConnectionTerminated originalTerminationCallback;
-static bool alreadyTerminated;
 static PLT_THREAD terminationCallbackThread;
-static int terminationCallbackErrorCode;
+
+// Control, video and the caller can tear down a connection concurrently.
+// Claim exactly one notification before capturing its source and error.
+#ifdef _MSC_VER
+static LONG alreadyTerminated;
+static __declspec(thread) bool controlStreamLost;
+static bool setTerminated(bool value) {
+    return InterlockedExchange(&alreadyTerminated, value) != 0;
+}
+#else
+#include <stdatomic.h>
+static atomic_bool alreadyTerminated;
+static _Thread_local bool controlStreamLost;
+static bool setTerminated(bool value) {
+    return atomic_exchange(&alreadyTerminated, value);
+}
+#endif
+
+typedef struct {
+    ConnListenerConnectionTerminated callback;
+    int errorCode;
+    bool controlLoss;
+} TERMINATION_NOTIFICATION;
 
 // Common globals
 char* RemoteAddrString;
@@ -73,7 +94,7 @@ void LiInterruptConnection(void) {
 // Stop the connection by undoing the step at the current stage and those before it
 void LiStopConnection(void) {
     // Disable termination callbacks now
-    alreadyTerminated = true;
+    setTerminated(true);
 
     // Set the interrupted flag
     LiInterruptConnection();
@@ -148,40 +169,68 @@ void LiStopConnection(void) {
     }
 }
 
+bool LiWasControlStreamLost(void)
+{
+    return controlStreamLost;
+}
+
 static void terminationCallbackThreadFunc(void* context)
 {
-    // Invoke the client's termination callback
-    originalTerminationCallback(terminationCallbackErrorCode);
+    // Keep the error and its origin together even if a new connection starts
+    // before the detached callback runs.
+    TERMINATION_NOTIFICATION notification = *(TERMINATION_NOTIFICATION*)context;
+    free(context);
+    controlStreamLost = notification.controlLoss;
+    notification.callback(notification.errorCode);
+    controlStreamLost = false;
 }
 
 // This shim callback runs the client's connectionTerminated() callback on a
-// separate thread. This is neccessary because other internal threads directly
+// separate thread. This is necessary because other internal threads directly
 // invoke this callback. That can result in a deadlock if the client
 // calls LiStopConnection() in the callback when the cleanup code
 // attempts to join the thread that the termination callback (and LiStopConnection)
 // is running on.
-static void ClInternalConnectionTerminated(int errorCode)
+static void dispatchTermination(int errorCode, bool controlLoss)
 {
     int err;
 
     // Avoid recursion and issuing multiple callbacks
-    if (alreadyTerminated || ConnectionInterrupted) {
+    if (ConnectionInterrupted || setTerminated(true)) {
         return;
     }
 
-    terminationCallbackErrorCode = errorCode;
-    alreadyTerminated = true;
+    TERMINATION_NOTIFICATION* notification = malloc(sizeof(*notification));
+    if (notification == NULL) {
+        Limelog("Failed to allocate termination notification\n");
+        return;
+    }
+    notification->callback = originalTerminationCallback;
+    notification->errorCode = errorCode;
+    notification->controlLoss = controlLoss;
 
     // Invoke the termination callback on a separate thread
-    err = PltCreateThread("AsyncTerm", terminationCallbackThreadFunc, NULL, &terminationCallbackThread);
+    err = PltCreateThread("AsyncTerm", terminationCallbackThreadFunc, notification, &terminationCallbackThread);
     if (err != 0) {
+        free(notification);
         // Nothing we can safely do here, so we'll just assert on debug builds
         Limelog("Failed to create termination thread: %d\n", err);
         LC_ASSERT(err == 0);
+        return;
     }
 
     // Detach the thread since we never wait on it
     PltDetachThread(&terminationCallbackThread);
+}
+
+static void ClInternalConnectionTerminated(int errorCode)
+{
+    dispatchTermination(errorCode, false);
+}
+
+void notifyControlStreamLoss(int errorCode)
+{
+    dispatchTermination(errorCode, true);
 }
 
 static bool parseRtspPortNumberFromUrl(const char* rtspSessionUrl, uint16_t* port)
@@ -284,7 +333,7 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
         Limelog("RTSP port: %u\n", RtspPortNumber);
     }
 
-    alreadyTerminated = false;
+    setTerminated(false);
     ConnectionInterrupted = false;
     
     // Validate the audio configuration

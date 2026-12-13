@@ -636,7 +636,7 @@ impl SessionContext {
         self.update_session(|s| {
             s.host_id = Some(host_id.to_owned());
             s.host_name = Some(host_name.to_owned());
-            s.route = Some("局域网直连".into());
+            s.route = Some(LAN_ROUTE.into());
             s.stage = "正在验证本机客户端身份…".into();
         });
         let identity = match self.load_identity() {
@@ -693,7 +693,7 @@ impl SessionContext {
                             &record,
                             address,
                             0,
-                            "局域网直连",
+                            LAN_ROUTE,
                             false,
                         ) {
                             self.connect_saved_host(
@@ -744,7 +744,7 @@ impl SessionContext {
             address,
             port,
             0,
-            "局域网直连",
+            LAN_ROUTE,
             None,
         );
     }
@@ -821,57 +821,41 @@ impl SessionContext {
         let turn_cfg = self.turn_config();
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
 
-        // 1. Try fresh LAN discovery first so IP changes on LAN work automatically.
-        // Skip direct LAN/public probes right after WAN pairing or when "always use relay" is on.
-        let mut candidates: Vec<(String, u16, &'static str)> = Vec::new();
-        if !prefer_wan_only && !force_relay {
+        // Forced relay and the first session after WAN pairing skip discovery and direct IPs.
+        let mut candidates = if prefer_wan_only || force_relay {
+            Vec::new()
+        } else {
             self.update_session(|s| s.stage = "正在检查局域网直连…".into());
-            if let Ok(nearby) = discovery::scan_lan(Duration::from_millis(900), None) {
-                if let Some(found) = nearby.into_iter().find(|h| h.id == host_id) {
-                    candidates.push((found.address.to_string(), found.port, "局域网直连"));
-                }
-            }
-            if !lan_address(Some(&saved.address)).is_empty()
-                && !candidates
-                    .iter()
-                    .any(|(a, p, _)| a == &saved.address && *p == saved.port)
-            {
-                let label = saved
-                    .address
-                    .parse::<Ipv4Addr>()
-                    .ok()
-                    .filter(|ip| discovery::is_on_local_link(*ip))
-                    .map_or("IP 直连", |_| "局域网直连");
-                candidates.push((saved.address.clone(), saved.port, label));
-            }
-            if let Some(remote) = &saved.remote_address {
-                if !remote.is_empty() && !candidates.iter().any(|(a, _, _)| a == remote) {
-                    candidates.push((remote.clone(), saved.port, "IP 直连"));
-                }
-            }
-        }
+            let found = discovery::find_host(host_id, Duration::from_millis(900))
+                .ok()
+                .flatten();
+            direct_probes(&saved, found, discovery::is_on_local_link)
+        };
 
         let mut direct_error = None;
         if let Some((addr, port, error)) = failed_direct {
-            candidates.retain(|(other, p, _)| other != addr || *p != port);
+            candidates.retain(|other| other.address != addr || other.port != port);
             direct_error = Some(error);
         }
-        for (addr, port, route_label) in candidates {
+        for candidate in candidates {
             if self.cancelled() {
                 return;
             }
+            let addr = candidate.address;
+            let port = candidate.port;
+            let route_label = candidate.route;
             self.update_session(|s| {
                 s.route = Some(route_label.into());
                 s.stage = format!("正在尝试{route_label}（{addr}）…");
             });
             let gs = GameStreamClient::new(&identity, &addr, port, Some(cert_der.clone()));
-            match gs.server_info_https(Duration::from_secs(3)) {
+            match gs.server_info_https(candidate.timeout) {
                 Ok(info) if info.paired && info.unique_id == saved.uuid => {
                     if self.cancelled() {
                         return;
                     }
                     let mut updated = saved.clone();
-                    if route_label == "局域网直连" {
+                    if route_label == LAN_ROUTE {
                         updated.address = addr.clone();
                         updated.port = port;
                     }
@@ -985,7 +969,7 @@ impl SessionContext {
                 Some(cert_der.clone()),
             );
             let (error, message) = match gs.server_info_https(Duration::from_secs(8)) {
-                Ok(info) if info.paired => {
+                Ok(info) if info.paired && info.unique_id == saved.uuid => {
                     // launch_and_stream returns Err only on transport loss before
                     // the first frame. It handles player failures and exits itself.
                     match self.launch_and_stream(
@@ -1819,6 +1803,74 @@ fn client_device_name() -> String {
     format!("FlashLink Windows {}", name.chars().take(32).collect::<String>())
 }
 
+// These labels are persisted in last_route on first_frame. Distinguish the
+// advertised external IP from a local address reachable via a routed subnet.
+const LAN_ROUTE: &str = "局域网直连";
+const IP_ROUTE: &str = "IP 直连";
+const PUBLIC_ROUTE: &str = "公网地址直连";
+
+struct DirectProbe {
+    address: String,
+    port: u16,
+    route: &'static str,
+    timeout: Duration,
+}
+
+fn direct_probes(
+    saved: &PairedHost,
+    found: Option<FoundHost>,
+    on_link: impl Fn(Ipv4Addr) -> bool,
+) -> Vec<DirectProbe> {
+    let mut probes = Vec::new();
+    if let Some(host) = found {
+        probes.push(DirectProbe {
+            address: host.address.to_string(),
+            port: host.port,
+            route: LAN_ROUTE,
+            timeout: Duration::from_secs(3),
+        });
+    }
+
+    // Prefer the current subnet, then the endpoint that actually produced a frame.
+    // Off-link private addresses can still work over a routed VPN.
+    let local = lan_address(Some(&saved.address));
+    let remote = saved.remote_address.as_deref().unwrap_or_default();
+    let previous = match saved.last_route.as_deref() {
+        Some(LAN_ROUTE | IP_ROUTE) => local.as_str(),
+        Some(PUBLIC_ROUTE) => remote,
+        _ => "",
+    };
+    let mut cached = [local.as_str(), remote].map(|address| {
+        let nearby = address.parse().is_ok_and(&on_link);
+        let last = previous == address;
+        let priority = (!nearby, !last, address == local);
+        let probe = DirectProbe {
+            address: address.to_owned(),
+            port: saved.port,
+            route: if address != local {
+                PUBLIC_ROUTE
+            } else if nearby {
+                LAN_ROUTE
+            } else {
+                IP_ROUTE
+            },
+            timeout: Duration::from_millis(if nearby || last { 1200 } else { 750 }),
+        };
+        (priority, probe)
+    });
+    cached.sort_by_key(|(priority, _)| *priority);
+    for (_, probe) in cached {
+        if !probe.address.is_empty()
+            && !probes
+                .iter()
+                .any(|p| p.address == probe.address && p.port == probe.port)
+        {
+            probes.push(probe);
+        }
+    }
+    probes
+}
+
 fn lan_address(address: Option<&str>) -> String {
     address
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -1846,6 +1898,61 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    fn saved_host() -> PairedHost {
+        serde_json::from_str(
+            r#"{
+                "id":"host","name":"PC","uuid":"uuid","cert_pem":"cert",
+                "address":"192.168.1.20","port":47989,"remote_address":"203.0.113.5"
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn discovered_endpoint_wins_and_is_only_probed_once() {
+        let mut host = saved_host();
+        host.last_route = Some(PUBLIC_ROUTE.into());
+        let fresh = FoundHost {
+            id: host.id.clone(),
+            name: host.name.clone(),
+            address: host.address.parse().unwrap(),
+            port: host.port,
+        };
+        let probes = direct_probes(&host, Some(fresh), |_| false);
+        assert_eq!(probes.len(), 2);
+        assert_eq!(probes[0].address, host.address);
+        assert_eq!(probes[0].route, "局域网直连");
+        assert_eq!(probes[0].timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn current_link_then_last_success_rank_cached_ips_without_discarding_vpn_routes() {
+        let mut host = saved_host();
+        let remote = host.remote_address.clone().unwrap();
+        let probes = direct_probes(&host, None, |_| false);
+        assert_eq!(probes[0].address, remote);
+        assert_eq!(probes[1].address, host.address);
+        assert_eq!(probes[1].timeout, Duration::from_millis(750));
+
+        host.last_route = Some(LAN_ROUTE.into());
+        let vpn = direct_probes(&host, None, |_| false);
+        assert_eq!(vpn[0].address, host.address);
+        assert_eq!(vpn[0].route, "IP 直连");
+        assert_eq!(vpn[0].timeout, Duration::from_millis(1200));
+
+        host.last_route = Some(PUBLIC_ROUTE.into());
+        let local = direct_probes(&host, None, |ip| ip.is_private());
+        assert_eq!(local[0].address, host.address);
+        assert_eq!(local[0].route, "局域网直连");
+        assert_eq!(local[1].route, PUBLIC_ROUTE);
+        assert_eq!(local[1].timeout, Duration::from_millis(1200));
+
+        host.remote_address = None;
+        let removed = direct_probes(&host, None, |_| false);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].address, host.address);
+    }
 
     #[test]
     fn a_one_time_code_is_never_retained_for_replay() {

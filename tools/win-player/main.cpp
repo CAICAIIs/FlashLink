@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "audio_wasapi.hpp"
+#include "connection_events.hpp"
 #include "overlay_d2d.hpp"
 #include "remote_keyboard.hpp"
 #include "video_d3d11.hpp"
@@ -290,22 +291,17 @@ void ar_decode_and_play(char* data, int length) {
 }
 
 // ---- Moonlight connection listener callbacks ----
-bool is_network_stage(int stage) {
-    return stage == STAGE_RTSP_HANDSHAKE || stage == STAGE_NAME_RESOLUTION ||
-           stage == STAGE_CONTROL_STREAM_START;
-}
-
 void cl_stage_starting(int stage) {
     if (g_app && g_app->closing.load()) LiInterruptConnection();
-    emit_event(is_network_stage(stage) ? "network_stage" : "stage",
+    emit_event(PlayerConnection::is_network_stage(stage) ? "network_stage" : "stage",
                std::string("正在建立串流通道：") + LiGetStageName(stage));
 }
 
 void cl_stage_complete(int) {}
 
 void cl_stage_failed(int stage, int error_code) {
-    emit_event(is_network_stage(stage) ? "network_error" : "error", std::string("串流阶段 ") + LiGetStageName(stage) +
-                        " 失败（错误码 " + std::to_string(error_code) + "）。");
+    emit_event(PlayerConnection::stage_transport_failure(stage, error_code) ? "network_error" : "error",
+               std::string("串流阶段 ") + LiGetStageName(stage) + " 失败（错误码 " + std::to_string(error_code) + "）。");
 }
 
 void cl_connection_started() {
@@ -315,15 +311,8 @@ void cl_connection_started() {
 
 void cl_connection_terminated(int error_code) {
     if (g_app) g_app->streaming.store(false, std::memory_order_release);
-    if (error_code == ML_ERROR_GRACEFUL_TERMINATION) {
-        emit_event("closed");
-    } else if (error_code == ML_ERROR_NO_VIDEO_TRAFFIC) {
-        emit_event("network_error", "未收到被控电脑的视频。请检查两端网络和被控电脑的串流服务。");
-    } else if (error_code == ML_ERROR_NO_VIDEO_FRAME) {
-        emit_event("network_error", "未收到完整的视频画面。请检查网络稳定性，或降低串流码率后重试。");
-    } else {
-        emit_event("error", "远程桌面连接已中断（错误码 " + std::to_string(error_code) + "）。");
-    }
+    const auto event = PlayerConnection::termination(error_code, LiWasControlStreamLost());
+    emit_event(event.name, event.message);
     if (g_app && g_app->hwnd) {
         PostMessageW(g_app->hwnd, WM_APP_STREAM_ENDED, 0, 0);
     }

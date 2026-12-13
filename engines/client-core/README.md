@@ -7,11 +7,12 @@ Android 和 Windows 播放器都从本目录编译 `flashlink-client-core`。修
 | 实时码率、帧率、分辨率和光标控制 | [ControlStream.c](src/ControlStream.c) | 注册的可选回调只处理已启用加密控制通道的扩展回执。回执用请求编号关联 |
 | 媒体端口偏移、加密 RTSP 和音频配置 | [RtspConnection.c](src/RtspConnection.c) | 偏移默认为零。Windows 播放器在建连前传入本次桥接偏移 |
 | 视频接收与纠错 | [RtpVideoQueue.c](src/RtpVideoQueue.c)、[reedsolomon](reedsolomon/) | 保留接收、重组与解码之间的边界 |
+| 首帧与连接中断 | [VideoStream.c](src/VideoStream.c)、[Connection.c](src/Connection.c) | 从视频接收循环开始等待完整关键帧，10 秒内未收到视频包返回 `-100`，有包无完整帧返回 `-101`。终止回调内可用 `LiWasControlStreamLost()` 判断是否为控制链路意外中断 |
 | 传输依赖 | [enet](enet/) | 固定版本与公共核心配套，更新前查阅[来源记录](UPSTREAM.md) |
 
 ## 本地验证
 
-从仓库根目录运行。Linux 原生测试需要 CMake、C/C++ 编译器和 OpenSSL 开发包，使用本地数据验证控制回执、未注册回调、端口偏移和加密 RTSP。
+从仓库根目录运行。Linux 原生测试需要 CMake、C/C++ 编译器和 OpenSSL 开发包，使用本地数据验证控制回执、未注册回调、端口偏移、加密 RTSP、控制通道中断和首帧超时。
 
 ```sh
 cmake -S engines/client-core/tests -B target/client-core-tests -DCMAKE_BUILD_TYPE=Release

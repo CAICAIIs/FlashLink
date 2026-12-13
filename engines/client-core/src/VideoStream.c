@@ -17,7 +17,6 @@ static PLT_THREAD receiveThread;
 static PLT_THREAD decoderThread;
 
 static bool receivedDataFromPeer;
-static uint64_t firstDataTimeMs;
 static bool receivedFullFrame;
 
 // We can't request an IDR frame until the depacketizer knows
@@ -40,7 +39,6 @@ void initializeVideoStream(void) {
     RtpvInitializeQueue(&rtpQueue);
     decryptionCtx = PltCreateCryptoContext();
     receivedDataFromPeer = false;
-    firstDataTimeMs = 0;
     receivedFullFrame = false;
 }
 
@@ -89,7 +87,6 @@ static void VideoReceiveThreadProc(void* context) {
     char* encryptedBuffer;
     int queueStatus;
     bool useSelect;
-    int waitingForVideoMs;
     bool encrypted;
 
     encrypted = !!(EncryptionFeaturesEnabled & SS_ENC_VIDEO);
@@ -121,7 +118,7 @@ static void VideoReceiveThreadProc(void* context) {
         encryptedBuffer = NULL;
     }
 
-    waitingForVideoMs = 0;
+    const uint64_t startTimeMs = PltGetMillis();
     while (!PltIsThreadInterrupted(&receiveThread)) {
         PRTP_PACKET packet;
 
@@ -143,43 +140,31 @@ static void VideoReceiveThreadProc(void* context) {
             ListenerCallbacks.connectionTerminated(LastSocketFail());
             break;
         }
-        else if  (err == 0) {
-            if (!receivedDataFromPeer) {
-                // If we wait many seconds without ever receiving a video packet,
-                // assume something is broken and terminate the connection.
-                waitingForVideoMs += UDP_RECV_POLL_TIMEOUT_MS;
-                if (waitingForVideoMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+
+        // Check on every poll, including timeouts after a partial frame.
+        // The first packet must not restart the budget for a complete IDR.
+        if (!receivedFullFrame) {
+            uint64_t elapsedMs = PltGetMillis() - startTimeMs;
+            if (err > 0 && !receivedDataFromPeer) {
+                receivedDataFromPeer = true;
+                Limelog("Received first video packet after %llu ms\n", (unsigned long long)elapsedMs);
+            }
+            if (elapsedMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
+                if (!receivedDataFromPeer) {
                     Limelog("Terminating connection due to lack of video traffic\n");
                     ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_TRAFFIC);
                     break;
                 }
-            }
-            
-            // Receive timed out; try again
-            continue;
-        }
-
-        if (!receivedDataFromPeer) {
-            receivedDataFromPeer = true;
-            Limelog("Received first video packet after %d ms\n", waitingForVideoMs);
-
-            firstDataTimeMs = PltGetMillis();
-        }
-
 #ifndef LC_FUZZING
-        if (!receivedFullFrame) {
-            uint64_t now = PltGetMillis();
-
-            if (now - firstDataTimeMs >= FIRST_FRAME_TIMEOUT_SEC * 1000) {
                 Limelog("Terminating connection due to lack of a successful video frame\n");
                 ListenerCallbacks.connectionTerminated(ML_ERROR_NO_VIDEO_FRAME);
                 break;
+#endif
             }
         }
-#endif
 
         if (err < minSize) {
-            // Runt packet
+            // Receive timeout or runt packet
             continue;
         }
 

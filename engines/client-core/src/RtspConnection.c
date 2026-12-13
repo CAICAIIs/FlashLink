@@ -154,7 +154,7 @@ static char* sealRtspMessage(PRTSP_MESSAGE request, int* messageLen) {
     return (char*)encryptedMessage;
 }
 
-static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE response) {
+static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE response, int* error) {
     char* decryptedMessage;
     int decryptedMessageLen;
     bool success;
@@ -162,6 +162,7 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
     // If the server just closed the connection without responding with anything,
     // there's no point in proceeding any further trying to parse it.
     if (rawMessageLen == 0) {
+        *error = ECONNRESET;
         return false;
     }
 
@@ -174,6 +175,7 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
 
         if (rawMessageLen <= (int)sizeof(ENC_RTSP_HEADER)) {
             Limelog("RTSP encrypted header too small\n");
+            *error = ECONNRESET;
             return false;
         }
 
@@ -188,6 +190,7 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
         len = typeAndLen & ~ENCRYPTED_RTSP_BIT;
         if (len + sizeof(ENC_RTSP_HEADER) > (uint32_t)rawMessageLen) {
             Limelog("Rejecting partial encrypted RTSP message\n");
+            *error = ECONNRESET;
             return false;
         }
         else if (len + sizeof(ENC_RTSP_HEADER) < (uint32_t)rawMessageLen) {
@@ -406,7 +409,9 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
             }
         }
         else {
-            // We successfully connected
+            // Don't let a previous ECONNREFUSED turn a later authentication
+            // or protocol error into a retryable socket failure.
+            *error = -1;
             break;
         }
     } while (connectRetries++ < (RTSP_CONNECT_TIMEOUT_SEC * 1000) / RTSP_RETRY_DELAY_MS && !ConnectionInterrupted);
@@ -477,7 +482,7 @@ static bool transactRtspMessageTcp(PRTSP_MESSAGE request, PRTSP_MESSAGE response
     }
 
     // Decrypt (if necessary) and deserialize the RTSP response
-    ret = unsealRtspMessage(responseBuffer, offset, response);
+    ret = unsealRtspMessage(responseBuffer, offset, response, error);
 
     // Fetch the local address for this socket if it's not populated yet
     if (LocalAddr.ss_family == 0) {

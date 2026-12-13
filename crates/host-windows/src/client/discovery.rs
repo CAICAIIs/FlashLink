@@ -81,7 +81,22 @@ pub fn parse_response(line: &[u8], expected_nonce: &str, source: Ipv4Addr) -> Op
 }
 
 pub fn scan_lan(timeout: Duration, exclude_host_id: Option<&str>) -> io::Result<Vec<FoundHost>> {
-    scan_targets(&broadcast_targets(), true, None, timeout, exclude_host_id)
+    scan_targets(
+        &broadcast_targets(),
+        DISCOVERY_PORT,
+        Scan::List(exclude_host_id),
+        timeout,
+    )
+}
+
+pub fn find_host(id: &str, timeout: Duration) -> io::Result<Option<FoundHost>> {
+    let found = scan_targets(
+        &broadcast_targets(),
+        DISCOVERY_PORT,
+        Scan::Paired(id),
+        timeout,
+    )?;
+    Ok(found.into_iter().next())
 }
 
 pub fn probe_host(target: Ipv4Addr, timeout: Duration) -> io::Result<Option<FoundHost>> {
@@ -91,25 +106,30 @@ pub fn probe_host(target: Ipv4Addr, timeout: Duration) -> io::Result<Option<Foun
             "请输入有效的局域网 IPv4 地址",
         ));
     }
-    let found = scan_targets(&[target], false, Some(target), timeout, None)?;
+    let found = scan_targets(&[target], DISCOVERY_PORT, Scan::Manual(target), timeout)?;
     Ok(found.into_iter().next())
+}
+
+enum Scan<'a> {
+    List(Option<&'a str>),
+    Paired(&'a str),
+    Manual(Ipv4Addr),
 }
 
 fn scan_targets(
     destinations: &[Ipv4Addr],
-    broadcast: bool,
-    only_from: Option<Ipv4Addr>,
+    port: u16,
+    scan: Scan<'_>,
     timeout: Duration,
-    exclude_host_id: Option<&str>,
 ) -> io::Result<Vec<FoundHost>> {
     let nonce = random_nonce()?;
     let query = format!("FLASHLINK_DISCOVER/1 {nonce}\n");
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    socket.set_broadcast(broadcast)?;
+    socket.set_broadcast(!matches!(scan, Scan::Manual(_)))?;
     let mut sent = false;
     let mut last_err = None;
     for &dest in destinations {
-        match socket.send_to(query.as_bytes(), SocketAddrV4::new(dest, DISCOVERY_PORT)) {
+        match socket.send_to(query.as_bytes(), SocketAddrV4::new(dest, port)) {
             Ok(_) => sent = true,
             Err(e) => last_err = Some(e),
         }
@@ -146,21 +166,18 @@ fn scan_targets(
         let IpAddr::V4(src_ip) = origin.ip() else {
             continue;
         };
-        if origin.port() != DISCOVERY_PORT || n >= buf.len() {
+        if origin.port() != port || n >= buf.len() {
             continue;
         }
-        if let Some(expected) = only_from {
-            if src_ip != expected {
-                continue;
-            }
-        }
         if let Some(host) = parse_response(&buf[..n], &nonce, src_ip) {
-            if exclude_host_id.is_some_and(|ex| ex == host.id) {
-                continue;
-            }
-            found.entry(host.id.clone()).or_insert(host);
-            if only_from.is_some() {
-                break;
+            match scan {
+                Scan::List(exclude) if exclude != Some(host.id.as_str()) => {
+                    found.entry(host.id.clone()).or_insert(host);
+                }
+                // A discovery reply is only an address hint. The caller still checks mTLS.
+                Scan::Paired(id) if id == host.id => return Ok(vec![host]),
+                Scan::Manual(ip) if ip == src_ip => return Ok(vec![host]),
+                _ => {}
             }
         }
     }
@@ -189,6 +206,38 @@ pub fn is_on_local_link(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_scan_returns_on_target_reply_without_waiting_for_the_list() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let responder = std::thread::spawn(move || {
+            let mut buf = [0; 128];
+            let (len, peer) = server.recv_from(&mut buf).unwrap();
+            let query = std::str::from_utf8(&buf[..len]).unwrap();
+            let nonce = query.split_whitespace().nth(1).unwrap();
+            for id in ["a".repeat(64), "b".repeat(64)] {
+                let reply = format!("FLASHLINK_HOST/1 {nonce} 47989 {id} PC\n");
+                server.send_to(reply.as_bytes(), peer).unwrap();
+            }
+        });
+        let target = "b".repeat(64);
+        let start = Instant::now();
+        let result = scan_targets(
+            &[Ipv4Addr::LOCALHOST],
+            port,
+            Scan::Paired(&target),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, target);
+        responder.join().unwrap();
+    }
 
     #[test]
     fn parses_valid_discovery_reply_and_rejects_malformed() {

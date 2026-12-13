@@ -523,8 +523,10 @@ impl<'a> GameStreamClient<'a> {
             self.https_port,
             timeout.min(Duration::from_secs(4)),
         )?;
+        // The shorter cached-address probes only bound TCP connect. Once a
+        // peer answers, keep the original TLS/serverinfo read budget on VPNs.
         socket
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(Some(timeout.max(Duration::from_secs(3))))
             .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
         socket
             .set_write_timeout(Some(Duration::from_secs(5)))
@@ -536,16 +538,7 @@ impl<'a> GameStreamClient<'a> {
         while conn.conn.is_handshaking() {
             conn.conn
                 .complete_io(&mut conn.sock)
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    if msg.contains("Certificate") || msg.contains("BadSignature") {
-                        GameStreamError::CertMismatch(format!("主机证书校验失败：{msg}"))
-                    } else if msg.contains("AlertReceived") {
-                        GameStreamError::AuthRejected(401, format!("主机拒绝客户端证书：{msg}"))
-                    } else {
-                        GameStreamError::Unreachable(format!("HTTPS 握手失败：{msg}"))
-                    }
-                })?;
+                .map_err(http_io_error)?;
         }
         let host_hdr = format_host_header(&self.host, self.https_port);
         write!(
@@ -553,7 +546,7 @@ impl<'a> GameStreamClient<'a> {
             "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"
         )
         .and_then(|_| conn.flush())
-        .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+        .map_err(http_io_error)?;
         read_http_xml_response(conn)
     }
 }
@@ -613,12 +606,35 @@ impl Read for PairingReader<'_> {
     }
 }
 
+// In TLS 1.3 a peer can reject the client certificate on the first response
+// read. Classify rustls errors consistently across handshake, write and read.
+fn http_io_error(error: io::Error) -> GameStreamError {
+    use rustls::{AlertDescription as Alert, Error as TlsError};
+    match error.get_ref().and_then(|e| e.downcast_ref::<TlsError>()) {
+        Some(TlsError::InvalidCertificate(_) | TlsError::NoCertificatesPresented) => {
+            GameStreamError::CertMismatch(format!("主机证书校验失败：{error}"))
+        }
+        Some(TlsError::AlertReceived(
+            Alert::AccessDenied
+            | Alert::BadCertificate
+            | Alert::CertificateRequired
+            | Alert::CertificateRevoked
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown
+            | Alert::UnsupportedCertificate
+            | Alert::UnknownCA,
+        )) => GameStreamError::AuthRejected(401, format!("主机拒绝客户端证书：{error}")),
+        Some(_) => GameStreamError::Protocol(format!("TLS 协议错误：{error}")),
+        None => GameStreamError::Unreachable(error.to_string()),
+    }
+}
+
 fn http_line(reader: &mut impl BufRead) -> Result<String, GameStreamError> {
     let mut line = String::new();
     reader
         .take(8193)
         .read_line(&mut line)
-        .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+        .map_err(http_io_error)?;
     if line.len() > 8192 || !line.ends_with('\n') {
         return Err(GameStreamError::Protocol("HTTP 响应行无效或过长".into()));
     }
@@ -633,6 +649,12 @@ fn read_http_xml_response(stream: impl Read) -> Result<String, GameStreamError> 
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| GameStreamError::Protocol("HTTP 响应状态行无效".into()))?;
+    if http_code == 401 || http_code == 403 {
+        return Err(GameStreamError::AuthRejected(
+            http_code,
+            "设备授权已失效或被主机拒绝".into(),
+        ));
+    }
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -657,13 +679,6 @@ fn read_http_xml_response(stream: impl Read) -> Result<String, GameStreamError> 
         }
     }
 
-    if http_code == 401 || http_code == 403 {
-        return Err(GameStreamError::AuthRejected(
-            http_code,
-            "设备授权已失效或被主机拒绝".into(),
-        ));
-    }
-
     let body_bytes = if chunked {
         read_chunked(&mut reader)?
     } else if let Some(len) = content_length {
@@ -671,16 +686,14 @@ fn read_http_xml_response(stream: impl Read) -> Result<String, GameStreamError> 
             return Err(GameStreamError::Protocol("响应体过大".into()));
         }
         let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+        reader.read_exact(&mut buf).map_err(http_io_error)?;
         buf
     } else {
         let mut buf = Vec::new();
         reader
             .take(2 * 1024 * 1024 + 1)
             .read_to_end(&mut buf)
-            .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+            .map_err(http_io_error)?;
         if buf.len() > 2 * 1024 * 1024 {
             return Err(GameStreamError::Protocol("响应体过大".into()));
         }
@@ -723,7 +736,7 @@ fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>, GameStreamError> {
         out.resize(start + size, 0);
         reader
             .read_exact(&mut out[start..])
-            .map_err(|e| GameStreamError::Unreachable(e.to_string()))?;
+            .map_err(http_io_error)?;
         let mut crlf = [0u8; 2];
         if reader.read_exact(&mut crlf).is_err() || crlf != *b"\r\n" {
             return Err(GameStreamError::Protocol("chunked 分隔符无效".into()));
@@ -912,6 +925,39 @@ mod tests {
             assert!(task.join().unwrap().is_err());
             assert!(start.elapsed() < Duration::from_secs(2));
         });
+    }
+
+    #[test]
+    fn a_late_tls_or_http_rejection_is_not_a_transport_loss() {
+        struct Rejected;
+        impl Read for Rejected {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::AccessDenied),
+                ))
+            }
+        }
+        assert!(matches!(
+            read_http_xml_response(Rejected),
+            Err(GameStreamError::AuthRejected(..))
+        ));
+        for status in [401, 403] {
+            let response = format!("HTTP/1.1 {status} Denied\r\n");
+            assert!(matches!(
+                read_http_xml_response(response.as_bytes()),
+                Err(GameStreamError::AuthRejected(code, _)) if code == status
+            ));
+        }
+        let bad_cert = rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature);
+        assert!(matches!(
+            http_io_error(io::Error::new(io::ErrorKind::InvalidData, bad_cert)),
+            GameStreamError::CertMismatch(_)
+        ));
+        assert!(matches!(
+            http_io_error(io::ErrorKind::ConnectionReset.into()),
+            GameStreamError::Unreachable(_)
+        ));
     }
 
     #[test]
