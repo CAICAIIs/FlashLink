@@ -389,7 +389,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             const SizedBox(height: 12),
             FlEntrance(
                 index: 2,
-                child: _UpdateEntry(
+                child: _AppInfo(
                     enabled: controller.phase == SessionPhase.idle)),
           ]);
     } else {
@@ -638,20 +638,53 @@ class _ConnectLabel extends StatelessWidget {
   }
 }
 
-class _UpdateEntry extends StatefulWidget {
-  const _UpdateEntry({required this.enabled});
+class _AppInfo extends StatefulWidget {
+  const _AppInfo({required this.enabled});
   final bool enabled;
 
   @override
-  State<_UpdateEntry> createState() => _UpdateEntryState();
+  State<_AppInfo> createState() => _AppInfoState();
 }
 
-class _UpdateEntryState extends State<_UpdateEntry> {
+class _AppInfoState extends State<_AppInfo> {
   static const _channel = MethodChannel('dev.flashlink/player');
   late final _version = _channel.invokeMethod<String>('appVersion');
+  late final _filingNumber = _channel.invokeMethod<String>('icpFilingNumber');
+
+  Future<void> _openFiling() async {
+    try {
+      await _channel.invokeMethod<void>('openIcpFiling');
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.message ?? '无法打开工信部备案查询页面。')));
+    }
+  }
 
   @override
-  Widget build(BuildContext context) => FlCard(
+  Widget build(BuildContext context) => Column(children: [
+        _updateCard(context),
+        FutureBuilder<String?>(
+          future: _filingNumber,
+          builder: (context, snapshot) {
+            final number = snapshot.data;
+            if (number == null) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: TextButton.icon(
+                onPressed: _openFiling,
+                iconAlignment: IconAlignment.end,
+                icon: const Icon(Icons.open_in_new_rounded, size: 14),
+                label: Text(number,
+                    textAlign: TextAlign.center,
+                    semanticsLabel: '$number，前往工信部查询备案'),
+              ),
+            );
+          },
+        ),
+      ]);
+
+  Widget _updateCard(BuildContext context) => FlCard(
         child: ListTile(
           leading: const FlBrandMark(size: 38),
           title: const Text('检查更新'),

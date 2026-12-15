@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package com.limelight;
 
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 
 import io.flutter.embedding.android.FlutterActivity;
@@ -110,6 +112,20 @@ public final class FlashLinkActivity extends FlutterActivity {
                 result.success(updates.version());
                 return;
             }
+            if (call.method.equals("icpFilingNumber")) {
+                result.success(FlashLinkAndroidRelease.PACKAGE.equals(getPackageName())
+                        ? "赣ICP备2026034769号-1A" : null);
+                return;
+            }
+            if (call.method.equals("openIcpFiling")) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://beian.miit.gov.cn/")));
+                    result.success(null);
+                } catch (ActivityNotFoundException | SecurityException e) {
+                    result.error("browser_unavailable", "无法打开浏览器，请访问 beian.miit.gov.cn 查询备案。", null);
+                }
+                return;
+            }
             if (call.method.equals("checkUpdates")) {
                 updates.check(true);
                 result.success(null);
@@ -147,7 +163,7 @@ public final class FlashLinkActivity extends FlutterActivity {
                 try {
                     startActivity(new Intent(this, FlashLinkStreamSettings.class));
                     result.success(null);
-                } catch (android.content.ActivityNotFoundException e) {
+                } catch (ActivityNotFoundException e) {
                     result.error("settings_failed", e.getMessage(), null);
                 }
                 return;
@@ -184,7 +200,7 @@ public final class FlashLinkActivity extends FlutterActivity {
                 pendingLaunch = result;
                 attemptId = attempt.longValue();
                 startActivityForResult(intent, PLAYER_REQUEST);
-            } catch (IllegalArgumentException | android.content.ActivityNotFoundException e) {
+            } catch (IllegalArgumentException | ActivityNotFoundException e) {
                 pendingLaunch = null;
                 attemptId = 0;
                 result.error("launch_failed", e.getMessage(), null);

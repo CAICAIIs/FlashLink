@@ -4,6 +4,7 @@ import 'package:flashlink/main.dart';
 import 'package:flashlink/player.dart';
 import 'package:flashlink/session.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _Player implements Player {
@@ -175,6 +176,52 @@ void main() {
     final palette = FlPalette.of(tester.element(find.text('主题色')));
     expect(palette.accent, FlAccent.green);
 
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('settings opens the filing on tap and handles a missing browser',
+      (tester) async {
+    const channel = MethodChannel('dev.flashlink/player');
+    const number = '赣ICP备2026034769号-1A';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var opens = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'icpFilingNumber':
+          return number;
+        case 'openIcpFiling':
+          expect(call.arguments, isNull);
+          opens++;
+          if (opens > 1) {
+            throw PlatformException(
+              code: 'browser_unavailable',
+              message: '无法打开浏览器，请访问 beian.miit.gov.cn 查询备案。',
+            );
+          }
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final controller = ConnectionController(_Core.new, _Player());
+    addTearDown(controller.dispose);
+    await tester.binding.setSurfaceSize(const Size(360, 720));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    final link = find.text(number);
+    expect(link, findsNothing);
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(link).dy,
+        greaterThan(tester.getBottomLeft(find.text('检查更新')).dy));
+    expect(opens, 0);
+    await tester.tap(link);
+    await tester.pumpAndSettle();
+    expect(opens, 1);
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.tap(link);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('beian.miit.gov.cn'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
