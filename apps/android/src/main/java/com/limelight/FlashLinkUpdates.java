@@ -48,7 +48,7 @@ final class FlashLinkUpdates {
         if (saved != null) awaitingPermission = saved.getByteArray(PERMISSION_STATE);
     }
 
-    String version() { return installed.versionName; }
+    String version() { return installed.versionName + "（" + BuildConfig.VERSION_CODE + "）"; }
 
     void onResume() {
         resumed = true;

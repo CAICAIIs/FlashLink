@@ -62,7 +62,7 @@ final class FlashLinkCustomKeysStore {
 
     /** Saves a new shortcut and optionally pins it to the next open screen edge slot. */
     boolean add(int vk, byte modifiers, boolean pin) {
-        if (full() || !FlashLinkCustomKeys.supported(vk)) return false;
+        if (full() || !FlashLinkCustomKeys.supported(vk, modifiers)) return false;
         if (FlashLinkCustomKeys.contains(entries, vk, modifiers)) return false;
         float[] spot = FlashLinkCustomKeys.defaultPosition(0);
         FlashLinkCustomKeys.Entry entry = new FlashLinkCustomKeys.Entry(

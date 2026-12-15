@@ -39,6 +39,10 @@ mod service;
 mod setup;
 #[cfg(windows)]
 mod setup_components;
+#[cfg(any(windows, test))]
+mod shortcut_capture;
+#[cfg(windows)]
+mod shortcut_window;
 #[cfg(windows)]
 mod stream_runtime;
 #[cfg(windows)]

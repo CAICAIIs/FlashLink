@@ -75,6 +75,13 @@ impl VirtualSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutOp {
+    Start,
+    Poll,
+    Cancel,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamOp {
     Privacy(PrivacyOp),
@@ -82,6 +89,7 @@ pub enum StreamOp {
     Desktop,
     VirtualDesktop(VirtualSize),
     Gamepad,
+    Shortcut(ShortcutOp, u128),
 }
 
 impl StreamOp {
@@ -91,6 +99,21 @@ impl StreamOp {
         }
         if line == b"FLASHLINK_GAMEPAD/1 query\n" {
             return Some(Self::Gamepad);
+        }
+        if let Some(command) = line.strip_prefix(b"FLASHLINK_SHORTCUT/1 ") {
+            let (verb, token) = std::str::from_utf8(command.strip_suffix(b"\n")?)
+                .ok()?
+                .split_once(' ')?;
+            let op = match verb {
+                "start" => ShortcutOp::Start,
+                "poll" => ShortcutOp::Poll,
+                "cancel" => ShortcutOp::Cancel,
+                _ => return None,
+            };
+            if !token_ok(token) {
+                return None;
+            }
+            return Some(Self::Shortcut(op, u128::from_str_radix(token, 16).ok()?));
         }
         if line == b"FLASHLINK_DESKTOP/1 query\n" {
             return Some(Self::Desktop);
@@ -151,6 +174,10 @@ fn stream_response(
         ),
         StreamOp::Privacy(_) => (normal, "PRIVACY/1 UNAVAILABLE 主机忙，请稍后重试\n"),
         StreamOp::Gamepad => (normal, "GAMEPAD/1 UNAVAILABLE 主机忙，请稍后重试\n"),
+        StreamOp::Shortcut(..) => (
+            received_at + Duration::from_millis(1500),
+            "SHORTCUT/1 BUSY\n",
+        ),
     };
     if now >= deadline {
         return busy.into();
@@ -838,6 +865,49 @@ mod wan_test;
 mod tests {
     use super::*;
     const TOKEN: &str = "281202ee7c001f0281202ee7c001f02a";
+
+    #[test]
+    fn shortcut_commands_require_an_authenticated_fresh_request_and_exact_token() {
+        let token = u128::from_str_radix(TOKEN, 16).unwrap();
+        for (verb, op) in [
+            ("start", ShortcutOp::Start),
+            ("poll", ShortcutOp::Poll),
+            ("cancel", ShortcutOp::Cancel),
+        ] {
+            let line = format!("FLASHLINK_SHORTCUT/1 {verb} {TOKEN}\n");
+            assert_eq!(
+                StreamOp::parse(line.as_bytes()),
+                Some(StreamOp::Shortcut(op, token))
+            );
+        }
+        for invalid in [
+            format!("start {TOKEN}"),
+            format!("start {TOKEN}\r\n"),
+            format!("record {TOKEN}\n"),
+            format!("poll {TOKEN} extra\n"),
+            format!("cancel  {TOKEN}\n"),
+            format!("start {}\n", TOKEN.to_uppercase()),
+            format!("poll {}\n", &TOKEN[1..]),
+            format!("start {TOKEN}0\n"),
+            "cancel \n".to_string(),
+        ] {
+            let line = format!("FLASHLINK_SHORTCUT/1 {invalid}");
+            assert_eq!(StreamOp::parse(line.as_bytes()), None);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let op = || StreamOp::Shortcut(ShortcutOp::Start, token);
+        assert_eq!(stream_response(None, op(), Instant::now(), &tx), "NO\n");
+        assert_eq!(
+            stream_response(
+                Some([1; 32]),
+                op(),
+                Instant::now() - Duration::from_secs(2),
+                &tx
+            ),
+            "SHORTCUT/1 BUSY\n"
+        );
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn virtual_desktop_requires_a_complete_valid_live_size_and_fresh_request() {

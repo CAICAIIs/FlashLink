@@ -124,11 +124,12 @@ public final class FlashLinkVirtualKeyboardTest {
                 return f.state.holdsVirtualKey(vk);
             }
         };
-        FlashLinkCustomKeys.send('C', FlashLinkVirtualKeyboardLayout.MOD_CTRL, sender);
+        FlashLinkCustomKeys.Presses shortcuts = new FlashLinkCustomKeys.Presses(sender);
+        shortcuts.tap('C', FlashLinkVirtualKeyboardLayout.MOD_CTRL);
         f.expect("0xA2 down m=2", "0x43 down m=2", "0x43 up m=2");
         assert f.state.modifierLatch(ctrl) == LatchState.LOCKED;
         f.state.pointerDown(2, findKey("C"));
-        FlashLinkCustomKeys.send('C', FlashLinkVirtualKeyboardLayout.MOD_SHIFT, sender);
+        shortcuts.tap('C', FlashLinkVirtualKeyboardLayout.MOD_SHIFT);
         f.state.pointerUp(2, findKey("C"));
         f.state.toggleModifierLock(ctrl);
         f.expect("0x43 down m=2", "0x43 up m=2", "0xA2 up m=0");

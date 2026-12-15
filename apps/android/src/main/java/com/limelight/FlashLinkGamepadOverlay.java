@@ -411,10 +411,6 @@ final class FlashLinkGamepadOverlay {
         applyVisualState();
     }
 
-    boolean holdsVirtualKey(int vk) {
-        return wheelLogic.holdsVirtualKey(vk);
-    }
-
     void releaseAll() {
         for (Slot slot : slots.values()) {
             slot.cancelTouch.run();

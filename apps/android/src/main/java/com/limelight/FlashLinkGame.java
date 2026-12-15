@@ -90,6 +90,8 @@ public final class FlashLinkGame extends Game {
     private int fitGeneration;
     private final Runnable displayPoll = () -> displays().poll();
     private final ExecutorService gamepadSender = Executors.newSingleThreadExecutor();
+    private final ExecutorService shortcutSender = Executors.newSingleThreadExecutor();
+    private FlashLinkShortcutCapture computerRecording;
     private Future<?> gamepadStatusTask;
     private FlashLinkGamepadStatus.Reply gamepadStatusReply =
             new FlashLinkGamepadStatus.Reply(FlashLinkGamepadStatus.State.UNKNOWN, "");
@@ -386,6 +388,8 @@ public final class FlashLinkGame extends Game {
         timer.removeCallbacks(displayPoll);
         displaySender.shutdownNow();
         gamepadSender.shutdownNow();
+        stopComputerRecording();
+        shortcutSender.shutdown(); // Allow the final cancellation to reach the computer.
         privacy.close();
         privacySender.shutdownNow();
         timer.removeCallbacks(privacyPoll);
@@ -521,7 +525,7 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
         tools = new FlashLinkStreamTools(this);
         tools.attachOverlays();
-        virtualKeyboard = new FlashLinkVirtualKeyboard(this, this::sendVirtualKey);
+        virtualKeyboard = new FlashLinkVirtualKeyboard(this, shortcutKeys::key);
         addContentView(virtualKeyboard, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
         virtualKeyboard.setLayerVisible(!isInPictureInPictureMode());
@@ -1089,36 +1093,65 @@ public final class FlashLinkGame extends Game {
 
         /** The input method only produced text, which has no key code to record. */
         void unsupported();
+
+        default void unavailable(String message) {}
+        default void status(String message) {}
     }
 
     private final FlashLinkCustomKeys.Recorder keyRecorder = new FlashLinkCustomKeys.Recorder();
     private KeyRecordingListener keyRecording;
     private final Map<Long, KeyEvent> streamKeyPresses = new HashMap<>();
 
-    final FlashLinkCustomKeys.Sender shortcutSender = new FlashLinkCustomKeys.Sender() {
+    final FlashLinkCustomKeys.Presses shortcutKeys = new FlashLinkCustomKeys.Presses(new FlashLinkCustomKeys.Sender() {
         @Override public void key(int vk, boolean down, byte modifiers) {
             sendVirtualKey(vk, down, modifiers);
         }
 
         @Override public boolean held(int vk) {
-            if (virtualKeyboard != null && virtualKeyboard.holdsVirtualKey(vk)) return true;
-            if (tools != null && tools.holdsVirtualKey(vk)) return true;
             for (KeyEvent press : streamKeyPresses.values()) {
                 if (FlashLinkKeyCodes.vk(press.getKeyCode()) == vk) return true;
             }
             return false;
         }
-    };
+    });
 
-    void sendVirtualKey(int vk, boolean down, byte modifiers) {
+    private void sendVirtualKey(int vk, boolean down, byte modifiers) {
         if (startedAt == 0 || isDestroyed()) return;
         short keyMap = (short) (0x8000 | (vk & 0xFF));
         byte action = down ? KeyboardPacket.KEY_DOWN : KeyboardPacket.KEY_UP;
         sendStreamKey(keyMap, action, modifiers);
     }
 
+    void startComputerRecording(KeyRecordingListener listener) {
+        stopComputerRecording();
+        stopKeyRecording();
+        FlashLinkPrivacyLease lease = privacyLease;
+        if (lease == null || startedAt == 0 || !foreground || isFinishing() || isDestroyed()
+                || switchingToIce || privacy.leaving() || shortcutSender.isShutdown()) {
+            listener.unavailable("请在串流连接正常时从电脑录制。");
+            return;
+        }
+        if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
+        computerRecording = new FlashLinkShortcutCapture(shortcutSender, timer::postDelayed,
+                timer::removeCallbacks, lease::shortcut, listener::status, result -> {
+                    // Keep the strip visible until the user confirms or cancels on the phone.
+                    if (result.error != null) computerRecording = null;
+                    if (privacyLease != lease || !foreground || isFinishing() || isDestroyed()) return;
+                    if (result.error != null) listener.unavailable(result.error);
+                    else listener.recorded(result.vk, result.modifiers);
+                });
+        computerRecording.start();
+    }
+
+    void stopComputerRecording() {
+        if (computerRecording == null) return;
+        computerRecording.stop();
+        computerRecording = null;
+    }
+
     /** Captures the next key press for a custom shortcut instead of sending it to the host. */
     void startKeyRecording(KeyRecordingListener listener) {
+        stopComputerRecording();
         keyRecorder.reset();
         keyRecording = listener;
         if (virtualKeyboard != null) virtualKeyboard.dockIfExpanded();
@@ -1135,18 +1168,23 @@ public final class FlashLinkGame extends Game {
 
     private boolean recordKeyDown(KeyEvent event) {
         KeyRecordingListener listener = keyRecording;
+        long id = pressId(event);
         boolean repeat = event.getRepeatCount() != 0;
-        if (!keyRecorder.consumeDown(pressId(event), listener != null, repeat)) return false;
+        if (!keyRecorder.consumeDown(id, listener != null, repeat)) return false;
         if (listener != null && !repeat
-                && keyRecorder.keyDown(FlashLinkKeyCodes.vk(event.getKeyCode()), FlashLinkKeyCodes.modifiers(event))) {
+                && keyRecorder.keyDown(id, FlashLinkKeyCodes.vk(event.getKeyCode()), FlashLinkKeyCodes.modifiers(event))) {
             listener.recorded(keyRecorder.vk(), keyRecorder.modifiers());
         }
         return true;
     }
 
     private boolean recordKeyUp(KeyEvent event) {
-        if (!keyRecorder.consumeUp(pressId(event))) return false;
-        keyRecorder.keyUp(FlashLinkKeyCodes.vk(event.getKeyCode()));
+        long id = pressId(event);
+        if (!keyRecorder.consumeUp(id)) return false;
+        KeyRecordingListener listener = keyRecording;
+        if (listener != null && keyRecorder.keyUp(id, event.isCanceled())) {
+            listener.recorded(keyRecorder.vk(), keyRecorder.modifiers());
+        }
         return true;
     }
 
@@ -1208,10 +1246,11 @@ public final class FlashLinkGame extends Game {
         cancelTouchscreenInput();
         // The host keeps whatever we last sent, so held buttons, sticks and triggers
         // have to be released explicitly when an overlay or another window takes over.
-        if (tools != null) tools.releaseGamepadControls();
+        if (tools != null) tools.releaseOverlayControls();
         releaseMouseButtons();
         releaseGamepads();
         stopKeyRecording();
+        stopComputerRecording();
         if (tools != null) tools.cancelKeyRecording();
         if (tools != null) tools.clearModeHint();
         if (virtualKeyboard != null) virtualKeyboard.releaseAll();
@@ -1307,6 +1346,7 @@ public final class FlashLinkGame extends Game {
         refreshStatusOverlay();
     }
     private void closeLease(boolean ended) {
+        stopComputerRecording();
         cancelVirtualMatch();
         if (privacyLease != null) {
             privacyLease.close(ended);

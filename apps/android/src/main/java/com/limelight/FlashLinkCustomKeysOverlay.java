@@ -2,10 +2,12 @@
 package com.limelight;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.view.DisplayCutout;
 import android.view.Gravity;
@@ -23,23 +25,21 @@ import java.util.List;
 /**
  * Translucent shortcut buttons pinned to the stream view.
  *
- * Only the buttons take touches: the container never consumes an event on its own, so the
- * desktop below stays fully clickable and draggable. Positions are stored as fractions of the
- * safe area and restored on the next connection. Long-pressing a button enters edit mode,
- * where dragging moves it and nothing is sent to the host.
+ * During play only the buttons take touches. A press lasts until the finger lifts or is
+ * cancelled, including when it slides off the key. Only the explicit layout editor permits
+ * dragging. Positions are stored as fractions of the safe area for the next connection.
  */
 final class FlashLinkCustomKeysOverlay extends FrameLayout {
-    private static final int BUTTON_HEIGHT_DP = 40;
+    private static final int BUTTON_HEIGHT_DP = 44;
     private static final int BUTTON_MIN_WIDTH_DP = 52;
 
     private final FlashLinkDesign.Palette palette;
     private final FlashLinkCustomKeysStore store;
-    private final FlashLinkCustomKeys.Sender sender;
+    private final FlashLinkCustomKeys.Presses keys;
     private final Rect safe = new Rect();
     private final int[] location = new int[2];
     private final int[] rootLocation = new int[2];
     private final int slop;
-    private final int longPressTimeout;
     private final List<ShortcutButton> buttons = new ArrayList<>();
     private final TextView doneChip;
 
@@ -47,19 +47,18 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
     private boolean editing;
 
     FlashLinkCustomKeysOverlay(Context context, FlashLinkCustomKeysStore store,
-                               FlashLinkCustomKeys.Sender sender) {
+                               FlashLinkCustomKeys.Presses keys) {
         super(context);
         this.store = store;
-        this.sender = sender;
+        this.keys = keys;
         palette = FlashLinkDesign.overVideo(context);
         slop = ViewConfiguration.get(context).getScaledTouchSlop();
-        longPressTimeout = ViewConfiguration.getLongPressTimeout();
         setClickable(false);
         setFocusable(false);
         setMotionEventSplittingEnabled(true);
 
         doneChip = new TextView(context);
-        doneChip.setText("拖动调整位置 · 完成");
+        doneChip.setText("拖动按键调整位置　✓ 完成");
         doneChip.setTextSize(13);
         doneChip.setTextColor(palette.accentText);
         doneChip.setGravity(Gravity.CENTER);
@@ -80,19 +79,16 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         return editing;
     }
 
-    void setEditing(boolean editing) {
-        setEditing(editing, null);
+    void releaseAll() {
+        for (ShortcutButton button : buttons) button.cancelGesture();
     }
 
-    private void setEditing(boolean editing, ShortcutButton initiatingButton) {
+    void setEditing(boolean editing) {
         if (this.editing == editing) return;
+        releaseAll();
         this.editing = editing;
-        // A long press can continue directly into a drag. Other touches belong to the old mode.
-        for (ShortcutButton button : buttons) {
-            if (button != initiatingButton) button.cancelGesture();
-        }
-        // Positions cannot be arranged while the buttons are hidden.
-        if (editing && !store.shown()) store.setShown(true);
+        // Keep stray touches away from the remote desktop during layout changes.
+        setClickable(editing);
         applyMode();
     }
 
@@ -105,11 +101,15 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
 
     void setLayerVisible(boolean visible) {
         layerVisible = visible;
-        if (!visible) setEditing(false);
+        if (!visible) {
+            releaseAll();
+            setEditing(false);
+        }
         applyMode();
     }
 
     private void rebuild() {
+        releaseAll();
         for (TextView button : buttons) {
             removeView(button);
         }
@@ -122,7 +122,7 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
             addView(button, new LayoutParams(LayoutParams.WRAP_CONTENT, dp(BUTTON_HEIGHT_DP),
                     Gravity.TOP | Gravity.LEFT));
         }
-        addView(doneChip, new LayoutParams(LayoutParams.WRAP_CONTENT, dp(36),
+        addView(doneChip, new LayoutParams(LayoutParams.WRAP_CONTENT, dp(44),
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         applyMode();
     }
@@ -136,31 +136,37 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         button.setSingleLine(true);
         button.setMinWidth(dp(BUTTON_MIN_WIDTH_DP));
         button.setPadding(dp(12), 0, dp(12), 0);
-        button.setContentDescription(entry.label + "，自定义快捷键");
+        // Accessibility clicks have no touch DOWN/UP pair. Touch gestures are handled below.
         button.setOnClickListener(v -> {
             if (editing) return;
             v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-            FlashLinkCustomKeys.send(entry.vk, entry.modifiers, sender);
+            keys.tap(entry.vk, entry.modifiers);
         });
         return button;
     }
 
-    private Drawable buttonBackground(boolean active) {
-        return FlashLinkDesign.pressable(
-                FlashLinkDesign.alpha(palette.paper, active ? 0.88f : 0.52f),
-                active ? palette.accent : FlashLinkDesign.alpha(palette.ink, 0.22f),
-                FlashLinkDesign.RADIUS_MD,
-                FlashLinkDesign.alpha(palette.accent, 0.30f), getContext());
+    private Drawable buttonBackground() {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{android.R.attr.state_pressed},
+                FlashLinkDesign.shape(palette.accent, FlashLinkDesign.RADIUS_MD, getContext()));
+        states.addState(new int[0], FlashLinkDesign.outlined(
+                FlashLinkDesign.alpha(palette.paper, editing ? 0.88f : 0.52f),
+                editing ? palette.accent : FlashLinkDesign.alpha(palette.ink, 0.22f),
+                FlashLinkDesign.RADIUS_MD, getContext()));
+        return states;
     }
 
     private void applyMode() {
-        boolean visible = layerVisible && store.shown() && !buttons.isEmpty();
+        boolean visible = layerVisible && (editing || store.shown()) && !buttons.isEmpty();
         setVisibility(visible ? VISIBLE : GONE);
         doneChip.setVisibility(visible && editing ? VISIBLE : GONE);
         int color = editing ? palette.ink : FlashLinkDesign.alpha(palette.ink, 0.92f);
-        for (TextView button : buttons) {
-            button.setBackground(buttonBackground(editing));
-            button.setTextColor(color);
+        ColorStateList colors = new ColorStateList(
+                new int[][]{{android.R.attr.state_pressed}, {}}, new int[]{palette.onAccent, color});
+        for (ShortcutButton button : buttons) {
+            button.setContentDescription(button.entry.label + (editing ? "，拖动调整位置" : "，自定义快捷键"));
+            button.setBackground(buttonBackground());
+            button.setTextColor(colors);
         }
         requestLayout();
     }
@@ -170,8 +176,8 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         private int pointer = MotionEvent.INVALID_POINTER_ID;
         private float grabX, grabY;
         private int initialLeft, initialTop;
-        private boolean moved, dragging;
-        private final Runnable longPress = () -> setEditing(true, this);
+        private boolean dragging;
+        private FlashLinkCustomKeys.Presses.Press press;
 
         ShortcutButton(Context context, FlashLinkCustomKeys.Entry entry) {
             super(context);
@@ -181,25 +187,30 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         @Override public boolean onTouchEvent(MotionEvent event) {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    cancelGesture();
                     pointer = event.getPointerId(0);
-                    grabX = event.getX();
-                    grabY = event.getY();
-                    initialLeft = getLeft();
-                    initialTop = getTop();
+                    if (editing) {
+                        grabX = event.getX();
+                        grabY = event.getY();
+                        initialLeft = getLeft();
+                        initialTop = getTop();
+                    } else {
+                        press = keys.press(entry.vk, entry.modifiers);
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    }
                     setPressed(true);
-                    if (!editing) postDelayed(longPress, longPressTimeout);
                     break;
                 case MotionEvent.ACTION_MOVE: {
                     int index = event.findPointerIndex(pointer);
-                    if (index >= 0) updateGesture(event.getX(index), event.getY(index));
+                    if (index < 0) cancelGesture();
+                    else if (editing) updateDrag(event.getX(index), event.getY(index));
                     break;
                 }
                 case MotionEvent.ACTION_POINTER_UP:
                 case MotionEvent.ACTION_UP: {
                     int index = event.getActionIndex();
                     if (event.getPointerId(index) != pointer) break;
-                    updateGesture(event.getX(index), event.getY(index));
-                    boolean click = !editing && !moved;
+                    if (editing) updateDrag(event.getX(index), event.getY(index));
                     if (dragging) {
                         store.setPosition(entry.id,
                                 FlashLinkVirtualKeyboardGeometry.fraction(getLeft(), safe.left,
@@ -208,7 +219,6 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
                                         safe.height(), getHeight(), entry.y));
                     }
                     cancelGesture();
-                    if (click) performClick();
                     break;
                 }
                 case MotionEvent.ACTION_CANCEL:
@@ -218,37 +228,32 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
             return true;
         }
 
-        private void updateGesture(float x, float y) {
+        private void updateDrag(float x, float y) {
             // Convert to the overlay's coordinates so an ongoing drag remains relative to the
             // finger, even after the button has moved under it or hit a screen edge.
             float left = getLeft() + x - grabX;
             float top = getTop() + y - grabY;
-            if (!moved && (Math.hypot(left - initialLeft, top - initialTop) > slop
-                    || x < 0 || y < 0 || x >= getWidth() || y >= getHeight())) {
-                moved = true;
-                removeCallbacks(longPress);
-                setPressed(false);
+            if (!dragging) {
+                if (Math.hypot(left - initialLeft, top - initialTop) <= slop) return;
+                dragging = true;
+                FlashLinkCustomKeysOverlay.this.requestLayout();
             }
-            if (moved && editing) {
-                if (!dragging) {
-                    dragging = true;
-                    FlashLinkCustomKeysOverlay.this.requestLayout();
-                }
-                int width = getWidth();
-                int height = getHeight();
-                int l = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(left),
-                        safe.left, safe.right, width);
-                int t = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(top),
-                        safe.top, safe.bottom, height);
-                layout(l, t, l + width, t + height);
-            }
+            int width = getWidth();
+            int height = getHeight();
+            int l = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(left),
+                    safe.left, safe.right, width);
+            int t = FlashLinkVirtualKeyboardGeometry.clampPosition(Math.round(top),
+                    safe.top, safe.bottom, height);
+            layout(l, t, l + width, t + height);
         }
 
         private void cancelGesture() {
-            removeCallbacks(longPress);
+            if (press != null) {
+                press.release();
+                press = null;
+            }
             pointer = MotionEvent.INVALID_POINTER_ID;
             setPressed(false);
-            moved = false;
             if (dragging) {
                 dragging = false;
                 FlashLinkCustomKeysOverlay.this.requestLayout();
@@ -328,7 +333,7 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
         }
         if (doneChip.getVisibility() == VISIBLE) {
             doneChip.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST),
-                    MeasureSpec.makeMeasureSpec(dp(36), MeasureSpec.EXACTLY));
+                    MeasureSpec.makeMeasureSpec(dp(44), MeasureSpec.EXACTLY));
         }
     }
 
@@ -351,7 +356,15 @@ final class FlashLinkCustomKeysOverlay extends FrameLayout {
             int width = doneChip.getMeasuredWidth();
             int height = doneChip.getMeasuredHeight();
             int x = safe.left + Math.max(0, (safe.width() - width) / 2);
+            // A key saved under the Done button would otherwise be impossible to move again.
             int y = safe.top + dp(8);
+            for (ShortcutButton button : buttons) {
+                if (button.getLeft() < x + width && button.getRight() > x
+                        && button.getTop() < y + height && button.getBottom() > y) {
+                    y = safe.bottom - dp(8) - height;
+                    break;
+                }
+            }
             doneChip.layout(x, y, x + width, y + height);
         }
     }

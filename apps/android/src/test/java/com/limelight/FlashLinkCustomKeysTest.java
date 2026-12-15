@@ -64,10 +64,10 @@ public final class FlashLinkCustomKeysTest {
             if (key.hasFnAlternate()) assert has(choices, key.fnVk) : key.fnLabel;
         }
         FlashLinkCustomKeys.Recorder recorder = new FlashLinkCustomKeys.Recorder();
-        assert recorder.keyDown(FlashLinkVirtualKeyboardLayout.VK_END, MOD_CTRL);
+        assert recorder.keyDown(1L, FlashLinkVirtualKeyboardLayout.VK_END, MOD_CTRL);
         assert "Ctrl+End".equals(FlashLinkCustomKeys.label(recorder.vk(), recorder.modifiers()));
         recorder.reset();
-        assert recorder.keyDown(FlashLinkVirtualKeyboardLayout.VK_INSERT, MOD_SHIFT);
+        assert recorder.keyDown(2L, FlashLinkVirtualKeyboardLayout.VK_INSERT, MOD_SHIFT);
         assert "Shift+Ins".equals(FlashLinkCustomKeys.label(recorder.vk(), recorder.modifiers()));
     }
 
@@ -79,6 +79,13 @@ public final class FlashLinkCustomKeysTest {
     }
 
     private static void labels() {
+        assert !FlashLinkCustomKeys.supported(VK_NONE, (byte) 0);
+        assert !FlashLinkCustomKeys.supported(VK_NONE, (byte) 0x10);
+        assert !FlashLinkCustomKeys.supported(0x07, MOD_ALT);
+        assert FlashLinkCustomKeys.supported(VK_NONE, MOD_ALT);
+        assert "Alt".equals(FlashLinkCustomKeys.label(VK_NONE, MOD_ALT));
+        assert "Ctrl+Alt".equals(FlashLinkCustomKeys.label(VK_NONE, (byte) (MOD_CTRL | MOD_ALT)));
+        assert "Ctrl+Alt+Shift+Win".equals(FlashLinkCustomKeys.label(VK_NONE, (byte) 15));
         assert "Esc".equals(FlashLinkCustomKeys.label(VK_ESCAPE, (byte) 0));
         assert "Ctrl+C".equals(FlashLinkCustomKeys.label('C', MOD_CTRL));
         assert "Win+D".equals(FlashLinkCustomKeys.label('D', MOD_META));
@@ -93,25 +100,96 @@ public final class FlashLinkCustomKeysTest {
 
     private static void sending() {
         Sink single = new Sink();
-        FlashLinkCustomKeys.send(VK_ESCAPE, (byte) 0, single);
+        new FlashLinkCustomKeys.Presses(single).tap(VK_ESCAPE, (byte) 0);
         assert single.events.equals(java.util.Arrays.asList("0x1B down m=0", "0x1B up m=0"));
 
         Sink combo = new Sink();
-        FlashLinkCustomKeys.send('C', MOD_CTRL, combo);
+        new FlashLinkCustomKeys.Presses(combo).tap('C', MOD_CTRL);
         assert combo.events.equals(java.util.Arrays.asList(
                 "0xA2 down m=2", "0x43 down m=2", "0x43 up m=2", "0xA2 up m=0"));
 
         Sink all = new Sink();
-        FlashLinkCustomKeys.send(VK_ESCAPE, (byte) (MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_META), all);
+        new FlashLinkCustomKeys.Presses(all).tap(VK_ESCAPE, (byte) (MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_META));
         assert all.events.equals(java.util.Arrays.asList(
                 "0xA2 down m=2", "0xA4 down m=6", "0xA0 down m=7", "0x5B down m=15",
                 "0x1B down m=15", "0x1B up m=15",
                 "0x5B up m=7", "0xA0 up m=6", "0xA4 up m=2", "0xA2 up m=0"));
 
         Sink ignored = new Sink();
-        FlashLinkCustomKeys.send(VK_NONE, MOD_CTRL, ignored);
-        FlashLinkCustomKeys.send('A', (byte) 0, null);
+        new FlashLinkCustomKeys.Presses(ignored).tap(VK_NONE, (byte) 0);
+        new FlashLinkCustomKeys.Presses(ignored).tap(0x07, MOD_ALT);
         assert ignored.events.isEmpty();
+    }
+
+    private static void holdAndRelease() {
+        Sink sink = new Sink();
+        FlashLinkCustomKeys.Presses keys = new FlashLinkCustomKeys.Presses(sink);
+        FlashLinkCustomKeys.Presses.Press alt = keys.press(VK_NONE, MOD_ALT);
+        assert sink.events.equals(java.util.Arrays.asList("0xA4 down m=4"));
+        alt.release();
+        alt.release(); // Touch cancellation followed by detach.
+        assert sink.events.equals(java.util.Arrays.asList("0xA4 down m=4", "0xA4 up m=0"));
+
+        sink.events.clear();
+        FlashLinkCustomKeys.Presses.Press chord = keys.press(VK_NONE, (byte) (MOD_CTRL | MOD_ALT));
+        assert sink.events.equals(java.util.Arrays.asList("0xA2 down m=2", "0xA4 down m=6"));
+        chord.release();
+        assert sink.events.equals(java.util.Arrays.asList(
+                "0xA2 down m=2", "0xA4 down m=6", "0xA4 up m=2", "0xA2 up m=0"));
+
+        sink.events.clear();
+        FlashLinkCustomKeys.Presses.Press ctrl = keys.press(VK_NONE, MOD_CTRL);
+        FlashLinkCustomKeys.Presses.Press sprint = keys.press('W', MOD_CTRL);
+        ctrl.release();
+        assert sink.events.equals(java.util.Arrays.asList("0xA2 down m=2", "0x57 down m=2"));
+        keys.key('W', true); // Wheel takes over while the shortcut is held.
+        keys.tap('W', MOD_SHIFT); // Tapping an already held key must not inject Shift.
+        sprint.release();
+        keys.key('W', false);
+        assert sink.events.equals(java.util.Arrays.asList(
+                "0xA2 down m=2", "0x57 down m=2", "0xA2 up m=0", "0x57 up m=0"));
+
+        sink.events.clear();
+        keys.key(0xA3, true); // Right Ctrl on the virtual keyboard.
+        FlashLinkCustomKeys.Presses.Press copy = keys.press('C', MOD_CTRL);
+        keys.key(0xA3, false);
+        keys.tap(VK_SPACE, (byte) 0);
+        copy.release();
+        assert sink.events.equals(java.util.Arrays.asList(
+                "0xA3 down m=2", "0x43 down m=2", "0x20 down m=2", "0x20 up m=2",
+                "0x43 up m=2", "0xA3 up m=0"));
+    }
+
+    /** Check every selectable or recordable key, including the 15 modifier-only chords. */
+    private static void allCombinations() {
+        List<Integer> down = new ArrayList<>();
+        List<Integer> up = new ArrayList<>();
+        FlashLinkCustomKeys.Presses keys = new FlashLinkCustomKeys.Presses((vk, pressed, mask) -> {
+            assert vk != VK_NONE;
+            (pressed ? down : up).add(vk);
+        });
+        for (int vk = 0; vk <= 0xff; vk++) {
+            if (vk != VK_NONE && !FlashLinkCustomKeys.supported(vk)) continue;
+            for (byte mask = 0; mask <= 15; mask++) {
+                if (vk == VK_NONE && mask == 0) continue;
+                assert FlashLinkCustomKeys.supported(vk, mask);
+                FlashLinkCustomKeys.Entry entry = new FlashLinkCustomKeys.Entry(1, vk, mask, true, 0f, 1f);
+                String encoded = FlashLinkCustomKeys.encode(java.util.Collections.singletonList(entry));
+                assert FlashLinkCustomKeys.contains(FlashLinkCustomKeys.decode(encoded), vk, mask) : entry.label;
+                down.clear();
+                up.clear();
+                FlashLinkCustomKeys.Presses.Press press = keys.press(vk, mask);
+                assert up.isEmpty();
+                assert down.size() == Integer.bitCount(mask) + (vk == VK_NONE ? 0 : 1) : entry.label;
+                if (vk != VK_NONE) assert down.get(down.size() - 1) == vk;
+                int actualMask = 0;
+                for (int key : down) actualMask |= FlashLinkCustomKeys.modifierBit(key);
+                assert actualMask == mask;
+                press.release();
+                java.util.Collections.reverse(down);
+                assert down.equals(up) : entry.label;
+            }
+        }
     }
 
     private static void persistence() {
@@ -119,9 +197,16 @@ public final class FlashLinkCustomKeysTest {
         saved.add(new FlashLinkCustomKeys.Entry(1, 'C', MOD_CTRL, true, 0.25f, 0.5f));
         saved.add(new FlashLinkCustomKeys.Entry(4, VK_TAB, MOD_ALT, false, 0f, 1f));
         saved.add(new FlashLinkCustomKeys.Entry(7, VK_ESCAPE, (byte) 0, true, 1f, 0f));
+        saved.add(new FlashLinkCustomKeys.Entry(8, VK_NONE, MOD_ALT, true, 0.5f, 0.5f));
+        saved.add(new FlashLinkCustomKeys.Entry(9, VK_NONE, (byte) (MOD_CTRL | MOD_ALT), false, 0.5f, 0.5f));
         String encoded = FlashLinkCustomKeys.encode(saved);
         List<FlashLinkCustomKeys.Entry> loaded = FlashLinkCustomKeys.decode(encoded);
-        assert loaded.size() == 3;
+        assert loaded.size() == 5;
+        assert loaded.get(3).pinned && "Alt".equals(loaded.get(3).label);
+        assert "Ctrl+Alt".equals(loaded.get(4).label);
+        assert FlashLinkCustomKeys.contains(loaded, VK_NONE, (byte) (MOD_CTRL | MOD_ALT));
+        assert !FlashLinkCustomKeys.contains(loaded, VK_NONE, MOD_CTRL);
+        assert FlashLinkCustomKeys.decode("1,0,0,1,0.5,0.5").isEmpty();
         assert loaded.get(0).id == 1 && loaded.get(0).vk == 'C' && loaded.get(0).modifiers == MOD_CTRL;
         assert loaded.get(0).pinned && Math.abs(loaded.get(0).x - 0.25f) < 0.0001f
                 && Math.abs(loaded.get(0).y - 0.5f) < 0.0001f;
@@ -227,37 +312,51 @@ public final class FlashLinkCustomKeysTest {
     private static void recording() {
         FlashLinkCustomKeys.Recorder recorder = new FlashLinkCustomKeys.Recorder();
         assert !recorder.captured();
-        assert !recorder.keyDown(VK_LCONTROL, 0);
+        assert !recorder.keyDown(1L, VK_LCONTROL, 0);
         assert !recorder.captured();
-        assert recorder.keyDown('C', 0);
+        assert recorder.keyDown(2L, 'C', 0);
         assert recorder.captured() && recorder.vk() == 'C' && recorder.modifiers() == MOD_CTRL;
         // The first main key wins until the recorder is reset.
-        assert !recorder.keyDown('V', MOD_CTRL) && recorder.vk() == 'C';
+        assert !recorder.keyUp(1L, false);
+        assert !recorder.keyDown(3L, 'V', MOD_CTRL) && recorder.vk() == 'C';
         recorder.reset();
         assert !recorder.captured() && recorder.vk() == VK_NONE && recorder.modifiers() == 0;
 
-        // Releasing a modifier before the main key must not leak into the shortcut.
-        assert !recorder.keyDown(VK_LSHIFT, 0);
-        recorder.keyUp(VK_LSHIFT);
-        assert recorder.keyDown(VK_ESCAPE, 0);
+        // A modifier by itself is complete on release, not on press.
+        assert !recorder.keyDown(1L, VK_LMENU, 0);
+        assert recorder.keyUp(1L, false);
+        assert recorder.captured() && recorder.vk() == VK_NONE && recorder.modifiers() == MOD_ALT;
+        assert !recorder.keyDown(2L, VK_ESCAPE, 0);
+        recorder.reset();
+
+        // Either release order captures the complete chord once.
+        for (long first : new long[]{1L, 2L}) {
+            assert !recorder.keyDown(1L, VK_LCONTROL, 0);
+            assert !recorder.keyDown(2L, VK_LMENU, 0);
+            assert recorder.keyUp(first, false);
+            assert recorder.vk() == VK_NONE && recorder.modifiers() == (MOD_CTRL | MOD_ALT);
+            assert !recorder.keyUp(3L - first, false);
+            recorder.reset();
+        }
+        assert !recorder.keyDown(1L, VK_LCONTROL, 0);
+        assert !recorder.keyDown(2L, VK_LMENU, 0);
+        assert recorder.keyDown(3L, 'X', MOD_SHIFT);
+        assert recorder.vk() == 'X' && recorder.modifiers() == (MOD_CTRL | MOD_ALT | MOD_SHIFT);
+        recorder.reset();
+
+        // A cancelled modifier must not complete or leak into the next chord.
+        assert !recorder.keyDown(1L, VK_LSHIFT, 0);
+        assert !recorder.keyUp(1L, true);
+        assert recorder.keyDown(2L, VK_ESCAPE, 0);
         assert recorder.modifiers() == 0;
         recorder.reset();
 
-        // Held modifiers and the event's own flags are combined.
-        assert !recorder.keyDown(VK_LMENU, 0);
-        assert recorder.keyDown('V', MOD_CTRL);
-        assert recorder.modifiers() == (byte) (MOD_ALT | MOD_CTRL);
-        recorder.reset();
-
-        // A modifier-only press captures nothing, and unsupported keys are ignored.
-        assert !recorder.keyDown(VK_LWIN, 0);
-        recorder.keyUp(VK_LWIN);
-        assert !recorder.keyDown(VK_NONE, 0);
-        assert !recorder.keyDown(0x07, 0);
+        assert !recorder.keyDown(1L, VK_NONE, 0);
+        assert !recorder.keyDown(2L, 0x07, 0);
         assert !recorder.captured();
         // Right-hand modifiers map to the same bits.
-        assert !recorder.keyDown(0xA3, 0);
-        assert recorder.keyDown(VK_TAB, 0);
+        assert !recorder.keyDown(3L, 0xA3, 0);
+        assert recorder.keyDown(4L, VK_TAB, 0);
         assert recorder.modifiers() == MOD_CTRL;
     }
 
@@ -281,6 +380,17 @@ public final class FlashLinkCustomKeysTest {
         assert recorder.consumeDown(c, true, false);
         assert !recorder.consumeDown(c, false, false);
         assert !recorder.consumeUp(c);
+
+        // An old recording's late UP must not complete a new one on another keyboard.
+        long otherCtrl = 2L << 32 | VK_LCONTROL;
+        assert recorder.consumeDown(ctrl, true, false);
+        assert !recorder.keyDown(ctrl, VK_LCONTROL, 0);
+        recorder.reset();
+        assert recorder.consumeDown(otherCtrl, true, false);
+        assert !recorder.keyDown(otherCtrl, VK_LCONTROL, 0);
+        assert recorder.consumeUp(ctrl) && !recorder.keyUp(ctrl, false);
+        assert recorder.consumeUp(otherCtrl) && recorder.keyUp(otherCtrl, false);
+        assert recorder.vk() == VK_NONE && recorder.modifiers() == MOD_CTRL;
     }
 
     private static void categoriesAndPresets() {
@@ -352,6 +462,8 @@ public final class FlashLinkCustomKeysTest {
         categoriesAndPresets();
         labels();
         sending();
+        holdAndRelease();
+        allCombinations();
         persistence();
         bookkeeping();
         placement();

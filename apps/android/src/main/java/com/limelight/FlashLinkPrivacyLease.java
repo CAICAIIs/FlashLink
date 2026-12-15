@@ -176,6 +176,11 @@ final class FlashLinkPrivacyLease {
                 FlashLinkDiscovery.resolveBinding(app, route, host));
     }
 
+    String shortcut(String message) throws Exception {
+        return exchange(tls(), host, base, message, FlashLinkDisplayControl::readLine,
+                FlashLinkDiscovery.resolveBinding(app, route, host));
+    }
+
     private String sample() {
         AudioManager audio = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
         int music = AudioManager.STREAM_MUSIC;

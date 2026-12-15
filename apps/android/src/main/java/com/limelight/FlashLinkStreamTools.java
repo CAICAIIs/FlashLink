@@ -18,6 +18,7 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -97,11 +98,11 @@ final class FlashLinkStreamTools {
             if (!collapse()) open(Page.HOME);
         }, this::collapse);
         customKeys = new FlashLinkCustomKeysStore(game);
-        customOverlay = new FlashLinkCustomKeysOverlay(game, customKeys, game.shortcutSender);
+        customOverlay = new FlashLinkCustomKeysOverlay(game, customKeys, game.shortcutKeys);
         gamepadStore = new FlashLinkGamepadStore(game);
         gamepadOverlay = new FlashLinkGamepadOverlay(game, gamepadStore, new FlashLinkGamepadOverlay.HostSink() {
             @Override public void sendVirtualKey(int vk, boolean down) {
-                game.sendVirtualKey(vk, down, FlashLinkVirtualKeyboardLayout.MOD_NONE);
+                game.shortcutKeys.key(vk, down);
             }
 
             @Override public void sendGamepadState(int buttonFlags,
@@ -264,11 +265,8 @@ final class FlashLinkStreamTools {
         gamepadOverlay.setLayerVisible(visible);
     }
 
-    boolean holdsVirtualKey(int vk) {
-        return gamepadOverlay.holdsVirtualKey(vk);
-    }
-
-    void releaseGamepadControls() {
+    void releaseOverlayControls() {
+        customOverlay.releaseAll();
         gamepadOverlay.releaseAll();
     }
 
@@ -324,6 +322,16 @@ final class FlashLinkStreamTools {
         gamepadStateLabel.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         gamepadMeta.addView(gamepadStateLabel);
         gamepadCard.addView(gamepadMeta, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        ImageButton settings = new ImageButton(game);
+        settings.setContentDescription("打开虚拟操控设置");
+        settings.setImageDrawable(icon(R.drawable.fl_settings, 20, palette.accent));
+        settings.setScaleType(ImageButton.ScaleType.CENTER_INSIDE);
+        settings.setPadding(dp(14), dp(14), dp(14), dp(14));
+        settings.setBackground(FlashLinkDesign.pressable(0, 0, FlashLinkDesign.RADIUS_SM,
+                FlashLinkDesign.alpha(palette.accent, 0.26f), game));
+        settings.setOnClickListener(v -> open(Page.GAMEPAD));
+        gamepadCard.addView(settings, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         Switch quickGamepad = new Switch(game);
         styleSwitch(quickGamepad);
@@ -700,15 +708,17 @@ final class FlashLinkStreamTools {
         item(row, "上一页", () -> key(KeyEvent.KEYCODE_PAGE_UP));
         item(row, "下一页", () -> key(KeyEvent.KEYCODE_PAGE_DOWN));
 
-        sectionLabel("自定义");
+        sectionLabel("自定义按键");
         List<FlashLinkCustomKeys.Entry> entries = customKeys.entries();
-        if (entries.isEmpty()) {
-            TextView empty = label("还没有自定义按键。添加后可以固定到串流画面。", 13, palette.muted);
-            empty.setPadding(dp(6), dp(2), dp(6), dp(6));
-            panel.addView(empty);
-        }
+        LinearLayout actions = row();
+        TextView add = button("＋ 添加按键", this::openCustomKeyDialog);
+        add.setTextColor(palette.accentText);
+        add.setBackground(tileBackground(palette.soft));
+        add.setEnabled(!customKeys.full());
+        add.setAlpha(customKeys.full() ? 0.45f : 1f);
+        addCell(actions, add, 46);
+
         Switch shown = new Switch(game);
-        shown.setText("在画面上显示自定义按键");
         styleSwitch(shown);
         shown.setChecked(customKeys.shown());
         shown.setOnCheckedChangeListener((v, checked) -> customKeys.setShown(checked));
@@ -716,10 +726,15 @@ final class FlashLinkStreamTools {
         TextView arrange = button("调整位置", () -> {
             if (!customKeys.hasPinned()) return;
             collapse();
+            gamepadOverlay.setEditing(false);
             customOverlay.setEditing(true);
         });
+        addCell(actions, arrange, 46);
+        if (!entries.isEmpty()) panel.addView(shown, new LinearLayout.LayoutParams(MATCH, dp(48)));
         Runnable refreshPinControls = () -> {
             boolean hasPinned = customKeys.hasPinned();
+            shown.setText("显示固定按键  " + FlashLinkCustomKeys.pinnedCount(entries)
+                    + " / " + FlashLinkCustomKeys.MAX_PINNED);
             shown.setEnabled(hasPinned);
             arrange.setEnabled(hasPinned);
             arrange.setAlpha(hasPinned ? 1f : 0.45f);
@@ -729,24 +744,16 @@ final class FlashLinkStreamTools {
             customRow(entry, refreshPinControls);
         }
 
-        TextView add = button("＋ 添加自定义按键", this::openCustomKeyDialog);
-        add.setEnabled(!customKeys.full());
-        add.setAlpha(customKeys.full() ? 0.45f : 1f);
-        panel.addView(add, new LinearLayout.LayoutParams(MATCH, dp(48)));
-        panel.addView(shown, new LinearLayout.LayoutParams(MATCH, dp(48)));
-        panel.addView(arrange, new LinearLayout.LayoutParams(MATCH, dp(48)));
-
-        TextView hint = label("长按画面上的按键也能进入调整位置。最多保存 "
-                + FlashLinkCustomKeys.MAX_ENTRIES + " 个，最多固定 "
-                + FlashLinkCustomKeys.MAX_PINNED + " 个。", 12, palette.muted);
-        hint.setPadding(dp(6), dp(2), dp(6), dp(6));
-        panel.addView(hint);
+        if (customKeys.full()) {
+            TextView full = label("已保存 " + FlashLinkCustomKeys.MAX_ENTRIES + " 个按键，删除后可继续添加。", 12, palette.muted);
+            full.setPadding(dp(6), dp(6), dp(6), dp(6));
+            panel.addView(full);
+        }
     }
 
     private void customRow(FlashLinkCustomKeys.Entry entry, Runnable refreshPinControls) {
         LinearLayout line = row();
-        TextView send = button(entry.label,
-                () -> FlashLinkCustomKeys.send(entry.vk, entry.modifiers, game.shortcutSender));
+        TextView send = button(entry.label, () -> game.shortcutKeys.tap(entry.vk, entry.modifiers));
         send.setSingleLine(true);
         send.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
@@ -768,7 +775,9 @@ final class FlashLinkStreamTools {
                 toast("最多固定 " + FlashLinkCustomKeys.MAX_PINNED + " 个按键");
             }
         });
-        line.addView(pin, new LinearLayout.LayoutParams(WRAP, dp(48)));
+        LinearLayout.LayoutParams pinParams = new LinearLayout.LayoutParams(WRAP, dp(48));
+        pinParams.setMarginEnd(dp(10));
+        line.addView(pin, pinParams);
 
         TextView remove = button("✕", () -> {
             customKeys.remove(entry.id);
@@ -784,13 +793,20 @@ final class FlashLinkStreamTools {
         dismissCustomDialog();
         FlashLinkCustomKeyDialog.Host host = new FlashLinkCustomKeyDialog.Host() {
             @Override public android.app.Activity activity() { return game; }
-            @Override public void startKeyRecording(FlashLinkCustomKeyDialog.RecordingListener listener) {
-                game.startKeyRecording(new FlashLinkGame.KeyRecordingListener() {
+            @Override public void startKeyRecording(boolean computer, FlashLinkCustomKeyDialog.RecordingListener listener) {
+                FlashLinkGame.KeyRecordingListener bridge = new FlashLinkGame.KeyRecordingListener() {
                     @Override public void recorded(int vk, byte modifiers) { listener.recorded(vk, modifiers); }
                     @Override public void unsupported() { listener.unsupported(); }
-                });
+                    @Override public void unavailable(String message) { listener.unavailable(message); }
+                    @Override public void status(String message) { listener.status(message); }
+                };
+                if (computer) game.startComputerRecording(bridge);
+                else game.startKeyRecording(bridge);
             }
-            @Override public void stopKeyRecording() { game.stopKeyRecording(); }
+            @Override public void stopKeyRecording(boolean computer) {
+                if (computer) game.stopComputerRecording();
+                else game.stopKeyRecording();
+            }
             @Override public boolean routeRecordingKey(KeyEvent event) { return game.routeRecordingKey(event); }
         };
         customDialog = new FlashLinkCustomKeyDialog(host, customKeys, () -> {

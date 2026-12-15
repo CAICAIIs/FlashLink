@@ -11,7 +11,7 @@ import java.util.Set;
  * Custom shortcut keys that live on the shortcut page and can be pinned to the stream view.
  *
  * Pure model with no Android dependencies: the selectable key catalog, composed labels,
- * one-shot combo sending, key recording, persistence and default placement. Key codes and
+ * combo presses, key recording, persistence and default placement. Key codes and
  * modifier bits are the Windows virtual-key values already used by the built-in keyboard.
  */
 final class FlashLinkCustomKeys {
@@ -354,6 +354,12 @@ final class FlashLinkCustomKeys {
         return keyLabel(vk) != null;
     }
 
+    /** VK_NONE denotes a modifier-only shortcut in the existing six-field storage format. */
+    static boolean supported(int vk, byte modifiers) {
+        if ((modifiers & ~MODIFIER_MASK) != 0) return false;
+        return vk == FlashLinkVirtualKeyboardLayout.VK_NONE ? modifiers != 0 : supported(vk);
+    }
+
     /** Modifier bit of a modifier key, or 0 for every other key. */
     static int modifierBit(int vk) {
         switch (vk) {
@@ -376,37 +382,82 @@ final class FlashLinkCustomKeys {
 
     /** Composed label such as {@code Ctrl+C}. */
     static String label(int vk, byte modifiers) {
-        String key = keyLabel(vk);
-        if (key == null) key = "0x" + Integer.toHexString(vk & 0xFF).toUpperCase();
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < MOD_BITS.length; i++) {
             if ((modifiers & MOD_BITS[i]) == 0) continue;
-            out.append(MOD_NAMES[i]).append('+');
+            if (out.length() > 0) out.append('+');
+            out.append(MOD_NAMES[i]);
         }
+        if (vk == FlashLinkVirtualKeyboardLayout.VK_NONE) return out.toString();
+        if (out.length() > 0) out.append('+');
+        String key = keyLabel(vk);
+        if (key == null) key = "0x" + Integer.toHexString(vk & 0xFF).toUpperCase();
         return out.append(key).toString();
     }
 
     /**
-     * Borrows modifiers already held by the user and releases only keys pressed by this shortcut.
+     * All on-screen inputs share the same host keyboard. Only the first finger sends DOWN
+     * and the last sends UP, even across the wheel, floating keyboard and pinned shortcuts.
      */
-    static void send(int vk, byte modifiers, Sender sender) {
-        if (vk == FlashLinkVirtualKeyboardLayout.VK_NONE || sender == null || sender.held(vk)) return;
-        int mask = 0;
-        for (int i = 0; i < MOD_BITS.length; i++) {
-            if (sender.held(MOD_VKS[i]) || sender.held(RIGHT_MOD_VKS[i])) mask |= MOD_BITS[i];
+    static final class Presses {
+        private final Sender sender;
+        private final int[] counts = new int[256];
+
+        Presses(Sender sender) {
+            this.sender = sender;
         }
-        int toPress = modifiers & ~mask;
-        for (int i = 0; i < MOD_BITS.length; i++) {
-            if ((toPress & MOD_BITS[i]) == 0) continue;
-            mask |= MOD_BITS[i];
-            sender.key(MOD_VKS[i], true, (byte) mask);
+
+        private boolean held(int vk) {
+            return counts[vk] > 0 || sender.held(vk);
         }
-        sender.key(vk, true, (byte) mask);
-        sender.key(vk, false, (byte) mask);
-        for (int i = MOD_BITS.length - 1; i >= 0; i--) {
-            if ((toPress & MOD_BITS[i]) == 0) continue;
-            mask &= ~MOD_BITS[i];
-            sender.key(MOD_VKS[i], false, (byte) mask);
+
+        void key(int vk, boolean down) {
+            if (vk <= FlashLinkVirtualKeyboardLayout.VK_NONE || vk >= counts.length) return;
+            if (down) {
+                if (++counts[vk] > 1) return;
+            } else {
+                if (counts[vk] == 0 || --counts[vk] > 0) return;
+            }
+            if (sender.held(vk)) return;
+            int mask = 0;
+            for (int i = 0; i < MOD_BITS.length; i++) {
+                if (held(MOD_VKS[i]) || held(RIGHT_MOD_VKS[i])) mask |= MOD_BITS[i];
+            }
+            sender.key(vk, down, (byte) mask);
+        }
+
+        final class Press {
+            private final int[] keys = new int[MOD_BITS.length + 1];
+            private int size;
+
+            private void acquire(int vk) {
+                keys[size++] = vk;
+                key(vk, true);
+            }
+
+            void release() {
+                while (size > 0) key(keys[--size], false);
+            }
+        }
+
+        Press press(int vk, byte modifiers) {
+            Press press = new Press();
+            if (!supported(vk, modifiers)) return press;
+            if (vk != FlashLinkVirtualKeyboardLayout.VK_NONE && sender.held(vk)) return press;
+            for (int i = 0; i < MOD_BITS.length; i++) {
+                if ((modifiers & MOD_BITS[i]) == 0) continue;
+                int left = MOD_VKS[i], right = RIGHT_MOD_VKS[i];
+                if (sender.held(left) || sender.held(right)) continue;
+                press.acquire(counts[right] > 0 ? right : left);
+            }
+            if (vk != FlashLinkVirtualKeyboardLayout.VK_NONE) press.acquire(vk);
+            return press;
+        }
+
+        void tap(int vk, byte modifiers) {
+            // A tap cannot re-press a main key already held by another on-screen input.
+            if (vk > 0 && vk < counts.length && counts[vk] > 0) return;
+            press(vk, modifiers).release();
         }
     }
 
@@ -512,14 +563,14 @@ final class FlashLinkCustomKeys {
             try {
                 int id = Integer.parseInt(fields[0].trim());
                 int vk = Integer.parseInt(fields[1].trim());
-                int modifiers = Integer.parseInt(fields[2].trim());
+                byte modifiers = (byte) (Integer.parseInt(fields[2].trim()) & MODIFIER_MASK);
                 boolean pinned = "1".equals(fields[3].trim());
                 float x = Float.parseFloat(fields[4].trim());
                 float y = Float.parseFloat(fields[5].trim());
-                if (id <= 0 || ids.contains(id) || !supported(vk)) continue;
+                if (id <= 0 || ids.contains(id) || !supported(vk, modifiers)) continue;
                 if (pinned && !canPin(entries)) pinned = false;
                 ids.add(id);
-                entries.add(new Entry(id, vk, (byte) (modifiers & MODIFIER_MASK), pinned,
+                entries.add(new Entry(id, vk, modifiers, pinned,
                         clampFraction(x), clampFraction(y)));
             } catch (NumberFormatException malformed) {
                 // A damaged record must not cost the remaining shortcuts.
@@ -536,10 +587,12 @@ final class FlashLinkCustomKeys {
         return entries;
     }
 
-    /** Captures the first main key of a recording, remembering held modifiers. */
+    /** Captures the first main key, or the modifier chord when the user starts releasing it. */
     static final class Recorder {
         // A recording can finish or be cancelled while its physical keys are still down.
         private final Set<Long> capturedPresses = new LinkedHashSet<>();
+        // Only a modifier pressed in this recording can complete it on release.
+        private final Set<Long> activeModifiers = new LinkedHashSet<>();
         private int vk = FlashLinkVirtualKeyboardLayout.VK_NONE;
         private byte modifiers;
         private boolean captured;
@@ -562,6 +615,7 @@ final class FlashLinkCustomKeys {
         }
 
         void reset() {
+            activeModifiers.clear();
             vk = FlashLinkVirtualKeyboardLayout.VK_NONE;
             modifiers = 0;
             captured = false;
@@ -581,11 +635,12 @@ final class FlashLinkCustomKeys {
         }
 
         /** Feeds a key-down; returns true when a complete shortcut was captured. */
-        boolean keyDown(int key, int eventModifiers) {
+        boolean keyDown(long id, int key, int eventModifiers) {
             if (captured || key == FlashLinkVirtualKeyboardLayout.VK_NONE) return false;
             int bit = modifierBit(key);
             if (bit != 0) {
-                held |= bit;
+                activeModifiers.add(id);
+                held |= bit | (eventModifiers & MODIFIER_MASK);
                 return false;
             }
             if (!supported(key)) return false;
@@ -595,9 +650,15 @@ final class FlashLinkCustomKeys {
             return true;
         }
 
-        void keyUp(int key) {
-            int bit = modifierBit(key);
-            if (bit != 0) held &= ~bit;
+        boolean keyUp(long id, boolean canceled) {
+            if (captured || !activeModifiers.remove(id)) return false;
+            if (canceled) {
+                reset();
+                return false;
+            }
+            modifiers = (byte) held;
+            captured = true;
+            return true;
         }
     }
 }

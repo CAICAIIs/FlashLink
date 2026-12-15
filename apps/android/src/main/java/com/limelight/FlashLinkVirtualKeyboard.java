@@ -39,12 +39,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
     private enum Mode { HIDDEN, EXPANDED, DOCKED }
 
-    boolean holdsVirtualKey(int vk) {
-        return state.holdsVirtualKey(vk);
-    }
-
     interface KeySink {
-        void sendVirtualKey(int vk, boolean down, byte modifiers);
+        void sendVirtualKey(int vk, boolean down);
     }
 
     private final FlashLinkDesign.Palette palette;
@@ -112,7 +108,8 @@ final class FlashLinkVirtualKeyboard extends FrameLayout {
 
         state = new FlashLinkVirtualKeyboardState(new FlashLinkVirtualKeyboardState.Output() {
             @Override public void keyEvent(int vk, boolean down, byte modifiers) {
-                sink.sendVirtualKey(vk, down, modifiers);
+                // The shared output combines modifiers from all active on-screen controls.
+                sink.sendVirtualKey(vk, down);
             }
             @Override public void dockRequested() {
                 dockToEdge();

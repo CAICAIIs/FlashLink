@@ -33,17 +33,21 @@ import java.util.List;
  * and categorized, responsive key grids.
  */
 final class FlashLinkCustomKeyDialog {
+    private enum Recording { OFF, CHOOSE, PHONE, COMPUTER }
+
     interface RecordingListener {
         void recorded(int vk, byte modifiers);
 
         /** The input method only produced text, which has no key code to record. */
         void unsupported();
+        void unavailable(String message);
+        void status(String message);
     }
 
     interface Host {
         Activity activity();
-        void startKeyRecording(RecordingListener listener);
-        void stopKeyRecording();
+        void startKeyRecording(boolean computer, RecordingListener listener);
+        void stopKeyRecording(boolean computer);
         boolean routeRecordingKey(KeyEvent event);
     }
 
@@ -62,8 +66,15 @@ final class FlashLinkCustomKeyDialog {
     private LinearLayout keyContainer;
     private ScrollView keyScroll;
     private TextView previewBadge;
+    private TextView clearButton;
     private TextView recordButton;
-    private LinearLayout recordRow;
+    private LinearLayout sourceRow;
+    private String computerStatus;
+    private LinearLayout modRow;
+    private HorizontalScrollView tabScroll;
+    // A computer recording is tentative until the phone confirms it.
+    private int recordedVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
+    private byte recordedModifiers;
     private EditText recordField;
     private TextView[] modifierToggles;
     private TextView[] categoryTabs;
@@ -77,7 +88,7 @@ final class FlashLinkCustomKeyDialog {
     private FlashLinkCustomKeys.Category activeCategory = FlashLinkCustomKeys.Category.COMMON;
     private int draftVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
     private byte draftModifiers;
-    private boolean recording;
+    private Recording recording = Recording.OFF;
     private boolean dismissedBySystem;
     private String customHint;
     private int innerWidthDp = 360;
@@ -145,10 +156,13 @@ final class FlashLinkCustomKeyDialog {
 
     /** Stops an in-progress recording without closing the editor. */
     void cancelRecording() {
-        if (!recording) return;
-        recording = false;
-        hideKeyboard();
-        refreshRecording();
+        if (recording == Recording.OFF) return;
+        if (recording == Recording.PHONE) hideKeyboard();
+        recordedVk = FlashLinkVirtualKeyboardLayout.VK_NONE;
+        recordedModifiers = 0;
+        recording = Recording.OFF;
+        customHint = null;
+        refreshDraft();
     }
 
     /** Re-adapts dialog width, height cap, and responsive key columns after rotation. */
@@ -213,7 +227,7 @@ final class FlashLinkCustomKeyDialog {
         previewBadge = new TextView(dialogContext);
         previewBadge.setTextSize(15);
         previewBadge.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        previewBadge.setSingleLine(true);
+        previewBadge.setMaxLines(3);
         previewBadge.setEllipsize(TextUtils.TruncateAt.END);
         previewBadge.setGravity(Gravity.CENTER_VERTICAL);
         previewBadge.setPadding(dp(12), dp(6), dp(12), dp(6));
@@ -223,22 +237,37 @@ final class FlashLinkCustomKeyDialog {
         previewParams.setMarginEnd(dp(8));
         top.addView(previewBadge, previewParams);
 
+        clearButton = chipButton("清空", this::clearDraft);
+        clearButton.setContentDescription("清空已选按键");
+        clearButton.setTextColor(palette.muted);
+        LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(dp(48), dp(40));
+        clearParams.setMarginEnd(dp(8));
+        top.addView(clearButton, clearParams);
+
         recordButton = chipButton("录制按键", this::toggleRecording);
         recordButton.setPadding(dp(12), 0, dp(12), 0);
         recordButton.setMinHeight(dp(40));
         top.addView(recordButton, new LinearLayout.LayoutParams(WRAP, dp(40)));
         header.addView(top, new LinearLayout.LayoutParams(MATCH, WRAP));
 
-        // On-demand recording input row (collapsed by default to preserve landscape height).
-        recordRow = new LinearLayout(dialogContext);
-        recordRow.setOrientation(LinearLayout.VERTICAL);
-        recordRow.setVisibility(View.GONE);
+        // Choosing a source must not open a remote prompt or bring up the IME.
+        sourceRow = new LinearLayout(dialogContext);
+        View local = sourceButton("手机键盘", R.drawable.fl_keyboard, Recording.PHONE);
+        View remote = sourceButton("电脑键盘", R.drawable.fl_display, Recording.COMPUTER);
+        sourceRow.addView(local, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        LinearLayout.LayoutParams remoteParams = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        remoteParams.setMarginStart(dp(8));
+        sourceRow.addView(remote, remoteParams);
+        LinearLayout.LayoutParams sourceParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+        sourceParams.topMargin = dp(8);
+        header.addView(sourceRow, sourceParams);
+
         recordField = new EditText(dialogContext) {
             @Override public boolean onKeyPreIme(int keyCode, KeyEvent event) {
                 return handleDialogKey(event) || super.onKeyPreIme(keyCode, event);
             }
         };
-        recordField.setHint("请按物理/蓝牙键盘按键，或点此调出键盘");
+        recordField.setHint("按下并松开按键或组合键，或点此调出键盘");
         recordField.setTextSize(13);
         recordField.setTextColor(palette.ink);
         recordField.setHintTextColor(palette.muted);
@@ -252,18 +281,17 @@ final class FlashLinkCustomKeyDialog {
             @Override public void afterTextChanged(Editable s) {
                 if (s.length() == 0) return;
                 s.clear();
-                if (recording) {
+                if (recording == Recording.PHONE) {
                     setCustomHint("输入法只发送了文本，无法录出键位。请改用物理/蓝牙键盘或在下方直接点选。");
                 }
             }
         });
         LinearLayout.LayoutParams fieldParams = new LinearLayout.LayoutParams(MATCH, dp(42));
         fieldParams.topMargin = dp(8);
-        recordRow.addView(recordField, fieldParams);
-        header.addView(recordRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+        header.addView(recordField, fieldParams);
 
         // Modifier toggles.
-        LinearLayout modRow = new LinearLayout(dialogContext);
+        modRow = new LinearLayout(dialogContext);
         modRow.setOrientation(LinearLayout.HORIZONTAL);
         modRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams modRowParams = new LinearLayout.LayoutParams(MATCH, WRAP);
@@ -273,11 +301,7 @@ final class FlashLinkCustomKeyDialog {
         modifierToggles = new TextView[bits.length];
         for (int i = 0; i < bits.length; i++) {
             final int bit = bits[i];
-            TextView toggle = chipButton(names[i], () -> {
-                customHint = null;
-                draftModifiers ^= bit;
-                refreshDraft();
-            });
+            TextView toggle = chipButton(names[i], () -> setDraft(draftVk, (byte) (draftModifiers ^ bit)));
             modifierToggles[i] = toggle;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
             if (i > 0) lp.setMarginStart(dp(6));
@@ -286,7 +310,7 @@ final class FlashLinkCustomKeyDialog {
         header.addView(modRow, modRowParams);
 
         // Category tabs.
-        HorizontalScrollView tabScroll = new HorizontalScrollView(dialogContext);
+        tabScroll = new HorizontalScrollView(dialogContext);
         tabScroll.setHorizontalScrollBarEnabled(false);
         tabScroll.setFillViewport(true);
         LinearLayout tabRow = new LinearLayout(dialogContext);
@@ -343,7 +367,8 @@ final class FlashLinkCustomKeyDialog {
         actions.addView(pinCheck, new LinearLayout.LayoutParams(0, WRAP, 1f));
 
         TextView cancel = chipButton("取消", () -> {
-            if (dialog != null) dialog.dismiss();
+            if (recording == Recording.COMPUTER) stopRecording();
+            else if (dialog != null) dialog.dismiss();
         });
         cancel.setTextColor(palette.muted);
         cancel.setPadding(dp(16), 0, dp(16), 0);
@@ -382,9 +407,9 @@ final class FlashLinkCustomKeyDialog {
         presetTiles.clear();
 
         if (activeCategory == FlashLinkCustomKeys.Category.COMMON) {
-            addSectionLabel("一键常用组合", false);
+            addSectionLabel("常用组合", false);
             addPresetGrid(FlashLinkCustomKeys.presets(), FlashLinkCustomKeys.presetColumns(innerWidthDp));
-            addSectionLabel("常用单键", true);
+            addSectionLabel("常用按键", true);
             addChoiceGrid(FlashLinkCustomKeys.choices(FlashLinkCustomKeys.Category.COMMON),
                     FlashLinkCustomKeys.columnsFor(FlashLinkCustomKeys.Category.COMMON, innerWidthDp));
         } else if (activeCategory == FlashLinkCustomKeys.Category.LETTERS
@@ -411,10 +436,8 @@ final class FlashLinkCustomKeyDialog {
         for (FlashLinkCustomKeys.Preset preset : presets) {
             if (col == 0) row = gridRow();
             TextView tile = keyButton(preset.label, () -> {
-                customHint = null;
-                draftVk = preset.vk;
-                draftModifiers = preset.modifiers;
-                refreshDraft();
+                if (draftVk == preset.vk && draftModifiers == preset.modifiers) clearDraft();
+                else setDraft(preset.vk, preset.modifiers);
             });
             presetTiles.add(new PresetTile(preset, tile));
             addGridCell(row, tile, dp(40));
@@ -428,13 +451,7 @@ final class FlashLinkCustomKeyDialog {
         int col = 0;
         for (FlashLinkCustomKeys.Choice choice : choices) {
             if (col == 0) row = gridRow();
-            TextView tile = keyButton(choice.label, () -> {
-                customHint = null;
-                draftVk = choice.vk;
-                refreshDraft();
-            });
-            keyTiles.add(new KeyTile(choice.vk, tile));
-            addGridCell(row, tile, dp(40));
+            addKeyTile(row, choice, dp(40));
             col = (col + 1) % columns;
         }
         fillTrailingCells(row, col, columns);
@@ -448,15 +465,16 @@ final class FlashLinkCustomKeyDialog {
             int inset = dp(horizontalInsetDp[r]);
             row.setPadding(inset, 0, inset, 0);
             for (FlashLinkCustomKeys.Choice choice : rows.get(r)) {
-                TextView tile = keyButton(choice.label, () -> {
-                    customHint = null;
-                    draftVk = choice.vk;
-                    refreshDraft();
-                });
-                keyTiles.add(new KeyTile(choice.vk, tile));
-                addGridCell(row, tile, dp(42));
+                addKeyTile(row, choice, dp(42));
             }
         }
+    }
+
+    private void addKeyTile(LinearLayout row, FlashLinkCustomKeys.Choice choice, int heightPx) {
+        TextView tile = keyButton(choice.label, () -> setDraft(
+                draftVk == choice.vk ? FlashLinkVirtualKeyboardLayout.VK_NONE : choice.vk, draftModifiers));
+        keyTiles.add(new KeyTile(choice.vk, tile));
+        addGridCell(row, tile, heightPx);
     }
 
     private LinearLayout gridRow() {
@@ -482,7 +500,33 @@ final class FlashLinkCustomKeyDialog {
         }
     }
 
+    private void clearDraft() {
+        setDraft(FlashLinkVirtualKeyboardLayout.VK_NONE, (byte) 0);
+    }
+
+    private void setDraft(int vk, byte modifiers) {
+        customHint = null;
+        draftVk = vk;
+        draftModifiers = modifiers;
+        if (recording != Recording.OFF) stopRecording();
+        else refreshDraft();
+    }
+
     private void refreshDraft() {
+        boolean idle = recording == Recording.OFF;
+        boolean computer = recording == Recording.COMPUTER;
+        int vk = computer ? recordedVk : draftVk;
+        byte modifiers = computer ? recordedModifiers : draftModifiers;
+        saveButton.setText(computer ? "确定" : "保存");
+        recordButton.setVisibility(computer ? View.GONE : View.VISIBLE);
+        modRow.setVisibility(computer ? View.GONE : View.VISIBLE);
+        tabScroll.setVisibility(computer ? View.GONE : View.VISIBLE);
+        root.setKeysVisible(!computer);
+        recordButton.setText(idle ? "录制按键" : "取消录制");
+        styleSelectable(recordButton, !idle);
+        sourceRow.setVisibility(recording == Recording.CHOOSE ? View.VISIBLE : View.GONE);
+        recordField.setVisibility(recording == Recording.PHONE ? View.VISIBLE : View.GONE);
+
         // Modifier buttons.
         int[] bits = modifierBits();
         for (int i = 0; i < modifierToggles.length; i++) {
@@ -513,25 +557,36 @@ final class FlashLinkCustomKeyDialog {
         }
 
         // Live preview badge.
-        boolean supported = FlashLinkCustomKeys.supported(draftVk);
+        boolean supported = FlashLinkCustomKeys.supported(vk, modifiers);
+        clearButton.setVisibility(supported && !computer ? View.VISIBLE : View.GONE);
         if (supported) {
-            previewBadge.setText(FlashLinkCustomKeys.label(draftVk, draftModifiers));
+            previewBadge.setText(FlashLinkCustomKeys.label(vk, modifiers));
             previewBadge.setTextColor(palette.accent);
             previewBadge.setBackground(FlashLinkDesign.outlined(palette.soft, palette.accent,
                     FlashLinkDesign.RADIUS_SM, activity));
         } else {
-            previewBadge.setText("请选择主按键");
+            switch (recording) {
+                case CHOOSE: previewBadge.setText("选择录制来源"); break;
+                case COMPUTER: previewBadge.setText(computerStatus); break;
+                case PHONE: previewBadge.setText("请按下快捷键"); break;
+                default: previewBadge.setText("点选单键或组合键");
+            }
             previewBadge.setTextColor(palette.muted);
             previewBadge.setBackground(FlashLinkDesign.outlined(FlashLinkDesign.alpha(palette.soft, 0.45f),
                     palette.outline, FlashLinkDesign.RADIUS_SM, activity));
         }
 
         // Validation hint and Save button state.
-        boolean duplicate = supported && FlashLinkCustomKeys.contains(store.entries(), draftVk, draftModifiers);
+        boolean duplicate = supported && FlashLinkCustomKeys.contains(store.entries(), vk, modifiers);
         boolean full = store.full();
         String message = customHint;
         boolean errorTone = false;
-        if (message == null) {
+        if (computer) {
+            errorTone = duplicate || full;
+            message = full ? "快捷键已满，请先删除不用的按键。"
+                    : duplicate ? "该快捷键已在列表中。" : null;
+        }
+        if (message == null && idle) {
             if (full) {
                 message = "已达到 " + FlashLinkCustomKeys.MAX_ENTRIES + " 个上限，请先删除不用的按键。";
                 errorTone = true;
@@ -548,7 +603,7 @@ final class FlashLinkCustomKeyDialog {
             hintView.setVisibility(View.GONE);
         }
 
-        boolean canSave = supported && !duplicate && !full;
+        boolean canSave = (idle || computer) && supported && !duplicate && !full;
         saveButton.setEnabled(canSave);
         saveButton.setAlpha(canSave ? 1f : 0.42f);
         saveButton.setTextColor(palette.onAccent);
@@ -571,7 +626,13 @@ final class FlashLinkCustomKeyDialog {
     }
 
     private void saveDraft() {
-        if (!FlashLinkCustomKeys.supported(draftVk)) return;
+        if (recording == Recording.COMPUTER) {
+            if (!FlashLinkCustomKeys.supported(recordedVk, recordedModifiers)) return;
+            draftVk = recordedVk;
+            draftModifiers = recordedModifiers;
+            stopRecording();
+        }
+        if (recording != Recording.OFF || !FlashLinkCustomKeys.supported(draftVk, draftModifiers)) return;
         boolean pin = pinCheck != null && pinCheck.isEnabled() && pinCheck.isChecked();
         if (store.add(draftVk, draftModifiers, pin)) {
             if (dialog != null) dialog.dismiss();
@@ -582,19 +643,56 @@ final class FlashLinkCustomKeyDialog {
                 : "该快捷键已在列表中。");
     }
 
+    private View sourceButton(String title, int iconId, Recording source) {
+        LinearLayout button = new LinearLayout(dialogContext);
+        button.setGravity(Gravity.CENTER);
+        button.setFocusable(true);
+        button.setOnClickListener(v -> startRecording(source));
+        button.setBackground(pillDrawable(FlashLinkDesign.mix(palette.surface, palette.ink, 0.05f), palette.outline));
+        TextView label = new TextView(dialogContext);
+        label.setText(title);
+        label.setTextColor(palette.ink);
+        label.setTextSize(13);
+        label.setGravity(Gravity.CENTER_VERTICAL);
+        Drawable icon = dialogContext.getDrawable(iconId).mutate();
+        icon.setTint(palette.accent);
+        icon.setBounds(0, 0, dp(18), dp(18));
+        label.setCompoundDrawablesRelative(icon, null, null, null);
+        label.setCompoundDrawablePadding(dp(6));
+        button.addView(label, new LinearLayout.LayoutParams(WRAP, WRAP));
+        return button;
+    }
+
     private void toggleRecording() {
-        if (recording) {
+        if (recording != Recording.OFF) {
             stopRecording();
             return;
         }
         customHint = null;
-        recording = true;
-        host.startKeyRecording(new RecordingListener() {
+        recording = Recording.CHOOSE;
+        refreshDraft();
+    }
+
+    private void startRecording(Recording source) {
+        if (recording != Recording.CHOOSE) return;
+        recording = source;
+        if (source == Recording.COMPUTER) computerStatus = "正在连接电脑键盘…";
+        refreshDraft();
+        host.startKeyRecording(source == Recording.COMPUTER, new RecordingListener() {
+            @Override public void status(String message) {
+                if (recording != source || dialog == null || !dialog.isShowing()) return;
+                computerStatus = message;
+                refreshDraft();
+            }
+
             @Override public void recorded(int vk, byte modifiers) {
-                customHint = null;
-                draftVk = vk;
-                draftModifiers = modifiers;
-                stopRecording();
+                if (recording != source || dialog == null || !dialog.isShowing()) return;
+                if (source == Recording.COMPUTER) {
+                    recordedVk = vk;
+                    recordedModifiers = modifiers;
+                    refreshDraft();
+                    return;
+                }
                 if (!FlashLinkCustomKeys.inCategory(activeCategory, vk)) {
                     FlashLinkCustomKeys.Category target = FlashLinkCustomKeys.categoryOf(vk);
                     if (target != null) {
@@ -602,15 +700,20 @@ final class FlashLinkCustomKeyDialog {
                         rebuildKeyGrid();
                     }
                 }
-                refreshDraft();
+                setDraft(vk, modifiers);
             }
 
             @Override public void unsupported() {
                 setCustomHint("输入法只发送了文本，无法录出键位。请改用物理/蓝牙键盘或在下方直接点选。");
             }
+
+            @Override public void unavailable(String message) {
+                if (recording != source || dialog == null || !dialog.isShowing()) return;
+                cancelRecording();
+                setCustomHint(message);
+            }
         });
-        refreshRecording();
-        if (recordField != null) {
+        if (recording == Recording.PHONE) {
             recordField.requestFocus();
             InputMethodManager input = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
             if (input != null) input.showSoftInput(recordField, InputMethodManager.SHOW_IMPLICIT);
@@ -618,11 +721,10 @@ final class FlashLinkCustomKeyDialog {
     }
 
     private void stopRecording() {
-        if (!recording) return;
-        recording = false;
-        host.stopKeyRecording();
-        hideKeyboard();
-        refreshRecording();
+        if (recording == Recording.PHONE || recording == Recording.COMPUTER) {
+            host.stopKeyRecording(recording == Recording.COMPUTER);
+        }
+        cancelRecording();
     }
 
     private void hideKeyboard() {
@@ -632,18 +734,8 @@ final class FlashLinkCustomKeyDialog {
         recordField.clearFocus();
     }
 
-    private void refreshRecording() {
-        if (recordButton != null) {
-            recordButton.setText(recording ? "停止录制" : "录制按键");
-            styleSelectable(recordButton, recording);
-        }
-        if (recordRow != null) {
-            recordRow.setVisibility(recording ? View.VISIBLE : View.GONE);
-        }
-    }
-
     private boolean handleDialogKey(KeyEvent event) {
-        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && recording) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK && recording != Recording.OFF) {
             if (event.getAction() == KeyEvent.ACTION_UP) stopRecording();
             return true;
         }
@@ -651,7 +743,7 @@ final class FlashLinkCustomKeyDialog {
     }
 
     private boolean handleDialogKeyMultiple() {
-        if (!recording) return false;
+        if (recording != Recording.PHONE) return false;
         setCustomHint("输入法只发送了文本，无法录出键位。请改用物理/蓝牙键盘或在下方直接点选。");
         return true;
     }
@@ -719,6 +811,11 @@ final class FlashLinkCustomKeyDialog {
             return super.dispatchKeyEvent(event);
         }
 
+        @Override public void onWindowFocusChanged(boolean hasFocus) {
+            super.onWindowFocusChanged(hasFocus);
+            if (!hasFocus && owner.recording == Recording.COMPUTER) owner.stopRecording();
+        }
+
         @Override public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
             if (owner.handleDialogKeyMultiple()) return true;
             return super.onKeyMultiple(keyCode, repeatCount, event);
@@ -753,6 +850,11 @@ final class FlashLinkCustomKeyDialog {
             requestLayout();
         }
 
+        void setKeysVisible(boolean visible) {
+            body.setVisibility(visible ? VISIBLE : GONE);
+            bottomRule.setVisibility(visible ? VISIBLE : GONE);
+        }
+
         @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
             int width = MeasureSpec.getSize(widthMeasureSpec);
             int widthExact = MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY);
@@ -768,13 +870,14 @@ final class FlashLinkCustomKeyDialog {
             bottomRule.measure(widthExact, MeasureSpec.makeMeasureSpec(1, MeasureSpec.EXACTLY));
             footer.measure(widthExact, unspec);
 
-            int fixed = header.getMeasuredHeight() + footer.getMeasuredHeight() + 2;
+            boolean keysVisible = body.getVisibility() == VISIBLE;
+            int fixed = header.getMeasuredHeight() + footer.getMeasuredHeight() + (keysVisible ? 2 : 1);
             int bodySpec = limit > 0
                     ? MeasureSpec.makeMeasureSpec(Math.max(0, limit - fixed), MeasureSpec.AT_MOST)
                     : unspec;
-            body.measure(widthExact, bodySpec);
+            if (keysVisible) body.measure(widthExact, bodySpec);
 
-            int total = fixed + body.getMeasuredHeight();
+            int total = fixed + (keysVisible ? body.getMeasuredHeight() : 0);
             if (limit > 0) total = Math.min(total, limit);
             setMeasuredDimension(width, total);
         }

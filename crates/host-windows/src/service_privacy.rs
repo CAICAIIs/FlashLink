@@ -7,6 +7,8 @@ use crate::{
     privacy_display::Topology,
     privacy_driver::Readiness,
     privacy_time::STALE,
+    shortcut_capture::{self, Capture},
+    shortcut_window,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +21,7 @@ use std::{
 
 type Owner = [u8; 32];
 type SessionKey = (Owner, u32);
+const MULTIPLE: &str = "SHORTCUT/1 MULTIPLE\n";
 
 fn key(session: &MediaSession) -> SessionKey {
     (session.owner, session.id)
@@ -165,6 +168,7 @@ pub(super) struct PrivacySession<'a> {
     ui: &'a Sender<Event>,
     engine: OwnedHandle,
     viewers: Viewers,
+    shortcut: Capture,
     pub(super) guard: Option<Guard>,
     pub(super) requested_owner: Option<SessionKey>,
     pub(super) confirmed: bool,
@@ -187,6 +191,7 @@ impl<'a> PrivacySession<'a> {
             ui,
             engine,
             viewers: Viewers::default(),
+            shortcut: Capture::default(),
             guard: None,
             requested_owner: None,
             confirmed: false,
@@ -225,7 +230,13 @@ impl<'a> PrivacySession<'a> {
     }
 
     fn running(&mut self) -> Result<Vec<MediaSession>, String> {
+        self.snapshot().map(|(online, _)| online)
+    }
+
+    fn snapshot(&mut self) -> Result<(Vec<MediaSession>, bool), String> {
         let running = self.api.media_sessions()?;
+        // A departing or just-revoked viewer can still see the desktop until RTSP closes.
+        let single_stream = running.len() == 1;
         let enabled = self
             .nearby
             .session_controls
@@ -235,7 +246,62 @@ impl<'a> PrivacySession<'a> {
             .into_iter()
             .map(|cert| Sha256::digest(cert.as_ref()).into())
             .collect::<Vec<_>>();
-        Ok(self.viewers.active(running, &enabled))
+        Ok((self.viewers.active(running, &enabled), single_stream))
+    }
+
+    fn shortcut_desktop(&self, pairing: bool) -> Result<(), &'static str> {
+        if pairing {
+            return Err("SHORTCUT/1 PAIRING\n");
+        }
+        if self.guard.is_some()
+            || self.requested_owner.is_some()
+            || self.dir.join(privacy::MARKER).try_exists().unwrap_or(true)
+        {
+            return Err("SHORTCUT/1 PRIVACY\n");
+        }
+        if privacy::locked() != Some(false) || privacy::input_desktop_restricted() {
+            return Err("SHORTCUT/1 LOCKED\n");
+        }
+        Ok(())
+    }
+
+    fn shortcut_viewer(
+        &self,
+        online: &[MediaSession],
+        single_stream: bool,
+        pairing: bool,
+    ) -> Result<MediaSession, &'static str> {
+        let [s] = online else {
+            return Err(shortcut_capture::UNAVAILABLE);
+        };
+        if !single_stream {
+            return Err(MULTIPLE);
+        }
+        self.shortcut_desktop(pairing)?;
+        if heartbeat(self.nearby, s).is_none() {
+            return Err("SHORTCUT/1 NOT_READY\n");
+        }
+        Ok(*s)
+    }
+
+    fn check_shortcut(
+        &mut self,
+        snapshot: &Result<(Vec<MediaSession>, bool), String>,
+        pairing: bool,
+    ) {
+        if !self.shortcut.active() {
+            return;
+        }
+        match snapshot {
+            Ok((online, single)) => {
+                let live = self.shortcut_viewer(online, *single, pairing).ok();
+                self.shortcut.check(live, Instant::now());
+            }
+            Err(_) if self.shortcut_desktop(pairing).is_ok() => {
+                self.shortcut.snapshot_failed(Instant::now());
+            }
+            Err(_) => self.shortcut.cancel(),
+        }
     }
 
     fn start(&mut self, beat: Instant, pairing: bool) -> Result<(), String> {
@@ -248,6 +314,7 @@ impl<'a> PrivacySession<'a> {
         if privacy::reconcile_deferred_restore(self.dir) {
             return Err("正在恢复原显示器布局，请稍后再开启防窥。".into());
         }
+        self.shortcut.cancel();
         self.guard = Some(Guard::start(self.dir, self.engine.as_handle(), beat)?);
         self.confirmed = false;
         self.last_error = None;
@@ -328,6 +395,7 @@ impl<'a> PrivacySession<'a> {
             }
         } else {
             self.last_support = None;
+            self.shortcut.cancel();
             self.requested_owner = owner.ok().as_ref().map(key);
             setup.start(SetupAction::Enable);
             setup.show(self.ui);
@@ -373,26 +441,62 @@ impl<'a> PrivacySession<'a> {
     }
 
     pub(super) fn remote(&mut self, setup: &PrivacySetup, pairing: bool, gamepad_reply: &str) {
+        if pairing {
+            self.shortcut.cancel();
+        }
         // Use one authenticated engine snapshot for this batch of simultaneous viewers.
         // Reflect a LEAVE immediately in the rest of the batch, before RTSP teardown.
         let requests: Vec<_> = self.nearby.control_requests().take(8).collect();
         if requests.is_empty() {
             return;
         }
-        let mut online = self.running();
+        let mut snapshot = self.snapshot();
+        self.check_shortcut(&snapshot, pairing);
         for request in requests {
             let reply = (|| {
                 if Instant::now() >= request.deadline {
                     return Err("请求已超时，请重试。".into());
                 }
-                let online = online.as_mut().map_err(|e| e.clone())?;
-                if privacy::locked() != Some(false) {
+                if let StreamOp::Shortcut(op, token) = &request.op {
+                    let Ok((online, single)) = &snapshot else {
+                        return Ok(self
+                            .shortcut
+                            .unverified_request(request.owner, *op, *token)
+                            .into());
+                    };
+                    // Disclose a reason only to an active caller, including a duplicated
+                    // certificate that caller() must reject for every operation.
+                    if !*single
+                        && online.iter().any(|s| {
+                            s.owner == request.owner && s.started_by <= request.received_at
+                        })
+                    {
+                        self.shortcut.cancel();
+                        return Ok(MULTIPLE.into());
+                    }
+                }
+                let (online, single) = snapshot.as_mut().map_err(|e| e.clone())?;
+                let session = caller(online, request.owner, request.received_at)?;
+                if !matches!(request.op, StreamOp::Shortcut(..)) && privacy::locked() != Some(false)
+                {
                     return Err("请先在本机解锁 Windows。".into());
                 }
-                let session = caller(online, request.owner, request.received_at)?;
                 let op = match &request.op {
                     StreamOp::Privacy(op) => *op,
                     StreamOp::Gamepad => return Ok(gamepad_reply.to_owned()),
+                    StreamOp::Shortcut(op, token) => {
+                        if let Err(reason) = self.shortcut_viewer(online, *single, pairing) {
+                            self.shortcut.cancel();
+                            return Ok(reason.into());
+                        }
+                        return Ok(self.shortcut.request(
+                            session,
+                            *op,
+                            *token,
+                            request.received_at,
+                            shortcut_window::capture,
+                        ));
+                    }
                     StreamOp::VirtualDesktop(size) => {
                         // A mode change affects all viewers. Recheck the live engine and
                         // pairing list after any earlier command in this batch.
@@ -462,6 +566,7 @@ impl<'a> PrivacySession<'a> {
                     PrivacyOp::Enable => (),
                     PrivacyOp::Disable => self.end(false),
                     PrivacyOp::LeaveVisible | PrivacyOp::LeaveLocked => {
+                        self.shortcut.cancel();
                         if self.requested_owner == Some(key(&session)) {
                             self.requested_owner = None;
                         }
@@ -478,6 +583,7 @@ impl<'a> PrivacySession<'a> {
             let _ = request
                 .reply
                 .send(reply.unwrap_or_else(|e| match request.op {
+                    StreamOp::Shortcut(..) => shortcut_capture::UNAVAILABLE.into(),
                     StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n".to_owned(),
                     StreamOp::Desktop | StreamOp::VirtualDesktop(_) => {
                         "DESKTOP/1 UNAVAILABLE\n".to_owned()
@@ -493,10 +599,13 @@ impl<'a> PrivacySession<'a> {
     }
 
     pub(super) fn heartbeat(&mut self) {
-        if self.guard.is_none() && self.requested_owner.is_none() {
+        if self.guard.is_none() && self.requested_owner.is_none() && !self.shortcut.active() {
             return;
         }
-        let online = self.running().unwrap_or_default();
+        let snapshot = self.snapshot();
+        // Pairing cancels the recording in remote(), even on an empty request queue.
+        self.check_shortcut(&snapshot, false);
+        let (online, _) = snapshot.unwrap_or_default();
         if self
             .requested_owner
             .is_some_and(|owner| !online.iter().any(|s| key(s) == owner))

@@ -53,6 +53,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/audio_endpoint.cpp");
         println!("cargo:rerun-if-changed=src/media_transport.cpp");
         println!("cargo:rerun-if-changed=src/wallpaper_windows.cpp");
+        println!("cargo:rerun-if-changed=src/shortcut_badge.cpp");
         cc::Build::new()
             .cpp(true)
             .flag_if_supported(
@@ -66,9 +67,11 @@ fn main() {
             .file("src/audio_endpoint.cpp")
             .file("src/media_transport.cpp")
             .file("src/wallpaper_windows.cpp")
+            .file("src/shortcut_badge.cpp")
             .compile("flashlink_windows");
         for lib in [
             "shell32", "ole32", "oleaut32", "uuid", "user32", "iphlpapi", "ws2_32", "mfuuid",
+            "d2d1", "dwrite", "gdi32",
         ] {
             println!("cargo:rustc-link-lib={lib}");
         }
