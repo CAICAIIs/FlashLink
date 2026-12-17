@@ -266,6 +266,12 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
             return false;
         }
 
+        // GameStream audio uses PKCS#7. Mbed TLS requires an explicit CBC padding mode.
+        if (cipherMode == MBEDTLS_MODE_CBC &&
+            mbedtls_cipher_set_padding_mode(&ctx->ctx, MBEDTLS_PADDING_PKCS7) != 0) {
+            return false;
+        }
+
         if (mbedtls_cipher_setkey(&ctx->ctx, key, keyLength * 8, MBEDTLS_DECRYPT) != 0) {
             return false;
         }

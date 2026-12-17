@@ -25,6 +25,10 @@ source tree. Port offsets default to zero. Control result callbacks are optional
 The RTSP parser checks the channel count before writing the Opus mapping.
 FlashLink builds the library statically via CMake or ndk-build.
 
+The Windows player explicitly selects PKCS#7 padding for AES-CBC audio
+decryption with Mbed TLS. The audio regression test checks the decrypted
+payloads against the same fixtures on Mbed TLS and OpenSSL.
+
 The termination callback keeps its original error code. During that callback
 `LiWasControlStreamLost()` identifies unexpected control transport failures.
 An empty or truncated encrypted RTSP reply reports a connection reset so that

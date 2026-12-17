@@ -8,7 +8,7 @@ add_subdirectory(.. client-core)
 
 # Each test compiles one implementation unit directly for access to its private
 # helpers. The static library supplies the rest of the unmodified client core.
-foreach(name IN ITEMS control rtsp video connection)
+foreach(name IN ITEMS control rtsp video connection audio)
     add_executable(test-${name} test_${name}.c)
     target_compile_definitions(test-${name} PRIVATE $<TARGET_PROPERTY:flashlink-client-core,COMPILE_DEFINITIONS>)
     target_include_directories(test-${name} PRIVATE ../reedsolomon)

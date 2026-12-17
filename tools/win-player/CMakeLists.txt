@@ -51,6 +51,12 @@ FetchContent_MakeAvailable(mbedtls)
 set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
 add_subdirectory("${client_core}" client-core)
 
+# Run the shared audio regression against the player's actual crypto backend.
+add_executable(test_audio EXCLUDE_FROM_ALL "${client_core}/tests/test_audio.c")
+target_compile_definitions(test_audio PRIVATE $<TARGET_PROPERTY:flashlink-client-core,COMPILE_DEFINITIONS>)
+target_include_directories(test_audio PRIVATE "${client_core}/reedsolomon")
+target_link_libraries(test_audio PRIVATE flashlink-client-core enet mbedcrypto)
+
 set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)

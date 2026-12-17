@@ -114,20 +114,25 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             crates
-            engines/client-core/src
+            engines/client-core
             release
             tools/win-player
-      - name: Test Windows remote input, overlay and connection handling
+      - name: Test Windows remote input, overlay, connection handling and encrypted audio
         run: |
-          cmake -S tools/win-player -B target/keyboard -DFLASHLINK_KEYBOARD_TESTS_ONLY=ON
+          cmake -S tools/win-player -B target/player -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build target/keyboard --config Release --target test_keyboard test_connection_events test_overlay
+          cmake --build target/player --config Release --target test_keyboard test_connection_events test_overlay test_audio
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./target/keyboard/Release/test_keyboard.exe
+          ./target/player/Release/test_keyboard.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./target/keyboard/Release/test_connection_events.exe
+          ./target/player/Release/test_connection_events.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./target/keyboard/Release/test_overlay.exe
+          ./target/player/Release/test_overlay.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/player/Release/test_audio.exe
+      # Start Windows PowerShell 5.1 before the Rust proxy test's timed listener.
+      - name: Test Windows update and rollback
+        run: python -m unittest discover -s release -p test_windows_install.py
       - name: Test the Rust workspace on Windows
         run: cargo test --locked --workspace
       - name: Test Windows bundle layout
@@ -136,8 +141,6 @@ jobs:
         run: python crates/host-windows/test_lan_profile.py -v
       - name: Test LAN guidance with mock firewall rules
         run: python crates/host-windows/test_check_firewall.py -v
-      - name: Test Windows update and rollback
-        run: python -m unittest discover -s release -p test_windows_install.py
 
   macos:
     name: macOS host

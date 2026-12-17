@@ -20,11 +20,12 @@ cmake --build target/client-core-tests --parallel 4
 ctest --test-dir target/client-core-tests --output-on-failure
 ```
 
-Windows 播放器使用 Mbed TLS。下面的 PowerShell 命令适用于 Visual Studio x64 生成器。最后一步需要 Python 的 `cryptography` 包，它通过本机模拟主机检查加密握手。
+Windows 播放器使用 Mbed TLS。下面的 PowerShell 命令适用于 Visual Studio x64 生成器。`test_audio` 使用固定密文验证连续音频包的解密、去填充和解码回调，不需要音频设备。最后一步需要 Python 的 `cryptography` 包，它通过本机模拟主机检查加密握手。
 
 ```powershell
 cmake -S tools/win-player -B target/win-player-build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-cmake --build target/win-player-build --config Release --target flashlink-player --parallel 4
+cmake --build target/win-player-build --config Release --target flashlink-player test_audio --parallel 4
+./target/win-player-build/Release/test_audio.exe
 python tools/win-player/test_encrypted_rtsp.py target/win-player-build/Release/flashlink-player.exe
 ```
 
