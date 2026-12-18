@@ -913,6 +913,7 @@ fn spawn_host_udp_reader(
 pub struct ClientBridge {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
+    video_packet_size: Option<u16>,
     telemetry: Arc<Telemetry>,
     ended_rx: watch::Receiver<bool>,
 }
@@ -981,7 +982,7 @@ impl ClientBridge {
             ));
         }
 
-        Self::forward(config, endpoint, connection)
+        Self::forward(config, endpoint, connection, None)
     }
 
     /// Connect using an authenticated direct-UDP transcript. Dropping this future
@@ -1101,16 +1102,20 @@ impl ClientBridge {
             handshake.await
         }
         .map_err(|_| TunnelError::Timeout)??;
-        tokio::time::timeout(HEADER_READ_TIMEOUT, session.bind_client(&connection))
-            .await
-            .map_err(|_| TunnelError::Timeout)??;
-        Self::forward(config, endpoint, connection).map_err(|_| TunnelError::Local)
+        let size = tokio::time::timeout(
+            HEADER_READ_TIMEOUT,
+            session.bind_client(&connection, config.tuning.datagram_receive_buffer_size),
+        )
+        .await
+        .map_err(|_| TunnelError::Timeout)??;
+        Self::forward(config, endpoint, connection, Some(size)).map_err(|_| TunnelError::Local)
     }
 
     fn forward(
         config: ClientBridgeConfig,
         endpoint: quinn::Endpoint,
         connection: quinn::Connection,
+        video_packet_size: Option<u16>,
     ) -> io::Result<Self> {
         let tcp_listeners = bind_client_tcp_listeners(config.base_port)?;
         let udp_routes =
@@ -1318,9 +1323,16 @@ impl ClientBridge {
         Ok(Self {
             endpoint,
             connection,
+            video_packet_size,
             telemetry,
             ended_rx,
         })
+    }
+
+    /// Player input before SDP encryption adjustment. Only paired sessions
+    /// have an authenticated downlink budget (legacy peers retain 1024).
+    pub fn video_packet_size(&self) -> Option<u16> {
+        self.video_packet_size
     }
 
     pub fn connection(&self) -> &quinn::Connection {

@@ -124,6 +124,18 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return ownsPlayback(id) ? playing.quicPath : null;
     }
 
+    static synchronized int quicPlaybackPacketSize(String id) {
+        if (!ownsPlayback(id) || !playing.usingQuic() || playing.closed) return 0;
+        int bytes = FlashLinkQuicTunnel.videoPacketSize(playing.quicHandle);
+        if (bytes == 0) {
+            // The route was ready at handoff. A busy native try_lock can report
+            // "connecting" here, but a revoked or ended tunnel has no budget.
+            String status = playing.quicStats();
+            if (!status.startsWith("state=ready") && !status.equals("state=connecting")) return 0;
+        }
+        return FlashLinkQuicExperiment.safeVideoPacketSize(bytes);
+    }
+
     static synchronized boolean playbackRejected(String id) {
         return ownsPlayback(id) && playing.quicTerminal();
     }

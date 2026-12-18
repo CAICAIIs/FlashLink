@@ -123,6 +123,12 @@ final class FlashLinkQuicExperiment {
         return host + "/" + network + "/" + selection();
     }
 
+    // Stay within the 1200-byte path floor. Use the legacy size if the
+    // authenticated budget is unavailable or not aligned for the player.
+    static int safeVideoPacketSize(int bytes) {
+        return bytes >= 1024 && bytes <= 1136 && bytes % 16 == 0 ? bytes : 1024;
+    }
+
     static String safeStats(String raw) {
         return raw != null && raw.matches("state=(ready|connecting|closed|revoked|cancelled|identity|binding|no_response|"
                 + "protocol|timeout|network|unknown|local)( video_rx=[0-9]{1,20} audio_rx=[0-9]{1,20}"

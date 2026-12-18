@@ -5,6 +5,8 @@ mod identity;
 #[cfg(feature = "native-ice")]
 #[path = "ice_binding/turn.rs"]
 mod turn;
+#[path = "common/video.rs"]
+mod video;
 
 use flashlink_wan_signaling::{valid_sdp, Envelope};
 use flashlink_wan_tunnel::{
@@ -381,6 +383,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
     let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
     let (base, sink) = (27000..28000)
         .find_map(|base| {
+            StdUdp::bind((IP, UdpRoute::Video.port(base))).ok()?;
             StdUdp::bind((IP, UdpRoute::Control.port(base)))
                 .ok()
                 .map(|s| (base, s))
@@ -417,6 +420,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
         .await
         .unwrap();
     assert_eq!(viewer.connection().remote_address(), c.peer);
+    assert_eq!(viewer.video_packet_size(), Some(1136));
     assert_eq!(viewer.telemetry().quic.unwrap().current_mtu, 1200);
     timeout(Duration::from_secs(5), async {
         let mut stream = TcpStream::connect((IP, TcpRoute::Session.port(local_base)))
@@ -443,6 +447,7 @@ async fn nominated_sockets_carry_tcp_and_bounded_udp_until_revocation() {
         let n = player.recv(&mut buffer).await.unwrap();
         assert_eq!(&buffer[..n], b"pong");
         assert_eq!(viewer.telemetry().control.dropped_oversize, 1);
+        video::downlink(&server, base, local_base, 1152, true).await;
 
         permit.send(false).unwrap();
         server.wait_closed().await;

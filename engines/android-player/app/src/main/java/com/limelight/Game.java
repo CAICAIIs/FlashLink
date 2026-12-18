@@ -486,7 +486,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
-        StreamConfiguration config = new StreamConfiguration.Builder()
+        StreamConfiguration config = newStreamConfiguration()
                 .setResolution(prefConfig.width, prefConfig.height)
                 .setLaunchRefreshRate(prefConfig.fps)
                 .setRefreshRate(chosenFrameRate)
@@ -494,8 +494,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 .setBitrate(prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(playAudioOnHost())
-                .setMaxPacketSize(maxStreamPacketSize())
-                .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
                 .setSupportedVideoFormats(supportedVideoFormats)
                 .setAttachedGamepadMask(gamepadMask)
                 .setClientRefreshRateX100((int)(displayRefreshRate * 100))
@@ -1193,9 +1191,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     protected static final int DEFAULT_STREAM_PACKET_SIZE = 1392;
 
-    // A loopback transport can have a smaller payload budget than the LAN.
-    protected int maxStreamPacketSize() {
-        return DEFAULT_STREAM_PACKET_SIZE;
+    protected static StreamConfiguration.Builder defaultStreamConfiguration() {
+        return new StreamConfiguration.Builder()
+                .setMaxPacketSize(DEFAULT_STREAM_PACKET_SIZE)
+                .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO);
+    }
+
+    // A loopback transport may know both its remote status and its packet budget.
+    protected StreamConfiguration.Builder newStreamConfiguration() {
+        return defaultStreamConfiguration();
     }
 
     // Weak-network hints and renderer statistics share this session's PreferenceConfiguration.

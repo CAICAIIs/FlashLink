@@ -428,6 +428,24 @@ fn java_string(env: &mut JNIEnv, value: &str) -> jstring {
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_videoPacketSize(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jint {
+    let Some(attempt) = lookup(id) else { return 0 };
+    let Ok(phase) = attempt.phase.try_lock() else {
+        return 0;
+    };
+    match &*phase {
+        Phase::Ready(bridge) if !*attempt.stop.borrow() && bridge.close_reason().is_none() => {
+            bridge.video_packet_size().map_or(0, jint::from)
+        }
+        _ => 0,
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_stats(
     mut env: JNIEnv,
     _: JClass,

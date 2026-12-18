@@ -18,6 +18,23 @@ use tokio::sync::watch;
 
 const BIND: &[u8] = b"EXPORTER-FlashLink-paired-client-v1";
 const READY: &[u8] = b"EXPORTER-FlashLink-paired-host-v1";
+const LEGACY_PACKET_SIZE: u16 = 1024;
+const VIDEO_OVERHEAD: u16 = 1 + 16;
+// RTSP fixes the packet size for the session. Reserve the configured Quinn
+// short header (flags, 8-byte CID, worst-case packet number), AEAD tag and
+// DATAGRAM frame bound even after DPLPMTUD falls back to a 1200-byte payload.
+const FLOOR_DATAGRAM: u16 = 1200 - (1 + 8 + 4 + 16 + 9);
+
+fn video_packet_size(datagram: u16) -> Result<u16, TunnelError> {
+    // One route byte, then RTP. Sunshine includes the video header in P and
+    // sends parity shards of the same size. Moonlight already subtracts 32
+    // bytes for video encryption in SDP, so the wire size is P + 16 either way.
+    let size = datagram.saturating_sub(VIDEO_OVERHEAD) & !15;
+    if datagram > FLOOR_DATAGRAM || size < LEGACY_PACKET_SIZE {
+        return Err(TunnelError::Protocol);
+    }
+    Ok(size)
+}
 pub(crate) const REJECT_BINDING: u32 = 0x101;
 pub(crate) const REVOKED: u32 = 0x102;
 
@@ -96,6 +113,7 @@ pub struct PairedSession {
     context: [u8; 32],
     expires: u64,
     admission_deadline: Option<Instant>,
+    host_datagram_limit: u16,
 }
 
 impl PairedSession {
@@ -171,7 +189,17 @@ impl PairedSession {
             context: digest.finalize().into(),
             expires: offer.time.min(answer.time).saturating_add(CLOCK_SKEW_SECS),
             admission_deadline: None,
+            host_datagram_limit: FLOOR_DATAGRAM,
         })
+    }
+
+    /// With an independent engine packet cap, don't increase the remote
+    /// player's request. Keep the same authenticated READY format.
+    pub fn with_host_packet_override(mut self, configured: bool) -> Self {
+        if configured {
+            self.host_datagram_limit = LEGACY_PACKET_SIZE + VIDEO_OVERHEAD;
+        }
+        self
     }
 
     /// Shorten the local admission window without changing either signed
@@ -233,7 +261,36 @@ impl PairedSession {
         Ok(proof)
     }
 
-    pub(crate) async fn bind_client(&self, conn: &Connection) -> Result<(), TunnelError> {
+    fn ready(&self, conn: &Connection, budget: Option<u16>) -> Result<Vec<u8>, TunnelError> {
+        let Some(limit) = budget else {
+            return Ok(self.proof(conn, READY)?.to_vec());
+        };
+        let mut ready = vec![0; 34];
+        let mut context = self.context.to_vec();
+        context.extend_from_slice(&limit.to_be_bytes());
+        conn.export_keying_material(&mut ready[..32], READY, &context)
+            .map_err(|_| TunnelError::Binding)?;
+        ready[32..].copy_from_slice(&limit.to_be_bytes());
+        Ok(ready)
+    }
+
+    fn verify_ready(&self, conn: &Connection, ready: &[u8]) -> Result<u16, TunnelError> {
+        let budget = match (crate::auth::budget_negotiated(conn)?, ready.len()) {
+            (true, 34) => Some(u16::from_be_bytes([ready[32], ready[33]])),
+            (false, 32) => None,
+            _ => return Err(TunnelError::Binding),
+        };
+        if !bool::from(ready.ct_eq(&self.ready(conn, budget)?)) {
+            return Err(TunnelError::Binding);
+        }
+        budget.map_or(Ok(LEGACY_PACKET_SIZE), video_packet_size)
+    }
+
+    pub(crate) async fn bind_client(
+        &self,
+        conn: &Connection,
+        receive_window: usize,
+    ) -> Result<u16, TunnelError> {
         let closed = || {
             conn.close_reason()
                 .map(TunnelError::from)
@@ -243,14 +300,19 @@ impl PairedSession {
         let bind = self.proof(conn, BIND)?;
         send.write_all(&bind).await.map_err(|_| closed())?;
         send.finish().map_err(|_| closed())?;
-        let ready = recv.read_to_end(32).await.map_err(|err| match err {
+        let ready = recv.read_to_end(34).await.map_err(|err| match err {
             quinn::ReadToEndError::TooLong => TunnelError::Binding,
             _ => closed(),
         })?;
-        if !bool::from(ready.ct_eq(&self.proof(conn, READY)?)) {
-            return Err(TunnelError::Binding);
-        }
-        self.remaining().map(|_| ())
+        let size = self.verify_ready(conn, &ready)?;
+        self.remaining()?;
+        // Quinn 0.11 charges a Bytes handle as well as the DATAGRAM data
+        // against its receive window. This can be tighter than the frame
+        // limit advertised to the sender when a small buffer is configured.
+        let local = receive_window.saturating_sub(size_of::<bytes::Bytes>());
+        Ok(size.min(video_packet_size(
+            local.min(usize::from(FLOOR_DATAGRAM)) as u16
+        )?))
     }
 
     pub(crate) async fn bind_host(
@@ -268,7 +330,17 @@ impl PairedSession {
         }
         self.remaining()?;
         check_authorization(authorized)?;
-        let ready = self.proof(conn, READY)?;
+        // Only this endpoint can report the host -> viewer DATAGRAM limit.
+        // TURN ChannelData wraps the entire QUIC packet outside this budget.
+        let budget = if crate::auth::budget_negotiated(conn)? {
+            let max = conn.max_datagram_size().ok_or(TunnelError::Protocol)?;
+            let limit = max.min(usize::from(self.host_datagram_limit)) as u16;
+            video_packet_size(limit)?;
+            Some(limit)
+        } else {
+            None
+        };
+        let ready = self.ready(conn, budget)?;
         send.write_all(&ready)
             .await
             .map_err(|_| TunnelError::Closed)?;
@@ -283,4 +355,73 @@ pub(crate) fn check_authorization(authorized: &watch::Receiver<bool>) -> Result<
         return Err(TunnelError::Revoked);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_size_rounds_down_and_never_spends_future_mtu_growth() {
+        assert_eq!(video_packet_size(1040), Err(TunnelError::Protocol));
+        assert_eq!(video_packet_size(1041), Ok(1024));
+        assert_eq!(video_packet_size(1152), Ok(1120));
+        assert_eq!(video_packet_size(1153), Ok(1136));
+        assert_eq!(video_packet_size(1162), Ok(1136));
+        assert_eq!(video_packet_size(1163), Err(TunnelError::Protocol));
+    }
+
+    #[tokio::test]
+    async fn ready_format_is_bound_to_tls_and_cannot_downgrade_on_error() {
+        let new_room = || PairedSession {
+            host: String::new(),
+            client: String::new(),
+            path: Path::Direct(([127, 0, 0, 1], 1234).into()),
+            base: 47989,
+            context: [42; 32],
+            expires: unix_time() + 60,
+            admission_deadline: None,
+            host_datagram_limit: FLOOR_DATAGRAM,
+        };
+        let (_permit, authorized) = watch::channel(true);
+        for (old_host, old_client, capped) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let room = new_room().with_host_packet_override(capped);
+            let (client, host) = crate::auth::tests::bound_pair(old_host, old_client).await;
+            let legacy = old_host || old_client;
+            let v1 = room.proof(&host, READY).unwrap();
+            let mut v2 = room.ready(&host, Some(1162)).unwrap();
+            if legacy {
+                assert_eq!(room.verify_ready(&client, &v1), Ok(1024));
+                assert_eq!(room.verify_ready(&client, &v2), Err(TunnelError::Binding));
+            } else {
+                assert_eq!(room.verify_ready(&client, &v1), Err(TunnelError::Binding));
+                assert_eq!(
+                    room.verify_ready(&client, &v2[..33]),
+                    Err(TunnelError::Binding)
+                );
+                v2[33] ^= 1;
+                assert_eq!(room.verify_ready(&client, &v2), Err(TunnelError::Binding));
+                let invalid = room.ready(&host, Some(0)).unwrap();
+                assert_eq!(
+                    room.verify_ready(&client, &invalid),
+                    Err(TunnelError::Protocol)
+                );
+            }
+            let (size, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::try_join!(
+                    room.bind_client(&client, 1200),
+                    room.bind_host(&host, &authorized)
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(size, if legacy || capped { 1024 } else { 1136 });
+        }
+    }
 }

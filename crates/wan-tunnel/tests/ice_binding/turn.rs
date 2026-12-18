@@ -177,6 +177,7 @@ async fn signed_quic_via_personal_turn() {
         Agent::answer_turn(remote, &format!("stun:{}", silent.local_addr().unwrap())).unwrap();
     let (base, sink) = (28000..29000)
         .find_map(|base| {
+            std::net::UdpSocket::bind((IP, UdpRoute::Video.port(base))).ok()?;
             std::net::UdpSocket::bind((IP, UdpRoute::Control.port(base)))
                 .ok()
                 .map(|s| (base, s))
@@ -229,6 +230,7 @@ async fn signed_quic_via_personal_turn() {
         .await
         .unwrap();
     let q = viewer.telemetry().quic.unwrap();
+    assert_eq!(viewer.video_packet_size(), Some(1136));
     let payload = q.max_datagram_size as usize - 1; // one route byte
     eprintln!(
         "QUIC MTU={} DATAGRAM={} payload={payload}",
@@ -264,6 +266,7 @@ async fn signed_quic_via_personal_turn() {
             assert_eq!(&buf[..n], bytes);
         }
         assert_eq!(viewer.telemetry().control.dropped_oversize, 1);
+        super::video::downlink(&host, base, 31500, 1152, true).await;
         permit.send(false).unwrap();
         host.wait_closed().await;
         viewer.wait_closed().await;

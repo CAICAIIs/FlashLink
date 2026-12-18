@@ -44,6 +44,7 @@ pub(super) struct Endpoint {
     identity: Arc<Identity>,
     base: u16,
     stun: String,
+    packet_override: bool,
 }
 
 pub(super) struct Pending {
@@ -72,6 +73,7 @@ impl Endpoint {
             identity: Arc::new(Identity::from_pem(cert, key).ok()?),
             base,
             stun: stun.to_owned(),
+            packet_override: direct::packet_override(dir),
         })
     }
 
@@ -122,6 +124,7 @@ impl Endpoint {
             })
             .map_err(|_| TunnelError::Local)?;
         let base = self.base;
+        let packet_override = self.packet_override;
         let client = offer.client.clone();
         let offer = offer.clone();
         let started = Instant::now();
@@ -169,7 +172,9 @@ impl Endpoint {
                     &identity,
                     config,
                     path,
-                    binding.with_admission_deadline(started + SETUP),
+                    binding
+                        .with_host_packet_override(packet_override)
+                        .with_admission_deadline(started + SETUP),
                     authorized,
                 )
                 .await

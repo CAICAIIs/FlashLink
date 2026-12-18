@@ -14,6 +14,11 @@ public final class FlashLinkQuicExperimentTest {
     }
 
     public static void main(String[] args) throws Exception {
+        for (int size : new int[]{1024, 1040, 1120, 1136})
+            assert FlashLinkQuicExperiment.safeVideoPacketSize(size) == size;
+        for (int size : new int[]{Integer.MIN_VALUE, 0, 1008, 1025, 1135, 1152, 1392, Integer.MAX_VALUE})
+            assert FlashLinkQuicExperiment.safeVideoPacketSize(size) == 1024;
+
         Path dir = Files.createTempDirectory("paired-wan");
         Path file = dir.resolve("wan-test-" + PIN + ".txt");
         try {

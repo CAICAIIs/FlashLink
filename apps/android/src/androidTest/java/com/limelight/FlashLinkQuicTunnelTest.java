@@ -6,6 +6,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Base64;
 import com.limelight.binding.PlatformBinding;
+import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import java.io.ByteArrayInputStream;
@@ -28,6 +29,7 @@ import java.util.regex.Pattern;
 
 /** Disposable emulator only. Exchange synthetic loopback probes through the real debug APK. */
 public final class FlashLinkQuicTunnelTest extends Instrumentation {
+    private static final int FRAME_BYTES = 32 * 1024 + 8;
     private Bundle args;
     private String stage = "identity";
 
@@ -66,6 +68,12 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         if (!ok) throw new AssertionError();
     }
 
+    private static void checkDefaultStream(String id) {
+        StreamConfiguration stream = FlashLinkGame.streamConfigurationForPlayback(id).build();
+        check(FlashLinkWanRoute.quicPlaybackPacketSize(id) == 0
+                && stream.getRemote() == StreamConfiguration.STREAM_CFG_AUTO && stream.getMaxPacketSize() == 1392);
+    }
+
     // The disposable emulator reaches a one-shot loopback listener on the
     // test PC. No TURN credential is supplied in instrumentation arguments.
     private FlashLinkTurn personalTurn(String mode) throws Exception {
@@ -85,10 +93,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
 
     private String exercise(LimelightCryptoProvider identity) throws Exception {
         stage = "configuration";
-        check(FlashLinkGame.maxStreamPacketSizeForPath("ice_direct") == 1024);
-        check(FlashLinkGame.maxStreamPacketSizeForPath("personal_turn") == 1024);
-        check(FlashLinkGame.maxStreamPacketSizeForPath("direct_udp") == 1392);
-        check(FlashLinkGame.maxStreamPacketSizeForPath(null) == 1392);
+        checkDefaultStream(null);
         int port = Integer.parseInt(args.getString("quic"));
         int base = Integer.parseInt(args.getString("base"));
         X509Certificate host = certificate("host");
@@ -134,6 +139,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 stage = "reservation";
                 long stale = FlashLinkQuicTunnel.create();
                 check(stale > 0 && FlashLinkQuicTunnel.create() == 0);
+                check(FlashLinkQuicTunnel.videoPacketSize(stale) == 0);
                 FlashLinkQuicTunnel.close(stale);
                 stage = "connect";
                 ComputerDetails.AddressTuple address;
@@ -167,20 +173,33 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     String path = turn != null ? "personal_turn" : ice ? "ice_direct" : "direct_udp";
                     check(path.equals(FlashLinkWanRoute.quicPlaybackPath(id)) && FlashLinkQuicTunnel.create() == 0);
                     check(FlashLinkWanRoute.quicPlaybackPath("stale") == null);
+                    stage = "packetSize";
+                    checkDefaultStream("stale");
+                    check(FlashLinkQuicTunnel.videoPacketSize(stale) == 0);
+                    StreamConfiguration stream = FlashLinkGame.streamConfigurationForPlayback(id).build();
+                    int size = stream.getMaxPacketSize();
+                    check(stream.getRemote() == StreamConfiguration.STREAM_CFG_REMOTE
+                            && size == FlashLinkWanRoute.quicPlaybackPacketSize(id) && (size == 1024 || size == 1136));
+                    boolean frames = args.containsKey("packetSize");
+                    if (frames) check(size == Integer.parseInt(args.getString("packetSize")));
+                    int packets = frames ? (FRAME_BYTES - 1) / (size - 48) + 1 : 1;
+                    int videoSize = frames ? size + 16 : 1100;
                     stage = "sidecar";
                     int capability = FlashLinkPrivacyLease.audioCapability(getTargetContext(), address.address,
                             base, host.getEncoded());
                     check(capability >= 1);
-                    String samples = traffic(base);
+                    String samples = " packet_size=" + size + traffic(base, videoSize, packets);
                     stage = "counters";
                     String stats = route.quicStats();
-                    check(stats.equals("state=ready video_rx=100 audio_rx=100 control_tx=100 control_rx=100 video_bytes=110000"));
+                    check(stats.equals("state=ready video_rx=" + 100 * packets
+                            + " audio_rx=100 control_tx=100 control_rx=100 video_bytes=" + 100 * packets * videoSize));
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
                     if (turn != null) check(diagnostic.contains("relay_required")
                             && !diagnostic.contains(turn.username) && !diagnostic.contains(turn.password)
                             && !diagnostic.contains(turn.host));
                     check(diagnostic.contains("path=" + path + " transport=quic-v2 fallback=none")
+                            && diagnostic.contains("quic_video_packet_size=" + size)
                             && !diagnostic.contains("bridge_ready") && !diagnostic.contains("ice-pwd")
                             && diagnostic.contains(stats) && !diagnostic.contains("127.0.0.1"));
                     if (ice) {
@@ -198,7 +217,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     while (!route.quicTerminal() && SystemClock.elapsedRealtime() < end) SystemClock.sleep(100);
                     stage = "revoke " + route.quicStats();
                     check(route.quicStats().startsWith("state=revoked") && FlashLinkWanRoute.playbackRejected(id));
-                    check(!route.canStartPlayback());
+                    check(!route.canStartPlayback() && FlashLinkWanRoute.quicPlaybackPacketSize(id) == 0);
                     revokeEnd = SystemClock.elapsedRealtime();
                 } finally {
                     FlashLinkWanRoute.endPlayback(id);
@@ -208,6 +227,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 while (!route.quicStats().equals("state=closed") && SystemClock.elapsedRealtime() < end)
                     SystemClock.sleep(50);
                 check(!FlashLinkWanRoute.ownsPlayback(id) && route.quicStats().equals("state=closed"));
+                checkDefaultStream(id);
                 try (DatagramSocket released = new DatagramSocket(new InetSocketAddress("127.0.0.1", base + 9))) {
                     check(released.isBound());
                 }
@@ -264,7 +284,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             check(FlashLinkPrivacyLease.audioCapability(getTargetContext(), "127.0.0.1", base, host.getEncoded()) >= 1);
             check(diagnostic.contains((turn != null ? "path=personal_turn" : "path=ice_direct") + " transport=bridge-v1"));
             return "bridge flight_ms=" + (switched[0] - flight[0]) + " ready_ms=" + (ready - start)
-                    + afterAnswer(diagnostic, false) + traffic(base);
+                    + afterAnswer(diagnostic, false) + traffic(base, 1100, 1);
         } finally {
             if (second[0] != null) second[0].close();
         }
@@ -283,20 +303,20 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         return " after_answer_ms=" + (ready - verified);
     }
 
-    // Identical, stop-and-wait traffic for both transports. Measure 100 RTTs
-    // per channel on the emulator clock, excluding local socket creation.
-    private String traffic(int base) throws Exception {
+    // Stop-and-wait probes on the emulator clock. In packet comparison mode
+    // each video sample times all the sequential round trips for one frame.
+    private String traffic(int base, int videoSize, int packets) throws Exception {
         stage = "tcp-5";
         tcp(base - 5, 1);
         stage = "tcp21";
         String rtsp = percentiles("tcp", tcp(base + 21, 100));
         stage = "udp9";
-        udp(base + 9, 1100);
+        long[] video = udp(base + 9, videoSize, packets);
         stage = "udp10";
-        String control = percentiles("control", udp(base + 10, 80));
+        String control = percentiles("control", udp(base + 10, 80, 1));
         stage = "udp11";
-        udp(base + 11, 80);
-        return rtsp + control;
+        udp(base + 11, 80, 1);
+        return rtsp + control + (packets == 1 ? "" : " packets_per_frame=" + packets + percentiles("frame", video));
     }
 
     private static String percentiles(String name, long[] nanos) {
@@ -326,23 +346,33 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         return nanos;
     }
 
-    private static long[] udp(int port, int size) throws Exception {
+    private static long[] udp(int port, int size, int packets) throws Exception {
         long[] nanos = new long[100];
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.connect(InetAddress.getByName("127.0.0.1"), port);
             socket.setSoTimeout(5000);
             byte[] sent = new byte[size];
             Arrays.fill(sent, (byte) port);
+            DatagramPacket packet = new DatagramPacket(sent, size);
             DatagramPacket reply = new DatagramPacket(new byte[size + 1], size + 1);
             for (int sequence = 0; sequence < 100; sequence++) {
                 sent[0] = (byte) sequence;
-                DatagramPacket packet = new DatagramPacket(sent, size);
-                reply.setLength(size + 1);
                 long start = SystemClock.elapsedRealtimeNanos();
-                socket.send(packet);
-                socket.receive(reply);
+                for (int i = 0; i < packets; i++) {
+                    // Same synthetic frame, no parity. Model the encrypted video layout:
+                    // P + 16 bytes on UDP, with 32 encryption + 16 RTP + 16 video header.
+                    if (packets > 1) {
+                        sent[1] = (byte) i;
+                        int used = Math.min(size - 64, FRAME_BYTES - i * (size - 64));
+                        Arrays.fill(sent, 64, 64 + used, (byte) sequence);
+                        Arrays.fill(sent, 64 + used, size, (byte) 0);
+                    }
+                    reply.setLength(size + 1);
+                    socket.send(packet);
+                    socket.receive(reply);
+                    check(reply.getLength() == size && Arrays.equals(Arrays.copyOf(reply.getData(), size), sent));
+                }
                 nanos[sequence] = SystemClock.elapsedRealtimeNanos() - start;
-                check(reply.getLength() == size && Arrays.equals(Arrays.copyOf(reply.getData(), size), sent));
             }
         }
         return nanos;

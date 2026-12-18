@@ -15,10 +15,10 @@
 | --- | --- |
 | 传输层 | QUIC v1（RFC 9000）+ Unreliable Datagrams（RFC 9221） |
 | 加密协议 | TLS 1.3（`rustls` + `ring`） |
-| ALPN | `flashlink-wan/2` |
+| ALPN | 已配对会话优先 `flashlink-wan/2-bound-2`，兼容 `flashlink-wan/2-bound-1`。独立基准使用 `flashlink-wan/2` |
 | 认证方式 | 双向 X.509 证书认证（mTLS），按叶证书 DER 的 32 字节 SHA-256 摘要常量时间比对 |
 | 拥塞控制 | 默认 BBR，初始窗口 64 KiB。支持 Cubic / NewReno 用于对照基准 |
-| Path MTU | `initial_mtu = 1350`，`min_mtu = 1200`，启用 DPLPMTUD（RFC 8899） |
+| Path MTU | 已配对直连默认从 1200 开始向上探测，独立基准从 1350 开始。最低 1200，ICE 固定 1200 |
 | 保活与超时 | `keep_alive_interval = 4s`，`max_idle_timeout = 15s` |
 | 基准端口合法范围 | `1032..=65514`（确保所有端口偏移落在 `1024..=65535`） |
 
@@ -150,8 +150,10 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 [Phase 2C-3](wan-phase-2c-turn.md) 单独协商 `paired-quic-ice-turn-v1`。强制个人中继时，客户端只向自己的 TURN/UDP 服务申请分配，主机只获得签名分配地址。完成提名和双向认证后记录 `path=personal_turn transport=quic-v2`。调试实验默认关闭。见[同一中继上的逐轮对照](wan-phase-2c-turn.csv)。
 
+[Phase 2C-4](wan-phase-2c-mtu.md) 将主机的下行 DATAGRAM 预算绑定到 READY。Android 仅在本次 QUIC 播放会话中采用该上限，固定直连探测出的临时增量不计入视频包长。
+
 ### 后续验证
 
 1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。
 2. [Phase 2C-1](wan-phase-2c.md) 在本机用真实 libjuice 提名和收发。下一步验证公网多候选、地址变化，以及自建 coturn 在双 NAT 和移动网络下的互通。复制 ICE 地址无法保证保留 NAT 映射。
-3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询在共享出口下的容量和自适应。
+3. 在实际编解码和纠错开启时验证丢包恢复、低 MTU 与网络切换。后续独立验证持久控制流、长轮询在共享出口下的容量和自适应。

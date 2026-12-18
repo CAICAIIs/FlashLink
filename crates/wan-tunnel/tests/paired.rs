@@ -8,6 +8,8 @@ mod identity;
 mod platform_signer;
 #[path = "common/rendezvous.rs"]
 mod rendezvous;
+#[path = "common/video.rs"]
+mod video;
 
 use flashlink_wan_signaling::Envelope;
 use flashlink_wan_tunnel::{
@@ -309,7 +311,7 @@ async fn cancelling_mid_handshake_leaves_player_ports_free_for_the_next_room() {
     let mut initial = [0; 2048];
     tokio::select! {
         result = timeout(LIMIT, blackhole.recv_from(&mut initial)) => {
-            assert!(result.unwrap().unwrap().0 >= 1200);
+            assert_eq!(result.unwrap().unwrap().0, 1200);
         }
         _ = &mut pending => panic!("unexpected QUIC setup completion"),
     }
@@ -368,7 +370,8 @@ async fn auto_only_reports_no_response_after_sending_an_unanswered_initial() {
         r = blackhole.recv_from(&mut buf) => r.unwrap(),
         _ = &mut pending => panic!("reported a failure before transmitting"),
     };
-    assert!(n >= 1200);
+    // The very first flight must fit even before DPLPMTUD can probe.
+    assert_eq!(n, 1200);
     // A packet from a different port is not a response by this host.
     let unrelated = UdpSocket::bind((IP, 0)).await.unwrap();
     unrelated.send_to(b"unrelated", peer).await.unwrap();
@@ -462,7 +465,7 @@ async fn auto_cancellation_and_signing_failure_do_not_open_player_ports() {
     ));
     let mut buf = [0; 2048];
     tokio::select! {
-        r = blackhole.recv_from(&mut buf) => assert!(r.unwrap().0 >= 1200),
+        r = blackhole.recv_from(&mut buf) => assert_eq!(r.unwrap().0, 1200),
         _ = &mut pending => panic!("premature handshake completion"),
     }
     drop(pending);
@@ -576,7 +579,9 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
         assert_eq!(local.read_u8().await.unwrap(), 99);
         assert!(server.is_ready());
 
-        for route in UdpRoute::ALL {
+        assert_eq!(viewer.video_packet_size(), Some(1136));
+        video::downlink(&server, host_base, client_base, 1152, false).await;
+        for route in [UdpRoute::Control, UdpRoute::Audio] {
             let host = UdpSocket::bind((IP, route.port(host_base))).await.unwrap();
             let player = UdpSocket::bind((IP, 0)).await.unwrap();
             player
@@ -605,9 +610,26 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
     .unwrap();
     // A new authorized session must be able to bind all the same local ports immediately.
     let (next_host, _permit) = listen(B, host_base, &sidecar).await;
-    let next_client = connect(&client().tunnel(), B, &next_host, host_base, client_base)
-        .await
-        .unwrap();
+    // Quinn advertises the full receive window but charges a Bytes object
+    // per received DATAGRAM. Recompute both limits on reconnect.
+    let addr = next_host.local_addr();
+    let mut cfg = client_config(addr, client_base);
+    let window = 1068 + size_of::<bytes::Bytes>();
+    cfg.tuning.datagram_receive_buffer_size = window;
+    let next_client =
+        ClientBridge::connect_bound(&client().tunnel(), cfg, transcript(B, addr, host_base))
+            .await
+            .unwrap();
+    assert_eq!(next_client.video_packet_size(), Some(1040));
+    timeout(
+        LIMIT,
+        video::downlink(&next_host, host_base, client_base, 1056, false),
+    )
+    .await
+    .unwrap();
+    let downlink = next_host.telemetry().quic.unwrap().max_datagram_size;
+    assert_eq!(downlink, window as u32 - 9);
+    assert!(next_client.telemetry().quic.unwrap().max_datagram_size > downlink);
     next_client.cancel();
     timeout(LIMIT, next_client.wait_closed()).await.unwrap();
     timeout(LIMIT, next_host.wait_closed()).await.unwrap();
@@ -616,4 +638,73 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
     next_host.shutdown().await;
     viewer.shutdown().await;
     server.shutdown().await;
+}
+
+// A proxy changes the endpoint address, so use the pinned, unbound entry
+// for this path-change test. Paired sessions must reject address substitution.
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn video_survives_downlink_mtu_black_hole() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (base, local) = (free_base(37000), free_base(38500));
+    let server = HostBridge::start(
+        &host().tunnel(),
+        host_config((IP, 0).into(), base, &sidecar),
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let proxy = UdpSocket::bind((IP, 0)).await.unwrap();
+    let target = proxy.local_addr().unwrap();
+    let (lower_mtu, limited) = watch::channel(false);
+    let relay = tokio::spawn(async move {
+        let mut peer = None;
+        let mut buf = [0; 65536];
+        loop {
+            let (n, from) = proxy.recv_from(&mut buf).await.unwrap();
+            if from == addr {
+                if n > 1200 && *limited.borrow() {
+                    continue;
+                }
+                proxy.send_to(&buf[..n], peer.unwrap()).await.unwrap();
+            } else {
+                peer = Some(from);
+                proxy.send_to(&buf[..n], addr).await.unwrap();
+            }
+        }
+    });
+    let viewer = ClientBridge::connect(&client().tunnel(), client_config(target, local))
+        .await
+        .unwrap();
+    assert_eq!(viewer.video_packet_size(), None);
+    timeout(LIMIT, async {
+        let mut player = TcpStream::connect((IP, TcpRoute::Session.port(local)))
+            .await
+            .unwrap();
+        player.write_u8(42).await.unwrap();
+        let (mut sender, _) = sidecar.accept().await.unwrap();
+        assert_eq!(sender.read_u8().await.unwrap(), 42);
+        let before = server.telemetry().quic.unwrap();
+        assert!(before.current_mtu > 1200);
+        lower_mtu.send(true).unwrap();
+        // Reliable traffic keeps retrying after the large packets disappear.
+        sender.write_all(&[42; 4096]).await.unwrap();
+        let mut buf = [0; 4096];
+        player.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, [42; 4096]);
+        let after = server.telemetry().quic.unwrap();
+        let upstream = viewer.telemetry().quic.unwrap();
+        eprintln!(
+            "downlink MTU {} -> {}, uplink MTU {}",
+            before.current_mtu, after.current_mtu, upstream.current_mtu
+        );
+        assert_eq!(after.current_mtu, 1200);
+        assert!(upstream.current_mtu > 1200);
+        video::downlink(&server, base, local, 1152, true).await;
+    })
+    .await
+    .unwrap();
+    viewer.shutdown().await;
+    server.shutdown().await;
+    relay.abort();
 }

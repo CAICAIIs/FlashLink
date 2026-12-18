@@ -21,6 +21,7 @@ import android.widget.Toast;
 
 import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -425,15 +426,19 @@ public final class FlashLinkGame extends Game {
         }
     }
 
-    static int maxStreamPacketSizeForPath(String quicPath) {
-        // ICE caps QUIC UDP payloads at 1200. Leave space for QUIC, the
-        // tunnel route byte and RTP even when Android sees loopback as LAN.
-        return "ice_direct".equals(quicPath) || "personal_turn".equals(quicPath) ? 1024 : DEFAULT_STREAM_PACKET_SIZE;
+    static StreamConfiguration.Builder streamConfigurationForPlayback(String id) {
+        StreamConfiguration.Builder config = defaultStreamConfiguration();
+        int packetSize = FlashLinkWanRoute.quicPlaybackPacketSize(id);
+        if (packetSize != 0) {
+            // AUTO would replace the verified budget with 1024 for every loopback host.
+            config.setRemoteConfiguration(StreamConfiguration.STREAM_CFG_REMOTE).setMaxPacketSize(packetSize);
+            FlashLinkWanRoute.playbackEvent(id, "quic_video_packet_size=" + packetSize);
+        }
+        return config;
     }
 
-    @Override protected int maxStreamPacketSize() {
-        return maxStreamPacketSizeForPath(
-                FlashLinkWanRoute.quicPlaybackPath(getIntent().getStringExtra(WAN_BRIDGE)));
+    @Override protected StreamConfiguration.Builder newStreamConfiguration() {
+        return streamConfigurationForPlayback(getIntent().getStringExtra(WAN_BRIDGE));
     }
 
     @Override protected void showConnectionProgress() {

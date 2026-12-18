@@ -24,6 +24,21 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 const BOUND_ALPN: &[u8] = b"flashlink-wan/2-bound-1";
+const BUDGET_ALPN: &[u8] = b"flashlink-wan/2-bound-2";
+const PAIRED_PROTOCOLS: &[&[u8]] = &[BUDGET_ALPN, BOUND_ALPN];
+
+/// Only a negotiated, authenticated paired ALPN determines the READY format.
+pub(crate) fn budget_negotiated(conn: &quinn::Connection) -> Result<bool, crate::TunnelError> {
+    let tls = conn
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .ok_or(crate::TunnelError::Protocol)?;
+    match tls.protocol.as_deref() {
+        Some(BUDGET_ALPN) => Ok(true),
+        Some(BOUND_ALPN) => Ok(false),
+        _ => Err(crate::TunnelError::Protocol),
+    }
+}
 
 enum IdentityKey {
     Local(PrivateKeyDer<'static>),
@@ -298,7 +313,7 @@ pub fn build_server_config(
     expected_client_fingerprint: &str,
     tuning: &TransportTuning,
 ) -> io::Result<quinn::ServerConfig> {
-    server_config(identity, expected_client_fingerprint, tuning, ALPN)
+    server_config(identity, expected_client_fingerprint, tuning, &[ALPN])
 }
 
 pub(crate) fn build_bound_server_config(
@@ -306,14 +321,19 @@ pub(crate) fn build_bound_server_config(
     expected_client_fingerprint: &str,
     tuning: &TransportTuning,
 ) -> io::Result<quinn::ServerConfig> {
-    server_config(identity, expected_client_fingerprint, tuning, BOUND_ALPN)
+    server_config(
+        identity,
+        expected_client_fingerprint,
+        tuning,
+        PAIRED_PROTOCOLS,
+    )
 }
 
 fn server_config(
     identity: &Identity,
     expected_client_fingerprint: &str,
     tuning: &TransportTuning,
-    alpn: &[u8],
+    protocols: &[&[u8]],
 ) -> io::Result<quinn::ServerConfig> {
     let expected = parse_fingerprint(expected_client_fingerprint)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -338,16 +358,19 @@ fn server_config(
                 format!("invalid host identity: {e}"),
             )
         })?;
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    let paired = protocols != [ALPN];
+    tls.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     tls.max_early_data_size = 0;
-    if alpn == BOUND_ALPN {
+    if paired {
         tls.send_tls13_tickets = 0;
     }
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::other(format!("QUIC server crypto failed: {e}")))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     let mut transport = tuning.quinn_transport()?;
-    if alpn == BOUND_ALPN {
+    if paired {
+        // A padded Initial must fit before path MTU discovery can run.
+        transport.initial_mtu(tuning.min_mtu);
         // Only the client-initiated BIND/READY stream is needed until admission.
         server.migration(false);
         transport.max_concurrent_bidi_streams(1u32.into());
@@ -363,7 +386,7 @@ pub fn build_client_config(
     expected_host_fingerprint: &str,
     tuning: &TransportTuning,
 ) -> io::Result<quinn::ClientConfig> {
-    client_config(identity, expected_host_fingerprint, tuning, ALPN)
+    client_config(identity, expected_host_fingerprint, tuning, &[ALPN])
 }
 
 pub(crate) fn build_bound_client_config(
@@ -371,14 +394,19 @@ pub(crate) fn build_bound_client_config(
     expected_host_fingerprint: &str,
     tuning: &TransportTuning,
 ) -> io::Result<quinn::ClientConfig> {
-    client_config(identity, expected_host_fingerprint, tuning, BOUND_ALPN)
+    client_config(
+        identity,
+        expected_host_fingerprint,
+        tuning,
+        PAIRED_PROTOCOLS,
+    )
 }
 
 fn client_config(
     identity: &Identity,
     expected_host_fingerprint: &str,
     tuning: &TransportTuning,
-    alpn: &[u8],
+    protocols: &[&[u8]],
 ) -> io::Result<quinn::ClientConfig> {
     let expected = parse_fingerprint(expected_host_fingerprint)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -406,18 +434,20 @@ fn client_config(
             builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified)))
         }
     };
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    let paired = protocols != [ALPN];
+    tls.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     tls.enable_early_data = false;
     // Every paired connection requires a fresh proof. A reused low-level config
     // must also ask the platform again in case the key was locked or removed.
-    if alpn == BOUND_ALPN || matches!(&identity.key, IdentityKey::PlatformClient(_)) {
+    if paired || matches!(&identity.key, IdentityKey::PlatformClient(_)) {
         tls.resumption = rustls::client::Resumption::disabled();
     }
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::other(format!("QUIC client crypto failed: {e}")))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_crypto));
     let mut transport = tuning.quinn_transport()?;
-    if alpn == BOUND_ALPN {
+    if paired {
+        transport.initial_mtu(tuning.min_mtu);
         // READY and all TCP responses use streams the client opened.
         transport.max_concurrent_bidi_streams(0u32.into());
         transport.max_concurrent_uni_streams(0u32.into());
@@ -427,11 +457,13 @@ fn client_config(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn bound_tls_only_grants_the_binding_stream_before_admission() {
+    pub(crate) async fn bound_pair(
+        old_host: bool,
+        old_client: bool,
+    ) -> (quinn::Connection, quinn::Connection) {
         let identity = || {
             let cert = rcgen::generate_simple_self_signed(vec!["host.test".into()]).unwrap();
             Identity::from_pem(
@@ -442,8 +474,17 @@ mod tests {
         };
         let (host, client) = (identity(), identity());
         let tuning = TransportTuning::default();
-        let listen = build_bound_server_config(&host, client.fingerprint(), &tuning).unwrap();
-        let dial = build_bound_client_config(&client, host.fingerprint(), &tuning).unwrap();
+        let protocols = |old| {
+            if old {
+                &[BOUND_ALPN][..]
+            } else {
+                PAIRED_PROTOCOLS
+            }
+        };
+        let listen =
+            server_config(&host, client.fingerprint(), &tuning, protocols(old_host)).unwrap();
+        let dial =
+            client_config(&client, host.fingerprint(), &tuning, protocols(old_client)).unwrap();
         let addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
         let listener = quinn::Endpoint::server(listen, addr).unwrap();
         let caller = quinn::Endpoint::client(addr).unwrap();
@@ -452,20 +493,28 @@ mod tests {
             .unwrap();
         let incoming = async { listener.accept().await.unwrap().await };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (client, host) = tokio::try_join!(outgoing, incoming).unwrap();
-            let _bind = client.open_bi().await.unwrap();
-            // open_* are immediately ready if the peer granted stream credit.
-            tokio::select! {
-                biased;
-                _ = client.open_bi() => panic!("second stream before admission"),
-                _ = client.open_uni() => panic!("unexpected client uni stream"),
-                _ = host.open_bi() => panic!("unexpected host bidi stream"),
-                _ = host.open_uni() => panic!("unexpected host uni stream"),
-                _ = std::future::ready(()) => {}
-            }
+            tokio::try_join!(outgoing, incoming).unwrap()
         })
         .await
-        .expect("bound handshake stalled");
+        .expect("bound handshake stalled")
+    }
+
+    #[tokio::test]
+    async fn bound_tls_only_grants_the_binding_stream_before_admission() {
+        let (client, host) = bound_pair(false, false).await;
+        let _bind = tokio::time::timeout(std::time::Duration::from_secs(1), client.open_bi())
+            .await
+            .unwrap()
+            .unwrap();
+        // open_* are immediately ready if the peer granted stream credit.
+        tokio::select! {
+            biased;
+            _ = client.open_bi() => panic!("second stream before admission"),
+            _ = client.open_uni() => panic!("unexpected client uni stream"),
+            _ = host.open_bi() => panic!("unexpected host bidi stream"),
+            _ = host.open_uni() => panic!("unexpected host uni stream"),
+            _ = std::future::ready(()) => {}
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ final class FlashLinkQuicTunnel {
                                     String hostFingerprint, int localBase,
                                     byte[] clientCertDer, FlashLinkQuicSigner signer);
     static native int iceNominationMillis(long handle);
+    static native int videoPacketSize(long handle);
     static native String stats(long handle);
     static native void close(long handle);
 }

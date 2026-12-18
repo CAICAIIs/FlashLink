@@ -93,7 +93,7 @@ FlashLink-QUIC/1 answer quic-v2 direct <SHA256(offer.data)> <UDP SocketAddr> <ho
 ```
 
 3. `PairedSession::verify` 验证两个签名、时间窗、设备、会话号和应答内容。两端启动时还要对照配置与本机证书。调用方必须独立执行名册和防重放检查，不能把收到的指纹直接当成受信配置。建立完成后信令过期不会切断正常串流。
-4. 独立 ALPN `flashlink-wan/2-bound-1` 要求双向证书固定，关闭恢复和 0-RTT。平台回调只签 TLS 1.3 客户端 CertificateVerify，使用 RSA-PSS、SHA-256、MGF1-SHA256 和 32 字节盐。原 WAN/2 签名保持不变。
+4. 本节记录 ALPN `flashlink-wan/2-bound-1` 的原始格式。新版优先协商 [bound-2 的视频包长](wan-phase-2c-mtu.md)。两者都要求双向证书固定，关闭恢复和 0-RTT。平台回调只签 TLS 1.3 客户端 CertificateVerify，使用 RSA-PSS、SHA-256、MGF1-SHA256 和 32 字节盐。原 WAN/2 签名保持不变。
 5. 首条双向流先由客户端发送 BIND，主机验证并复查授权后回送 READY。双方各发送 32 字节及 FIN。主机握手期只给这一条流额度，拒绝提前的业务数据报。客户端验证 READY 后才绑定播放器端口。旧基准的一字节就绪信号不能通过此入口。
 
 两端计算相同的 SHA-256 上下文，按下列固定顺序拼接。时间和签名只参与验签，允许相同内容重新签名。两个方向分别使用当前连接的 TLS exporter 和不同标签，不能跨房间或跨连接复用确认值。

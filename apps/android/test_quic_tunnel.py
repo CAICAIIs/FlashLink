@@ -7,6 +7,9 @@ reach the host's ICE candidates. Signaling and STUN stay on local test endpoints
 For --compare-turn supply the local test_turn_server executable, a private IPv4
 address of this machine (prefer a host-only interface), and wan_bridge. The
 emulator must reach that address. Each trial uses new throwaway credentials.
+For --compare-packets use an old QUIC host with native-ice but no packet-size
+negotiation, and the same local TURN fixture. This compares synthetic, paced
+video echo traffic, not a decoder, a live stream or actual rendered frame times.
 """
 import argparse
 import base64
@@ -126,7 +129,7 @@ def personal_turn(fixture, ip):
             raise RuntimeError("TURN fixture did not exit cleanly")
 
 
-def exercise(adb, args, folder, offset=0):
+def exercise(adb, args, folder, offset=0, packet_size=None):
     spec = importlib.util.spec_from_file_location("wire", "tools/wan-probe/server/test_paired_transport.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
@@ -144,8 +147,8 @@ def exercise(adb, args, folder, offset=0):
                "--key", folder / "server.key"]
     with process(command, subprocess.STDOUT) as (_, logs), local_stun() as stun, ExitStack() as stack:
         turn_args = []
-        if args.compare_turn:
-            fixture_path, ip, _ = args.compare_turn
+        if args.turn:
+            fixture_path, ip = args.turn
             turn_args = stack.enter_context(personal_turn(Path(fixture_path), ip))
             # A separate endpoint from the host STUN fixture. The forced
             # relay client must never contact this address, even on failure.
@@ -182,7 +185,10 @@ def exercise(adb, args, folder, offset=0):
                     command = [*runner, mode, "-e", "port", device, "-e", "quic", str(quic), "-e", "base",
                                str(base), "-e", "host", host, "-e", "server", host if mode == "badpin" else server,
                                "-e", "ice", "1" if args.ice or mode == "unsupported" else "0",
-                               "-e", "stun", str(forbidden.getsockname()[1] if turn_args else stun), *turn_args, component]
+                               "-e", "stun", str(forbidden.getsockname()[1] if turn_args else stun), *turn_args]
+                    if packet_size:
+                        command.extend(["-e", "packetSize", str(packet_size)])
+                    command.append(component)
                     with process(command) as (probe, lines):
                         seen = []
                         for line in lines:
@@ -216,7 +222,9 @@ def exercise(adb, args, folder, offset=0):
                         raise AssertionError("unexpected bridge transport")
                     return
                 stats = [line.split("quic_stats ", 1)[1] for line in trace.splitlines() if "quic_stats " in line]
-                expected = ("tcp_streams=3 video_tx=100 video_rx=100 audio_tx=100 audio_rx=100 "
+                # Independent check on Windows for 100 padded, 32 KiB frames + short frame header.
+                video = {None: 100, 1024: 3400, 1136: 3100}[packet_size]
+                expected = (f"tcp_streams=3 video_tx={video} video_rx={video} audio_tx=100 audio_rx=100 "
                             "control_tx=100 control_rx=100")
                 if (f"path={path} transport=quic-v2 fallback=none" not in trace or stats != [expected]
                         or "transport=bridge-v1" in trace):
@@ -225,6 +233,21 @@ def exercise(adb, args, folder, offset=0):
                 return waits
         finally:
             subprocess.run([*adb, "reverse", "--remove", f"tcp:{device}"], check=True)
+
+
+def compare_packets(adb, args):
+    old_host, fixture, ip = args.compare_packets
+    for number in range(1, args.rounds + 1):
+        order = [(Path(old_host), 1024), (args.host, 1136)]
+        for path in ("direct_udp", "ice_direct", "personal_turn"):
+            for host, size in (order if number % 2 else reversed(order)):
+                trial = argparse.Namespace(**vars(args))
+                trial.host = host
+                trial.ice = path != "direct_udp"
+                trial.turn = (fixture, ip) if path == "personal_turn" else None
+                print(f"round={number} path={path} expected_packet_size={size}", flush=True)
+                with tempfile.TemporaryDirectory() as tmp:
+                    exercise(adb, trial, Path(tmp), packet_size=size)
 
 
 def compare_wait(adb, args):
@@ -267,6 +290,8 @@ def main():
     bridge.add_argument("--compare-ice", type=Path, help="alternate --ice and --legacy-bridge with this wan_bridge")
     bridge.add_argument("--compare-turn", nargs=3, metavar=("TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4", "WAN_BRIDGE"),
                         help="compare QUIC and the bridge on forced private TURN using a local test fixture")
+    bridge.add_argument("--compare-packets", nargs=3, metavar=("OLD_HOST", "TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4"),
+                        help="compare QUIC video packet sizes on fixed UDP, ICE and forced private TURN")
     bridge.add_argument("--compare-wait", nargs=2, type=Path, metavar=("OLD_COORDINATOR", "OLD_HOST"),
                         help="compare signaling with --ice on both versions, then test mixed versions")
     timing = parser.add_mutually_exclusive_group()
@@ -276,9 +301,13 @@ def main():
     args = parser.parse_args()
     if args.wait_offsets and (not args.compare_wait or not all(0 <= t <= 9 for t in args.wait_offsets)):
         parser.error("--wait-offsets requires --compare-wait and delays between 0 and 9 seconds")
-    if args.rounds < 1 or (args.rounds != 1 and not (args.compare_ice or args.compare_wait or args.compare_turn)):
+    comparison = args.compare_ice or args.compare_wait or args.compare_turn or args.compare_packets
+    if args.rounds < 1 or (args.rounds != 1 and not comparison):
         parser.error("--rounds must be positive and requires a comparison")
+    args.turn = args.compare_turn and args.compare_turn[:2]
     with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
+        if args.compare_packets:
+            return compare_packets(adb, args)
         if args.compare_wait:
             return compare_wait(adb, args)
         for number in range(1, args.rounds + 1):

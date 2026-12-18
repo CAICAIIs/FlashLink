@@ -25,6 +25,27 @@ pub(super) struct Endpoint {
     address: SocketAddr,
     base: u16,
     identity: TunnelIdentity,
+    packet_override: bool,
+}
+
+// Sunshine can unilaterally shorten an SDP request. Preserve the old player
+// size when the user sets a cap, so an increase cannot desync FEC recovery.
+// Don't attempt to replace the engine's numeric parser or edit its profile.
+pub(super) fn packet_override(dir: &Path) -> bool {
+    let file = match std::fs::File::open(dir.join("flashlink-demo.conf")) {
+        Ok(file) => file,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    let mut config = String::new();
+    if file.take(65537).read_to_string(&mut config).is_err() || config.len() > 65536 {
+        return true;
+    }
+    config.trim_start_matches('\u{feff}').lines().any(|line| {
+        let entry = line.split('#').next().unwrap_or_default();
+        entry
+            .split_once('=')
+            .is_some_and(|(key, value)| key.trim() == "packetsize" && value.trim() != "0")
+    })
 }
 
 fn parse_address(input: &str, base: u16) -> Option<SocketAddr> {
@@ -78,6 +99,7 @@ impl Endpoint {
             address,
             base,
             identity,
+            packet_override: packet_override(dir),
         })
     }
 
@@ -140,7 +162,9 @@ impl Endpoint {
             &self.identity,
             config,
             reserved.socket,
-            binding.with_admission_deadline(Instant::now() + ADMISSION_LIMIT),
+            binding
+                .with_host_packet_override(self.packet_override)
+                .with_admission_deadline(Instant::now() + ADMISSION_LIMIT),
             authorized,
         ))?;
         trace.record("answer_generated");
@@ -428,6 +452,22 @@ mod tests {
         for address in ["127.0.0.1:1234", "[::1]:1234"] {
             assert_eq!(parse_address(address, 47989), address.parse().ok());
         }
+    }
+
+    #[test]
+    fn manual_packet_cap_preserves_legacy_video_size() {
+        let dir = std::env::temp_dir().join(format!("flashlink-quic-cap-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("flashlink-demo.conf");
+        assert!(!packet_override(&dir));
+        std::fs::write(&path, "# packetsize=1024\npacketsize = 0 # default\n").unwrap();
+        assert!(!packet_override(&dir));
+        for cap in ["1024", "\"1024\"", "0x400"] {
+            std::fs::write(&path, format!("\u{feff}packetsize = {cap} # custom\r\n")).unwrap();
+            assert!(packet_override(&dir));
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
