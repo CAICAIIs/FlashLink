@@ -187,6 +187,7 @@ pub fn send_consent_request(
 
 pub struct GameStreamClient<'a> {
     identity: &'a ClientIdentity,
+    request: Option<&'a flashlink_client::session::Request>,
     host: String,
     http_port: u16,
     https_port: u16,
@@ -202,11 +203,17 @@ impl<'a> GameStreamClient<'a> {
     ) -> Self {
         Self {
             identity,
+            request: None,
             host: host.into(),
             http_port: base_port,
             https_port: base_port.saturating_sub(5),
             server_cert_der,
         }
+    }
+
+    pub fn with_request(mut self, request: &'a flashlink_client::session::Request) -> Self {
+        self.request = Some(request);
+        self
     }
 
     pub fn set_server_cert(&mut self, cert_der: Vec<u8>) {
@@ -523,6 +530,19 @@ impl<'a> GameStreamClient<'a> {
             self.https_port,
             timeout.min(Duration::from_secs(4)),
         )?;
+        // Interrupt only this socket, never the host's other RTSP sessions.
+        let _pending = if let Some(request) = self.request {
+            let handle = socket.try_clone().map_err(http_io_error)?;
+            Some(
+                request
+                    .pending(move || {
+                        let _ = handle.shutdown(std::net::Shutdown::Both);
+                    })
+                    .map_err(|_| GameStreamError::Cancelled)?,
+            )
+        } else {
+            None
+        };
         // The shorter cached-address probes only bound TCP connect. Once a
         // peer answers, keep the original TLS/serverinfo read budget on VPNs.
         socket

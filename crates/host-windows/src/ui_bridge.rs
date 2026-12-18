@@ -1771,6 +1771,48 @@ mod tests {
     }
 
     #[test]
+    fn controller_only_dispatches_paired_connections_without_a_host_worker() {
+        use crate::client::{ClientSessionPhase, FailureCategory};
+        let root = temp_dir("paired-controller");
+        let dir = root.join("DemoHost");
+        save_host_enabled(&dir, false).unwrap();
+        // An unreadable pin should stop before any network or player access.
+        let client_dir = root.join("Client");
+        fs::create_dir_all(&client_dir).unwrap();
+        fs::write(
+            client_dir.join("paired-hosts.json"),
+            r#"{"hosts":[{"id":"peer","name":"Remote PC","uuid":"device","address":"192.168.1.20","port":47989,"cert_pem":"invalid"}]}"#,
+        ).unwrap();
+        let options = Options {
+            state_dir: Some(dir.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::start_host(options, State::for_profile(&dir), |_, _| {
+            panic!("unexpected host worker")
+        });
+        session.handle(ClientMsg::ClientConnectPaired {
+            id: "peer".into(),
+            stream_sizes: None,
+        });
+        loop {
+            session
+                .client_rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            let state = session.client.snapshot().session;
+            if state.phase == ClientSessionPhase::Failed {
+                assert_eq!(state.host_name.as_deref(), Some("Remote PC"));
+                assert_eq!(state.failure_category, FailureCategory::AuthRevoked);
+                assert!(state.can_retry);
+                break;
+            }
+        }
+        assert!(session.worker.is_none());
+        session.finish().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn enabling_requires_a_saved_preference_and_survives_relaunch() {
         let dir = temp_dir("enable-host");
         let pref = dir.join(HOST_MODE_FILE);

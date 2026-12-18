@@ -393,10 +393,7 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
     })
 }
 
-pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(mut bundle) = Bundle::open(&env::current_exe()?)? else {
-        return Ok(None);
-    };
+fn lock_runtime(base: &Path) -> io::Result<(PathBuf, fs::File)> {
     let root = base.join("Engines");
     fs::create_dir_all(&root)?;
     let lock = fs::OpenOptions::new()
@@ -406,6 +403,109 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
         .truncate(false)
         .open(root.join("unpack.lock"))?;
     lock.lock()?;
+    Ok((root, lock))
+}
+
+impl Bundle {
+    fn extract(&mut self, stage: &Path, member: Option<&str>) -> io::Result<PathBuf> {
+        self.file.seek(SeekFrom::Start(self.zip_offset))?;
+        let archive = stage.join("engine.zip");
+        let mut out = fs::File::create_new(&archive)?;
+        let len = io::copy(&mut (&mut self.file).take(self.zip_len), &mut out)?;
+        out.flush()?;
+        drop(out);
+        if len != self.zip_len || hash_file(&archive)? != ZIP_HASH {
+            return Err(io::Error::other(
+                "FlashLink 串流引擎校验失败，请重新下载 FlashLink。",
+            ));
+        }
+        let unpack = stage.join("runtime");
+        fs::create_dir(&unpack)?;
+        let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join(r"System32\tar.exe");
+        let status = Command::new(tar)
+            .current_dir(stage)
+            .args(["-xf", "engine.zip", "-C", "runtime"])
+            .args(member)
+            .creation_flags(0x08000000)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
+        }
+        Ok(unpack)
+    }
+
+    // The Windows client tools are statically linked. A missing bridge must
+    // neither invalidate the cached player nor be extracted during LAN repair.
+    fn client_tool(&mut self, base: &Path, member: &str, hash: &str) -> io::Result<PathBuf> {
+        let (root, _lock) = lock_runtime(base)?;
+        let installed = root.join("Current").join(member);
+        if hash_file(&installed).is_ok_and(|actual| actual == hash) {
+            return Ok(installed);
+        }
+        let stage = root.join(format!("unpack-{}", nonce()?));
+        fs::create_dir(&stage)?;
+        let result = (|| {
+            let file = self.extract(&stage, Some(member))?.join(member);
+            if hash_file(&file)? != hash {
+                return Err(io::Error::other(format!("内置组件 {member} 校验失败")));
+            }
+            fs::create_dir_all(installed.parent().unwrap())?;
+            fs::rename(file, &installed)?;
+            Ok(installed)
+        })();
+        let _ = fs::remove_dir_all(stage);
+        result
+    }
+}
+
+const PLAYER_MEMBER: &str = "Sunshine/flashlink-player.exe";
+const BRIDGE_MEMBER: &str = "Sunshine/wan_bridge.exe";
+
+pub fn prepare_player(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    prepare_tool(
+        explicit,
+        PLAYER_MEMBER,
+        option_env!("FLASHLINK_PLAYER_EXE_SHA256"),
+        win_player,
+    )
+}
+
+pub fn prepare_bridge(explicit: Option<&Path>) -> io::Result<PathBuf> {
+    prepare_tool(
+        explicit,
+        BRIDGE_MEMBER,
+        option_env!("FLASHLINK_WAN_EXE_SHA256"),
+        wan_bridge,
+    )
+}
+
+fn prepare_tool(
+    explicit: Option<&Path>,
+    member: &str,
+    digest: Option<&str>,
+    locate: fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    if let Some(path) = explicit {
+        return locate(&std::path::absolute(path)?);
+    }
+    let current = env::current_exe()?;
+    if let Some(hash) = digest {
+        if let Some(mut bundle) = Bundle::open(&current)? {
+            return bundle.client_tool(&appdata()?, member, hash);
+        }
+    }
+    let directory = current
+        .parent()
+        .ok_or_else(|| io::Error::other("无法定位主机目录"))?;
+    locate(&directory.join(ENGINE_MEMBER))
+}
+
+pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
+    let Some(mut bundle) = Bundle::open(&env::current_exe()?)? else {
+        return Ok(None);
+    };
+    let (root, _lock) = lock_runtime(base)?;
     // Keep a stable path across upgrades (matching Application/FlashLink.exe) so existing
     // Windows Firewall rules for the streaming engine survive updates instead of being
     // invalidated by a new hash-named directory.
@@ -434,29 +534,7 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
     let stage = root.join(format!("unpack-{token}"));
     fs::create_dir(&stage)?;
     let result = (|| {
-        bundle.file.seek(SeekFrom::Start(bundle.zip_offset))?;
-        let archive = stage.join("engine.zip");
-        let mut out = fs::File::create_new(&archive)?;
-        let len = io::copy(&mut (&mut bundle.file).take(bundle.zip_len), &mut out)?;
-        out.flush()?;
-        drop(out);
-        if len != bundle.zip_len || hash_file(&archive)? != ZIP_HASH {
-            return Err(io::Error::other(
-                "FlashLink 串流引擎校验失败，请重新下载 FlashLink。",
-            ));
-        }
-        let unpack = stage.join("runtime");
-        fs::create_dir(&unpack)?;
-        let tar = PathBuf::from(env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
-            .join(r"System32\tar.exe");
-        let status = Command::new(tar)
-            .current_dir(&stage)
-            .args(["-xf", "engine.zip", "-C", "runtime"])
-            .creation_flags(0x08000000)
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other("无法解压或验证 FlashLink 串流引擎。"));
-        }
+        let unpack = bundle.extract(&stage, None)?;
         verify_bundled_engine(&unpack.join(ENGINE_MEMBER))?;
         if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
             wan_bridge(&unpack.join(ENGINE_MEMBER))?;
@@ -490,6 +568,35 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_file_lan_reuses_only_the_verified_player_without_a_bridge() {
+        let base = env::temp_dir().join(format!("flashlink-lan-{}", nonce().unwrap()));
+        let current = base.join("Engines/Current");
+        let player = current.join(PLAYER_MEMBER);
+        fs::create_dir_all(player.parent().unwrap()).unwrap();
+        fs::write(&player, b"cached player").unwrap();
+        let digest = hash_file(&player).unwrap();
+        // An unusable overlay makes any accidental full unpack fail.
+        let overlay = base.join("package.exe");
+        fs::write(&overlay, b"invalid").unwrap();
+        let mut bundle = Bundle {
+            file: fs::File::open(overlay).unwrap(),
+            zip_offset: 0,
+            zip_len: 7,
+            notice_len: 0,
+        };
+        assert_eq!(
+            bundle.client_tool(&base, PLAYER_MEMBER, &digest).unwrap(),
+            player
+        );
+        assert!(!current.join(BRIDGE_MEMBER).exists());
+        assert!(bundle.client_tool(&base, BRIDGE_MEMBER, "missing").is_err());
+        fs::write(&player, b"modified").unwrap();
+        assert!(bundle.client_tool(&base, PLAYER_MEMBER, &digest).is_err());
+        drop(bundle);
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn runtime_checks_every_packaged_library_on_reuse() {

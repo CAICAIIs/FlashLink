@@ -1,5 +1,7 @@
 //! FlashLink's single local player seat. A foreground player is distinct from a
 //! decoded stream: the Moonlight activity also handles pairing and app selection.
+pub mod session;
+
 use std::net::IpAddr;
 use std::sync::Mutex;
 

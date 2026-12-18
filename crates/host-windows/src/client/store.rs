@@ -62,6 +62,29 @@ impl PairedHostStore {
         Ok(hosts)
     }
 
+    /// Merge first-frame evidence into the latest record. A user may have
+    /// renamed, removed or re-paired the computer while the player started.
+    pub fn remember_route(
+        &self,
+        connected: &PairedHost,
+        route: &str,
+        timestamp: u64,
+    ) -> io::Result<Vec<PairedHost>> {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hosts = self.load_locked()?;
+        if let Some(current) = hosts.iter_mut().find(|h| h.id == connected.id) {
+            if current.uuid == connected.uuid && current.cert_pem == connected.cert_pem {
+                current.address.clone_from(&connected.address);
+                current.port = connected.port;
+                current.remote_address.clone_from(&connected.remote_address);
+                current.last_route = Some(route.to_owned());
+                current.last_connected_unix = timestamp;
+                self.save_locked(&hosts)?;
+            }
+        }
+        Ok(hosts)
+    }
+
     pub fn remove(&self, id: &str) -> io::Result<Vec<PairedHost>> {
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosts = self.load_locked()?;
@@ -166,6 +189,32 @@ mod tests {
         store.remove(&host.id).unwrap();
         assert!(store.load().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_frame_keeps_a_new_alias_and_never_recreates_a_removed_host() {
+        let dir = std::env::temp_dir().join(format!("flashlink-route-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = PairedHostStore::new(&dir);
+        let mut connecting = sample_host('a', "A");
+        store.upsert(connecting.clone()).unwrap();
+        store.rename(&connecting.id, "B").unwrap();
+        connecting.address = "192.168.1.99".into();
+        connecting.port = 48000;
+        connecting.remote_address = Some("203.0.113.9".into());
+        store.remember_route(&connecting, "LAN", 123).unwrap();
+        let saved = store.find(&connecting.id).unwrap().unwrap();
+        assert_eq!(saved.name, "B");
+        assert_eq!(saved.address, connecting.address);
+        assert_eq!(saved.port, connecting.port);
+        assert_eq!(saved.remote_address, connecting.remote_address);
+        assert_eq!(saved.last_route.as_deref(), Some("LAN"));
+        assert_eq!(saved.last_connected_unix, 123);
+
+        store.remove(&connecting.id).unwrap();
+        assert!(store.remember_route(&connecting, "LAN", 124).unwrap().is_empty());
+        assert!(store.load().unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

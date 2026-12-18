@@ -2,12 +2,14 @@
 pub mod discovery;
 pub mod gamestream;
 pub mod identity;
+mod paired;
 pub mod store;
 pub mod turn;
 pub mod wan_client;
 
 use crate::windows_job::KillOnClose;
 use discovery::FoundHost;
+use flashlink_client::session::{self, DirectOptions, Failure, Outcome, Playback, Request};
 use flashlink_host_core::ui_protocol::ClientStreamSizes;
 use gamestream::{confirmation_code, hex_upper, random_hex, GameStreamClient, GameStreamError};
 use identity::{cert_fingerprint, encode_cert_pem, parse_cert_pem, ClientIdentity};
@@ -118,7 +120,7 @@ struct ClientInner {
     session: ClientSessionInfo,
     turn: Option<PersonalTurnConfig>,
     stream_settings: ClientStreamSettings,
-    cancel: Option<Arc<AtomicBool>>,
+    request: Option<Arc<Request>>,
     active_player_pid: Option<u32>,
     active_player_stdin: Option<ChildStdin>,
     appearance: (String, bool),
@@ -153,7 +155,7 @@ impl ClientManager {
                 session: ClientSessionInfo::default(),
                 turn,
                 stream_settings,
-                cancel: None,
+                request: None,
                 active_player_pid: None,
                 active_player_stdin: None,
                 appearance: ("pink".to_owned(), false),
@@ -368,8 +370,8 @@ impl ClientManager {
     fn cancel_active(&self) {
         {
             let mut guard = self.state.lock().unwrap();
-            if let Some(cancel) = guard.cancel.take() {
-                cancel.store(true, Ordering::Release);
+            if let Some(request) = guard.request.take() {
+                request.cancel();
             }
             if guard.session.phase != ClientSessionPhase::Idle {
                 guard.session = ClientSessionInfo::default();
@@ -414,11 +416,11 @@ impl ClientManager {
         stream_sizes: Option<ClientStreamSizes>,
         task: impl FnOnce(SessionContext) + Send + 'static,
     ) {
-        let cancel = Arc::new(AtomicBool::new(false));
+        let request = Arc::new(Request::default());
         {
             let mut guard = self.state.lock().unwrap();
-            if let Some(old) = guard.cancel.replace(cancel.clone()) {
-                old.store(true, Ordering::Release);
+            if let Some(old) = guard.request.replace(request.clone()) {
+                old.cancel();
             }
             guard.retry = retry;
             guard.session = ClientSessionInfo {
@@ -437,7 +439,7 @@ impl ClientManager {
             host_dir: self.host_dir.clone(),
             client_dir: self.client_dir.clone(),
             sunshine_override: self.sunshine_override.clone(),
-            cancel,
+            request,
         };
         let _ = thread::Builder::new()
             .name("FlashLink client session".into())
@@ -452,12 +454,12 @@ struct SessionContext {
     host_dir: PathBuf,
     client_dir: PathBuf,
     sunshine_override: Option<PathBuf>,
-    cancel: Arc<AtomicBool>,
+    request: Arc<Request>,
 }
 
 impl SessionContext {
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
+        self.request.check().is_err()
     }
 
     fn update_session(&self, f: impl FnOnce(&mut ClientSessionInfo)) {
@@ -496,7 +498,7 @@ impl SessionContext {
         });
     }
 
-    fn remember_route(&self, host: PairedHost) {
+    fn remember_route(&self, host: &PairedHost, route: &str) {
         let mut updated = false;
         {
             let mut guard = self.state.lock().unwrap();
@@ -504,7 +506,7 @@ impl SessionContext {
                 return;
             }
             let store = PairedHostStore::new(&self.client_dir);
-            match store.upsert(host) {
+            match store.remember_route(host, route, now_unix()) {
                 Ok(paired) => {
                     guard.paired = paired;
                     updated = true;
@@ -557,21 +559,18 @@ impl SessionContext {
             .map_err(|e| format!("无法加载本机客户端凭证：{e}"))
     }
 
-    fn resolve_tools(&self) -> Result<(PathBuf, PathBuf), String> {
-        let engine = crate::bundle::prepare_engine(self.sunshine_override.as_deref())
-            .map_err(|e| format!("无法准备运行时组件：{e}"))?;
-        let bridge = crate::bundle::wan_bridge(&engine.path)
-            .map_err(|e| format!("缺少跨网组件 wan_bridge.exe：{e}"))?;
-        let player = crate::bundle::win_player(&engine.path)
-            .map_err(|e| format!("缺少 Windows 播放器组件 flashlink-player.exe：{e}"))?;
-        Ok((bridge, player))
+    fn resolve_player(&self) -> Result<PathBuf, String> {
+        crate::bundle::prepare_player(self.sunshine_override.as_deref())
+            .map_err(|e| format!("无法准备 Windows 播放器 flashlink-player.exe：{e}"))
     }
 
-    fn resolve_player_only(&self) -> Result<PathBuf, String> {
-        let engine = crate::bundle::prepare_engine(self.sunshine_override.as_deref())
-            .map_err(|e| format!("无法准备运行时组件：{e}"))?;
-        crate::bundle::win_player(&engine.path)
-            .map_err(|e| format!("缺少 Windows 播放器组件 flashlink-player.exe：{e}"))
+    fn resolve_bridge(&self) -> Result<PathBuf, String> {
+        crate::bundle::prepare_bridge(self.sunshine_override.as_deref())
+            .map_err(|e| format!("无法准备跨网组件 wan_bridge.exe：{e}"))
+    }
+
+    fn resolve_tools(&self) -> Result<(PathBuf, PathBuf), String> {
+        Ok((self.resolve_bridge()?, self.resolve_player()?))
     }
 
     fn connect_manual(&self, address: &str, port: Option<u16>) {
@@ -633,8 +632,17 @@ impl SessionContext {
     }
 
     fn connect_lan(&self, host_id: &str, host_name: &str, address: &str, port: u16) {
+        if !self.connect_saved_host(
+            host_id,
+            false,
+            DirectOptions {
+                selected: Some((address, port)),
+                ..DirectOptions::default()
+            },
+        ) {
+            return;
+        }
         self.update_session(|s| {
-            s.host_id = Some(host_id.to_owned());
             s.host_name = Some(host_name.to_owned());
             s.route = Some(LAN_ROUTE.into());
             s.stage = "正在验证本机客户端身份…".into();
@@ -652,7 +660,7 @@ impl SessionContext {
                 return;
             }
         };
-        let player_exe = match self.resolve_player_only() {
+        let player_exe = match self.resolve_player() {
             Ok(p) => p,
             Err(e) => {
                 self.fail(
@@ -665,73 +673,6 @@ impl SessionContext {
                 return;
             }
         };
-        let store = PairedHostStore::new(&self.client_dir);
-        let saved = store.find(host_id).ok().flatten();
-
-        if let Some(saved_host) = saved {
-            if self.turn_config().is_some_and(|t| t.enabled && t.relay_only) {
-                // A manual IP lookup can rediscover an already paired computer.
-                self.connect_saved_host(host_id, false, true, None);
-                return;
-            }
-            if let Ok(cert_der) = parse_cert_pem(saved_host.cert_pem.as_bytes()) {
-                let gs = GameStreamClient::new(&identity, address, port, Some(cert_der.clone()));
-                self.update_session(|s| s.stage = "正在校验已配对主机…".into());
-                match gs.server_info_https(Duration::from_secs(4)) {
-                    Ok(info) if info.paired => {
-                        if self.cancelled() {
-                            return;
-                        }
-                        let mut record = saved_host;
-                        record.address = address.to_owned();
-                        record.port = port;
-                        record.remote_address = info.external_ip.clone();
-                        if let Err(reason) = self.launch_and_stream(
-                            &gs,
-                            &info,
-                            &player_exe,
-                            &record,
-                            address,
-                            0,
-                            LAN_ROUTE,
-                            false,
-                        ) {
-                            self.connect_saved_host(
-                                host_id,
-                                false,
-                                false,
-                                Some((address, port, reason)),
-                            );
-                        }
-                        return;
-                    }
-                    Ok(_) | Err(GameStreamError::AuthRejected(_, _)) => {
-                        // Authorization was revoked on host; proceed directly to fresh LAN pairing.
-                    }
-                    Err(GameStreamError::CertMismatch(msg)) => {
-                        self.fail(
-                            Some(host_id.into()),
-                            Some(host_name.into()),
-                            FailureCategory::AuthRevoked,
-                            format!("主机证书已变更：{msg}"),
-                            None,
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        self.fail(
-                            Some(host_id.into()),
-                            Some(host_name.into()),
-                            FailureCategory::HostOffline,
-                            format!("无法连接局域网主机：{e}"),
-                            None,
-                        );
-                        return;
-                    }
-                }
-            }
-        }
-
         if self.cancelled() {
             return;
         }
@@ -750,161 +691,51 @@ impl SessionContext {
     }
 
     fn connect_paired(&self, host_id: &str) {
-        self.connect_saved_host(host_id, false, false, None);
+        self.connect_saved_host(host_id, false, DirectOptions::default());
     }
 
+    // Only a selected, previously unknown LAN computer may enter fresh pairing.
     fn connect_saved_host(
         &self,
         host_id: &str,
         wait_for_registration: bool,
-        prefer_wan_only: bool,
-        failed_direct: Option<(&str, u16, String)>,
-    ) {
-        let store = PairedHostStore::new(&self.client_dir);
-        let Some(saved) = store.find(host_id).ok().flatten() else {
-            self.fail(
-                Some(host_id.into()),
-                None,
-                FailureCategory::AuthRevoked,
-                "本机没有这台电脑的配对记录。请重新配对。",
-                None,
-            );
-            return;
-        };
-        let host_name = saved.name.clone();
-        self.update_session(|s| {
-            s.host_id = Some(host_id.to_owned());
-            s.host_name = Some(host_name.clone());
-            s.route = None;
-            s.stage = "正在读取配对记录…".into();
-        });
-        let identity = match self.load_identity() {
-            Ok(id) => id,
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name),
-                    FailureCategory::ConnectionSetupFailed,
-                    e,
-                    None,
-                );
-                return;
-            }
-        };
-        let cert_der = match parse_cert_pem(saved.cert_pem.as_bytes()) {
-            Ok(der) => der,
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name),
-                    FailureCategory::AuthRevoked,
-                    "无法读取已保存的设备证书。请核实被控电脑的身份后重新配对。",
-                    Some(e.to_string()),
-                );
-                return;
-            }
-        };
-        let (bridge_exe, player_exe) = match self.resolve_tools() {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name),
-                    FailureCategory::ConnectionSetupFailed,
-                    e,
-                    None,
-                );
-                return;
-            }
-        };
-
+        mut options: DirectOptions<'_>,
+    ) -> bool {
         let turn_cfg = self.turn_config();
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
+        let selected = options.selected.is_some();
+        options.bridge_only |= force_relay || wait_for_registration;
+        match self.request.connect(self, host_id, options) {
+            Err(Failure::MissingPairing) if selected && !self.cancelled() => return true,
+            Err(error) => self.session_failed(error),
+            Ok(Outcome::Finished) => {}
+            Ok(Outcome::Fallback { device, reason }) => {
+                self.connect_bridge(device, turn_cfg, wait_for_registration, reason);
+            }
+        }
+        false
+    }
 
-        // Forced relay and the first session after WAN pairing skip discovery and direct IPs.
-        let mut candidates = if prefer_wan_only || force_relay {
-            Vec::new()
-        } else {
-            self.update_session(|s| s.stage = "正在检查局域网直连…".into());
-            let found = discovery::find_host(host_id, Duration::from_millis(900))
-                .ok()
-                .flatten();
-            direct_probes(&saved, found, discovery::is_on_local_link)
+    fn connect_bridge(
+        &self,
+        device: paired::Saved,
+        turn_cfg: Option<PersonalTurnConfig>,
+        wait_for_registration: bool,
+        mut direct_error: Option<String>,
+    ) {
+        let paired::Saved {
+            host: saved,
+            identity,
+            cert: cert_der,
+            player: player_exe,
+        } = device;
+        let host_id = saved.id.as_str();
+        let host_name = saved.name.clone();
+        let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
+        let bridge_exe = match self.resolve_bridge() {
+            Ok(bridge) => bridge,
+            Err(e) => return self.session_failed(Failure::Setup(e)),
         };
-
-        let mut direct_error = None;
-        if let Some((addr, port, error)) = failed_direct {
-            candidates.retain(|other| other.address != addr || other.port != port);
-            direct_error = Some(error);
-        }
-        for candidate in candidates {
-            if self.cancelled() {
-                return;
-            }
-            let addr = candidate.address;
-            let port = candidate.port;
-            let route_label = candidate.route;
-            self.update_session(|s| {
-                s.route = Some(route_label.into());
-                s.stage = format!("正在尝试{route_label}（{addr}）…");
-            });
-            let gs = GameStreamClient::new(&identity, &addr, port, Some(cert_der.clone()));
-            match gs.server_info_https(candidate.timeout) {
-                Ok(info) if info.paired && info.unique_id == saved.uuid => {
-                    if self.cancelled() {
-                        return;
-                    }
-                    let mut updated = saved.clone();
-                    if route_label == LAN_ROUTE {
-                        updated.address = addr.clone();
-                        updated.port = port;
-                    }
-                    match self.launch_and_stream(
-                        &gs,
-                        &info,
-                        &player_exe,
-                        &updated,
-                        &addr,
-                        0,
-                        route_label,
-                        false,
-                    ) {
-                        Ok(()) => return,
-                        Err(reason) => direct_error = Some(reason),
-                    }
-                }
-                Ok(info) if !info.paired => {
-                    self.fail(
-                        Some(host_id.into()),
-                        Some(host_name),
-                        FailureCategory::AuthRevoked,
-                        "被控电脑未确认本机的配对记录，请重新配对。",
-                        Some(format!("direct {addr}:{port} PairStatus=0")),
-                    );
-                    return;
-                }
-                Err(GameStreamError::AuthRejected(code, msg)) => {
-                    self.fail(
-                        Some(host_id.into()),
-                        Some(host_name),
-                        FailureCategory::AuthRevoked,
-                        "被控电脑未接受本机的授权凭据，请检查设备授权或重新配对。",
-                        Some(format!("direct {addr}:{port} HTTP {code}: {msg}")),
-                    );
-                    return;
-                }
-                Err(GameStreamError::CertMismatch(_)) => {
-                    // Another host may now occupy a cached LAN or public IP; skip this
-                    // candidate so remaining candidates and WAN signaling can still succeed.
-                    continue;
-                }
-                _ => continue,
-            }
-        }
-
-        if self.cancelled() {
-            return;
-        }
 
         // ICE may find a direct path that cannot carry the HTTPS or media traffic.
         // A retry is a fresh authenticated session, never a replay of a pairing code.
@@ -920,7 +751,7 @@ impl SessionContext {
                     "直连未能开始串流，正在改用个人中继…".into()
                 } else if force_relay {
                     "正在查找被控电脑，准备通过个人中继连接…".into()
-                } else if prefer_wan_only {
+                } else if wait_for_registration {
                     "正在准备跨网串流…".into()
                 } else {
                     "正在通过信令服务器查找被控电脑…".into()
@@ -935,7 +766,7 @@ impl SessionContext {
                 &cert_der,
                 turn,
                 wait_for_registration && relay_retry.is_none(),
-                &self.cancel,
+                self.request.cancel_flag(),
                 &|stage| self.update_session(|s| s.stage = stage.into()),
             ) {
                 Ok(session) => session,
@@ -970,8 +801,6 @@ impl SessionContext {
             );
             let (error, message) = match gs.server_info_https(Duration::from_secs(8)) {
                 Ok(info) if info.paired && info.unique_id == saved.uuid => {
-                    // launch_and_stream returns Err only on transport loss before
-                    // the first frame. It handles player failures and exits itself.
                     match self.launch_and_stream(
                         &gs,
                         &info,
@@ -981,9 +810,13 @@ impl SessionContext {
                         bridge.port_offset(),
                         &bridge.route_label,
                         bridge.is_relay,
+                        &mut self.request.next_attempt(),
                     ) {
                         Ok(()) => return,
-                        Err(reason) => (GameStreamError::Unreachable(reason.clone()), reason),
+                        Err(Failure::Transport(reason)) => {
+                            (GameStreamError::Unreachable(reason.clone()), reason)
+                        }
+                        Err(error) => return self.session_failed(error),
                     }
                 }
                 Ok(_) | Err(GameStreamError::AuthRejected(_, _)) => {
@@ -1057,7 +890,7 @@ impl SessionContext {
             &identity,
             code,
             turn_cfg.as_ref(),
-            &self.cancel,
+            self.request.cancel_flag(),
             &|stage| self.update_session(|s| s.stage = stage.into()),
         ) {
             Ok(pair) => pair,
@@ -1082,7 +915,9 @@ impl SessionContext {
             local_base,
             Some(located.host_cert_der.clone()),
         );
-        if let Ok(info) = probe_pair_status(&self.cancel, |timeout| pinned.server_info_https(timeout)) {
+        if let Ok(info) = probe_pair_status(self.request.cancel_flag(), |timeout| {
+            pinned.server_info_https(timeout)
+        }) {
             if info.paired {
                 if self.cancelled() {
                     return;
@@ -1110,7 +945,7 @@ impl SessionContext {
                     return;
                 }
                 drop(bridge);
-                self.connect_saved_host(&located.host_id, true, true, None);
+                self.connect_saved_host(&located.host_id, true, DirectOptions::default());
                 return;
             }
         }
@@ -1238,7 +1073,7 @@ impl SessionContext {
             &pin,
             &token,
             &leaf_cert,
-            &self.cancel,
+            self.request.cancel_flag(),
             bridge.is_some(),
             |cert_der| {
                 // Sunshine persists this client's certificate upon accepting Step 4
@@ -1283,7 +1118,7 @@ impl SessionContext {
 
         if bridge.is_some() || self.turn_config().is_some_and(|t| t.enabled && t.relay_only) {
             drop(bridge);
-            self.connect_saved_host(host_id, true, true, None);
+            self.connect_saved_host(host_id, true, DirectOptions::default());
             return;
         }
         let cert_pem = String::from_utf8(encode_cert_pem(&paired_cert)).unwrap_or_default();
@@ -1323,7 +1158,7 @@ impl SessionContext {
             last_route: None,
             last_connected_unix: 0,
         };
-        if let Err(reason) = self.launch_and_stream(
+        match self.launch_and_stream(
             &gs,
             &info,
             player_exe,
@@ -1332,13 +1167,20 @@ impl SessionContext {
             port_offset,
             route_label,
             false,
+            &mut self.request.next_attempt(),
         ) {
-            self.connect_saved_host(
-                host_id,
-                false,
-                false,
-                Some((connect_host, connect_port, reason)),
-            );
+            Ok(()) => {}
+            Err(Failure::Transport(reason)) => {
+                self.connect_saved_host(
+                    host_id,
+                    false,
+                    DirectOptions {
+                        failed: Some((connect_host, connect_port, reason)),
+                        ..DirectOptions::default()
+                    },
+                );
+            }
+            Err(error) => self.session_failed(error),
         }
     }
 
@@ -1353,86 +1195,37 @@ impl SessionContext {
         port_offset: i32,
         route_label: &str,
         is_relay: bool,
-    ) -> Result<(), String> {
-        let host_id = record.id.as_str();
-        let host_name = record.name.as_str();
-        if self.cancelled() {
-            return Ok(());
-        }
-        self.update_session(|s| {
-            s.stage = "正在获取可用的桌面…".into();
-        });
-        let apps = match gs.app_list() {
-            Ok(list) => list,
-            Err(GameStreamError::Unreachable(reason)) => return Err(reason),
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name.into()),
-                    FailureCategory::StreamConnectionFailed,
-                    format!("读取主机桌面列表失败：{e}"),
-                    None,
-                );
-                return Ok(());
-            }
+        player: &mut Playback<'_>,
+    ) -> Result<(), Failure> {
+        self.request.check()?;
+        self.update_session(|s| s.stage = "正在获取可用的桌面…".into());
+        let apps = gs.app_list()?;
+        self.request.check()?;
+        let (desktop_id, resume) = match session::desktop(
+            info.running_game_id,
+            apps.iter().map(|app| (app.id, app.title.as_str())),
+        )? {
+            session::Desktop::Launch(id) => (id, false),
+            session::Desktop::Resume(id) => (id, true),
         };
-        if self.cancelled() {
-            return Ok(());
-        }
-        let Some(desktop) = apps
-            .iter()
-            .find(|a| a.title.eq_ignore_ascii_case("Desktop"))
-        else {
-            self.fail(
-                Some(host_id.into()),
-                Some(host_name.into()),
-                FailureCategory::StreamConnectionFailed,
-                "被控电脑未提供可用的桌面。请检查被控端的串流服务。",
-                None,
-            );
-            return Ok(());
-        };
-
-        if info.running_game_id != 0 && info.running_game_id != desktop.id {
-            self.fail(
-                Some(host_id.into()),
-                Some(host_name.into()),
-                FailureCategory::StreamConnectionFailed,
-                "被控电脑正在串流其他应用，请先结束当前串流。",
-                None,
-            );
-            return Ok(());
-        }
 
         let mut rikey = [0u8; 16];
         let mut rikey_id_bytes = [0u8; 4];
-        if let Err(e) =
-            getrandom::fill(&mut rikey).and_then(|_| getrandom::fill(&mut rikey_id_bytes))
-        {
-            self.fail(
-                Some(host_id.into()),
-                Some(host_name.into()),
-                FailureCategory::StreamConnectionFailed,
-                format!("无法生成串流密钥：{e}"),
-                None,
-            );
-            return Ok(());
-        }
+        getrandom::fill(&mut rikey)
+            .and_then(|_| getrandom::fill(&mut rikey_id_bytes))
+            .map_err(|e| Failure::Setup(format!("无法生成串流密钥：{e}")))?;
         let rikey_id = u32::from_be_bytes(rikey_id_bytes);
 
         let settings = self.stream_settings();
         let (width, height, fps) = (settings.width, settings.height, settings.fps);
         let bitrate_kbps = settings.effective_bitrate_kbps(is_relay);
-        let resume = info.running_game_id == desktop.id;
         self.update_session(|s| {
             s.stage = "正在启动远程桌面串流…".into();
         });
-        if self.cancelled() {
-            return Ok(());
-        }
-        let launch = match gs.launch_or_resume(
+        self.request.check()?;
+        let launch = gs.launch_or_resume(
             resume,
-            desktop.id,
+            desktop_id,
             width,
             height,
             fps,
@@ -1440,27 +1233,9 @@ impl SessionContext {
             rikey_id,
             true,
             port_offset,
-        ) {
-            Ok(res) => res,
-            Err(GameStreamError::Unreachable(reason)) => return Err(reason),
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name.into()),
-                    FailureCategory::StreamConnectionFailed,
-                    format!("启动远程桌面失败：{e}"),
-                    None,
-                );
-                return Ok(());
-            }
-        };
-        if self.cancelled() {
-            // Never call Sunshine's /cancel here: /cancel terminates all active RTSP
-            // sessions and the running host app, which would kick other connected
-            // devices off the host (especially when `resume` was true). Simply return
-            // so only this attempt's local bridge and resources are cleaned up.
-            return Ok(());
-        }
+        )?;
+        // Sunshine /cancel would also terminate other clients' sessions.
+        self.request.check()?;
 
         let (accent, dark) = self
             .state
@@ -1480,7 +1255,7 @@ impl SessionContext {
             bitrate_kbps,
             aes_key_hex: hex_upper(&rikey),
             aes_iv_u32: rikey_id,
-            host_name: host_name.to_owned(),
+            host_name: record.name.clone(),
             route_label: route_label.to_owned(),
             capture_system_keys: settings.capture_system_keys,
             accent,
@@ -1490,7 +1265,7 @@ impl SessionContext {
             scale_mode: settings.scale_mode,
         };
 
-        self.run_player(player_exe, &payload, record, route_label)
+        self.run_player(player_exe, &payload, record, player)
     }
 
     fn run_player(
@@ -1498,64 +1273,29 @@ impl SessionContext {
         player_exe: &Path,
         payload: &PlayerLaunchPayload,
         record: &PairedHost,
-        route_label: &str,
-    ) -> Result<(), String> {
-        let host_id = record.id.as_str();
-        let host_name = record.name.as_str();
-        if self.cancelled() {
-            return Ok(());
-        }
-        let job = match KillOnClose::new() {
-            Ok(j) => j,
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name.into()),
-                    FailureCategory::PlayerFailed,
-                    format!("无法初始化播放器进程组：{e}"),
-                    None,
-                );
-                return Ok(());
-            }
-        };
-        if self.cancelled() {
-            return Ok(());
-        }
-        let mut child = match Command::new(player_exe)
+        player: &mut Playback<'_>,
+    ) -> Result<(), Failure> {
+        let route_label = payload.route_label.as_str();
+        self.request.check()?;
+        let job = KillOnClose::new()
+            .map_err(|e| Failure::Player(format!("无法初始化播放器进程组：{e}")))?;
+        self.request.check()?;
+        let mut child = Command::new(player_exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(0x08000000)
             .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                self.fail(
-                    Some(host_id.into()),
-                    Some(host_name.into()),
-                    FailureCategory::PlayerFailed,
-                    format!("无法启动 Windows 播放器：{e}"),
-                    None,
-                );
-                return Ok(());
-            }
-        };
+            .map_err(|e| Failure::Player(format!("无法启动 Windows 播放器：{e}")))?;
         if let Err(e) = job.attach(&child) {
             let _ = child.kill();
             let _ = child.wait();
-            self.fail(
-                Some(host_id.into()),
-                Some(host_name.into()),
-                FailureCategory::PlayerFailed,
-                format!("挂载播放器进程失败：{e}"),
-                None,
-            );
-            return Ok(());
+            return Err(Failure::Player(format!("挂载播放器进程失败：{e}")));
         }
         if self.cancelled() {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(());
+            return Err(Failure::Cancelled);
         }
         let player_pid = child.id();
         let mut stdin = child.stdin.take();
@@ -1564,7 +1304,14 @@ impl SessionContext {
             let _ = writeln!(stdin_pipe, "{line}");
             let _ = stdin_pipe.flush();
         }
-        if let Ok(mut guard) = self.state.lock() {
+        {
+            let mut guard = self.state.lock().unwrap();
+            if self.cancelled() {
+                drop(guard);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Failure::Cancelled);
+            }
             guard.active_player_pid = Some(player_pid);
             guard.active_player_stdin = stdin;
         }
@@ -1582,37 +1329,35 @@ impl SessionContext {
             }
         });
 
-        let mut last_error: Option<String> = None;
-        let mut saw_stream = false;
-        let mut network_error = None;
-        let mut user_closed = false;
-        let mut handle_event = |ev: PlayerEvent| match ev.event.as_str() {
-            "connected" if !saw_stream => {
-                self.update_session(|s| s.stage = "已连接，正在等待桌面画面…".into())
+        let attempt = player.id();
+        let mut handle_event = |ev: PlayerEvent| {
+            use session::{Event, Phase};
+            let event = match ev.event.as_str() {
+                "connected" => Event::Connected,
+                "network_error" => Event::NetworkError(ev.message),
+                "error" => Event::PlayerError(ev.message),
+                "user_closed" => Event::UserClosed,
+                "first_frame" => Event::FirstFrame,
+                "stage" | "network_stage" => {
+                    self.update_session(|s| s.stage = ev.message);
+                    return;
+                }
+                _ => return,
+            };
+            match player.event(attempt, event) {
+                Some(Phase::WaitingForFrame) => {
+                    self.update_session(|s| s.stage = "已连接，正在等待桌面画面…".into())
+                }
+                Some(Phase::Playing) => {
+                    self.remember_route(record, route_label);
+                    self.update_session(|s| {
+                        s.phase = ClientSessionPhase::Streaming;
+                        s.route = Some(route_label.to_owned());
+                        s.stage = "点击串流画面使用键盘，移到顶部「操控」切换输入法。按 Alt + Enter 切换全屏。".into();
+                    });
+                }
+                _ => {}
             }
-            "network_error" => network_error = Some(ev.message),
-            "user_closed" => user_closed = true,
-            "first_frame" if !saw_stream => {
-                saw_stream = true;
-                let mut updated = record.clone();
-                updated.last_route = Some(route_label.to_owned());
-                updated.last_connected_unix = now_unix();
-                self.remember_route(updated);
-                self.update_session(|s| {
-                    s.phase = ClientSessionPhase::Streaming;
-                    s.route = Some(route_label.to_owned());
-                    s.stage = "点击串流画面使用键盘，移到顶部「操控」切换输入法。按 Alt + Enter 切换全屏。".into();
-                });
-            }
-            "stage" | "network_stage" => {
-                self.update_session(|s| {
-                    s.stage = ev.message.clone();
-                });
-            }
-            "error" => {
-                last_error = Some(ev.message);
-            }
-            _ => {}
         };
         // A stalled RTSP or control handshake may take several socket timeouts. Only
         // bound those network stages; local decoder setup and playback own their errors.
@@ -1645,14 +1390,18 @@ impl SessionContext {
             handle_event(ev);
         }
         if network_timeout {
-            network_error.get_or_insert_with(|| "等待串流响应超时。请检查两端的网络连接后重试。".into());
-        } else if last_error.is_none() {
-            last_error = match exit_status {
-                Ok(status) if !status.success() => Some(format!("播放器异常退出（{status}）")),
-                Err(e) => Some(format!("读取播放器退出状态失败：{e}")),
-                _ => None,
-            };
+            player.event(
+                attempt,
+                session::Event::NetworkError(
+                    "等待串流响应超时。请检查两端的网络连接后重试。".into(),
+                ),
+            );
         }
+        let exit_error = match exit_status {
+            Ok(status) if !status.success() => Some(format!("播放器异常退出（{status}）")),
+            Err(e) => Some(format!("读取播放器退出状态失败：{e}")),
+            _ => None,
+        };
         if let Ok(mut guard) = self.state.lock() {
             if guard.active_player_pid == Some(player_pid) {
                 guard.active_player_pid = None;
@@ -1660,24 +1409,8 @@ impl SessionContext {
             }
         }
 
-        if self.cancelled() {
-            return Ok(());
-        }
-        if let Some((category, err)) =
-            player_outcome(saw_stream, user_closed, last_error, network_error)?
-        {
-            self.fail(
-                Some(host_id.into()),
-                Some(host_name.into()),
-                category,
-                err,
-                None,
-            );
-        } else {
-            self.update_session(|s| {
-                *s = ClientSessionInfo::default();
-            });
-        }
+        player.stopped(exit_error)?;
+        self.update_session(|s| *s = ClientSessionInfo::default());
         Ok(())
     }
 }
@@ -1709,26 +1442,6 @@ fn relay_after_transport_failure(
         relay_only: true,
         ..cfg.clone()
     })
-}
-
-// Only a transport failure before playback started may advance to another route.
-fn player_outcome(
-    saw_frame: bool,
-    user_closed: bool,
-    player_error: Option<String>,
-    network_error: Option<String>,
-) -> Result<Option<(FailureCategory, String)>, String> {
-    if user_closed {
-        return Ok(None);
-    }
-    if let Some(err) = player_error {
-        return Ok(Some((FailureCategory::PlayerFailed, err)));
-    }
-    match network_error {
-        Some(err) if !saw_frame => Err(err),
-        Some(err) => Ok(Some((FailureCategory::StreamConnectionFailed, err))),
-        None => Ok(None),
-    }
 }
 
 // A pair-offer claims the code for this session only. Never retain or replay
@@ -1809,68 +1522,6 @@ const LAN_ROUTE: &str = "局域网直连";
 const IP_ROUTE: &str = "IP 直连";
 const PUBLIC_ROUTE: &str = "公网地址直连";
 
-struct DirectProbe {
-    address: String,
-    port: u16,
-    route: &'static str,
-    timeout: Duration,
-}
-
-fn direct_probes(
-    saved: &PairedHost,
-    found: Option<FoundHost>,
-    on_link: impl Fn(Ipv4Addr) -> bool,
-) -> Vec<DirectProbe> {
-    let mut probes = Vec::new();
-    if let Some(host) = found {
-        probes.push(DirectProbe {
-            address: host.address.to_string(),
-            port: host.port,
-            route: LAN_ROUTE,
-            timeout: Duration::from_secs(3),
-        });
-    }
-
-    // Prefer the current subnet, then the endpoint that actually produced a frame.
-    // Off-link private addresses can still work over a routed VPN.
-    let local = lan_address(Some(&saved.address));
-    let remote = saved.remote_address.as_deref().unwrap_or_default();
-    let previous = match saved.last_route.as_deref() {
-        Some(LAN_ROUTE | IP_ROUTE) => local.as_str(),
-        Some(PUBLIC_ROUTE) => remote,
-        _ => "",
-    };
-    let mut cached = [local.as_str(), remote].map(|address| {
-        let nearby = address.parse().is_ok_and(&on_link);
-        let last = previous == address;
-        let priority = (!nearby, !last, address == local);
-        let probe = DirectProbe {
-            address: address.to_owned(),
-            port: saved.port,
-            route: if address != local {
-                PUBLIC_ROUTE
-            } else if nearby {
-                LAN_ROUTE
-            } else {
-                IP_ROUTE
-            },
-            timeout: Duration::from_millis(if nearby || last { 1200 } else { 750 }),
-        };
-        (priority, probe)
-    });
-    cached.sort_by_key(|(priority, _)| *priority);
-    for (_, probe) in cached {
-        if !probe.address.is_empty()
-            && !probes
-                .iter()
-                .any(|p| p.address == probe.address && p.port == probe.port)
-        {
-            probes.push(probe);
-        }
-    }
-    probes
-}
-
 fn lan_address(address: Option<&str>) -> String {
     address
         .and_then(|s| s.parse::<Ipv4Addr>().ok())
@@ -1898,61 +1549,6 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
-
-    fn saved_host() -> PairedHost {
-        serde_json::from_str(
-            r#"{
-                "id":"host","name":"PC","uuid":"uuid","cert_pem":"cert",
-                "address":"192.168.1.20","port":47989,"remote_address":"203.0.113.5"
-            }"#,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn discovered_endpoint_wins_and_is_only_probed_once() {
-        let mut host = saved_host();
-        host.last_route = Some(PUBLIC_ROUTE.into());
-        let fresh = FoundHost {
-            id: host.id.clone(),
-            name: host.name.clone(),
-            address: host.address.parse().unwrap(),
-            port: host.port,
-        };
-        let probes = direct_probes(&host, Some(fresh), |_| false);
-        assert_eq!(probes.len(), 2);
-        assert_eq!(probes[0].address, host.address);
-        assert_eq!(probes[0].route, "局域网直连");
-        assert_eq!(probes[0].timeout, Duration::from_secs(3));
-    }
-
-    #[test]
-    fn current_link_then_last_success_rank_cached_ips_without_discarding_vpn_routes() {
-        let mut host = saved_host();
-        let remote = host.remote_address.clone().unwrap();
-        let probes = direct_probes(&host, None, |_| false);
-        assert_eq!(probes[0].address, remote);
-        assert_eq!(probes[1].address, host.address);
-        assert_eq!(probes[1].timeout, Duration::from_millis(750));
-
-        host.last_route = Some(LAN_ROUTE.into());
-        let vpn = direct_probes(&host, None, |_| false);
-        assert_eq!(vpn[0].address, host.address);
-        assert_eq!(vpn[0].route, "IP 直连");
-        assert_eq!(vpn[0].timeout, Duration::from_millis(1200));
-
-        host.last_route = Some(PUBLIC_ROUTE.into());
-        let local = direct_probes(&host, None, |ip| ip.is_private());
-        assert_eq!(local[0].address, host.address);
-        assert_eq!(local[0].route, "局域网直连");
-        assert_eq!(local[1].route, PUBLIC_ROUTE);
-        assert_eq!(local[1].timeout, Duration::from_millis(1200));
-
-        host.remote_address = None;
-        let removed = direct_probes(&host, None, |_| false);
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].address, host.address);
-    }
 
     #[test]
     fn a_one_time_code_is_never_retained_for_replay() {
@@ -2019,20 +1615,5 @@ mod routing_tests {
         ] {
             assert!(relay_after_transport_failure(Some(&auto), true, &terminal).is_none());
         }
-    }
-
-    #[test]
-    fn only_first_frame_transport_failure_advances_the_route() {
-        let network = || Some(String::from("network"));
-        assert!(player_outcome(false, false, None, network()).is_err());
-        assert!(matches!(
-            player_outcome(true, false, None, network()),
-            Ok(Some((FailureCategory::StreamConnectionFailed, _)))
-        ));
-        assert!(matches!(
-            player_outcome(false, false, Some("decoder".into()), network()),
-            Ok(Some((FailureCategory::PlayerFailed, _)))
-        ));
-        assert_eq!(player_outcome(false, true, None, network()), Ok(None));
     }
 }

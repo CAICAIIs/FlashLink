@@ -244,6 +244,7 @@ dependencies = [
  "aes",
  "base64",
  "cc",
+ "flashlink-client",
  "flashlink-host-core",
  "flashlink-update",
  "flashlink-wan-signaling",
