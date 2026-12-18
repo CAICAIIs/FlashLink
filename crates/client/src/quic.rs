@@ -47,6 +47,14 @@ fn lookup(id: jlong) -> Option<Arc<Attempt>> {
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceAvailable(
+    _: JNIEnv,
+    _: JClass,
+) -> jboolean {
+    cfg!(feature = "native-ice").into()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_create(
     _: JNIEnv,
     _: JClass,
@@ -425,6 +433,23 @@ fn java_string(env: &mut JNIEnv, value: &str) -> jstring {
             std::ptr::null_mut()
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_metrics(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jstring {
+    let metrics = lookup(id).and_then(|attempt| {
+        let phase = attempt.phase.try_lock().ok()?;
+        let Phase::Ready(bridge) = &*phase else {
+            return None;
+        };
+        let stats = bridge.telemetry();
+        Some(stats.path_metrics(stats.quic.as_ref()?))
+    });
+    metrics.map_or(std::ptr::null_mut(), |s| java_string(&mut env, &s))
 }
 
 #[no_mangle]

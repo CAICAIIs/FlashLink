@@ -11,16 +11,29 @@ import java.util.LinkedHashMap;
 
 /** Per-pair local policy. Only debug builds accept a forced comparison. */
 final class FlashLinkQuicExperiment {
-    private enum Mode { AUTO, DIRECT, BRIDGE, ICE, TURN }
+    static final String DISCOVER = "auto";
+    private enum Mode { DIRECT, BRIDGE, ICE, TURN }
 
     final InetSocketAddress endpoint; // only direct UDP uses a preconfigured destination
     final boolean automatic;
     final boolean ice;
     final FlashLinkQuicDescription.Wire wire;
 
+    static boolean supportsIce() {
+        try {
+            return FlashLinkQuicTunnel.iceAvailable();
+        } catch (LinkageError missing) {
+            return false;
+        }
+    }
+
     private FlashLinkQuicExperiment(Mode mode, InetSocketAddress endpoint) {
+        this(mode, endpoint, false);
+    }
+
+    private FlashLinkQuicExperiment(Mode mode, InetSocketAddress endpoint, boolean automatic) {
         this.endpoint = endpoint;
-        automatic = mode == Mode.AUTO;
+        this.automatic = automatic;
         wire = mode == Mode.TURN ? FlashLinkQuicDescription.Wire.TURN
                 : mode == Mode.ICE ? FlashLinkQuicDescription.Wire.ICE : FlashLinkQuicDescription.Wire.DIRECT;
         ice = wire != FlashLinkQuicDescription.Wire.DIRECT;
@@ -30,8 +43,11 @@ final class FlashLinkQuicExperiment {
                                           FlashLinkTurn turn, String saved) throws IOException {
         if (pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")) return null;
         FlashLinkQuicExperiment forced = load(files, debug, pairedPin, turn);
-        if (forced != null || saved.isEmpty() || !FlashLinkWanProbe.allowsRoute("direct", turn)) return forced;
-        return new FlashLinkQuicExperiment(Mode.AUTO, parse(saved, debug));
+        if (forced != null || saved.isEmpty()) return forced;
+        if (saved.equals(DISCOVER))
+            return new FlashLinkQuicExperiment(turn != null && turn.relayOnly ? Mode.TURN : Mode.ICE, null, true);
+        if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
+        return new FlashLinkQuicExperiment(Mode.DIRECT, parse(saved, debug), true);
     }
 
     static FlashLinkQuicExperiment load(File files, boolean debug, String pairedPin, FlashLinkTurn turn)
@@ -56,8 +72,8 @@ final class FlashLinkQuicExperiment {
             if (turn == null || !turn.relayOnly) throw new IOException("QUIC TURN test requires relay-only mode");
             return new FlashLinkQuicExperiment(Mode.TURN, null);
         }
-        if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
         if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(Mode.BRIDGE, null);
+        if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
         if (line.equals("quic-ice-v1")) {
             if (turn != null) throw new IOException("QUIC ICE test requires no personal TURN");
             return new FlashLinkQuicExperiment(Mode.ICE, null);
@@ -84,16 +100,35 @@ final class FlashLinkQuicExperiment {
     }
 
     String selection() {
-        if (wire == FlashLinkQuicDescription.Wire.TURN) return "quic-ice-turn-v1";
-        if (ice) return "quic-ice-v1";
+        if (ice) {
+            String kind = wire == FlashLinkQuicDescription.Wire.TURN ? "quic-ice-turn-v1" : "quic-ice-v1";
+            return automatic ? "auto " + kind : kind;
+        }
         if (endpoint == null) return "bridge-v1";
         return (automatic ? "auto " : "quic-v2 ") + FlashLinkQuicDescription.endpoint(endpoint);
+    }
+
+    // Before any offer, the existing bridge can preserve mixed direct + TURN
+    // candidate selection and audio formats that exceed the ICE packet limit.
+    String bridgeReason(FlashLinkTurn turn, boolean nativeIce, int channels) {
+        if (!automatic || !ice) return null;
+        if (turn != null && !turn.relayOnly) return "quic_optional_turn";
+        // Native QUIC allocations require an IPv4 TURN endpoint.
+        if (turn != null && turn.host.contains(":")) return "quic_turn_ipv6_unavailable";
+        if (channels > 6) return "quic_audio_limit";
+        return nativeIce ? null : "quic_ice_unavailable";
+    }
+
+    // TURN gathering can fail due to authentication. Never retry it on
+    // another transport, even when no offer has left the device yet.
+    boolean mayUseBridgeBeforeOffer(FlashLinkTurn turn) {
+        return automatic && wire == FlashLinkQuicDescription.Wire.ICE && turn == null;
     }
 
     // Only the native initial-flight observer can authorize a second signed
     // room. In particular a generic timeout might hide a failed TLS exchange.
     boolean maySwitch(String error, boolean closed, long now, long deadline) {
-        return automatic && "no_response".equals(error) && !closed && now < deadline;
+        return automatic && !ice && "no_response".equals(error) && !closed && now < deadline;
     }
 
     // Keep failures in memory only. A new network, paired device or endpoint
@@ -134,6 +169,12 @@ final class FlashLinkQuicExperiment {
                 + "protocol|timeout|network|unknown|local)( video_rx=[0-9]{1,20} audio_rx=[0-9]{1,20}"
                 + " control_tx=[0-9]{1,20} control_rx=[0-9]{1,20} video_bytes=[0-9]{1,20})?")
                 ? raw : "state=unknown";
+    }
+
+    static String safeMetrics(String raw) {
+        return raw != null && raw.matches("family=ipv[46] mtu=[0-9]{1,20} datagram=[0-9]{1,20}"
+                + " rtt_us=[0-9]{1,20} lost=[0-9]{1,20} control_drop=[0-9]{1,20} audio_drop=[0-9]{1,20}")
+                ? raw : "";
     }
 
     // Retry only ordinary network interruptions, always within the same pinned scope.

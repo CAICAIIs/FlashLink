@@ -62,7 +62,9 @@ impl Endpoint {
         stun: &str,
     ) -> Option<Self> {
         // A configured fixed endpoint takes precedence even if it is invalid.
-        if std::env::var_os("FLASHLINK_QUIC_ICE").as_deref() != Some("1".as_ref())
+        // A capable host may accept an opted-in paired client's signed offer.
+        // An explicit disable (or malformed override) must always win.
+        if std::env::var_os("FLASHLINK_QUIC_ICE").is_some_and(|v| v != "1")
             || std::env::var_os("FLASHLINK_QUIC_LISTEN").is_some()
             || dir.join(direct::LISTEN_FILE).try_exists().unwrap_or(true)
             || UdpSocket::bind((direct::WAN_SOURCE, 0)).is_err()
@@ -98,7 +100,9 @@ impl Endpoint {
             return Err(TunnelError::Revoked);
         }
         let owner = parse_fingerprint(&offer.client).map_err(|_| TunnelError::Identity)?;
-        let listener = controls.listen(owner).map_err(|_| TunnelError::Local)?;
+        let listener = controls
+            .listen_quic(owner)
+            .map_err(|_| TunnelError::Local)?;
         let sidecar_port = listener.port().map_err(|_| TunnelError::Local)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

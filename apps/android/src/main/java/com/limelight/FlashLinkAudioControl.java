@@ -5,15 +5,78 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import javax.net.ssl.SSLHandshakeException;
+import javax.net.ssl.SSLPeerUnverifiedException;
 
 final class FlashLinkAudioControl {
     enum Reply { OK, NO, AUDIO_ROUTE_IN_USE }
 
     interface WireRequest {
         String send(String message) throws IOException;
+        default boolean retryLegacyNow() { return true; }
     }
 
-    /** Old hosts reject v3 before applying the report. Replay the same sequence once. */
+    /** One live worker and one paired QUIC room. Never replay an uncertain write. */
+    abstract static class LiveWire implements WireRequest, AutoCloseable {
+        static final String ALPN = "flashlink-live/1";
+        private static final String SAMPLE = " [0-9]{1,19} [0-9]{1,19} live (controller|host|both) (sync|mute) [0-9]{1,3} [01]";
+        private enum State { NEW, PERSISTENT, LEGACY, CLOSED }
+        private State state = State.NEW;
+        private boolean connected;
+
+        abstract boolean active();
+        abstract String open(boolean offer) throws IOException;
+        abstract String report(String message) throws IOException;
+        abstract void disconnect();
+
+        boolean isPersistent() { return connected && state == State.PERSISTENT; }
+        boolean isClosed() { return state == State.CLOSED; }
+        @Override public boolean retryLegacyNow() { return false; }
+
+        @Override public String send(String message) throws IOException {
+            boolean keep = false;
+            try {
+                if (isClosed() || !active()) throw new IOException("Inactive QUIC room");
+                if (!connected) {
+                    String protocol = open(state != State.LEGACY);
+                    if (ALPN.equals(protocol) && state != State.LEGACY) state = State.PERSISTENT;
+                    else if ((protocol == null || protocol.isEmpty()) && state != State.PERSISTENT) state = State.LEGACY;
+                    else throw new SSLHandshakeException("Unexpected heartbeat protocol");
+                    connected = true;
+                    if (!active()) throw new IOException("QUIC room ended during handshake");
+                }
+                boolean modern = message.equals("FLASHLINK_STREAM/3") || message.matches("FLASHLINK_STREAM/3" + SAMPLE);
+                boolean legacy = state == State.LEGACY && (message.equals("FLASHLINK_STREAM/1")
+                        || message.matches("FLASHLINK_STREAM/2" + SAMPLE));
+                if (!modern && !legacy) throw new IOException("Expected live heartbeat");
+                String line = report(message);
+                // The room may have been replaced while waiting for a one-shot or persistent reply.
+                if (!active()) throw new IOException("QUIC room ended during heartbeat");
+                if (state == State.LEGACY) return line;
+                if (!line.matches("(READY|RESTRICTED) (OK|NO|AUDIO_ROUTE_IN_USE)")) {
+                    state = State.CLOSED;
+                    throw new IOException("Invalid live heartbeat response");
+                }
+                keep = true;
+                return line;
+            } catch (SSLHandshakeException | SSLPeerUnverifiedException rejected) {
+                state = State.CLOSED;
+                throw rejected;
+            } finally {
+                if (!keep) {
+                    connected = false;
+                    disconnect();
+                }
+            }
+        }
+
+        @Override public void close() {
+            state = State.CLOSED;
+            connected = false;
+            disconnect();
+        }
+    }
+
+    /** A bare NO from an old host means it rejected v3 before applying the report. */
     static final class LiveHeartbeat {
         private boolean legacy;
         boolean restricted;
@@ -35,6 +98,9 @@ final class FlashLinkAudioControl {
                     return audio;
                 }
                 legacy = true;
+                // A one-shot sidecar negotiated without ALPN will use the
+                // legacy payload on the next beat, with a fresh sequence.
+                if (!request.retryLegacyNow()) return Reply.NO;
             }
             return parseReply(request.send(message));
         }

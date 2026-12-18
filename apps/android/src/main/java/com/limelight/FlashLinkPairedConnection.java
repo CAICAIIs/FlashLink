@@ -2,6 +2,7 @@
 package com.limelight;
 
 import android.content.Context;
+import android.os.Build;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import java.io.IOException;
@@ -63,17 +64,72 @@ final class FlashLinkPairedConnection {
     static <T> T exchange(SSLContext tls, String host, int base, String message,
                           Reader<T> reply, int readTimeoutMs,
                           FlashLinkDiscovery.RouteBinding binding) throws IOException {
-        try (Socket raw = new Socket()) {
+        try (SSLSocket stream = connect(tls, host, base, binding, false)) {
+            return exchange(stream, message, reply, readTimeoutMs);
+        }
+    }
+
+    private static SSLSocket connect(SSLContext tls, String host, int base,
+                                     FlashLinkDiscovery.RouteBinding binding, boolean offerLive) throws IOException {
+        Socket raw = new Socket();
+        try {
             if (binding != null) binding.bind(raw);
             raw.connect(new InetSocketAddress(host, base - 8), CONNECT_TIMEOUT_MS);
             raw.setSoTimeout(CONNECT_TIMEOUT_MS);
-            try (SSLSocket stream = (SSLSocket) tls.getSocketFactory().createSocket(raw, host, base - 8, true)) {
-                stream.startHandshake();
-                if (Thread.currentThread().isInterrupted()) throw new IOException("Stream closed");
-                stream.getOutputStream().write((message + "\n").getBytes(StandardCharsets.US_ASCII));
-                stream.getOutputStream().flush();
-                stream.setSoTimeout(readTimeoutMs);
-                return reply.read(stream.getInputStream());
+            SSLSocket stream = (SSLSocket) tls.getSocketFactory().createSocket(raw, host, base - 8, true);
+            if (offerLive && Build.VERSION.SDK_INT >= 29) {
+                SSLParameters params = stream.getSSLParameters();
+                params.setApplicationProtocols(new String[]{FlashLinkAudioControl.LiveWire.ALPN});
+                stream.setSSLParameters(params);
+            }
+            stream.startHandshake();
+            return stream;
+        } catch (IOException | RuntimeException error) {
+            try { raw.close(); } catch (IOException cleanup) { error.addSuppressed(cleanup); }
+            throw error;
+        }
+    }
+
+    private static <T> T exchange(SSLSocket stream, String message, Reader<T> reply, int readTimeoutMs)
+            throws IOException {
+        if (Thread.currentThread().isInterrupted()) throw new IOException("Stream closed");
+        stream.getOutputStream().write((message + "\n").getBytes(StandardCharsets.US_ASCII));
+        stream.getOutputStream().flush();
+        stream.setSoTimeout(readTimeoutMs);
+        return reply.read(stream.getInputStream());
+    }
+
+    static final class LiveChannel extends FlashLinkAudioControl.LiveWire {
+        private final SSLContext tls;
+        private final String host, room;
+        private final int base;
+        private SSLSocket stream;
+
+        LiveChannel(SSLContext tls, String host, int base, String room) {
+            this.tls = tls;
+            this.host = host;
+            this.base = base;
+            this.room = room;
+        }
+
+        @Override boolean active() {
+            return Build.VERSION.SDK_INT >= 29 && "127.0.0.1".equals(host)
+                    && FlashLinkWanRoute.ownsQuicChannel(room, base);
+        }
+
+        @Override String open(boolean offer) throws IOException {
+            stream = connect(tls, host, base, null, offer);
+            return Build.VERSION.SDK_INT >= 29 ? stream.getApplicationProtocol() : null;
+        }
+
+        @Override String report(String message) throws IOException {
+            return exchange(stream, message, FlashLinkAudioControl::readLine, CONNECT_TIMEOUT_MS);
+        }
+
+        @Override void disconnect() {
+            if (stream != null) {
+                try { stream.close(); } catch (IOException ignored) { }
+                stream = null;
             }
         }
     }

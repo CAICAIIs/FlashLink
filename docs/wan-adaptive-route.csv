@@ -1,0 +1,13 @@
+round,path,transport,ready_ms,after_answer_ms,tcp_p50_us,tcp_p95_us,control_p50_us,control_p95_us,ice_nomination_ms,packet_size,revoke_ms,cleanup_ms,offers,offers_by_wait,android_family,android_mtu,android_datagram,android_rtt_us,android_lost,android_control_drop,android_audio_drop,host_family,host_mtu,host_datagram,host_rtt_us,host_lost,host_control_drop,host_audio_drop,host_video_peak,host_video_wait_us,host_video_full,host_video_expired,host_video_congestion,host_video_oversize
+1,ice_direct,quic-v2,1288,81,553,730,549,704,61,1136,305,51,1,1,ipv4,1200,1162,393,0,0,0,ipv4,1200,1162,774,0,0,0,1,14,0,0,0,0
+1,ice_direct,bridge-v1,1396,102,7817,9356,7547,9511,,,,,1,1,,,,,,,,,,,,,,,,,,,,
+2,ice_direct,bridge-v1,1395,102,7184,9168,7393,9606,,,,,1,1,,,,,,,,,,,,,,,,,,,,
+2,ice_direct,quic-v2,1279,75,413,687,437,696,55,1136,304,103,1,1,ipv4,1200,1162,317,0,0,0,ipv4,1200,1162,543,0,0,0,1,14,0,0,0,0
+3,ice_direct,quic-v2,1281,76,492,729,476,694,58,1136,304,103,1,1,ipv4,1200,1162,243,0,0,0,ipv4,1200,1162,608,0,0,0,1,15,0,0,0,0
+3,ice_direct,bridge-v1,1397,102,7324,8795,7334,9136,,,,,1,1,,,,,,,,,,,,,,,,,,,,
+1,personal_turn,quic-v2,1537,322,487,752,531,760,307,1136,203,53,1,1,ipv4,1200,1162,363,0,0,0,ipv4,1200,1162,539,0,0,0,1,13,0,0,0,0
+1,personal_turn,bridge-v1,3522,2226,8137,10099,8078,14429,,,,,1,1,,,,,,,,,,,,,,,,,,,,
+2,personal_turn,bridge-v1,3563,2233,6855,9895,7197,9605,,,,,1,1,,,,,,,,,,,,,,,,,,,,
+2,personal_turn,quic-v2,1546,326,619,803,599,766,304,1136,911,53,1,1,ipv4,1200,1162,436,0,0,0,ipv4,1200,1162,729,0,0,0,1,16,0,0,0,0
+3,personal_turn,quic-v2,1518,314,447,602,557,837,306,1136,913,103,1,1,ipv4,1200,1162,396,0,0,0,ipv4,1200,1162,597,0,0,0,1,13,0,0,0,0
+3,personal_turn,bridge-v1,3522,2227,5119,7060,6169,8657,,,,,1,1,,,,,,,,,,,,,,,,,,,,

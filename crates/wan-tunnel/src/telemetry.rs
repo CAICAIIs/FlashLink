@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Per-route atomic UDP datagram counters.
 #[derive(Default)]
 pub struct RouteCounters {
+    pub peak_queued_packets: AtomicU64,
+    pub max_queue_wait_us: AtomicU64,
     pub sent_packets: AtomicU64,
     pub recv_packets: AtomicU64,
     pub dropped_queue_full: AtomicU64,
@@ -19,8 +21,15 @@ pub struct RouteCounters {
 }
 
 impl RouteCounters {
+    pub(crate) fn observe_depth(&self, packets: usize) {
+        self.peak_queued_packets
+            .fetch_max(packets as u64, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> RouteSnapshot {
         RouteSnapshot {
+            peak_queued_packets: self.peak_queued_packets.load(Ordering::Relaxed),
+            max_queue_wait_us: self.max_queue_wait_us.load(Ordering::Relaxed),
             sent_packets: self.sent_packets.load(Ordering::Relaxed),
             recv_packets: self.recv_packets.load(Ordering::Relaxed),
             dropped_queue_full: self.dropped_queue_full.load(Ordering::Relaxed),
@@ -36,6 +45,7 @@ impl RouteCounters {
 /// Live atomic telemetry shared across all async tasks of a tunnel session.
 #[derive(Default)]
 pub struct Telemetry {
+    pub(crate) final_path: std::sync::OnceLock<QuicSnapshot>,
     pub video: RouteCounters,
     pub control: RouteCounters,
     pub audio: RouteCounters,
@@ -58,6 +68,7 @@ impl Telemetry {
         let quic = conn.map(|c| {
             let stats = c.stats();
             QuicSnapshot {
+                ipv6: c.remote_address().is_ipv6(),
                 rtt_us: c.rtt().as_micros() as u64,
                 current_mtu: stats.path.current_mtu,
                 max_datagram_size: c.max_datagram_size().unwrap_or(0) as u32,
@@ -82,6 +93,12 @@ impl Telemetry {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteSnapshot {
+    /// High water mark observed by the sender, including the dequeued item.
+    #[serde(default)]
+    pub peak_queued_packets: u64,
+    /// Maximum residence of video actually admitted to Quinn.
+    #[serde(default)]
+    pub max_queue_wait_us: u64,
     pub sent_packets: u64,
     pub recv_packets: u64,
     pub dropped_queue_full: u64,
@@ -95,6 +112,8 @@ pub struct RouteSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuicSnapshot {
+    #[serde(default)]
+    pub ipv6: bool,
     pub rtt_us: u64,
     pub current_mtu: u16,
     pub max_datagram_size: u32,
@@ -114,4 +133,30 @@ pub struct TelemetrySnapshot {
     pub tcp_streams_active: u64,
     pub tcp_streams_rejected: u64,
     pub quic: Option<QuicSnapshot>,
+}
+
+impl RouteSnapshot {
+    fn local_drops(&self) -> u64 {
+        self.dropped_queue_full
+            .saturating_add(self.dropped_congestion)
+            .saturating_add(self.dropped_expired)
+            .saturating_add(self.dropped_oversize)
+    }
+}
+
+impl TelemetrySnapshot {
+    /// Same bounded fields on both devices. No peer or candidate addresses.
+    /// RTT/loss describe the QUIC connection and drops are local TX counts.
+    pub fn path_metrics(&self, path: &QuicSnapshot) -> String {
+        format!(
+            "family={} mtu={} datagram={} rtt_us={} lost={} control_drop={} audio_drop={}",
+            if path.ipv6 { "ipv6" } else { "ipv4" },
+            path.current_mtu,
+            path.max_datagram_size,
+            path.rtt_us,
+            path.lost_packets,
+            self.control.local_drops(),
+            self.audio.local_drops()
+        )
+    }
 }

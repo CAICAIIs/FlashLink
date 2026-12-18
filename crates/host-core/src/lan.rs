@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod live;
+use live::LiveChannel;
+
 pub const DISCOVERY_PORT: u16 = 47980;
 const LIFETIME: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(100);
+const LIVE_ALPN: &[u8] = b"flashlink-live/1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrivacyOp {
@@ -364,19 +368,27 @@ fn receive(
     tls: Arc<ServerConfig>,
     pairing: Option<(&Mutex<Inbox>, &str)>,
     session: &SessionControls,
+    live: Option<&LiveChannel>,
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?.ip().to_canonical();
     let received_at = Instant::now();
     let socket = DeadlineSocket::new(stream, Duration::from_secs(5))?;
     let conn = ServerConnection::new(tls).map_err(io::Error::other)?;
     let mut encrypted = StreamOwned::new(conn, socket);
+    if let Some(channel) = live {
+        encrypted.conn.complete_io(&mut encrypted.sock)?;
+        if encrypted.conn.alpn_protocol() == Some(LIVE_ALPN) {
+            return channel.serve(encrypted, session);
+        }
+    }
     let mut line = Vec::new();
     BufReader::new((&mut encrypted).take(512)).read_until(b'\n', &mut line)?;
-    let owner = encrypted
-        .conn
-        .peer_certificates()
-        .and_then(|c| c.first())
-        .map(|cert| <[u8; 32]>::from(Sha256::digest(cert.as_ref())));
+    let client = encrypted.conn.peer_certificates().and_then(|c| c.first());
+    if let Some(channel) = live {
+        channel.admit_once(session, client.ok_or(io::ErrorKind::PermissionDenied)?)?;
+        encrypted.sock.remaining()?;
+    }
+    let owner = client.map(|cert| <[u8; 32]>::from(Sha256::digest(cert.as_ref())));
     if let Some(request) = wallpaper_wire::Request::parse(&line) {
         request.respond(&mut encrypted, owner.is_some(), || session.wallpapers.get())?;
         return encrypted.flush();
@@ -390,6 +402,23 @@ fn receive(
         encrypted.write_all(b"DESKTOP/1 UNAVAILABLE\n")?;
         return encrypted.flush();
     }
+    let reply = report_response(&line, owner, received_at, session, || {
+        pairing.is_some_and(|(inbox, host_code)| {
+            parse_pair(&line, peer, host_code)
+                .is_some_and(|p| inbox.lock().is_ok_and(|mut q| q.store(p)))
+        })
+    });
+    encrypted.write_all(&reply)?;
+    encrypted.flush()
+}
+
+fn report_response(
+    line: &[u8],
+    owner: Option<[u8; 32]>,
+    received_at: Instant,
+    session: &SessionControls,
+    pairing: impl FnOnce() -> bool,
+) -> Vec<u8> {
     let mut audio_route_in_use = false;
     let mut live = false;
     let accepted = if line == b"FLASHLINK_AUDIO_CAPS/1\n" || line == b"FLASHLINK_AUDIO_CAPS/2\n" {
@@ -406,7 +435,7 @@ fn receive(
                 true
             })
         })
-    } else if let Some(report) = Report::parse(&line) {
+    } else if let Some(report) = Report::parse(line) {
         session.audio_control
             && owner.is_some_and(|id| {
                 let Ok(mut state) = session.streams.lock() else {
@@ -431,28 +460,26 @@ fn receive(
                 })
             })
     } else {
-        pairing.is_some_and(|(inbox, host_code)| {
-            parse_pair(&line, peer, host_code)
-                .is_some_and(|p| inbox.lock().is_ok_and(|mut q| q.store(p)))
-        })
+        pairing()
     };
+    let mut reply = Vec::new();
     let report_desktop = live && line.starts_with(b"FLASHLINK_STREAM/3") && owner.is_some();
     if report_desktop {
         let restricted = (session.desktop_restricted)();
-        encrypted.write_all(if restricted {
+        reply.extend_from_slice(if restricted {
             b"RESTRICTED "
         } else {
             b"READY "
-        })?;
+        });
     }
-    encrypted.write_all(if accepted {
+    reply.extend_from_slice(if accepted {
         b"OK\n"
     } else if audio_route_in_use {
         b"AUDIO_ROUTE_IN_USE\n"
     } else {
         b"NO\n"
-    })?;
-    encrypted.flush()
+    });
+    reply
 }
 
 pub struct Nearby {
@@ -512,6 +539,7 @@ pub struct SessionListener {
     controls: SessionControls,
     active: Arc<AtomicUsize>,
     allow_pairing: bool,
+    live: Option<Arc<LiveChannel>>,
 }
 
 impl SessionControls {
@@ -528,7 +556,17 @@ impl SessionControls {
             controls: self.clone(),
             active: Arc::new(AtomicUsize::new(0)),
             allow_pairing: false,
+            live: None,
         })
+    }
+
+    /// Only an authenticated QUIC room offers a persistent live-report
+    /// channel. Clients without ALPN keep their ordinary single request.
+    pub fn listen_quic(&self, owner: [u8; 32]) -> io::Result<SessionListener> {
+        let mut listener = self.listen(owner)?;
+        Arc::make_mut(&mut listener.tls).alpn_protocols = vec![LIVE_ALPN.to_vec()];
+        listener.live = Some(Arc::new(LiveChannel::default()));
+        Ok(listener)
     }
 
     pub fn listen_for_pairing(&self) -> io::Result<SessionListener> {
@@ -540,6 +578,7 @@ impl SessionControls {
             controls: self.clone(),
             active: Arc::new(AtomicUsize::new(0)),
             allow_pairing: true,
+            live: None,
         })
     }
 }
@@ -555,6 +594,7 @@ impl SessionListener {
                 break;
             };
             self.active.fetch_add(1, Ordering::AcqRel);
+            let live = self.live.clone();
             let (tls, data, count, allow_pairing) = (
                 self.tls.clone(),
                 self.controls.clone(),
@@ -564,15 +604,23 @@ impl SessionListener {
             if thread::Builder::new()
                 .name("FlashLink WAN control".into())
                 .spawn(move || {
-                    let pairing = allow_pairing
-                        .then_some((data.inbox.as_ref(), data.host_code.as_str()));
-                    let _ = receive(stream, tls, pairing, &data);
+                    let pairing =
+                        allow_pairing.then_some((data.inbox.as_ref(), data.host_code.as_str()));
+                    let _ = receive(stream, tls, pairing, &data, live.as_deref());
                     count.fetch_sub(1, Ordering::AcqRel);
                 })
                 .is_err()
             {
                 self.active.fetch_sub(1, Ordering::AcqRel);
             }
+        }
+    }
+}
+
+impl Drop for SessionListener {
+    fn drop(&mut self) {
+        if let Some(live) = &self.live {
+            live.close();
         }
     }
 }
@@ -721,11 +769,7 @@ impl Nearby {
         listener.set_nonblocking(true)?;
         let mut networks = Subnets::local()?;
         let name = display_name(name);
-        let name = if name.is_empty() {
-            default_name
-        } else {
-            &name
-        };
+        let name = if name.is_empty() { default_name } else { &name };
         let info = format!("{base} {fingerprint} {name}\n");
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -786,6 +830,7 @@ impl Nearby {
                                     tls,
                                     local.then_some((&queue, &host_code)),
                                     &data,
+                                    None,
                                 );
                                 count.fetch_sub(1, Ordering::AcqRel);
                             })

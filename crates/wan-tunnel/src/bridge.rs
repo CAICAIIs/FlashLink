@@ -282,10 +282,19 @@ async fn before_expiry<T>(
         return None;
     }
     let remaining = max_age - elapsed;
+    // Tokio timers can fire a tick late. Recheck before every send poll,
+    // including after a pacing wait or a full Quinn FIFO wakes us up.
+    let mut send = std::pin::pin!(send);
     tokio::select! {
         biased;
         _ = tokio::time::sleep(remaining) => None,
-        result = send => Some(result),
+        result = std::future::poll_fn(|cx| {
+            if enqueued_at.elapsed() >= max_age {
+                std::task::Poll::Ready(None)
+            } else {
+                send.as_mut().poll(cx).map(Some)
+            }
+        }) => result,
     }
 }
 
@@ -319,21 +328,25 @@ fn spawn_datagram_tx_scheduler(
                 _ = shutdown.changed() => break,
                 pkt = control_rx.recv(), if control.is_none() => {
                     let Some(pkt) = pkt else { break };
+                    telemetry.control.observe_depth(1 + control_rx.len());
                     control = Some(pkt);
                 }
                 pkt = audio_rx.recv(), if control.is_none() && audio.is_none() => {
                     let Some(pkt) = pkt else { break };
+                    telemetry.audio.observe_depth(1 + audio_rx.len());
                     audio = Some(pkt);
                 }
                 pkt = next_video(&mut video_rx, &telemetry), if pending.is_none() => {
                     let Some(pkt) = pkt else { break };
+                    telemetry.video.observe_depth(1 + video_rx.len());
                     video = Some(pkt);
                 }
                 result = async {
                     let (route, packet) = pending.unwrap();
                     let send = conn.send_datagram_wait(packet.clone());
                     if route == UdpRoute::Video {
-                        before_expiry(video.as_ref().unwrap().enqueued_at, tuning.video_max_queue_age, async {
+                        let budget = pacer.queue_age(tuning.video_max_queue_age, Instant::now());
+                        before_expiry(video.as_ref().unwrap().enqueued_at, budget, async {
                             pacer.ready().await;
                             send.await
                         }).await
@@ -346,6 +359,8 @@ fn spawn_datagram_tx_scheduler(
                     match result {
                         Some(Ok(())) => {
                             if route == UdpRoute::Video {
+                                let wait = video.as_ref().unwrap().enqueued_at.elapsed();
+                                counters.max_queue_wait_us.fetch_max(wait.as_micros() as u64, Ordering::Relaxed);
                                 pacer.on_sent(&conn, packet.len());
                             }
                             counters.sent_packets.fetch_add(1, Ordering::Relaxed);
@@ -595,6 +610,11 @@ impl HostBridge {
         self.telemetry.snapshot(guard.as_ref())
     }
 
+    /// Available after an admitted room ends, without retaining its socket.
+    pub fn final_path(&self) -> Option<&crate::QuicSnapshot> {
+        self.telemetry.final_path.get()
+    }
+
     /// Interrupt setup or an active session without blocking the caller.
     pub fn cancel(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -836,6 +856,9 @@ async fn run_host_loop(
     for task in tx_handles.into_iter().chain([sched_handle, rx_handle]) {
         task.abort();
         let _ = task.await;
+    }
+    if let Some(path) = telemetry.snapshot(Some(&conn)).quic {
+        let _ = telemetry.final_path.set(path);
     }
     *active_conn.write().expect("conn lock poisoned") = None;
     outcome

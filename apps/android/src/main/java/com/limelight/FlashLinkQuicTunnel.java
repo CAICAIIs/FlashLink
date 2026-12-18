@@ -7,6 +7,7 @@ final class FlashLinkQuicTunnel {
 
     private FlashLinkQuicTunnel() {}
 
+    static native boolean iceAvailable();
     static native long create();
     static native String connect(long handle, String offer, String answer, String expectedSession,
                                  String hostFingerprint, String endpoint, int localBase,
@@ -19,5 +20,6 @@ final class FlashLinkQuicTunnel {
     static native int iceNominationMillis(long handle);
     static native int videoPacketSize(long handle);
     static native String stats(long handle);
+    static native String metrics(long handle);
     static native void close(long handle);
 }

@@ -9,6 +9,7 @@ import android.util.JsonToken;
 
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
+import com.limelight.preferences.PreferenceConfiguration;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -76,6 +77,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private boolean strictJson;
     private long setupDeadline = Long.MAX_VALUE;
     private volatile long quicHandle;
+    private int quicBase;
     private volatile String quicPath;
     private Process child;
     private Thread bridgeOutput;
@@ -117,11 +119,19 @@ final class FlashLinkWanRoute implements AutoCloseable {
     static synchronized void playbackEvent(String id, String event) {
         if (!ownsPlayback(id)) return;
         playing.diagnostic.mark(event);
-        if (playing.usingQuic()) playing.diagnostic.mark("quic_stats " + playing.quicStats());
+        if (playing.usingQuic()) {
+            playing.diagnostic.mark("quic_stats " + playing.quicStats());
+            String metrics = FlashLinkQuicExperiment.safeMetrics(FlashLinkQuicTunnel.metrics(playing.quicHandle));
+            if (!metrics.isEmpty()) playing.diagnostic.mark("quic_metrics " + metrics);
+        }
     }
 
     static synchronized String quicPlaybackPath(String id) {
         return ownsPlayback(id) ? playing.quicPath : null;
+    }
+
+    static synchronized boolean ownsQuicChannel(String id, int base) {
+        return ownsPlayback(id) && playing.usingQuic() && playing.quicBase == base && playing.canStartPlayback();
     }
 
     static synchronized int quicPlaybackPacketSize(String id) {
@@ -202,8 +212,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     Opened openPreferred(FlashLinkQuicExperiment policy, FlashLinkTurn turn,
                          FlashLinkSignalProfile config, Consumer<String> progress,
                          NewRoom fresh) throws Exception {
-        // An ICE experiment intentionally has no saved UDP endpoint. Missing
-        // credentials or capabilities must not turn that into a bridge request.
+        // Automatic discovery and forced ICE both omit a numeric endpoint.
         if (policy == null || (!policy.ice && !FlashLinkQuicDescription.eligible(true, true, turn, policy.endpoint))) {
             return new Opened(this, openBridge(turn, config, progress, null, null));
         }
@@ -211,8 +220,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Rejected("此版本不支持强制 QUIC 测试。", null);
         if (policy.wire == FlashLinkQuicDescription.Wire.TURN) {
             if (turn == null || !turn.relayOnly)
-                throw new Rejected("QUIC 中继测试需要配置个人 TURN 并启用始终使用中继。", null);
-        } else if (policy.ice && turn != null) {
+                throw new Rejected("QUIC 中继需要配置个人 TURN 并启用始终使用中继。", null);
+        } else if (policy.ice && turn != null && (turn.relayOnly || !policy.automatic)) {
             throw new Rejected("QUIC ICE 直连测试不能启用自建中继。", null);
         }
 
@@ -220,6 +229,15 @@ final class FlashLinkWanRoute implements AutoCloseable {
         // One overall setup budget across both transports. Recovery may be shorter.
         setupDeadline = recovery.deadline > 0 ? recovery.deadline :
                 now + Wait.OFFER.timeout + Wait.ANSWER.timeout + Wait.CHANNEL.timeout;
+        if (policy.automatic && policy.ice) {
+            diagnostic.mark("quic_auto_requested");
+            String reason = policy.bridgeReason(turn, FlashLinkQuicExperiment.supportsIce(),
+                    PreferenceConfiguration.readPreferences(app).audioConfiguration.channelCount);
+            if (reason != null) {
+                diagnostic.mark(reason);
+                return new Opened(this, openBridge(turn, config, progress, null, reason));
+            }
+        }
         String key = policy.key(host, networkHandle());
         if (policy.automatic && FlashLinkQuicExperiment.cooldown.active(key, now)) {
             diagnostic.mark("quic_cooldown");
@@ -242,7 +260,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Rejected("当前信令服务或电脑不支持所选的 QUIC 测试。", null);
         }
         recovery.located();
-        ComputerDetails.AddressTuple address = openQuic(policy, location, config.stun, turn, progress);
+        ComputerDetails.AddressTuple address = openQuic(policy, location, config, turn, progress);
         if (address != null) return new Opened(this, address);
 
         checkOpen();
@@ -264,10 +282,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     private String availability(JSONObject location, FlashLinkQuicDescription.Wire wire) throws Exception {
         try {
-            if (!FlashLinkQuicDescription.hostSupports(location.opt(wire.flag), location.opt("base")))
-                return "quic_description_host_unavailable";
-            if (wire == FlashLinkQuicDescription.Wire.TURN && (!Boolean.TRUE.equals(location.opt("clientTurnSupported"))
-                    || !Boolean.TRUE.equals(location.opt("relaySupported"))))
+            boolean host = FlashLinkQuicDescription.hostSupports(location.opt(wire.flag), location.opt("base"));
+            boolean relay = wire != FlashLinkQuicDescription.Wire.TURN || FlashLinkQuicDescription.hostRelay(
+                    location.opt("clientTurnSupported"), location.opt("relaySupported"));
+            if (!host || !relay)
                 return "quic_description_host_unavailable";
             JSONObject service = request("capabilities", null);
             return service == null || !supportsQuicDescriptions(service, wire)
@@ -303,8 +321,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     // A null result is reserved for a sent Initial with no incoming datagram.
-    private ComputerDetails.AddressTuple openQuic(FlashLinkQuicExperiment policy, JSONObject location, String stun,
-                                                  FlashLinkTurn turn, Consumer<String> onProgress) throws Exception {
+    private ComputerDetails.AddressTuple openQuic(FlashLinkQuicExperiment policy, JSONObject location,
+                                                  FlashLinkSignalProfile config, FlashLinkTurn turn,
+                                                  Consumer<String> onProgress) throws Exception {
         try {
             String trusted = policy.ice ? null : FlashLinkQuicDescription.endpoint(policy.endpoint);
             X509Certificate cert = identity.getClientCertificate();
@@ -324,16 +343,26 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 description = FlashLinkQuicTunnel.turnOffer(quicHandle, "turn:" + turn.address(),
                         turn.username, turn.password);
             } else {
-                description = policy.ice ? FlashLinkQuicTunnel.iceOffer(quicHandle, stun)
+                description = policy.ice ? FlashLinkQuicTunnel.iceOffer(quicHandle, config.stun)
                         : FlashLinkQuicDescription.OFFER;
             }
             checkOpen();
             if (description == null) {
                 if (relay) {
                     diagnostic.mark("quic_turn_gather_failed");
-                    throw new Rejected("无法获取个人 TURN 中继地址，请检查测试组件、账号和网络设置。", null);
+                    throw new Rejected("无法获取个人 TURN 中继地址，请检查账号、IPv4 地址和网络设置。", null);
                 }
                 diagnostic.mark("quic_ice_gather_failed");
+                if (policy.mayUseBridgeBeforeOffer(turn)) {
+                    // Local candidate gathering only. No signed QUIC offer or
+                    // TURN authentication has occurred. Reuse this locate.
+                    synchronized (this) {
+                        checkOpen();
+                        FlashLinkQuicTunnel.close(quicHandle);
+                        quicHandle = 0;
+                    }
+                    return openBridge(null, config, onProgress, location, "quic_ice_gather_failed");
+                }
                 throw new Rejected("无法收集 QUIC 直连地址，请检查调试组件和网络设置。", null);
             }
             QuicTranscript pair = negotiateQuic(location, trusted, description, policy.wire);
@@ -360,6 +389,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     int elapsed = FlashLinkQuicTunnel.iceNominationMillis(quicHandle);
                     if (elapsed >= 0) diagnostic.mark("ice_nomination_ms=" + elapsed);
                 }
+                quicBase = pair.base;
                 quicPath = policy.wire.path;
                 selectedRoute = relay ? "QUIC 个人中继" : "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=none");

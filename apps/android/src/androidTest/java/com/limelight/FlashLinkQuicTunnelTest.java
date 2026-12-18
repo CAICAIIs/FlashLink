@@ -85,6 +85,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 socket.connect(new InetSocketAddress("10.0.2.2", Integer.parseInt(args.getString("secretPort"))), 3000);
                 socket.setSoTimeout(3000);
                 new DataInputStream(socket.getInputStream()).readFully(bytes);
+                socket.getOutputStream().write('1');
             }
             password = new String(bytes, StandardCharsets.US_ASCII);
         }
@@ -104,31 +105,43 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 "-----BEGIN CERTIFICATE-----\n" + args.getString("server") + "\n-----END CERTIFICATE-----");
         File files = getTargetContext().getFilesDir();
         String mode = args.getString("mode");
+        stage = "local-turn-settings";
         FlashLinkTurn turn = personalTurn(mode);
+        stage = "route-setting";
         boolean ice = "1".equals(args.getString("ice"));
+        boolean auto = args.containsKey("autoRoute");
         File override = new File(files, "wan-test-" + pin + ".txt");
-        String saved = ice ? "" : "127.0.0.1:" + port;
+        String saved = auto ? FlashLinkQuicExperiment.DISCOVER : ice ? "" : "127.0.0.1:" + port;
         android.content.SharedPreferences settings = getTargetContext()
                 .getSharedPreferences("flashlink-wan-routes", 0);
-        if (ice) check(override.createNewFile());
+        if (auto) {
+            check(!override.exists());
+            // Switching from a fixed endpoint must leave no mode token in the
+            // numeric endpoint key read by older builds.
+            FlashLinkWanSettings.saveQuic(getTargetContext(), pin, "127.0.0.1:" + port);
+            FlashLinkWanSettings.saveQuic(getTargetContext(), pin, saved);
+            check(!settings.contains("quic-" + pin));
+        } else if (ice) check(override.createNewFile());
         else check(settings.edit().putString("quic-" + pin, saved).commit());
         try {
-            if (ice) {
+            if (ice && !auto) {
                 try (FileOutputStream stream = new FileOutputStream(override)) {
                     String setting = turn == null ? "quic-ice-v1\n" : "quic-ice-turn-v1\n";
                     stream.write(setting.getBytes(StandardCharsets.US_ASCII));
                 }
             }
-            if (turn == null) {
+            if (!auto && turn == null) {
                 FlashLinkTurn forced = new FlashLinkTurn("turn.invalid", 3478, "u", "p", true);
                 check(FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, forced, saved) == null);
             }
             FlashLinkQuicExperiment test = FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, turn,
                     FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin));
-            boolean legacyTurn = turn != null && !ice;
-            check(legacyTurn ? test == null : test != null && test.ice == ice && test.automatic != ice);
-            try (DatagramSocket local = ice || legacyTurn ? null : new DatagramSocket(test.endpoint);
-                 DatagramSocket remote = ice || legacyTurn ? null : new DatagramSocket();
+            boolean legacyTurn = turn != null && !ice && !auto;
+            if (auto) check(test != null && test.ice && test.automatic && test.endpoint == null
+                    && test.wire == (turn == null ? FlashLinkQuicDescription.Wire.ICE : FlashLinkQuicDescription.Wire.TURN));
+            else check(legacyTurn ? test == null : test != null && test.ice == ice && test.automatic != ice);
+            try (DatagramSocket local = auto || ice || legacyTurn ? null : new DatagramSocket(test.endpoint);
+                 DatagramSocket remote = local == null ? null : new DatagramSocket();
                  FlashLinkWanRoute route = new FlashLinkWanRoute(getTargetContext(), host, identity,
                          new FlashLinkReconnect())) {
                 // 10.0.2.2 is the emulator alias of the host's 127.0.0.1.
@@ -168,7 +181,9 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 long readyMs = SystemClock.elapsedRealtime() - started;
                 long revokeStart, revokeEnd;
                 String id = FlashLinkWanRoute.beginPlayback(route);
-                try {
+                try (FlashLinkPairedConnection.LiveChannel live = args.containsKey("live")
+                        ? new FlashLinkPairedConnection.LiveChannel(FlashLinkPairedConnection.authenticatedTls(
+                                getTargetContext(), host.getEncoded()), address.address, base, id) : null) {
                     FlashLinkQuicTunnel.close(stale);
                     String path = turn != null ? "personal_turn" : ice ? "ice_direct" : "direct_udp";
                     check(path.equals(FlashLinkWanRoute.quicPlaybackPath(id)) && FlashLinkQuicTunnel.create() == 0);
@@ -189,6 +204,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             base, host.getEncoded());
                     check(capability >= 1);
                     String samples = " packet_size=" + size + traffic(base, videoSize, packets);
+                    if (live != null) samples += heartbeats(live);
                     stage = "counters";
                     String stats = route.quicStats();
                     check(stats.equals("state=ready video_rx=" + 100 * packets
@@ -207,6 +223,19 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         check(nomination.find());
                         samples += " ice_nomination_ms=" + nomination.group(1);
                     }
+                    if (auto) {
+                        stage = "metrics";
+                        check(diagnostic.contains("quic_auto_requested"));
+                        // Playback setup records an earlier sample. Keep the
+                        // most recent one after exercising all three channels.
+                        int latest = diagnostic.lastIndexOf(" quic_metrics ");
+                        check(latest >= 0);
+                        Matcher metrics = Pattern.compile("(?m) quic_metrics (family=ipv[46] mtu=([0-9]+) datagram=([0-9]+) "
+                                + "rtt_us=[0-9]+ lost=[0-9]+ control_drop=0 audio_drop=0)$").matcher(diagnostic);
+                        check(metrics.find(latest) && Integer.parseInt(metrics.group(2)) >= 1200
+                                && Integer.parseInt(metrics.group(3)) >= videoSize + 1);
+                        samples += " " + metrics.group(1);
+                    }
                     stage = "revoke";
                     Bundle ready = new Bundle();
                     ready.putString("echo", stats + " sidecar=" + capability + " ready_ms=" + readyMs
@@ -219,6 +248,13 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     check(route.quicStats().startsWith("state=revoked") && FlashLinkWanRoute.playbackRejected(id));
                     check(!route.canStartPlayback() && FlashLinkWanRoute.quicPlaybackPacketSize(id) == 0);
                     revokeEnd = SystemClock.elapsedRealtime();
+                    if (live != null) {
+                        stage = "revoked-heartbeat";
+                        try {
+                            live.send("FLASHLINK_STREAM/3");
+                            throw new AssertionError("revoked heartbeat succeeded");
+                        } catch (IOException expected) { }
+                    }
                 } finally {
                     FlashLinkWanRoute.endPlayback(id);
                 }
@@ -235,9 +271,33 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         + " cleanup_ms=" + (SystemClock.elapsedRealtime() - revokeEnd);
             }
         } finally {
-            if (ice) check(override.delete());
+            if (auto) {
+                FlashLinkWanSettings.saveQuic(getTargetContext(), pin, "");
+                check(FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin).isEmpty() && !override.exists());
+            } else if (ice) check(override.delete());
             else check(settings.edit().remove("quic-" + pin).commit());
         }
+    }
+
+    private String heartbeats(FlashLinkPairedConnection.LiveChannel live) throws Exception {
+        boolean persistent = "persistent".equals(args.getString("live"));
+        stage = "first-heartbeat";
+        long start = SystemClock.elapsedRealtimeNanos();
+        check("READY OK".equals(live.send("FLASHLINK_STREAM/3")));
+        long first = SystemClock.elapsedRealtimeNanos() - start;
+        check(live.isPersistent() == persistent);
+        long[] nanos = new long[20];
+        for (int i = 0; i < nanos.length; i++) {
+            stage = "heartbeat-" + i;
+            // Exercise one normal heartbeat interval, then accelerate the
+            // rest. Sleep time is always excluded from the round-trip sample.
+            SystemClock.sleep(i == 0 ? 1800 : 100);
+            start = SystemClock.elapsedRealtimeNanos();
+            check("READY OK".equals(live.send("FLASHLINK_STREAM/3")));
+            nanos[i] = SystemClock.elapsedRealtimeNanos() - start;
+            check(live.isPersistent() == persistent);
+        }
+        return " live_first_us=" + first / 1000 + percentiles("live", nanos);
     }
 
     private String bridge(FlashLinkWanRoute route, FlashLinkQuicExperiment test, FlashLinkSignalProfile profile,
@@ -264,17 +324,23 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             check((legacy ? route : second[0]) == opened.route && !opened.route.usingQuic() && opened.address.port == base);
             long ready = SystemClock.elapsedRealtime();
             String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
+            if (args.containsKey("autoRoute")) {
+                String reason = FlashLinkQuicExperiment.supportsIce() ? "quic_description_host_unavailable" : "quic_ice_unavailable";
+                check(legacy && sink == null && flight[0] == 0 && diagnostic.contains("quic_auto_requested")
+                        && diagnostic.contains("transport=bridge-v1 fallback=" + reason)
+                        && !diagnostic.contains("quic_ready") && !diagnostic.contains("quic_metrics"));
+            }
             if (turn != null) {
                 check(legacy && flight[0] == 0 && diagnostic.contains("relay_required")
                         && !diagnostic.contains(turn.username) && !diagnostic.contains(turn.password));
-            } else if (legacy) {
+            } else if (legacy && sink != null) {
                 check(flight[0] == 0 && diagnostic.contains("transport=bridge-v1 fallback=quic_description_host_unavailable"));
                 sink.setSoTimeout(100);
                 try {
                     sink.receive(new DatagramPacket(new byte[2048], 2048));
                     throw new AssertionError("unexpected legacy QUIC packet");
                 } catch (java.net.SocketTimeoutException expected) { }
-            } else {
+            } else if (!legacy) {
                 check(diagnostic.contains("transport=bridge-v1 fallback=quic_no_response"));
                 android.net.Network network = getTargetContext().getSystemService(android.net.ConnectivityManager.class)
                         .getActiveNetwork();
@@ -321,7 +387,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
 
     private static String percentiles(String name, long[] nanos) {
         Arrays.sort(nanos);
-        return " " + name + "_p50_us=" + nanos[49] / 1000 + " " + name + "_p95_us=" + nanos[94] / 1000;
+        return " " + name + "_p50_us=" + nanos[nanos.length / 2 - 1] / 1000
+                + " " + name + "_p95_us=" + nanos[nanos.length * 95 / 100 - 1] / 1000;
     }
 
     private static long[] tcp(int port, int count) throws Exception {

@@ -51,6 +51,15 @@ public final class FlashLinkQuicDescriptionTest {
         rejects(() -> FlashLinkQuicDescription.hostSupports(true, "47989"));
         rejects(() -> FlashLinkQuicDescription.hostSupports(true, 1031));
         rejects(() -> FlashLinkQuicDescription.hostSupports(null, 65515));
+        for (Boolean client : new Boolean[]{null, true, false}) {
+            for (Boolean relay : new Boolean[]{null, true, false})
+                assert FlashLinkQuicDescription.hostRelay(client, relay)
+                        == (Boolean.TRUE.equals(client) && Boolean.TRUE.equals(relay));
+        }
+        for (Object bad : new Object[]{"true", "false", 1, ""}) {
+            rejects(() -> FlashLinkQuicDescription.hostRelay(bad, true));
+            rejects(() -> FlashLinkQuicDescription.hostRelay(false, bad));
+        }
 
         assert HASH.equals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                 .digest(FlashLinkQuicDescription.OFFER.getBytes(StandardCharsets.UTF_8))));

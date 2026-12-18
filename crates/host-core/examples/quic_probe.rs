@@ -61,11 +61,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     };
-    env::remove_var("FLASHLINK_QUIC_ICE");
+    // Keep the legacy fixture incapable of ICE even in a native-ice build.
+    env::set_var("FLASHLINK_QUIC_ICE", "0");
     let (bridge, stun, direct) = match bridge {
         [] => (None, 3478, true),
         [mode, stun] if mode == "--ice" && cfg!(feature = "native-ice") => {
-            env::set_var("FLASHLINK_QUIC_ICE", "1");
+            env::remove_var("FLASHLINK_QUIC_ICE");
             (None, stun.parse::<u16>()?, false)
         }
         [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy") => (

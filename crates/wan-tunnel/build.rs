@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Only the experimental paired builds embed the pinned libjuice adapter.
+// Packaged Windows and Android builds link the same pinned libjuice as wan_bridge.
 #[cfg(feature = "native-ice")]
 fn main() {
     use std::{env, path::PathBuf};

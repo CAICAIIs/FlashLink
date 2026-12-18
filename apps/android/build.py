@@ -260,7 +260,7 @@ def sign_release(apk, config, destination, official):
 
 
 def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG,
-          quic_ice=False):
+          quic_ice=True):
     variant = "release" if signing_config else "debug"
     work = prepare(output, abi, variant, wan_config)
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
@@ -355,11 +355,9 @@ def main():
                         help="Use a separate build directory and leave the APK in install/ unchanged.")
     parser.add_argument("--wan-config", type=Path, metavar="FILE",
                         help="Embed a separate coordinator and STUN configuration in an --output build.")
-    parser.add_argument("--quic-ice", action="store_true",
-                        help="Link the experimental paired ICE adapter in an isolated debug APK.")
+    parser.add_argument("--quic-ice", action=argparse.BooleanOptionalAction, default=True,
+                        help="Include the opt-in paired QUIC adapter alongside the compatibility bridge.")
     args = parser.parse_args()
-    if args.quic_ice and (args.release or args.sign_verification_apk or not args.output or args.prepare_only):
-        parser.error("--quic-ice requires an isolated debug build with --output.")
     if args.wan_config and not args.output:
         parser.error("--wan-config requires a separate --output directory.")
     wan_config = (args.wan_config or DEFAULT_WAN_CONFIG).resolve(strict=True)

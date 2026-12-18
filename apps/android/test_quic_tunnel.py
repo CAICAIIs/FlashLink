@@ -10,6 +10,10 @@ emulator must reach that address. Each trial uses new throwaway credentials.
 For --compare-packets use an old QUIC host with native-ice but no packet-size
 negotiation, and the same local TURN fixture. This compares synthetic, paced
 video echo traffic, not a decoder, a live stream or actual rendered frame times.
+Use --auto-route with --ice, --legacy-bridge, --compare-ice or --compare-turn
+to exercise the paired user's automatic setting instead of a forced QUIC route.
+For --live-heartbeats use an API 29+ emulator and a pre-ALPN QUIC host.
+Compare the same 21 paired TLS heartbeat requests over a fixed QUIC route.
 """
 import argparse
 import base64
@@ -114,8 +118,12 @@ def personal_turn(fixture, ip):
         def serve():
             try:
                 with secret.accept()[0] as client:
+                    # Keep the emulator's loopback proxy alive until the app
+                    # confirms all 64 bytes arrived.
+                    client.settimeout(5)
                     client.sendall(password.encode("ascii"))
-                    delivered.set()
+                    if client.recv(1) == b"1":
+                        delivered.set()
             except OSError:
                 pass
 
@@ -129,7 +137,7 @@ def personal_turn(fixture, ip):
             raise RuntimeError("TURN fixture did not exit cleanly")
 
 
-def exercise(adb, args, folder, offset=0, packet_size=None):
+def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
     spec = importlib.util.spec_from_file_location("wire", "tools/wan-probe/server/test_paired_transport.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
@@ -188,6 +196,11 @@ def exercise(adb, args, folder, offset=0, packet_size=None):
                                "-e", "stun", str(forbidden.getsockname()[1] if turn_args else stun), *turn_args]
                     if packet_size:
                         command.extend(["-e", "packetSize", str(packet_size)])
+                    # Keep a separate forced-mode negative test on old hosts.
+                    if args.auto_route and mode != "unsupported":
+                        command.extend(["-e", "autoRoute", "1"])
+                    if live and mode == "direct":
+                        command.extend(["-e", "live", live])
                     command.append(component)
                     with process(command) as (probe, lines):
                         seen = []
@@ -218,21 +231,44 @@ def exercise(adb, args, folder, offset=0, packet_size=None):
                         raise AssertionError("forced relay client contacted STUN")
                     path = "personal_turn"
                 if bridge:
-                    if f"path={path} transport=bridge-v1" not in trace or "transport=quic-v2" in trace:
+                    if (f"path={path} transport=bridge-v1" not in trace or "transport=quic-v2" in trace
+                            or "quic_metrics " in trace):
                         raise AssertionError("unexpected bridge transport")
                     return
                 stats = [line.split("quic_stats ", 1)[1] for line in trace.splitlines() if "quic_stats " in line]
                 # Independent check on Windows for 100 padded, 32 KiB frames + short frame header.
                 video = {None: 100, 1024: 3400, 1136: 3100}[packet_size]
-                expected = (f"tcp_streams=3 video_tx={video} video_rx={video} audio_tx=100 audio_rx=100 "
+                # One capability query and two TCP echo sockets, plus live
+                # reports over one stream or a separate stream per request.
+                streams = 3 + {None: 0, "persistent": 1, "legacy": 21}[live]
+                expected = (f"tcp_streams={streams} video_tx={video} video_rx={video} audio_tx=100 audio_rx=100 "
                             "control_tx=100 control_rx=100")
                 if (f"path={path} transport=quic-v2 fallback=none" not in trace or stats != [expected]
                         or "transport=bridge-v1" in trace):
                     raise AssertionError("Host did not report the expected QUIC path and counters exclusively")
                 print("host", stats[0], flush=True)
+                if args.auto_route:
+                    metrics = re.search(r"quic_metrics family=ipv[46] mtu=([0-9]+) datagram=([0-9]+) "
+                                        r"rtt_us=[0-9]+ lost=[0-9]+ control_drop=0 audio_drop=0 "
+                                        r"control_peak=[0-9]+ audio_peak=[0-9]+ video_peak=[0-9]+ video_wait_us=[0-9]+ "
+                                        r"video_full=0 video_expired=0 video_oversize=0 video_congestion=0$", trace, re.M)
+                    if not metrics or int(metrics[1]) < 1200 or int(metrics[2]) < 1101:
+                        raise AssertionError("missing or invalid host QUIC metrics")
+                    print("host", metrics[0], flush=True)
                 return waits
         finally:
             subprocess.run([*adb, "reverse", "--remove", f"tcp:{device}"], check=True)
+
+
+def compare_heartbeats(adb, args):
+    hosts = [("legacy", args.live_heartbeats), ("persistent", args.host)]
+    for number in range(1, args.rounds + 1):
+        for live, host in (hosts if number % 2 else reversed(hosts)):
+            trial = argparse.Namespace(**vars(args))
+            trial.host = host
+            print(f"round={number} live={live}", flush=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                exercise(adb, trial, Path(tmp), live=live)
 
 
 def compare_packets(adb, args):
@@ -283,10 +319,14 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("coordinator", type=Path)
     parser.add_argument("host", type=Path)
+    parser.add_argument("--auto-route", action="store_true",
+                        help="use the paired automatic setting with signed ICE or a legacy bridge")
     bridge = parser.add_mutually_exclusive_group()
     bridge.add_argument("--ice", action="store_true", help="force signed ICE + QUIC without a configured UDP address")
     bridge.add_argument("--fallback-bridge", type=Path, help="drop QUIC packets and run this local wan_bridge")
     bridge.add_argument("--legacy-bridge", type=Path, help="use this local wan_bridge with no QUIC registration")
+    bridge.add_argument("--live-heartbeats", type=Path, metavar="OLD_HOST",
+                        help="compare paired heartbeat reuse with a host lacking the live ALPN")
     bridge.add_argument("--compare-ice", type=Path, help="alternate --ice and --legacy-bridge with this wan_bridge")
     bridge.add_argument("--compare-turn", nargs=3, metavar=("TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4", "WAN_BRIDGE"),
                         help="compare QUIC and the bridge on forced private TURN using a local test fixture")
@@ -299,13 +339,17 @@ def main():
     timing.add_argument("--wait-offsets", type=float, nargs="+", metavar="SECONDS",
                         help="run one --compare-wait pair per extra delay after registration, skip mixed versions")
     args = parser.parse_args()
+    if args.auto_route and not (args.ice or args.legacy_bridge or args.compare_ice or args.compare_turn):
+        parser.error("--auto-route requires --ice, --legacy-bridge, --compare-ice or --compare-turn")
     if args.wait_offsets and (not args.compare_wait or not all(0 <= t <= 9 for t in args.wait_offsets)):
         parser.error("--wait-offsets requires --compare-wait and delays between 0 and 9 seconds")
-    comparison = args.compare_ice or args.compare_wait or args.compare_turn or args.compare_packets
+    comparison = args.compare_ice or args.compare_wait or args.compare_turn or args.compare_packets or args.live_heartbeats
     if args.rounds < 1 or (args.rounds != 1 and not comparison):
         parser.error("--rounds must be positive and requires a comparison")
     args.turn = args.compare_turn and args.compare_turn[:2]
     with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
+        if args.live_heartbeats:
+            return compare_heartbeats(adb, args)
         if args.compare_packets:
             return compare_packets(adb, args)
         if args.compare_wait:
@@ -318,8 +362,9 @@ def main():
                 if baseline:
                     trial.ice = ice
                     trial.legacy_bridge = None if ice else baseline
-                    path = " path=personal_turn" if args.compare_turn else ""
-                    print(f"round={number} mode={'ice' if ice else 'legacy'}{path}", flush=True)
+                    path = " path=personal_turn" if args.compare_turn else " path=ice_direct"
+                    policy = " policy=auto" if args.auto_route else ""
+                    print(f"round={number} mode={'ice' if ice else 'legacy'}{path}{policy}", flush=True)
                 with tempfile.TemporaryDirectory() as tmp:
                     exercise(adb, trial, Path(tmp))
 

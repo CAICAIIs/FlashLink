@@ -604,6 +604,7 @@ async fn host_bridge_signals_session_end_and_clears_active_connection() {
 
     assert!(!host.is_closed());
     assert!(host.telemetry().quic.is_some());
+    assert!(host.final_path().is_none());
 
     client.shutdown().await;
     tokio::time::timeout(Duration::from_secs(2), host.wait_closed())
@@ -611,6 +612,13 @@ async fn host_bridge_signals_session_end_and_clears_active_connection() {
         .expect("host must observe client disconnect promptly");
     assert!(host.is_closed());
     assert!(host.telemetry().quic.is_none());
+    let path = host
+        .final_path()
+        .expect("capture path before releasing socket");
+    let metrics = host.telemetry().path_metrics(path);
+    assert!(metrics.starts_with("family=ipv4 mtu="));
+    assert!(metrics.contains(" control_drop=0 audio_drop=0"));
+    assert!(!metrics.contains("127.0.0.1"));
 
     host.shutdown().await;
     t_sidecar.abort();
@@ -674,6 +682,8 @@ async fn congested_link_sheds_video_and_preserves_control_priority() {
         .await;
     let video_rx = video.received.await.unwrap();
     let drops = host.telemetry().video;
+    assert!(drops.peak_queued_packets > 0);
+    assert!(drops.max_queue_wait_us > 0);
     assert!(
         video_rx > 0,
         "video must still deliver packets under congestion"

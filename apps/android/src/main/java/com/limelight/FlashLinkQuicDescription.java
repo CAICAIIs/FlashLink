@@ -49,6 +49,13 @@ final class FlashLinkQuicDescription {
         return Boolean.TRUE.equals(flag);
     }
 
+    static boolean hostRelay(Object clientTurn, Object relay) {
+        if ((clientTurn != null && !(clientTurn instanceof Boolean))
+                || (relay != null && !(relay instanceof Boolean)))
+            throw new IllegalArgumentException("Invalid relay capabilities");
+        return Boolean.TRUE.equals(clientTurn) && Boolean.TRUE.equals(relay);
+    }
+
     static String endpoint(InetSocketAddress known) {
         InetAddress ip = known.getAddress();
         if (ip == null || ip.isAnyLocalAddress() || ip.isMulticastAddress() || known.getPort() == 0

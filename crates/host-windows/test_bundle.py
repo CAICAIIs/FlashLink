@@ -35,6 +35,15 @@ RELEASE_FILES = {
 
 
 class RuntimeAssets(unittest.TestCase):
+    def test_host_links_the_packaged_ice_runtime_without_losing_existing_flags(self):
+        for key, separator in [("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")]:
+            for flags in ["", "-Cdebuginfo=1"]:
+                with self.subTest(key=key, flags=flags), mock.patch.dict(os.environ, {key: flags}, clear=True):
+                    env = bundle.host_rust_env("x86_64-pc-windows-msvc", bundle.ROOT)
+                    self.assertEqual(env["FLASHLINK_ICE_NATIVE_DIR"], str(bundle.ROOT.resolve()))
+                    self.assertEqual(env[key], (flags + separator if flags else "") + "-Ctarget-feature=+crt-static")
+                    self.assertEqual(os.environ[key], flags)
+
     def setUp(self):
         binaries = {"sunshine.exe": b"engine", "sunshinesvc.exe": b"runner"}
         self.files = runtime_assets.collect(bundle.ROOT, {"id": "fixture"}, binaries, b"wan", b"player")

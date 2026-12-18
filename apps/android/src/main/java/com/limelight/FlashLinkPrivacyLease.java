@@ -22,6 +22,7 @@ final class FlashLinkPrivacyLease {
     private final int base;
     private final byte[] serverCert;
     private final FlashLinkHotspot.LocalRoute route;
+    private final String quicRoom;
     private SSLContext tls;
     private final boolean managed;
     private final FlashLinkAudioControl.Session session;
@@ -49,8 +50,11 @@ final class FlashLinkPrivacyLease {
     static FlashLinkPrivacyLease start(Activity activity, String host, int base, byte[] serverCert,
                                        FlashLinkHotspot.LocalRoute route,
                                        boolean managed, Preflight preflight, DesktopListener desktopListener) {
+        String room = activity.getIntent().getStringExtra(FlashLinkGame.WAN_BRIDGE);
+        boolean liveChannel = Build.VERSION.SDK_INT >= 29 && route == null && "127.0.0.1".equals(host)
+                && FlashLinkWanRoute.quicPlaybackPath(room) != null;
         return new FlashLinkPrivacyLease(activity.getApplicationContext(), host, base, serverCert,
-                route, managed, preflight, desktopListener);
+                route, liveChannel ? room : null, managed, preflight, desktopListener);
     }
 
     // The host can discard a late final report from an Activity replaced by a newer stream.
@@ -62,7 +66,7 @@ final class FlashLinkPrivacyLease {
     }
 
     private FlashLinkPrivacyLease(Context context, String host, int base, byte[] serverCert,
-                                  FlashLinkHotspot.LocalRoute route,
+                                  FlashLinkHotspot.LocalRoute route, String quicRoom,
                                   boolean managed, Preflight preflight, DesktopListener desktopListener) {
         this.preflight = preflight;
         this.desktopListener = desktopListener;
@@ -71,6 +75,7 @@ final class FlashLinkPrivacyLease {
         this.base = base;
         this.serverCert = serverCert;
         this.route = route;
+        this.quicRoom = quicRoom;
         this.managed = managed;
         this.session = new FlashLinkAudioControl.Session(managed ? nextSession(context) : 0, preflight != null);
         Thread worker = new Thread(this::run, "FlashLink stream state");
@@ -201,9 +206,11 @@ final class FlashLinkPrivacyLease {
         boolean reportedFailure = false;
         boolean restricted = false;
         FlashLinkAudioControl.LiveHeartbeat heartbeat = new FlashLinkAudioControl.LiveHeartbeat();
+        FlashLinkPairedConnection.LiveChannel channel = null;
         try {
             SSLContext tls = tls();
-            FlashLinkAudioControl.WireRequest liveRequest = message -> exchange(
+            if (quicRoom != null) channel = new FlashLinkPairedConnection.LiveChannel(tls, host, base, quicRoom);
+            FlashLinkAudioControl.WireRequest liveRequest = channel != null ? channel : message -> exchange(
                     tls, host, base, message, FlashLinkAudioControl::readLine,
                     FlashLinkDiscovery.resolveBinding(app, route, host));
             FlashLinkAudioControl.Request request = message -> exchange(
@@ -225,6 +232,7 @@ final class FlashLinkPrivacyLease {
                     version = revision;
                 }
                 FlashLinkAudioControl.Reply reply = FlashLinkAudioControl.Reply.NO;
+                if (terminal && channel != null) channel.close();
                 try {
                     if (phase.equals("live")) {
                         reply = heartbeat.send(liveRequest, message);
@@ -237,6 +245,16 @@ final class FlashLinkPrivacyLease {
                         reply = FlashLinkAudioControl.exchange(request, message, attempts);
                     }
                 } catch (IOException ignored) {
+                    if (phase.equals("live") && channel != null && channel.isClosed()) {
+                        // A rejected handshake ends this heartbeat worker.
+                        // The authenticated media route owns its own teardown.
+                        synchronized (this) {
+                            if (session.finish("drop") && managed && !reportedFailure)
+                                warnUnconfirmed(FlashLinkAudioControl.Reply.NO);
+                        }
+                        FlashLinkWanRoute.playbackEvent(quicRoom, "quic_live_tls_failed");
+                        return;
+                    }
                     // The next beat retries live state. Final messages retry the same sequence.
                 }
                 if (phase.equals("live")) {
@@ -272,6 +290,7 @@ final class FlashLinkPrivacyLease {
                 else if (!session.terminal() && managed) warnUnconfirmed(FlashLinkAudioControl.Reply.NO);
             }
         } finally {
+            if (channel != null) channel.close();
             synchronized (this) {
                 workerDone = true;
                 if (onFinalReport != null) onFinalReport.run();

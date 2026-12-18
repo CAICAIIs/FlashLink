@@ -13,7 +13,49 @@ public final class FlashLinkQuicExperimentTest {
         return FlashLinkReconnect.scope(PIN, "uuid", "client", "uid", null, null, "", experiment);
     }
 
+    private static void discovery(Path dir) throws Exception {
+        String saved = FlashLinkQuicExperiment.DISCOVER;
+        FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "u", "p", true);
+        FlashLinkTurn optional = new FlashLinkTurn("turn.example", 3478, "u", "p", false);
+        FlashLinkTurn ipv6 = new FlashLinkTurn("2001:db8::1", 3478, "u", "p", true);
+        for (FlashLinkTurn turn : new FlashLinkTurn[]{null, forced, optional, ipv6}) {
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, turn, saved) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, turn, "") == null;
+            FlashLinkQuicExperiment policy =
+                    FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, turn, saved);
+            boolean relay = turn != null && turn.relayOnly;
+            assert policy.automatic && policy.ice && policy.endpoint == null;
+            assert policy.wire == (relay ? FlashLinkQuicDescription.Wire.TURN : FlashLinkQuicDescription.Wire.ICE);
+            assert policy.mayUseBridgeBeforeOffer(turn) == (turn == null);
+            assert !Arrays.equals(scope(policy), scope(null));
+            for (boolean nativeIce : new boolean[]{false, true}) {
+                for (int channels : new int[]{2, 6, 8}) {
+                    String reason = policy.bridgeReason(turn, nativeIce, channels);
+                    if (turn == optional) assert "quic_optional_turn".equals(reason);
+                    else if (turn == ipv6) assert "quic_turn_ipv6_unavailable".equals(reason);
+                    else if (channels == 8) assert "quic_audio_limit".equals(reason);
+                    else if (!nativeIce) assert "quic_ice_unavailable".equals(reason);
+                    else assert reason == null;
+                }
+            }
+            for (String status : new String[]{"no_response", "identity", "binding", "revoked", "network",
+                    "timeout", "protocol", "cancelled", "closed", null})
+                assert !policy.maySwitch(status, false, 100, 101);
+        }
+    }
+
+    private static void metrics() {
+        String raw = "family=ipv4 mtu=1200 datagram=1162 rtt_us=3942 lost=0 control_drop=0 audio_drop=1";
+        for (String valid : new String[]{raw, raw.replace("ipv4", "ipv6"),
+                raw.replace("3942", "18446744073709551615")})
+            assert FlashLinkQuicExperiment.safeMetrics(valid).equals(valid);
+        for (String bad : new String[]{null, "", raw + " peer=192.0.2.1", raw + "\n", raw.replace("ipv4", "other"),
+                raw.replace("3942", "1".repeat(21)), raw.replace("=1200", "=-1"), raw.replace(" lost=0", "")})
+            assert FlashLinkQuicExperiment.safeMetrics(bad).isEmpty();
+    }
+
     public static void main(String[] args) throws Exception {
+        metrics();
         for (int size : new int[]{1024, 1040, 1120, 1136})
             assert FlashLinkQuicExperiment.safeVideoPacketSize(size) == size;
         for (int size : new int[]{Integer.MIN_VALUE, 0, 1008, 1025, 1135, 1152, 1392, Integer.MAX_VALUE})
@@ -23,6 +65,7 @@ public final class FlashLinkQuicExperimentTest {
         Path file = dir.resolve("wan-test-" + PIN + ".txt");
         try {
             assert FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null) == null;
+            discovery(dir);
             Files.writeString(file, "quic-v2 192.0.2.1:443\r\n");
             assert FlashLinkQuicExperiment.load(dir.toFile(), false, PIN, null) == null;
             assert FlashLinkQuicExperiment.load(dir.toFile(), true, null, null) == null;
@@ -35,12 +78,15 @@ public final class FlashLinkQuicExperimentTest {
             Files.writeString(file, "bridge-v1\n");
             FlashLinkQuicExperiment bridge = FlashLinkQuicExperiment.load(dir.toFile(), true, PIN, null);
             assert bridge.endpoint == null;
+            assert !FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, "auto").automatic;
             assert !Arrays.equals(scope(v4), scope(v6));
             assert !Arrays.equals(scope(v4), scope(bridge));
             assert !Arrays.equals(scope(bridge), scope(null));
             assert Arrays.equals(scope(null), FlashLinkReconnect.scope(PIN, "uuid", "client", "uid", null, null, ""));
 
             FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "u", "p", true);
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, forced, "auto")
+                    .selection().equals("bridge-v1");
             String ip = "192.0.2.1:443";
             assert FlashLinkQuicExperiment.choose(dir.toFile(), false, null, null, ip) == null;
             assert FlashLinkQuicExperiment.choose(dir.toFile(), false, "bad", null, ip) == null;
@@ -52,6 +98,9 @@ public final class FlashLinkQuicExperimentTest {
             Files.writeString(file, "quic-ice-v1\r\n");
             FlashLinkQuicExperiment ice = FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip);
             assert ice.ice && ice.endpoint == null && !ice.automatic && ice.selection().equals("quic-ice-v1");
+            assert !ice.mayUseBridgeBeforeOffer(null);
+            assert !Arrays.equals(scope(ice),
+                    scope(FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, "auto")));
             assert !ice.maySwitch("no_response", false, 100, 101);
             assert !Arrays.equals(scope(ice), scope(bridge)) && !Arrays.equals(scope(ice), scope(auto));
             assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, null, ip) == null;
@@ -67,6 +116,8 @@ public final class FlashLinkQuicExperimentTest {
             FlashLinkQuicExperiment relay = FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, forced, ip);
             assert relay.wire == FlashLinkQuicDescription.Wire.TURN && relay.ice && relay.endpoint == null;
             assert !relay.automatic && relay.selection().equals("quic-ice-turn-v1");
+            assert !Arrays.equals(scope(relay),
+                    scope(FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, forced, "auto")));
             assert !relay.maySwitch("no_response", false, 100, 101);
             assert !Arrays.equals(scope(relay), scope(ice));
             assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, forced, ip) == null;

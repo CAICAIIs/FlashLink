@@ -99,9 +99,116 @@ public final class FlashLinkAudioControlTest {
                 report, "FLASHLINK_STREAM/1"));
     }
 
+    private static void persistentHeartbeats() throws IOException {
+        class Wire extends FlashLinkAudioControl.LiveWire {
+            String negotiated = ALPN, response = "READY OK";
+            int opens, sends;
+            boolean owner = true, open;
+            boolean active() { return owner; }
+            String open(boolean offer) throws IOException {
+                assert !open;
+                opens++;
+                open = true;
+                if (negotiated == null) throw new javax.net.ssl.SSLHandshakeException("untrusted");
+                return offer ? negotiated : "";
+            }
+            String report(String message) throws IOException {
+                assert open;
+                sends++;
+                if (response == null) throw new IOException("lost response");
+                return response;
+            }
+            void disconnect() { open = false; }
+            void rejects(String message) {
+                try {
+                    send(message);
+                    throw new AssertionError("accepted invalid heartbeat");
+                } catch (IOException expected) { assert !open; }
+            }
+        }
+        String beat = "FLASHLINK_STREAM/3";
+        Wire wire = new Wire();
+        try (wire) {
+            FlashLinkAudioControl.LiveHeartbeat live = new FlashLinkAudioControl.LiveHeartbeat();
+            assert live.send(wire, "FLASHLINK_STREAM/1") == Reply.OK;
+            wire.response = "RESTRICTED AUDIO_ROUTE_IN_USE";
+            assert live.send(wire, "FLASHLINK_STREAM/2 4 7 live controller mute 50 0") == Reply.AUDIO_ROUTE_IN_USE;
+            assert live.restricted && wire.isPersistent() && wire.opens == 1 && wire.sends == 2;
+            wire.response = null;
+            wire.rejects(beat);
+            assert wire.sends == 3 && wire.opens == 1 && !wire.isClosed();
+            wire.response = "READY OK";
+            assert wire.send(beat).equals("READY OK") && wire.opens == 2;
+            wire.response = null;
+            wire.rejects(beat);
+            assert wire.sends == 5 && wire.opens == 2;
+            wire.negotiated = "";
+            wire.rejects(beat);
+            assert wire.sends == 5 && wire.isClosed();
+        }
+        wire.rejects(beat);
+        assert wire.opens == 3;
+
+        Wire refused = new Wire();
+        refused.response = "NO";
+        refused.rejects(beat);
+        assert refused.isClosed() && refused.sends == 1;
+
+        for (String invalid : new String[]{"FLASHLINK_PRIVACY/1 query", "FLASHLINK_STREAM/2 4 8 live both sync 35 1",
+                "FLASHLINK_STREAM/3 4 9 end both sync 35 1", beat + "\n" + beat}) {
+            Wire channel = new Wire();
+            channel.rejects(invalid);
+            assert channel.sends == 0;
+        }
+        Wire revoked = new Wire();
+        revoked.send(beat);
+        revoked.owner = false;
+        revoked.rejects(beat);
+        assert revoked.sends == 1 && revoked.opens == 1;
+        for (String protocol : new String[]{Wire.ALPN, ""}) {
+            Wire replaced = new Wire() {
+                @Override String report(String message) throws IOException {
+                    String line = super.report(message);
+                    owner = false;
+                    return line;
+                }
+            };
+            replaced.negotiated = protocol;
+            FlashLinkAudioControl.LiveHeartbeat live = new FlashLinkAudioControl.LiveHeartbeat();
+            live.restricted = true;
+            try {
+                live.send(replaced, "FLASHLINK_STREAM/1");
+                throw new AssertionError("accepted READY from a replaced room");
+            } catch (IOException expected) {
+                assert live.restricted && !replaced.open && !replaced.isClosed();
+            }
+            replaced.rejects(beat);
+            assert replaced.sends == 1 && replaced.opens == 1;
+        }
+        for (String protocol : new String[]{"unexpected", null}) {
+            Wire channel = new Wire();
+            channel.negotiated = protocol;
+            channel.rejects(beat);
+            assert channel.isClosed();
+            channel.negotiated = "";
+            channel.rejects(beat);
+            assert channel.opens == 1 && channel.sends == 0;
+        }
+        Wire old = new Wire();
+        old.negotiated = "";
+        old.response = "NO";
+        FlashLinkAudioControl.LiveHeartbeat legacy = new FlashLinkAudioControl.LiveHeartbeat();
+        assert legacy.send(old, "FLASHLINK_STREAM/1") == Reply.NO;
+        assert old.opens == 1 && old.sends == 1 && !old.open;
+        old.response = "OK";
+        assert legacy.send(old, "FLASHLINK_STREAM/1") == Reply.OK;
+        assert old.opens == 2 && old.sends == 2 && !old.open;
+    }
+
     public static void main(String[] args) throws IOException {
         preflightLifecycle();
         liveDesktopReports();
+        persistentHeartbeats();
         FlashLinkAudioControl.Session lease = new FlashLinkAudioControl.Session(0, false);
         assert !lease.canQueryPrivacy(0);
         lease.liveReply(Reply.OK, 10);

@@ -83,7 +83,7 @@ def build_wan_bridge(build_dir):
     source = ROOT / "tools/wan-probe/native"
     subprocess.run(["cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
                     "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"], check=True)
-    subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", "wan_bridge",
+    subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", "wan_bridge", "ice_lab",
                     "--parallel", "4"], check=True)
     candidates = (build_dir / "Release/wan_bridge.exe", build_dir / "wan_bridge.exe")
     bridge = next((p for p in candidates if p.is_file()), None)
@@ -131,7 +131,21 @@ def runtime_archive(files):
     return output.getvalue()
 
 
-def build_host(verified_engine, target, ui_digest, bridge, player, wan_config):
+def host_rust_env(target, wan_build):
+    env = {**os.environ, "FLASHLINK_ICE_NATIVE_DIR": str(wan_build.resolve(strict=True))}
+    if target.endswith("-msvc"):
+        # The embedded ICE adapter and libjuice use the same /MT runtime
+        # as wan_bridge. Match it for Rust and its native dependencies.
+        flag = "-Ctarget-feature=+crt-static"
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            key = "CARGO_ENCODED_RUSTFLAGS"
+            env[key] = "\x1f".join(filter(None, (env[key], flag)))
+        else:
+            env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " " + flag).strip()
+    return env
+
+
+def build_host(verified_engine, target, ui_digest, bridge, player, wan_config, wan_build):
     record, binaries = verified_engine
     exe_hash = record["sha256"]["sunshine.exe"]
     runner_hash = record["sha256"]["sunshinesvc.exe"]
@@ -150,7 +164,8 @@ def build_host(verified_engine, target, ui_digest, bridge, player, wan_config):
     archive = runtime_archive(files)
     assets = runtime_assets.asset_manifest(files)
     zip_hash = hashlib.sha256(archive).hexdigest()
-    env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
+    env = {**host_rust_env(target, wan_build),
+           "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
            "FLASHLINK_WAN_BUILD_CONFIG": str(wan_config.resolve(strict=True)),
            "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_PLAYER_EXE_SHA256": player_hash,
@@ -162,7 +177,7 @@ def build_host(verified_engine, target, ui_digest, bridge, player, wan_config):
     env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = service_runtime.product_code(runtime_version, service)
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
-         "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
+         "--features", "native-ice", "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
     executables = {}
     for line in build.splitlines():
         message = json.loads(line)
@@ -218,7 +233,7 @@ def main():
     player, player_licenses = build_win_player(args.player_build)
     wan_config = args.wan_config or ROOT / "release/wan-service.json"
     runtime, host, legacy_launcher, inventory = build_host(
-        verified_engine, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config)
+        verified_engine, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config, args.wan_build)
     host = embed_ui(host, ui)
     for name, digest in VDD_DIGESTS.items():
         component = (ASSETS / "mttvdd" / name).read_bytes()

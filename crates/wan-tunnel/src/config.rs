@@ -48,7 +48,7 @@ pub struct TransportTuning {
     pub audio_queue_capacity: usize,
     /// Video ring capacity in packets, rounded up to a power of two by Tokio.
     pub video_queue_capacity: usize,
-    /// Maximum age of a queued Video packet before dropping it as stale (default: 80ms).
+    /// Upper bound on unsent video age. Path queueing can shorten this deadline.
     pub video_max_queue_age: Duration,
     /// Socket `SO_RCVBUF` and `SO_SNDBUF` size for local loopback UDP sockets.
     pub loopback_udp_buf_size: usize,
@@ -70,11 +70,13 @@ impl Default for TransportTuning {
             max_idle_timeout: Duration::from_secs(15),
             keep_alive_interval: Duration::from_secs(4),
             datagram_receive_buffer_size: 2 * 1024 * 1024,
-            datagram_send_buffer_size: 16 * 1024,
+            datagram_send_buffer_size: 8 * 1024,
             control_queue_capacity: 256,
             audio_queue_capacity: 256,
-            video_queue_capacity: 128,
-            video_max_queue_age: Duration::from_millis(80),
+            // Keep a multi-frame keyframe burst intact while the bottleneck
+            // drains. Time, rather than a fixed number of frames, limits lag.
+            video_queue_capacity: 512,
+            video_max_queue_age: Duration::from_millis(50),
             loopback_udp_buf_size: 2 * 1024 * 1024,
             max_tcp_flows: MAX_TCP_FLOWS,
             host_loopback_source: Ipv4Addr::new(127, 0, 0, 2),

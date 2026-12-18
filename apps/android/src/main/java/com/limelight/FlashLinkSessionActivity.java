@@ -657,7 +657,7 @@ public final class FlashLinkSessionActivity extends Activity {
             }
             // High-quality 7.1 may exceed the direct ICE datagram budget
             // even before RTP and encryption. Do not silently lose audio.
-            if (experiment != null && experiment.ice
+            if (experiment != null && experiment.ice && !experiment.automatic
                     && PreferenceConfiguration.readPreferences(this).audioConfiguration.channelCount > 6) {
                 throw new UserVisibleError("QUIC ICE 测试暂不支持 7.1 声道。请选择立体声或 5.1 声道，或关闭该测试。");
             }

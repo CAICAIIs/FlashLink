@@ -31,6 +31,13 @@ class PlayerInputs(unittest.TestCase):
         for name, source in expected.items():
             self.assertEqual((assets / "licenses" / name).read_bytes(), source.read_bytes())
 
+    def test_quic_adapter_is_packaged_by_default_with_an_explicit_opt_out(self):
+        for flags, enabled in [([], True), (["--quic-ice"], True), (["--no-quic-ice"], False)]:
+            with self.subTest(flags=flags), mock.patch.object(build, "build") as package, \
+                    mock.patch("sys.argv", ["build.py", "--output", str(self.output), *flags]):
+                build.main()
+                self.assertIs(package.call_args.args[-1], enabled)
+
     def test_incremental_config_is_isolated_by_output_abi_and_variant(self):
         config = self.root / "custom.json"
         config.write_bytes(b'{"test":true}')
