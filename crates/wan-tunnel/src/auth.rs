@@ -14,18 +14,74 @@ use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvi
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError,
-    ServerConfig, SignatureScheme,
+    ServerConfig, SignatureAlgorithm, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
-use std::io;
 use std::sync::Arc;
+use std::{fmt, io};
 
-/// Local endpoint X.509 identity (certificate + private key).
+const BOUND_ALPN: &[u8] = b"flashlink-wan/2-bound-1";
+
+enum IdentityKey {
+    Local(PrivateKeyDer<'static>),
+    PlatformClient(PlatformClientKey),
+}
+
+type SignClientVerify = dyn Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync;
+
+#[derive(Clone)]
+struct PlatformClientKey(Arc<SignClientVerify>);
+
+impl fmt::Debug for PlatformClientKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlatformClientKey")
+    }
+}
+
+impl SigningKey for PlatformClientKey {
+    fn algorithm(&self) -> SignatureAlgorithm {
+        SignatureAlgorithm::RSA
+    }
+
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        if offered.contains(&SignatureScheme::RSA_PSS_SHA256) {
+            Some(Box::new(self.clone()))
+        } else {
+            None
+        }
+    }
+}
+
+impl Signer for PlatformClientKey {
+    fn scheme(&self) -> SignatureScheme {
+        SignatureScheme::RSA_PSS_SHA256
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, TlsError> {
+        // RFC 8446 §4.4.3. Only delegate a client CertificateVerify, never a
+        // signaling message or a server proof. The transcript hash depends on
+        // the cipher suite and can be SHA-384 even with an RSA-PSS-SHA256 key.
+        let hash = message
+            .strip_prefix(&[0x20; 64])
+            .and_then(|rest| rest.strip_prefix(b"TLS 1.3, client CertificateVerify\0"))
+            .filter(|hash| matches!(hash.len(), 32 | 48));
+        if hash.is_none() {
+            return Err(TlsError::General("invalid client CertificateVerify".into()));
+        }
+        (self.0)(message)
+            .ok()
+            .filter(|signature| (256..=1024).contains(&signature.len()))
+            .ok_or_else(|| TlsError::General("platform client signing failed".into()))
+    }
+}
+
+/// Local endpoint X.509 identity and its private key or platform signing handle.
 pub struct Identity {
     cert: CertificateDer<'static>,
-    key: PrivateKeyDer<'static>,
+    key: IdentityKey,
     fingerprint: String,
 }
 
@@ -46,8 +102,23 @@ impl Identity {
         let fp = fingerprint(cert.as_ref());
         Self {
             cert,
-            key,
+            key: IdentityKey::Local(key),
             fingerprint: fp,
+        }
+    }
+
+    /// Use the paired certificate and a non-exportable client key. The platform
+    /// signs the full TLS 1.3 CertificateVerify input with RSA-PSS, SHA-256,
+    /// MGF1-SHA256 and 32 bytes of salt. No private key bytes cross this API.
+    /// The callback runs synchronously during the handshake and must be bounded.
+    pub fn from_platform_client(
+        cert: CertificateDer<'static>,
+        sign: impl Fn(&[u8]) -> io::Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            fingerprint: fingerprint(cert.as_ref()),
+            cert,
+            key: IdentityKey::PlatformClient(PlatformClientKey(Arc::new(sign))),
         }
     }
 
@@ -59,7 +130,10 @@ impl Identity {
     pub fn clone_identity(&self) -> Self {
         Self {
             cert: self.cert.clone(),
-            key: self.key.clone_key(),
+            key: match &self.key {
+                IdentityKey::Local(key) => IdentityKey::Local(key.clone_key()),
+                IdentityKey::PlatformClient(key) => IdentityKey::PlatformClient(key.clone()),
+            },
             fingerprint: self.fingerprint.clone(),
         }
     }
@@ -224,28 +298,62 @@ pub fn build_server_config(
     expected_client_fingerprint: &str,
     tuning: &TransportTuning,
 ) -> io::Result<quinn::ServerConfig> {
+    server_config(identity, expected_client_fingerprint, tuning, ALPN)
+}
+
+pub(crate) fn build_bound_server_config(
+    identity: &Identity,
+    expected_client_fingerprint: &str,
+    tuning: &TransportTuning,
+) -> io::Result<quinn::ServerConfig> {
+    server_config(identity, expected_client_fingerprint, tuning, BOUND_ALPN)
+}
+
+fn server_config(
+    identity: &Identity,
+    expected_client_fingerprint: &str,
+    tuning: &TransportTuning,
+    alpn: &[u8],
+) -> io::Result<quinn::ServerConfig> {
     let expected = parse_fingerprint(expected_client_fingerprint)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedClientVerifier {
         expected,
         provider: provider.clone(),
     });
+    let IdentityKey::Local(key) = &identity.key else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a platform client identity cannot serve host sessions",
+        ));
+    };
     let mut tls = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| io::Error::other(format!("TLS 1.3 server config failed: {e}")))?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![identity.cert.clone()], identity.key.clone_key())
+        .with_single_cert(vec![identity.cert.clone()], key.clone_key())
         .map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid host identity: {e}"),
             )
         })?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.max_early_data_size = 0;
+    if alpn == BOUND_ALPN {
+        tls.send_tls13_tickets = 0;
+    }
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::other(format!("QUIC server crypto failed: {e}")))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-    server.transport_config(tuning.build_quinn_transport()?);
+    let mut transport = tuning.quinn_transport()?;
+    if alpn == BOUND_ALPN {
+        // Only the client-initiated BIND/READY stream is needed until admission.
+        server.migration(false);
+        transport.max_concurrent_bidi_streams(1u32.into());
+        transport.max_concurrent_uni_streams(0u32.into());
+    }
+    server.transport_config(Arc::new(transport));
     Ok(server)
 }
 
@@ -255,35 +363,127 @@ pub fn build_client_config(
     expected_host_fingerprint: &str,
     tuning: &TransportTuning,
 ) -> io::Result<quinn::ClientConfig> {
+    client_config(identity, expected_host_fingerprint, tuning, ALPN)
+}
+
+pub(crate) fn build_bound_client_config(
+    identity: &Identity,
+    expected_host_fingerprint: &str,
+    tuning: &TransportTuning,
+) -> io::Result<quinn::ClientConfig> {
+    client_config(identity, expected_host_fingerprint, tuning, BOUND_ALPN)
+}
+
+fn client_config(
+    identity: &Identity,
+    expected_host_fingerprint: &str,
+    tuning: &TransportTuning,
+    alpn: &[u8],
+) -> io::Result<quinn::ClientConfig> {
     let expected = parse_fingerprint(expected_host_fingerprint)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedServerVerifier {
         expected,
         provider: provider.clone(),
     });
-    let mut tls = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| io::Error::other(format!("TLS 1.3 client config failed: {e}")))?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid client identity: {e}"),
-            )
-        })?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+        .with_custom_certificate_verifier(verifier);
+    let chain = vec![identity.cert.clone()];
+    let mut tls = match &identity.key {
+        IdentityKey::Local(key) => builder
+            .with_client_auth_cert(chain, key.clone_key())
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid client identity: {e}"),
+                )
+            })?,
+        IdentityKey::PlatformClient(key) => {
+            let certified = CertifiedKey::new(chain, Arc::new(key.clone()));
+            builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified)))
+        }
+    };
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.enable_early_data = false;
+    // Every paired connection requires a fresh proof. A reused low-level config
+    // must also ask the platform again in case the key was locked or removed.
+    if alpn == BOUND_ALPN || matches!(&identity.key, IdentityKey::PlatformClient(_)) {
+        tls.resumption = rustls::client::Resumption::disabled();
+    }
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::other(format!("QUIC client crypto failed: {e}")))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    client.transport_config(tuning.build_quinn_transport()?);
+    let mut transport = tuning.quinn_transport()?;
+    if alpn == BOUND_ALPN {
+        // READY and all TCP responses use streams the client opened.
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.max_concurrent_uni_streams(0u32.into());
+    }
+    client.transport_config(Arc::new(transport));
     Ok(client)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bound_tls_only_grants_the_binding_stream_before_admission() {
+        let identity = || {
+            let cert = rcgen::generate_simple_self_signed(vec!["host.test".into()]).unwrap();
+            Identity::from_pem(
+                cert.cert.pem().as_bytes(),
+                cert.key_pair.serialize_pem().as_bytes(),
+            )
+            .unwrap()
+        };
+        let (host, client) = (identity(), identity());
+        let tuning = TransportTuning::default();
+        let listen = build_bound_server_config(&host, client.fingerprint(), &tuning).unwrap();
+        let dial = build_bound_client_config(&client, host.fingerprint(), &tuning).unwrap();
+        let addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+        let listener = quinn::Endpoint::server(listen, addr).unwrap();
+        let caller = quinn::Endpoint::client(addr).unwrap();
+        let outgoing = caller
+            .connect_with(dial, listener.local_addr().unwrap(), "host.test")
+            .unwrap();
+        let incoming = async { listener.accept().await.unwrap().await };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, host) = tokio::try_join!(outgoing, incoming).unwrap();
+            let _bind = client.open_bi().await.unwrap();
+            // open_* are immediately ready if the peer granted stream credit.
+            tokio::select! {
+                biased;
+                _ = client.open_bi() => panic!("second stream before admission"),
+                _ = client.open_uni() => panic!("unexpected client uni stream"),
+                _ = host.open_bi() => panic!("unexpected host bidi stream"),
+                _ = host.open_uni() => panic!("unexpected host uni stream"),
+                _ = std::future::ready(()) => {}
+            }
+        })
+        .await
+        .expect("bound handshake stalled");
+    }
+
+    #[test]
+    fn platform_key_only_delegates_tls13_client_pss() {
+        let key = PlatformClientKey(Arc::new(|_| panic!("unexpected platform signing")));
+        assert!(key
+            .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256])
+            .is_none());
+        let signer = key
+            .choose_scheme(&[SignatureScheme::RSA_PSS_SHA256])
+            .unwrap();
+        assert_eq!(signer.scheme(), SignatureScheme::RSA_PSS_SHA256);
+        let mut server_verify = vec![0x20; 64];
+        server_verify.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        server_verify.extend_from_slice(&[0; 32]);
+        assert!(signer.sign(&server_verify).is_err());
+        assert!(signer.sign(b"FlashLink-WAN/2\n").is_err());
+    }
 
     #[test]
     fn rejects_invalid_fingerprint_formats() {

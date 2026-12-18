@@ -299,11 +299,13 @@ dependencies = [
  "flashlink-wan-signaling",
  "quinn",
  "rcgen",
+ "rsa",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
  "socket2",
+ "subtle",
  "tokio",
  "windows-sys 0.61.2",
 ]

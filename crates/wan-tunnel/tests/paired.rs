@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Run with cargo test -p flashlink-wan-tunnel --test paired.
+//! Signed lab descriptors go directly between the paired endpoints, never to a coordinator.
+
+#[path = "common/identity.rs"]
+mod identity;
+#[path = "common/platform_signer.rs"]
+mod platform_signer;
+
+use flashlink_wan_signaling::Envelope;
+use flashlink_wan_tunnel::{
+    ClientBridge, ClientBridgeConfig, HostBridge, HostBridgeConfig, Identity, PairedSession,
+    TcpRoute, TunnelError, UdpRoute,
+};
+use identity::{client, host};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const LIMIT: Duration = Duration::from_secs(5);
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn offer(session: &str) -> Envelope {
+    let client = &client().signing;
+    client
+        .sign(
+            "offer",
+            host().signing.id(),
+            client.id(),
+            session,
+            PairedSession::OFFER,
+        )
+        .unwrap()
+}
+
+fn answer(session: &str, data: &str) -> Envelope {
+    let host = &host().signing;
+    host.sign("answer", host.id(), client().signing.id(), session, data)
+        .unwrap()
+}
+
+fn transcript(session: &str, endpoint: SocketAddr, base: u16) -> PairedSession {
+    let offer = offer(session);
+    let data = PairedSession::answer_data(&offer, endpoint, base).unwrap();
+    PairedSession::verify(&offer, &answer(session, &data), session).unwrap()
+}
+
+#[test]
+fn verify_signatures_and_authorized_selection_before_opening_sockets() {
+    use TunnelError::{Binding, Identity, Protocol};
+    let offer = offer(A);
+    let addr = (IP, 45678).into();
+    let data = PairedSession::answer_data(&offer, addr, 47989).unwrap();
+    for invalid in [
+        "0.0.0.0:1",
+        "224.0.0.1:4000",
+        "255.255.255.255:1",
+        "[::1]:0",
+    ] {
+        assert!(matches!(
+            PairedSession::answer_data(&offer, invalid.parse().unwrap(), 47989),
+            Err(Protocol)
+        ));
+    }
+    let reply = answer(A, &data);
+    assert!(PairedSession::verify(&offer, &reply, A).is_ok());
+    assert!(matches!(
+        PairedSession::verify(&offer, &reply, B),
+        Err(Binding)
+    ));
+    assert!(matches!(
+        PairedSession::verify(&offer, &answer(B, &data), A),
+        Err(Binding)
+    ));
+    let mut stale = offer.clone();
+    stale.time = 0;
+    assert!(matches!(
+        PairedSession::answer_data(&stale, addr, 47989),
+        Err(Identity)
+    ));
+    let mut tampered = reply.clone();
+    tampered.data.push(' ');
+    assert!(matches!(
+        PairedSession::verify(&offer, &tampered, A),
+        Err(Identity)
+    ));
+    // Even the right signing key cannot turn a direct QUIC offer into a different selection.
+    for other in [
+        data.replace("quic-v2", "bridge-v1"),
+        data.replace("direct", "relay"),
+    ] {
+        assert!(matches!(
+            PairedSession::verify(&offer, &answer(A, &other), A),
+            Err(Protocol)
+        ));
+    }
+    let pair = client()
+        .signing
+        .sign("pair-offer", &offer.host, &offer.client, A, &offer.data)
+        .unwrap();
+    assert!(matches!(
+        PairedSession::answer_data(&pair, addr, 47989),
+        Err(Protocol)
+    ));
+}
+
+fn free_base(start: u16) -> u16 {
+    (start..start + 1024)
+        .step_by(32)
+        .find(|&port| {
+            TcpRoute::ALL
+                .iter()
+                .all(|r| std::net::TcpListener::bind((IP, r.port(port))).is_ok())
+                && UdpRoute::ALL
+                    .iter()
+                    .all(|r| StdUdpSocket::bind((IP, r.port(port))).is_ok())
+        })
+        .expect("free GameStream loopback ports")
+}
+
+fn host_config(addr: SocketAddr, base: u16, sidecar: &TcpListener) -> HostBridgeConfig {
+    HostBridgeConfig {
+        base_port: base,
+        bind_addr: addr,
+        sidecar_port: sidecar.local_addr().unwrap().port(),
+        expected_client_fingerprint: client().signing.id().into(),
+        tuning: Default::default(),
+    }
+}
+
+fn client_config(addr: SocketAddr, base: u16) -> ClientBridgeConfig {
+    ClientBridgeConfig {
+        base_port: base,
+        bind_addr: (IP, 0).into(),
+        remote_addr: addr,
+        expected_host_fingerprint: host().signing.id().into(),
+        tuning: Default::default(),
+    }
+}
+
+async fn listen(
+    session: &str,
+    base: u16,
+    sidecar: &TcpListener,
+) -> (HostBridge, watch::Sender<bool>) {
+    let socket = StdUdpSocket::bind((IP, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (permit, rx) = watch::channel(true);
+    let server = HostBridge::start_bound(
+        &host().tunnel(),
+        host_config(addr, base, sidecar),
+        socket,
+        transcript(session, addr, base),
+        rx,
+    )
+    .await
+    .unwrap();
+    (server, permit)
+}
+
+async fn connect(
+    identity: &Identity,
+    session: &str,
+    server: &HostBridge,
+    host_base: u16,
+    client_base: u16,
+) -> Result<ClientBridge, TunnelError> {
+    let addr = server.local_addr();
+    timeout(
+        LIMIT,
+        ClientBridge::connect_bound(
+            identity,
+            client_config(addr, client_base),
+            transcript(session, addr, host_base),
+        ),
+    )
+    .await
+    .expect("QUIC setup stalled")
+}
+
+#[tokio::test]
+async fn bound_client_rejects_unbound_tls_even_with_the_right_pins() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let server = HostBridge::start(
+        &host().tunnel(),
+        host_config((IP, 0).into(), 47989, &sidecar),
+    )
+    .await
+    .unwrap();
+    let result = connect(&client().tunnel(), A, &server, 47989, free_base(26000)).await;
+    assert!(matches!(result, Err(TunnelError::Protocol)));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn losing_authorization_while_waiting_for_the_client_ends_admission() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (server, permit) = listen(A, 47989, &sidecar).await;
+    drop(permit);
+    timeout(LIMIT, server.wait_closed()).await.unwrap();
+    assert_eq!(server.failure(), Some(TunnelError::Revoked));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_an_idle_host_stops_admission_without_an_auth_failure() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (server, _permit) = listen(A, 47989, &sidecar).await;
+    server.cancel();
+    timeout(LIMIT, server.wait_closed()).await.unwrap();
+    assert!(server.is_closed());
+    assert_eq!(server.failure(), None);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_mid_handshake_leaves_player_ports_free_for_the_next_room() {
+    let blackhole = UdpSocket::bind((IP, 0)).await.unwrap();
+    let addr = blackhole.local_addr().unwrap();
+    let base = free_base(28000);
+    let identity = client().tunnel();
+    let mut pending = Box::pin(ClientBridge::connect_bound(
+        &identity,
+        client_config(addr, base),
+        transcript(A, addr, 47989),
+    ));
+    let mut initial = [0; 2048];
+    tokio::select! {
+        result = timeout(LIMIT, blackhole.recv_from(&mut initial)) => {
+            assert!(result.unwrap().unwrap().0 >= 1200);
+        }
+        _ = &mut pending => panic!("unexpected QUIC setup completion"),
+    }
+    assert_eq!(free_base(base), base);
+    drop(pending);
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (server, _permit) = listen(B, 47989, &sidecar).await;
+    let viewer = connect(&identity, B, &server, 47989, base).await.unwrap();
+    viewer.cancel();
+    timeout(LIMIT, viewer.wait_closed()).await.unwrap();
+    assert_eq!(viewer.close_reason(), Some(TunnelError::Cancelled));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_certs_different_signed_sessions_cannot_forward() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (server, _permit) = listen(A, 47989, &sidecar).await;
+    // These endpoints pass both certificate checks. Only the in-band proof distinguishes A and B.
+    let result = connect(&client().tunnel(), B, &server, 47989, free_base(20000)).await;
+    assert!(matches!(result, Err(TunnelError::Binding)));
+    timeout(LIMIT, server.wait_closed()).await.unwrap();
+    assert_eq!(server.failure(), Some(TunnelError::Binding));
+    let stats = server.telemetry();
+    assert_eq!(stats.tcp_streams_opened, 0);
+    assert_eq!(
+        stats.video.recv_packets + stats.audio.recv_packets + stats.control.recv_packets,
+        0
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn same_nonce_but_different_signed_answer_fails_before_forwarding() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (server, _permit) = listen(A, 47989, &sidecar).await;
+    let result = connect(&client().tunnel(), A, &server, 47990, free_base(29500)).await;
+    assert!(matches!(result, Err(TunnelError::Binding)));
+    timeout(LIMIT, server.wait_closed()).await.unwrap();
+    assert_eq!(server.failure(), Some(TunnelError::Binding));
+    assert_eq!(server.telemetry().tcp_streams_opened, 0);
+}
+
+#[tokio::test]
+async fn binding_rejects_changed_identity_address_and_revoked_permit() {
+    use TunnelError::{Binding, Identity, Revoked};
+    let socket = StdUdpSocket::bind((IP, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let base = free_base(21500);
+    let wrong_client = ClientBridge::connect_bound(
+        &host().tunnel(),
+        client_config(addr, base),
+        transcript(A, addr, 47989),
+    )
+    .await;
+    assert!(matches!(wrong_client, Err(Identity)));
+    let wrong_endpoint = ClientBridge::connect_bound(
+        &client().tunnel(),
+        client_config((IP, 1).into(), base),
+        transcript(A, addr, 47989),
+    )
+    .await;
+    assert!(matches!(wrong_endpoint, Err(Binding)));
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (permit, rx) = watch::channel(true);
+    let changed = HostBridge::start_bound(
+        &host().tunnel(),
+        host_config(addr, 47990, &sidecar),
+        socket.try_clone().unwrap(),
+        transcript(A, addr, 47989),
+        rx.clone(),
+    )
+    .await;
+    assert!(matches!(changed, Err(Binding)));
+    permit.send(false).unwrap();
+    permit.send(true).unwrap();
+    // A re-authorized device must get a fresh session even if watch coalesces both updates.
+    let revoked = HostBridge::start_bound(
+        &host().tunnel(),
+        host_config(addr, 47989, &sidecar),
+        socket,
+        transcript(A, addr, 47989),
+        rx,
+    )
+    .await;
+    assert!(matches!(revoked, Err(Revoked)));
+}
+
+#[tokio::test]
+async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let host_base = free_base(23000);
+    let client_base = free_base(24500);
+    let (server, permit) = listen(A, host_base, &sidecar).await;
+    // A TLS signing failure is terminal for that attempt and cannot consume the host's slot.
+    let locked = Identity::from_platform_client(client().cert_der.clone().into(), |_| {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    });
+    assert!(matches!(
+        connect(&locked, A, &server, host_base, client_base).await,
+        Err(TunnelError::Identity)
+    ));
+    let viewer = connect(
+        &platform_signer::delegated_client(),
+        A,
+        &server,
+        host_base,
+        client_base,
+    )
+    .await
+    .unwrap();
+
+    timeout(LIMIT, async {
+        let mut local = TcpStream::connect((IP, TcpRoute::Session.port(client_base)))
+            .await
+            .unwrap();
+        local.write_u8(42).await.unwrap();
+        let (mut remote, _) = sidecar.accept().await.unwrap();
+        assert_eq!(remote.read_u8().await.unwrap(), 42);
+        remote.write_u8(99).await.unwrap();
+        assert_eq!(local.read_u8().await.unwrap(), 99);
+
+        for route in UdpRoute::ALL {
+            let host = UdpSocket::bind((IP, route.port(host_base))).await.unwrap();
+            let player = UdpSocket::bind((IP, 0)).await.unwrap();
+            player
+                .send_to(b"ping", (IP, route.port(client_base)))
+                .await
+                .unwrap();
+            let mut buf = [0; 32];
+            let (n, peer) = host.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"ping");
+            host.send_to(b"pong", peer).await.unwrap();
+            let (n, _) = player.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"pong");
+        }
+
+        // Revoke while the TCP flow is still active. Neither owner is dropped.
+        permit.send(false).unwrap();
+        server.wait_closed().await;
+        viewer.wait_closed().await;
+        assert_eq!(server.failure(), Some(TunnelError::Revoked));
+        assert_eq!(viewer.close_reason(), Some(TunnelError::Revoked));
+        assert_eq!(server.telemetry().tcp_streams_active, 0);
+        assert_eq!(viewer.telemetry().tcp_streams_active, 0);
+    })
+    .await
+    .unwrap();
+    // A new authorized session must be able to bind all the same local ports immediately.
+    let (next_host, _permit) = listen(B, host_base, &sidecar).await;
+    let next_client = connect(&client().tunnel(), B, &next_host, host_base, client_base)
+        .await
+        .unwrap();
+    next_client.cancel();
+    timeout(LIMIT, next_client.wait_closed()).await.unwrap();
+    timeout(LIMIT, next_host.wait_closed()).await.unwrap();
+    assert_eq!(next_host.failure(), None);
+    next_client.shutdown().await;
+    next_host.shutdown().await;
+    viewer.shutdown().await;
+    server.shutdown().await;
+}

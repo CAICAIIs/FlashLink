@@ -140,6 +140,8 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 ## 7. QUIC 实际承载的后续工作
 
+[Phase 2B-1 会话绑定实验](wan-phase-2b.md)提供独立的 Rust 回环与 Android 签名探针。实验使用独立 ALPN，不修改第 6 节的线上协商。
+
 1. 在实验开关下接通 Windows 与 Android 的 QUIC 生命周期、可达 UDP 端点、双向证书固定和按会话取消。真实设备验证首帧、音频、输入、重连、撤销与退出后再声明能力。
 2. 让 QUIC 复用打洞后的双向数据报路径、原 socket 和收包分发。个人 TURN 需保留分配、续租与转发封装。复制 ICE 地址无法保证保留 NAT 映射。
 3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询和自适应。

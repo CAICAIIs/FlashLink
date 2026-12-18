@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Unified Rust QUIC tunnel for FlashLink WAN streaming (RFC #120).
 //!
-//! Replaces the WebRTC DataChannel (`libdatachannel` / `usrsctp`) bridge with a
+//! Experimental alternative to the WebRTC DataChannel bridge using a
 //! single event-driven QUIC (RFC 9000) + Unreliable Datagrams (RFC 9221) tunnel
 //! featuring mutual X.509 SHA-256 fingerprint authentication, BBR congestion
 //! control, DPLPMTUD, strict `Control > Audio > Video` priority scheduling, and
 //! lock-free structured telemetry.
 
 pub mod auth;
+mod binding;
 pub mod bridge;
 pub mod config;
 mod pacing;
@@ -17,6 +18,7 @@ pub mod telemetry;
 mod timer;
 
 pub use auth::{build_client_config, build_server_config, parse_fingerprint, Identity};
+pub use binding::{PairedSession, TunnelError};
 pub use bridge::{ClientBridge, HostBridge};
 pub use config::{ClientBridgeConfig, CongestionControl, HostBridgeConfig, TransportTuning};
 pub use protocol::{

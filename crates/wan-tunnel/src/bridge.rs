@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Event-driven QUIC tunnel bridges for FlashLink GameStream TCP + prioritized UDP forwarding.
 
-use crate::auth::{build_client_config, build_server_config, Identity};
+use crate::auth::{
+    build_bound_client_config, build_bound_server_config, build_client_config, build_server_config,
+    Identity,
+};
+use crate::binding::{check_authorization, PairedSession, TunnelError, REJECT_BINDING, REVOKED};
 use crate::config::{ClientBridgeConfig, HostBridgeConfig, TransportTuning};
 use crate::protocol::{validate_base_port, TcpRoute, UdpRoute, MAX_UDP_DATAGRAM, WIRE_VERSION};
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
@@ -333,26 +337,18 @@ fn spawn_datagram_tx_scheduler(
 
 /// Running host-side QUIC tunnel bridge accepting one paired client session.
 pub struct HostBridge {
-    endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
     loopback_source: Ipv4Addr,
     telemetry: Arc<Telemetry>,
     active_conn: Arc<RwLock<Option<quinn::Connection>>>,
     shutdown_tx: watch::Sender<bool>,
-    ended_rx: watch::Receiver<bool>,
+    ended_rx: watch::Receiver<Option<Result<(), TunnelError>>>,
     task: JoinHandle<()>,
 }
 
 impl HostBridge {
     /// Start the host QUIC server endpoint and bind local UDP forwarders.
     pub async fn start(identity: &Identity, config: HostBridgeConfig) -> io::Result<Self> {
-        validate_base_port(config.base_port)?;
-        if config.sidecar_port == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "sidecar_port must be non-zero",
-            ));
-        }
         let server_config = build_server_config(
             identity,
             &config.expected_client_fingerprint,
@@ -360,6 +356,64 @@ impl HostBridge {
         )?;
         let udp_sock =
             create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)?;
+        Self::listen(config, server_config, udp_sock, None).await
+    }
+
+    /// Experimental direct-UDP entry. The caller has authorized this client and
+    /// reserved the socket before signing its actual address. Keep the permit
+    /// sender alive; any update (including a rapid revoke/re-enable) ends this lease.
+    pub async fn start_bound(
+        identity: &Identity,
+        config: HostBridgeConfig,
+        socket: std::net::UdpSocket,
+        session: PairedSession,
+        authorized: watch::Receiver<bool>,
+    ) -> Result<Self, TunnelError> {
+        check_authorization(&authorized)?;
+        if socket.local_addr().map_err(|_| TunnelError::Local)? != config.bind_addr {
+            return Err(TunnelError::Binding);
+        }
+        session.check(
+            identity.fingerprint(),
+            &config.expected_client_fingerprint,
+            config.bind_addr,
+            Some(config.base_port),
+        )?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| TunnelError::Local)?;
+        let server = build_bound_server_config(
+            identity,
+            &config.expected_client_fingerprint,
+            &config.tuning,
+        )
+        .map_err(|_| TunnelError::Identity)?;
+        Self::listen(
+            config,
+            server,
+            socket,
+            Some(Admission {
+                session,
+                authorized,
+            }),
+        )
+        .await
+        .map_err(|_| TunnelError::Local)
+    }
+
+    async fn listen(
+        config: HostBridgeConfig,
+        server_config: quinn::ServerConfig,
+        udp_sock: std::net::UdpSocket,
+        admission: Option<Admission>,
+    ) -> io::Result<Self> {
+        validate_base_port(config.base_port)?;
+        if config.sidecar_port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sidecar_port must be non-zero",
+            ));
+        }
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(server_config),
@@ -377,27 +431,22 @@ impl HostBridge {
         let telemetry = Arc::new(Telemetry::default());
         let active_conn = Arc::new(RwLock::new(None));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (ended_tx, ended_rx) = watch::channel(false);
-
-        let ep = endpoint.clone();
-        let tel = telemetry.clone();
-        let conn_slot = active_conn.clone();
+        let (ended_tx, ended_rx) = watch::channel(None);
+        let worker = HostWorker {
+            endpoint,
+            udp_routes,
+            loopback_source,
+            config,
+            telemetry: telemetry.clone(),
+            active_conn: active_conn.clone(),
+            admission,
+        };
         let task = tokio::spawn(async move {
-            run_host_loop(
-                ep,
-                udp_routes,
-                loopback_source,
-                config,
-                tel,
-                conn_slot,
-                shutdown_rx,
-            )
-            .await;
-            let _ = ended_tx.send(true);
+            let result = run_host_loop(worker, shutdown_rx).await;
+            let _ = ended_tx.send(Some(result));
         });
 
         Ok(Self {
-            endpoint,
             local_addr,
             loopback_source,
             telemetry,
@@ -417,17 +466,17 @@ impl HostBridge {
     }
 
     pub fn is_closed(&self) -> bool {
-        *self.ended_rx.borrow()
+        self.ended_rx.borrow().is_some()
+    }
+
+    /// Admission failure or revocation, if the host has stopped for that reason.
+    pub fn failure(&self) -> Option<TunnelError> {
+        self.ended_rx.borrow().and_then(Result::err)
     }
 
     /// Wait until the single host session has terminated and cleaned up its resources.
     pub async fn wait_closed(&self) {
-        let mut rx = self.ended_rx.clone();
-        while !*rx.borrow() {
-            if rx.changed().await.is_err() {
-                break;
-            }
-        }
+        let _ = self.ended_rx.clone().wait_for(Option::is_some).await;
     }
 
     pub fn telemetry(&self) -> TelemetrySnapshot {
@@ -435,53 +484,109 @@ impl HostBridge {
         self.telemetry.snapshot(guard.as_ref())
     }
 
+    /// Interrupt setup or an active session without blocking the caller.
+    pub fn cancel(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
     /// Gracefully stop the host bridge and close its QUIC endpoint.
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
-        self.endpoint.close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown");
+        self.cancel();
         let _ = self.task.await;
     }
 }
 
-async fn run_host_loop(
+struct Admission {
+    session: PairedSession,
+    authorized: watch::Receiver<bool>,
+}
+
+// The permit is scoped to this specific room, never to the whole device roster.
+async fn revoked(admission: &mut Option<Admission>) {
+    if let Some(admission) = admission {
+        let _ = admission.authorized.changed().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn accept_peer(endpoint: &quinn::Endpoint) -> Result<quinn::Connection, TunnelError> {
+    loop {
+        let incoming = endpoint.accept().await.ok_or(TunnelError::Closed)?;
+        // A stranger who fails TLS must not consume a paired client's slot.
+        if let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+            return Ok(conn);
+        }
+    }
+}
+
+async fn admit_peer(
+    endpoint: &quinn::Endpoint,
+    admission: &mut Option<Admission>,
+) -> Result<quinn::Connection, TunnelError> {
+    let Some(room) = admission else {
+        return accept_peer(endpoint).await;
+    };
+    check_authorization(&room.authorized)?;
+    let conn = tokio::select! {
+        biased;
+        _ = room.authorized.changed() => return Err(TunnelError::Revoked),
+        res = tokio::time::timeout(room.session.remaining()?, accept_peer(endpoint)) =>
+            res.map_err(|_| TunnelError::Timeout)??,
+    };
+    let mut revocation = room.authorized.clone();
+    let result = tokio::select! {
+        biased;
+        _ = revocation.changed() => Err(TunnelError::Revoked),
+        _ = conn.read_datagram() => Err(TunnelError::Protocol),
+        res = tokio::time::timeout(HANDSHAKE_TIMEOUT, room.session.bind_host(&conn, &room.authorized)) =>
+            res.unwrap_or(Err(TunnelError::Timeout)),
+    };
+    if let Err(err) = result.and_then(|()| check_authorization(&room.authorized)) {
+        let code = if err == TunnelError::Revoked {
+            REVOKED
+        } else {
+            REJECT_BINDING
+        };
+        conn.close(code.into(), b"admission failed");
+        return Err(err);
+    }
+    Ok(conn)
+}
+
+struct HostWorker {
     endpoint: quinn::Endpoint,
     udp_routes: [Arc<UdpSocket>; 3],
     loopback_source: Ipv4Addr,
     config: HostBridgeConfig,
     telemetry: Arc<Telemetry>,
     active_conn: Arc<RwLock<Option<quinn::Connection>>>,
+    admission: Option<Admission>,
+}
+
+async fn run_host_loop(
+    worker: HostWorker,
     mut shutdown: watch::Receiver<bool>,
-) {
-    // Accept the single authenticated peer connection for this session.
-    // Guard each incoming handshake with both a timeout and shutdown cancellation so
-    // an unresponsive or unauthorized peer cannot stall shutdown or starve the paired client.
-    let conn = loop {
-        let incoming = tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return;
-                }
-                continue;
-            }
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { return; };
-                incoming
-            }
-        };
-        let handshake = tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return;
-                }
-                continue;
-            }
-            res = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => res,
-        };
-        match handshake {
-            Ok(Ok(conn)) => break conn,
-            _ => continue,
-        }
+) -> Result<(), TunnelError> {
+    let HostWorker {
+        endpoint,
+        udp_routes,
+        loopback_source,
+        config,
+        telemetry,
+        active_conn,
+        mut admission,
+    } = worker;
+    let conn = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Ok(()),
+        res = admit_peer(&endpoint, &mut admission) => res?,
     };
+    if admission.is_some() {
+        // The only stream advertised during admission is BIND. Grant the
+        // normal flow budget only after the transcript and permit match.
+        conn.set_max_concurrent_bi_streams(config.tuning.streaming_bidi_limit());
+    }
 
     {
         let mut slot = active_conn.write().expect("conn lock poisoned");
@@ -549,19 +654,32 @@ async fn run_host_loop(
         }
     });
 
-    // Signal session readiness to the authenticated client only after all UDP
-    // forwarders are active. This piggybacks with QUIC HANDSHAKE_DONE so an
-    // unauthorized client fails promptly inside ClientBridge::connect().
-    if let Ok(mut ready) = conn.open_uni().await {
-        let _ = ready.write_all(&[WIRE_VERSION]).await;
-        let _ = ready.finish();
+    // The benchmark protocol predates the authenticated BIND/READY exchange.
+    if admission.is_none() {
+        let ready = async {
+            if let Ok(mut stream) = conn.open_uni().await {
+                let _ = stream.write_all(&[WIRE_VERSION]).await;
+                let _ = stream.finish();
+            }
+        };
+        tokio::select! {
+            _ = shutdown.changed() => conn.close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown"),
+            _ = ready => {}
+        }
     }
 
     // Accept bidirectional QUIC streams for the 3 allowlisted TCP routes.
     let permits = Arc::new(Semaphore::new(config.tuning.max_tcp_flows));
     let mut flows = tokio::task::JoinSet::new();
+    let mut outcome = Ok(());
     loop {
         tokio::select! {
+            biased;
+            _ = revoked(&mut admission) => {
+                conn.close(REVOKED.into(), b"revoked");
+                outcome = Err(TunnelError::Revoked);
+                break;
+            }
             _ = flows.join_next(), if !flows.is_empty() => {}
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -609,6 +727,7 @@ async fn run_host_loop(
         let _ = task.await;
     }
     *active_conn.write().expect("conn lock poisoned") = None;
+    outcome
 }
 
 fn spawn_host_video_reader(
@@ -703,18 +822,16 @@ impl ClientBridge {
         )?;
         endpoint.set_default_client_config(client_config);
 
-        let tcp_listeners = bind_client_tcp_listeners(config.base_port)?;
-        let udp_routes =
-            bind_client_udp_routes(config.base_port, config.tuning.loopback_udp_buf_size)?;
-
         let connecting = endpoint
             .connect(config.remote_addr, SERVER_SNI)
             .map_err(|e| io::Error::other(format!("QUIC connect setup failed: {e}")))?;
-        let connection = connecting.await.map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("QUIC handshake failed: {e}"),
-            )
+        let connection = connecting.await.map_err(|error| {
+            let kind = match TunnelError::from(error.clone()) {
+                TunnelError::Identity => io::ErrorKind::PermissionDenied,
+                TunnelError::Timeout => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, error)
         })?;
 
         // Wait for the host's authenticated session-ready signal so a server-side
@@ -752,6 +869,56 @@ impl ClientBridge {
                 format!("unsupported tunnel wire version {}", ready_ver[0]),
             ));
         }
+
+        Self::forward(config, endpoint, connection)
+    }
+
+    /// Connect using an authenticated direct-UDP transcript. Dropping this future
+    /// cancels setup. No local player listener is opened before READY is verified.
+    pub async fn connect_bound(
+        identity: &Identity,
+        config: ClientBridgeConfig,
+        session: PairedSession,
+    ) -> Result<Self, TunnelError> {
+        session.check(
+            &config.expected_host_fingerprint,
+            identity.fingerprint(),
+            config.remote_addr,
+            None,
+        )?;
+        validate_base_port(config.base_port).map_err(|_| TunnelError::Local)?;
+        let client =
+            build_bound_client_config(identity, &config.expected_host_fingerprint, &config.tuning)
+                .map_err(|_| TunnelError::Identity)?;
+        let socket = create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)
+            .map_err(|_| TunnelError::Local)?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|_| TunnelError::Local)?;
+        let attempt = endpoint
+            .connect_with(client, config.remote_addr, SERVER_SNI)
+            .map_err(|_| TunnelError::Local)?;
+        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
+            .await
+            .map_err(|_| TunnelError::Timeout)??;
+        tokio::time::timeout(HEADER_READ_TIMEOUT, session.bind_client(&connection))
+            .await
+            .map_err(|_| TunnelError::Timeout)??;
+        Self::forward(config, endpoint, connection).map_err(|_| TunnelError::Local)
+    }
+
+    fn forward(
+        config: ClientBridgeConfig,
+        endpoint: quinn::Endpoint,
+        connection: quinn::Connection,
+    ) -> io::Result<Self> {
+        let tcp_listeners = bind_client_tcp_listeners(config.base_port)?;
+        let udp_routes =
+            bind_client_udp_routes(config.base_port, config.tuning.loopback_udp_buf_size)?;
 
         let telemetry = Arc::new(Telemetry::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -964,6 +1131,11 @@ impl ClientBridge {
         &self.connection
     }
 
+    /// Distinguish a revoked session from local cancellation or remote shutdown.
+    pub fn close_reason(&self) -> Option<TunnelError> {
+        self.connection.close_reason().map(TunnelError::from)
+    }
+
     /// True once the listeners, UDP routes and TCP flows have all been released.
     pub fn is_closed(&self) -> bool {
         *self.ended_rx.borrow()
@@ -978,10 +1150,15 @@ impl ClientBridge {
         self.telemetry.snapshot(Some(&self.connection))
     }
 
-    /// Gracefully stop the client bridge and close its QUIC connection.
-    pub async fn shutdown(self) {
+    /// Interrupt a running session. Await wait_closed before reusing its ports.
+    pub fn cancel(&self) {
         self.connection
             .close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown");
+    }
+
+    /// Gracefully stop the client bridge and close its QUIC connection.
+    pub async fn shutdown(self) {
+        self.cancel();
         self.wait_closed().await;
         let _ = tokio::time::timeout(Duration::from_millis(500), self.endpoint.wait_idle()).await;
     }
@@ -991,8 +1168,7 @@ impl Drop for ClientBridge {
     fn drop(&mut self) {
         // Workers keep Connection clones. Dropping our handle alone cannot
         // signal shutdown while an idle TCP flow is still alive.
-        self.connection
-            .close(CLOSE_CODE_SHUTDOWN.into(), b"shutdown");
+        self.cancel();
     }
 }
 
