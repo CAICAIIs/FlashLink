@@ -54,7 +54,14 @@ impl PairedHostStore {
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut hosts = self.load_locked()?;
         if let Some(existing) = hosts.iter_mut().find(|h| h.id == host.id) {
-            *existing = host;
+            // A temporary bridge can report loopback or a different base port.
+            // Restoring the same identity proves no new direct endpoint. Keep
+            // the latest alias, address/port pair and first-frame history.
+            if existing.uuid == host.uuid {
+                existing.cert_pem = host.cert_pem;
+            } else {
+                *existing = host;
+            }
         } else {
             hosts.insert(0, host);
         }
@@ -214,6 +221,24 @@ mod tests {
         store.remove(&connecting.id).unwrap();
         assert!(store.remember_route(&connecting, "LAN", 124).unwrap().is_empty());
         assert!(store.load().unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restoring_over_a_bridge_keeps_verified_direct_endpoints() {
+        let dir = std::env::temp_dir().join(format!("flashlink-restore-{}", std::process::id()));
+        let store = PairedHostStore::new(&dir);
+        let mut saved = sample_host('a', "Office");
+        saved.address = "10.8.0.17".into();
+        saved.remote_address = Some("203.0.113.7".into());
+        saved.port = 48888;
+        store.upsert(saved.clone()).unwrap();
+        let mut restored = sample_host('a', "PC");
+        restored.address = super::super::lan_address(Some("127.0.0.1"));
+        restored.last_route = None;
+        restored.last_connected_unix = 0;
+        store.upsert(restored).unwrap();
+        assert_eq!(store.find(&saved.id).unwrap(), Some(saved));
         fs::remove_dir_all(dir).unwrap();
     }
 

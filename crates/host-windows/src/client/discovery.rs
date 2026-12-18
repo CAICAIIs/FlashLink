@@ -1,18 +1,12 @@
 //! UDP LAN discovery client speaking the FlashLink discovery v1 protocol.
 use crate::lan::DISCOVERY_PORT;
 use if_addrs::IfAddr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FoundHost {
-    pub id: String,
-    pub name: String,
-    pub address: Ipv4Addr,
-    pub port: u16,
-}
+pub use flashlink_client::discovery::{parse_response, FoundHost, Scan};
 
 fn random_nonce() -> io::Result<String> {
     let mut bytes = [0u8; 16];
@@ -42,42 +36,6 @@ fn broadcast_targets() -> Vec<Ipv4Addr> {
     }
     targets.insert(Ipv4Addr::BROADCAST);
     targets.into_iter().collect()
-}
-
-pub fn parse_response(line: &[u8], expected_nonce: &str, source: Ipv4Addr) -> Option<FoundHost> {
-    let text = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
-    let mut parts = text.splitn(5, ' ');
-    let magic = parts.next()?;
-    let nonce = parts.next()?;
-    let port_str = parts.next()?;
-    let id = parts.next()?;
-    let raw_name = parts.next()?;
-    if magic != "FLASHLINK_HOST/1"
-        || nonce != expected_nonce
-        || id.len() != 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let port = port_str.parse::<u16>().ok()?;
-    if !(1032..=65514).contains(&port) {
-        return None;
-    }
-    let name = raw_name.trim();
-    if name.is_empty()
-        || name.chars().count() > 100
-        || raw_name.chars().any(|c| c.is_control() || c == '\u{FFFD}')
-    {
-        return None;
-    }
-    Some(FoundHost {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        address: source,
-        port,
-    })
 }
 
 pub fn scan_lan(timeout: Duration, exclude_host_id: Option<&str>) -> io::Result<Vec<FoundHost>> {
@@ -110,12 +68,6 @@ pub fn probe_host(target: Ipv4Addr, timeout: Duration) -> io::Result<Option<Foun
     Ok(found.into_iter().next())
 }
 
-enum Scan<'a> {
-    List(Option<&'a str>),
-    Paired(&'a str),
-    Manual(Ipv4Addr),
-}
-
 fn scan_targets(
     destinations: &[Ipv4Addr],
     port: u16,
@@ -141,9 +93,9 @@ fn scan_targets(
     }
 
     let deadline = Instant::now() + timeout;
-    let mut found = BTreeMap::new();
+    let mut found = scan.collector();
     let mut buf = [0u8; 512];
-    while found.len() < 64 {
+    while !found.complete() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -170,18 +122,10 @@ fn scan_targets(
             continue;
         }
         if let Some(host) = parse_response(&buf[..n], &nonce, src_ip) {
-            match scan {
-                Scan::List(exclude) if exclude != Some(host.id.as_str()) => {
-                    found.entry(host.id.clone()).or_insert(host);
-                }
-                // A discovery reply is only an address hint. The caller still checks mTLS.
-                Scan::Paired(id) if id == host.id => return Ok(vec![host]),
-                Scan::Manual(ip) if ip == src_ip => return Ok(vec![host]),
-                _ => {}
-            }
+            found.push(host);
         }
     }
-    Ok(found.into_values().collect())
+    Ok(found.finish())
 }
 
 pub fn is_on_local_link(ip: Ipv4Addr) -> bool {

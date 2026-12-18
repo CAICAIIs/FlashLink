@@ -11,6 +11,9 @@ native-ice = ["flashlink-wan-tunnel/native-ice"]
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[dependencies]
+sha2 = "0.10.9"
+
 [target.'cfg(target_os = "android")'.dependencies]
 flashlink-wan-tunnel = { path = "../wan-tunnel" }
 jni = { version = "0.21.1", default-features = false }

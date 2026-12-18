@@ -1197,12 +1197,12 @@ impl Session {
                 stream_sizes,
             } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::ConnectLan {
+                    crate::client::ClientAction::Connect(crate::client::Target::Lan {
                         id,
                         name,
                         address,
                         port,
-                    },
+                    }),
                     stream_sizes,
                 );
             }
@@ -1212,19 +1212,22 @@ impl Session {
                 stream_sizes,
             } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::ConnectManual { address, port },
+                    crate::client::ClientAction::Connect(crate::client::Target::Manual {
+                        address,
+                        port,
+                    }),
                     stream_sizes,
                 );
             }
             ClientMsg::ClientConnectPaired { id, stream_sizes } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::ConnectPaired { id },
+                    crate::client::ClientAction::Connect(crate::client::Target::Paired { id }),
                     stream_sizes,
                 );
             }
             ClientMsg::ClientPairWanCode { code, stream_sizes } => {
                 self.client.dispatch_for_display(
-                    crate::client::ClientAction::PairWanCode { code },
+                    crate::client::ClientAction::PairWanCode(crate::client::OneTimeCode::new(code)),
                     stream_sizes,
                 );
             }

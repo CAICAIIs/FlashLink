@@ -1,0 +1,222 @@
+use flashlink_client::discovery::{devices, parse_response, Scan};
+use flashlink_client::pairing::*;
+use flashlink_client::session::{Failure, Request, Status};
+use std::collections::VecDeque;
+use std::time::Duration;
+
+const CERT: &[u8] = b"abc";
+const HOST: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+#[test]
+fn discovery_keeps_distinct_fingerprints_and_matches_saved_aliases_in_order() {
+    let other = fingerprint(b"other");
+    let own = fingerprint(b"self");
+    let reply = |id: &str, ip| {
+        let line = format!("FLASHLINK_HOST/1 nonce 47989 {id} Desktop\n");
+        parse_response(line.as_bytes(), "nonce", ip).unwrap()
+    };
+    let ip = "192.168.1.2".parse().unwrap();
+    let mut scan = Scan::List(Some(&own)).collector();
+    scan.push(reply(&own, ip));
+    scan.push(reply(HOST, ip));
+    scan.push(reply(HOST, "10.0.0.1".parse().unwrap()));
+    scan.push(reply(&other, ip));
+    let found = scan.finish();
+    assert_eq!(found.len(), 2);
+    assert!(!found.iter().any(|h| h.id == own));
+    let saved = [("missing", "Offline"), (HOST, "My PC"), (HOST, "Duplicate")];
+    let mut merged = devices(&saved, &found, |s| s.0);
+    assert_eq!(merged.next(), Some((&saved[0], None)));
+    let (record, live) = merged.next().unwrap();
+    assert_eq!(record.1, "My PC");
+    assert_eq!(live.unwrap().address, ip);
+    assert!(merged.next().is_none());
+
+    let mut targeted = Scan::Paired(HOST).collector();
+    targeted.push(reply(&other, ip));
+    assert!(!targeted.complete());
+    targeted.push(reply(HOST, ip));
+    assert!(targeted.complete());
+}
+
+#[derive(Default)]
+struct Fake<'a> {
+    responses: VecDeque<Result<bool, Failure>>,
+    steps: Vec<&'static str>,
+    error: Option<Failure>,
+    cancel_at_commit: Option<&'a Request>,
+    changed_leaf: bool,
+    retry: Option<Retry>,
+}
+
+impl Platform for Fake<'_> {
+    type Record = &'static str;
+
+    fn probe(&mut self, cert: &[u8], timeout: Duration) -> Result<Status<Self::Record>, Failure> {
+        assert_eq!(cert, CERT);
+        self.steps.push(match timeout.as_secs() {
+            4 => "probe",
+            8 => "retry status",
+            _ => panic!("unexpected timeout"),
+        });
+        Ok(Status {
+            paired: self.responses.pop_front().unwrap()?,
+            uuid: "uuid".into(),
+            handle: "restore",
+        })
+    }
+
+    fn consent(&mut self) -> Result<Consent, Failure> {
+        self.steps.push("consent");
+        Ok(Consent {
+            certificate: if self.changed_leaf {
+                b"different".to_vec()
+            } else {
+                CERT.to_vec()
+            },
+            pin: "0071".into(),
+        })
+    }
+
+    fn waiting(&mut self, code: String) {
+        assert_eq!(code, "BA78 16BF 8F01 0071");
+        self.steps.push("waiting");
+    }
+
+    fn authorize(&mut self, cert: &[u8]) -> Result<Self::Record, Failure> {
+        assert_eq!(cert, CERT);
+        self.steps.push("challenge");
+        if let Some(request) = self.cancel_at_commit {
+            request.cancel();
+        }
+        self.error.take().map_or(Ok("save"), Err)
+    }
+
+    fn save(&mut self, record: Self::Record) -> Result<(), Failure> {
+        self.steps.push(record);
+        self.retry = Some(Retry::after_commit(HOST.into()));
+        Ok(())
+    }
+
+    fn confirm_lan(&mut self) -> Result<(), Failure> {
+        self.steps.push("confirm");
+        Ok(())
+    }
+}
+
+fn bridge(saved_uuid: Option<&str>) -> Channel<'_> {
+    Channel::TemporaryBridge {
+        certificate: CERT,
+        saved_uuid,
+    }
+}
+
+#[test]
+fn first_lan_authorization_saves_before_the_final_challenge() {
+    let mut fake = Fake::default();
+    assert_eq!(
+        pair(&Request::default(), HOST, Channel::Lan, &mut fake),
+        Ok(Next::VerifyLan)
+    );
+    assert_eq!(
+        fake.steps,
+        ["consent", "waiting", "challenge", "save", "confirm"]
+    );
+}
+
+#[test]
+fn cancellation_after_commit_still_preserves_the_host_without_launching() {
+    let request = Request::default();
+    let mut fake = Fake {
+        cancel_at_commit: Some(&request),
+        ..Fake::default()
+    };
+    assert_eq!(
+        pair(&request, HOST, Channel::Lan, &mut fake),
+        Err(Failure::Cancelled)
+    );
+    assert_eq!(fake.steps.last(), Some(&"save"));
+}
+
+#[test]
+fn code_is_only_for_the_temporary_bridge_and_never_for_a_normal_retry() {
+    let mut fake = Fake {
+        retry: Some(Retry::EnterNewCode),
+        responses: [Ok(false)].into(),
+        ..Fake::default()
+    };
+    let code = OneTimeCode::new("ABCD2345".into());
+    let channel = code.redeem(|value| {
+        assert_eq!(value, "ABCD2345");
+        bridge(None)
+    });
+    assert_eq!(
+        pair(&Request::default(), HOST, channel, &mut fake),
+        Ok(Next::OpenPairedBridge)
+    );
+    assert_eq!(
+        fake.steps,
+        ["probe", "consent", "waiting", "challenge", "save"]
+    );
+    assert_eq!(
+        fake.retry,
+        Some(Retry::Connect(Target::Paired { id: HOST.into() }))
+    );
+}
+
+#[test]
+fn lost_restore_response_retries_only_the_pinned_status_on_the_same_bridge() {
+    let mut fake = Fake {
+        responses: [Err(Failure::Transport("lost".into())), Ok(true)].into(),
+        ..Fake::default()
+    };
+    assert_eq!(
+        pair(&Request::default(), HOST, bridge(None), &mut fake),
+        Ok(Next::OpenPairedBridge)
+    );
+    assert_eq!(fake.steps, ["probe", "retry status", "restore"]);
+}
+
+#[test]
+fn bad_pin_signature_or_refusal_cannot_save_or_start_a_desktop() {
+    let mut changed = Fake {
+        changed_leaf: true,
+        ..Fake::default()
+    };
+    assert_eq!(
+        pair(&Request::default(), HOST, Channel::Lan, &mut changed),
+        Err(Failure::Identity)
+    );
+    assert_eq!(changed.steps, ["consent"]);
+    for failure in [Failure::Identity, Failure::Revoked] {
+        let mut fake = Fake {
+            retry: Some(Retry::EnterNewCode),
+            responses: [Ok(false)].into(),
+            error: Some(failure),
+            ..Fake::default()
+        };
+        assert!(pair(&Request::default(), HOST, bridge(None), &mut fake).is_err());
+        assert_eq!(fake.steps.last(), Some(&"challenge"));
+        assert_eq!(fake.retry, Some(Retry::EnterNewCode));
+    }
+}
+
+#[test]
+fn restoring_cannot_silently_reauthorize_or_overwrite_a_changed_device() {
+    for (response, uuid, expected) in [
+        (Err(Failure::Identity), None, Failure::Identity),
+        (Ok(true), Some("old-uuid"), Failure::Identity),
+        (Ok(false), Some("uuid"), Failure::Revoked),
+        (Err(Failure::Revoked), Some("uuid"), Failure::Revoked),
+    ] {
+        let mut fake = Fake {
+            responses: [response].into(),
+            ..Fake::default()
+        };
+        assert_eq!(
+            pair(&Request::default(), HOST, bridge(uuid), &mut fake),
+            Err(expected)
+        );
+        assert_eq!(fake.steps, ["probe"]);
+    }
+}

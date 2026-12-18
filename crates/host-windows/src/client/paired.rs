@@ -29,6 +29,14 @@ impl From<GameStreamError> for Failure {
     }
 }
 
+impl PairedHost {
+    pub(super) fn verified_certificate(&self) -> Result<Vec<u8>, Failure> {
+        let cert = parse_cert_pem(self.cert_pem.as_bytes()).map_err(|_| Failure::Identity)?;
+        pairing::verify_certificate(&self.id, &cert)?;
+        Ok(cert)
+    }
+}
+
 impl session::Platform for SessionContext {
     type Device = Saved;
     type Peer = gamestream::ServerInfo;
@@ -49,7 +57,7 @@ impl session::Platform for SessionContext {
             s.host_name = Some(host.name.clone());
             s.stage = "正在验证本机客户端身份…".into();
         });
-        let cert = parse_cert_pem(host.cert_pem.as_bytes()).map_err(|_| Failure::Identity)?;
+        let cert = host.verified_certificate()?;
         let identity = self.load_identity().map_err(Failure::Setup)?;
         self.request.check()?;
         let player = self.resolve_player().map_err(Failure::Setup)?;

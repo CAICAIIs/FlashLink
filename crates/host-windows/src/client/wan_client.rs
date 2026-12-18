@@ -1,5 +1,5 @@
 //! Client-side WAN bridge runner for paired streaming and one-time WAN pairing.
-use super::identity::{cert_fingerprint, ClientIdentity};
+use super::identity::ClientIdentity;
 use super::turn::PersonalTurnConfig;
 use crate::wan_http::{self, Coordinator};
 use crate::windows_job::KillOnClose;
@@ -388,9 +388,9 @@ pub fn open_pairing_session(
             e.to_string(),
         )
     })?;
-    if cert_fingerprint(&host_cert_der) != host_id {
+    if flashlink_client::pairing::verify_certificate(&host_id, &host_cert_der).is_err() {
         return Err(WanError::new(
-            WanErrorKind::SignalingUnavailable,
+            WanErrorKind::AuthRevoked,
             "信令返回的主机证书与指纹不一致。",
             "host cert fingerprint mismatch",
         ));
@@ -980,6 +980,17 @@ fn classify_signaling_error(err: &io::Error, is_pair: bool) -> WanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_relay_after_lan_consent_waits_for_the_new_grant() {
+        use super::super::{pairing::Next, ConnectionPlan};
+        let plan = ConnectionPlan::new(Some(Next::VerifyLan), true);
+        assert!(plan.bridge_only);
+        assert!(registration_retry_delay(plan.wait_for_registration, Some(404), Duration::ZERO).is_some());
+        assert!(!ConnectionPlan::new(Some(Next::VerifyLan), false).bridge_only);
+        assert!(ConnectionPlan::new(Some(Next::OpenPairedBridge), false).bridge_only);
+        assert!(!ConnectionPlan::new(None, true).wait_for_registration);
+    }
 
     #[test]
     fn only_new_pairings_wait_for_delayed_registration() {

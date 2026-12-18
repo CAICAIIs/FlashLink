@@ -279,17 +279,19 @@ fn cached_routes_prefer_the_current_link_then_last_success_and_keep_vpn_addresse
 }
 
 #[test]
-fn a_failed_pairing_path_is_not_repeated_when_rediscovered() {
+fn a_selected_lan_path_is_not_repeated_when_also_cached() {
     let fake = Fake::default();
-    fake.scripts
-        .borrow_mut()
-        .push_back(vec![Event::FirstFrame, Event::UserClosed]);
+    fake.scripts.borrow_mut().extend([
+        vec![Event::NetworkError("timeout".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
     let options = DirectOptions {
-        failed: Some((LOCAL, PORT, "timeout".into())),
+        selected: Some((LOCAL, PORT)),
         ..Default::default()
     };
     assert!(matches!(fake.connect(options), Ok(Outcome::Finished)));
-    assert_eq!(fake.probes.borrow().len(), 1);
+    assert_eq!(fake.discoveries.get(), 0);
+    assert_eq!(fake.probes.borrow().len(), 2);
     assert_eq!(*fake.saved.borrow(), [REMOTE]);
 }
 

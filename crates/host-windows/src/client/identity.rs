@@ -1,5 +1,6 @@
 //! Persistent RSA-2048 client identity for GameStream pairing, mTLS, and WAN signaling.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use flashlink_client::pairing::fingerprint as cert_fingerprint;
 use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use rsa::rand_core::{CryptoRng, RngCore};
@@ -9,7 +10,6 @@ use rsa::{RsaPrivateKey, RsaPublicKey};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -164,7 +164,7 @@ impl ClientIdentity {
                 "客户端证书与私钥不匹配",
             ));
         }
-        let fingerprint = format!("{:x}", Sha256::digest(&cert_der));
+        let fingerprint = cert_fingerprint(&cert_der);
         Ok(Self {
             key_pem,
             cert_pem,
@@ -242,10 +242,6 @@ impl ClientIdentity {
             .with_no_client_auth();
         Ok(Arc::new(config))
     }
-}
-
-pub fn cert_fingerprint(der: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(der))
 }
 
 pub fn encode_cert_pem(der: &[u8]) -> Vec<u8> {

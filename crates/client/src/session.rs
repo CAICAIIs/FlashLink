@@ -83,7 +83,6 @@ pub enum Outcome<T> {
 pub struct DirectOptions<'a> {
     pub bridge_only: bool,
     pub selected: Option<(&'a str, u16)>,
-    pub failed: Option<(&'a str, u16, String)>,
 }
 
 pub struct Request {
@@ -181,21 +180,12 @@ impl Request {
             if options.selected.is_some() {
                 probes[0].timeout = Duration::from_secs(4);
             }
-            if let Some((address, port, error)) = options.failed {
-                probes.retain(|p| p.address != address || p.port != port);
-                reason = Some(error);
-            }
             for probe in probes {
                 self.check()?;
                 let mut player = self.next_attempt();
                 let result = platform.probe(&device.handle, &probe).and_then(|status| {
                     self.check()?;
-                    if !status.paired {
-                        return Err(Failure::Revoked);
-                    }
-                    if status.uuid != device.uuid {
-                        return Err(Failure::Identity);
-                    }
+                    crate::pairing::verify_peer(&device.uuid, &status.uuid, status.paired)?;
                     platform.stream(&device.handle, &probe, status.handle, &mut player)
                 });
                 self.check()?;

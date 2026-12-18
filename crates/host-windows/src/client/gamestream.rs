@@ -106,20 +106,6 @@ pub fn hex_decode(input: &str) -> Result<Vec<u8>, GameStreamError> {
     Ok(out)
 }
 
-pub fn confirmation_code(host_fingerprint: &str, pin: &str) -> String {
-    let prefix = host_fingerprint[..12.min(host_fingerprint.len())].to_ascii_uppercase();
-    if prefix.len() == 12 {
-        format!(
-            "{} {} {} {pin}",
-            &prefix[..4],
-            &prefix[4..8],
-            &prefix[8..12]
-        )
-    } else {
-        format!("{prefix} {pin}")
-    }
-}
-
 /// Send FlashLink's first-time consent request over TLS (`base - 8`), pinned to the expected host fingerprint.
 /// Returns the verified leaf certificate DER.
 pub fn send_consent_request(
@@ -152,7 +138,7 @@ pub fn send_consent_request(
     while conn.conn.is_handshaking() {
         conn.conn
             .complete_io(&mut conn.sock)
-            .map_err(|e| GameStreamError::CertMismatch(format!("主机证书校验失败：{e}")))?;
+            .map_err(http_io_error)?;
     }
     let leaf = conn
         .conn
@@ -230,19 +216,15 @@ impl<'a> GameStreamClient<'a> {
         parse_server_info(&xml, self.https_port)
     }
 
-    /// Execute the full Moonlight Gen-7+ SHA-256 + AES-128-ECB pairing exchange against Sunshine.
-    /// Calls `on_committed(&server_cert_der)` immediately after Step 4 (`clientpairingsecret`)
-    /// is accepted by Sunshine so the caller can persist the recoverable paired-host record
-    /// before Step 5 (`pairchallenge`) runs.
-    pub fn pair(
+    /// Run through the authorization commit point. The caller saves the
+    /// record before cancellation or the separate LAN challenge can fail.
+    pub fn authorize(
         &mut self,
         pin: &str,
         pairing_token: &str,
         expected_server_cert: &[u8],
         cancel: &AtomicBool,
-        reconnect_after_commit: bool,
-        on_committed: impl FnOnce(&[u8]) -> Result<(), String>,
-    ) -> Result<Vec<u8>, GameStreamError> {
+    ) -> Result<(), GameStreamError> {
         if cancel.load(Ordering::Acquire) {
             return Err(GameStreamError::Cancelled);
         }
@@ -376,9 +358,7 @@ impl<'a> GameStreamClient<'a> {
         }
 
         // Step 4: Send our signed client_secret. Sunshine persists this client's
-        // certificate as soon as it accepts this request, so immediately notify
-        // `on_committed` to save the recoverable local paired-host record before
-        // running Step 5 (HTTPS mTLS pairchallenge).
+        // certificate as soon as it accepts this request.
         let mut client_pairing_secret = Vec::with_capacity(16 + 256);
         client_pairing_secret.extend_from_slice(&client_secret);
         client_pairing_secret.extend_from_slice(&self.identity.sign_sha256(&client_secret));
@@ -391,15 +371,11 @@ impl<'a> GameStreamClient<'a> {
             return Err(GameStreamError::PairingFailed("主机拒绝客户端配对凭证。".into()));
         }
 
-        on_committed(&server_cert_der).map_err(GameStreamError::Protocol)?;
-        if cancel.load(Ordering::Acquire) {
-            return Err(GameStreamError::Cancelled);
-        }
+        Ok(())
+    }
 
-        if reconnect_after_commit {
-            // The WAN client verifies PairStatus over a fresh pinned, authenticated bridge.
-            return Ok(server_cert_der);
-        }
+    pub fn confirm_pairing(&self, pairing_token: &str) -> Result<(), GameStreamError> {
+        let devicename = format!("FlashLink-{pairing_token}");
         // Step 5: Complete HTTPS mTLS pairchallenge to verify the newly paired certificate.
         let challenge_query = format!("devicename={devicename}&updateState=1&phrase=pairchallenge");
         let challenge_xml = self.get_https("/pair", &challenge_query, Duration::from_secs(15))?;
@@ -407,7 +383,7 @@ impl<'a> GameStreamClient<'a> {
             return Err(GameStreamError::PairingFailed("配对确认握手失败。".into()));
         }
 
-        Ok(server_cert_der)
+        Ok(())
     }
 
     pub fn app_list(&self) -> Result<Vec<AppEntry>, GameStreamError> {
@@ -974,10 +950,12 @@ mod tests {
             http_io_error(io::Error::new(io::ErrorKind::InvalidData, bad_cert)),
             GameStreamError::CertMismatch(_)
         ));
-        assert!(matches!(
-            http_io_error(io::ErrorKind::ConnectionReset.into()),
-            GameStreamError::Unreachable(_)
-        ));
+        for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::TimedOut] {
+            assert!(matches!(
+                super::super::Failure::from(http_io_error(kind.into())),
+                super::super::Failure::Transport(_)
+            ));
+        }
     }
 
     #[test]
