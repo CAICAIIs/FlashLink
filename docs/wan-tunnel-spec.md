@@ -147,5 +147,5 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 ### 后续验证
 
 1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。
-2. 让 QUIC 复用打洞后的双向数据报路径、原 socket 和收包分发。个人 TURN 需保留分配、续租与转发封装。复制 ICE 地址无法保证保留 NAT 映射。
+2. [Phase 2C-1](wan-phase-2c.md) 在本机用真实 libjuice 提名和收发。下一步验证公网多候选、地址变化，以及个人 TURN 的分配、续租与释放。复制 ICE 地址无法保证保留 NAT 映射。
 3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询和自适应。

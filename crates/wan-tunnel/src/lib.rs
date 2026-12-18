@@ -20,7 +20,7 @@ mod timer;
 
 pub use auth::{build_client_config, build_server_config, parse_fingerprint, Identity};
 pub use binding::{PairedSession, TunnelError};
-pub use bridge::{ClientBridge, HostBridge};
+pub use bridge::{ClientBridge, HostBridge, NominatedIce};
 pub use config::{ClientBridgeConfig, CongestionControl, HostBridgeConfig, TransportTuning};
 pub use protocol::{
     validate_base_port, Priority, TcpRoute, UdpRoute, ALPN, MAX_BASE_PORT, MAX_TCP_FLOWS,

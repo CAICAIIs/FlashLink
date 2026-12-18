@@ -42,6 +42,14 @@ target_link_libraries(wan_probe PRIVATE wan_direct)
 
 add_executable(wan_bridge bridge.cpp)
 target_link_libraries(wan_bridge PRIVATE wan_direct LibJuice::LibJuice)
+# Optional loopback benchmark. Compile against the same patched config layout
+# as the static ICE agent, without adding a dependency to either application.
+add_library(ice_lab STATIC EXCLUDE_FROM_ALL ice_lab.c)
+target_include_directories(ice_lab BEFORE PRIVATE "${juice_overlay}/include")
+target_link_libraries(ice_lab PRIVATE LibJuice::LibJuice)
+if(DISABLE_CONSENT_FRESHNESS)
+    target_compile_definitions(ice_lab PRIVATE JUICE_DISABLE_CONSENT_FRESHNESS=1)
+endif()
 add_executable(test_turn_server EXCLUDE_FROM_ALL tests/turn_server.cpp)
 target_link_libraries(test_turn_server PRIVATE LibJuice::LibJuice)
 if(WIN32 OR APPLE)

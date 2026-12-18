@@ -26,6 +26,39 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_CODE_SHUTDOWN: u32 = 0;
 
+/// One nominated datagram path. The adapter retains the ICE agent, its UDP
+/// socket and consent checks until Quinn releases it. It must reject sends to
+/// other destinations and stop on loss of consent or a change of selected pair.
+pub trait NominatedIce: quinn::AsyncUdpSocket {
+    /// The address the remote peer checks. A mapped candidate can differ
+    /// from the local bind address of the underlying ICE socket.
+    fn advertised_addr(&self) -> io::Result<SocketAddr> {
+        self.local_addr()
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr>;
+}
+
+// The direct ICE experiment has no path MTU feedback from the native agent.
+// Cap both QUIC's transmit budget and what it tells the peer it can receive.
+fn ice_config(tuning: &mut TransportTuning) -> quinn::EndpointConfig {
+    tuning.initial_mtu = 1200;
+    tuning.min_mtu = 1200;
+    tuning.enable_mtu_discovery = false;
+    let mut config = quinn::EndpointConfig::default();
+    config.max_udp_payload_size(1200).expect("QUIC minimum");
+    config
+}
+
+fn check_ice_path(path: &dyn NominatedIce, bind: SocketAddr) -> Result<SocketAddr, TunnelError> {
+    let local = path.local_addr().map_err(|_| TunnelError::Local)?;
+    let peer = path.peer_addr().map_err(|_| TunnelError::Network)?;
+    if local != bind || local.ip() != Ipv4Addr::LOCALHOST || local.port() == 0 || peer == local {
+        return Err(TunnelError::Binding);
+    }
+    Ok(peer)
+}
+
 #[derive(Clone, Debug)]
 struct QueuedVideo {
     enqueued_at: Instant,
@@ -397,10 +430,69 @@ impl HostBridge {
         .map_err(|_| TunnelError::Local)
     }
 
+    /// Lab-only ICE entry. No direct-UDP registration or fallback is available
+    /// here. The signed description and nominated peer must agree.
+    pub async fn start_ice(
+        identity: &Identity,
+        mut config: HostBridgeConfig,
+        path: Arc<dyn NominatedIce>,
+        session: PairedSession,
+        authorized: watch::Receiver<bool>,
+    ) -> Result<Self, TunnelError> {
+        check_authorization(&authorized)?;
+        let peer = check_ice_path(path.as_ref(), config.bind_addr)?;
+        session.check_ice(
+            identity.fingerprint(),
+            &config.expected_client_fingerprint,
+            path.advertised_addr().map_err(|_| TunnelError::Network)?,
+            peer,
+            Some(config.base_port),
+        )?;
+        let endpoint_config = ice_config(&mut config.tuning);
+        let mut server = build_bound_server_config(
+            identity,
+            &config.expected_client_fingerprint,
+            &config.tuning,
+        )
+        .map_err(|_| TunnelError::Identity)?;
+        server.migration(false);
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            endpoint_config,
+            Some(server),
+            path,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|_| TunnelError::Local)?;
+        Self::serve(
+            config,
+            endpoint,
+            Some(Admission {
+                session,
+                authorized,
+            }),
+        )
+        .await
+        .map_err(|_| TunnelError::Local)
+    }
+
     async fn listen(
         config: HostBridgeConfig,
         server_config: quinn::ServerConfig,
         udp_sock: std::net::UdpSocket,
+        admission: Option<Admission>,
+    ) -> io::Result<Self> {
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            udp_sock,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        Self::serve(config, endpoint, admission).await
+    }
+
+    async fn serve(
+        config: HostBridgeConfig,
+        endpoint: quinn::Endpoint,
         admission: Option<Admission>,
     ) -> io::Result<Self> {
         validate_base_port(config.base_port)?;
@@ -410,12 +502,6 @@ impl HostBridge {
                 "sidecar_port must be non-zero",
             ));
         }
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            Some(server_config),
-            udp_sock,
-            Arc::new(quinn::TokioRuntime),
-        )?;
         let local_addr = endpoint.local_addr()?;
         let (udp_routes, loopback_source) = bind_host_udp_routes(
             config.base_port,
@@ -913,6 +999,40 @@ impl ClientBridge {
         Self::connect_paired(identity, config, session, true).await
     }
 
+    /// Lab-only, from an already authenticated and nominated ICE pair.
+    /// No new UDP socket, address resolution or first-flight fallback.
+    pub async fn connect_ice(
+        identity: &Identity,
+        mut config: ClientBridgeConfig,
+        path: Arc<dyn NominatedIce>,
+        session: PairedSession,
+    ) -> Result<Self, TunnelError> {
+        let peer = check_ice_path(path.as_ref(), config.bind_addr)?;
+        if peer != config.remote_addr {
+            return Err(TunnelError::Binding);
+        }
+        session.check_ice(
+            &config.expected_host_fingerprint,
+            identity.fingerprint(),
+            path.advertised_addr().map_err(|_| TunnelError::Network)?,
+            peer,
+            None,
+        )?;
+        validate_base_port(config.base_port).map_err(|_| TunnelError::Local)?;
+        let endpoint_config = ice_config(&mut config.tuning);
+        let client =
+            build_bound_client_config(identity, &config.expected_host_fingerprint, &config.tuning)
+                .map_err(|_| TunnelError::Identity)?;
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            endpoint_config,
+            None,
+            path,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|_| TunnelError::Local)?;
+        Self::finish_paired(config, session, client, endpoint, None).await
+    }
+
     async fn connect_paired(
         identity: &Identity,
         config: ClientBridgeConfig,
@@ -949,6 +1069,16 @@ impl ClientBridge {
             )
         };
         let endpoint = endpoint.map_err(|_| TunnelError::Local)?;
+        Self::finish_paired(config, session, client, endpoint, observation).await
+    }
+
+    async fn finish_paired(
+        config: ClientBridgeConfig,
+        session: PairedSession,
+        client: quinn::ClientConfig,
+        endpoint: quinn::Endpoint,
+        observation: Option<Arc<crate::first_flight::InitialSocket>>,
+    ) -> Result<Self, TunnelError> {
         let attempt = endpoint
             .connect_with(client, config.remote_addr, SERVER_SNI)
             .map_err(|_| TunnelError::Local)?;

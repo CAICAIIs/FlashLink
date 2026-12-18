@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Phase 2B lab protocol. Existing SDP offers never enter this path.
+//! Paired direct-UDP and experimental ICE transcripts. Existing SDP offers
+//! never enter either path.
+mod ice;
+
 use crate::parse_fingerprint;
 use flashlink_wan_signaling::{quic, unix_time, Envelope, CLOCK_SKEW_SECS};
 use quinn::Connection;
@@ -69,13 +72,22 @@ impl From<quinn::ConnectionError> for TunnelError {
     }
 }
 
-/// A verified, short-lived direct-UDP transcript, consumed by one connection attempt.
-/// The caller supplies an independently remembered nonce, paired certificate pin and
-/// authorized endpoint. Host admission and replay protection remain with the roster owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Path {
+    Direct(SocketAddr),
+    Ice {
+        host: SocketAddr,
+        client: SocketAddr,
+    },
+}
+
+/// A verified, short-lived transcript consumed by one connection attempt.
+/// The caller supplies an independently remembered nonce and paired pins.
+/// Host admission and replay protection remain with the roster owner.
 pub struct PairedSession {
     host: String,
     client: String,
-    endpoint: SocketAddr,
+    path: Path,
     base: u16,
     context: [u8; 32],
     expires: u64,
@@ -126,10 +138,22 @@ impl PairedSession {
         }
         let (endpoint, base) =
             quic::parse_answer(&answer.data).map_err(|_| TunnelError::Protocol)?;
+        Self::from_verified(offer, answer, base, Path::Direct(endpoint))
+    }
+
+    fn from_verified(
+        offer: &Envelope,
+        answer: &Envelope,
+        base: u16,
+        path: Path,
+    ) -> Result<Self, TunnelError> {
         // Fixed-width decoded pins, 32 ASCII nonce bytes and two full payload hashes.
         // Both payloads include the purpose, protocol version and direct-only policy.
         let mut digest = Sha256::new();
-        digest.update(b"FlashLink-WAN/2 paired-quic binding 1\0");
+        match path {
+            Path::Direct(_) => digest.update(b"FlashLink-WAN/2 paired-quic binding 1\0"),
+            Path::Ice { .. } => digest.update(b"FlashLink-WAN/2 paired-quic-ice binding 1\0"),
+        }
         digest.update(parse_fingerprint(&offer.host).map_err(|_| TunnelError::Identity)?);
         digest.update(parse_fingerprint(&offer.client).map_err(|_| TunnelError::Identity)?);
         digest.update(offer.session.as_bytes());
@@ -138,7 +162,7 @@ impl PairedSession {
         Ok(Self {
             host: offer.host.clone(),
             client: offer.client.clone(),
-            endpoint,
+            path,
             base,
             context: digest.finalize().into(),
             expires: offer.time.min(answer.time).saturating_add(CLOCK_SKEW_SECS),
@@ -163,10 +187,20 @@ impl PairedSession {
         endpoint: SocketAddr,
         host_base: Option<u16>,
     ) -> Result<(), TunnelError> {
+        self.check_path(host, client, Path::Direct(endpoint), host_base)
+    }
+
+    fn check_path(
+        &self,
+        host: &str,
+        client: &str,
+        path: Path,
+        host_base: Option<u16>,
+    ) -> Result<(), TunnelError> {
         if self.host != host || self.client != client {
             return Err(TunnelError::Identity);
         }
-        if self.endpoint != endpoint || host_base.is_some_and(|base| self.base != base) {
+        if self.path != path || host_base.is_some_and(|base| self.base != base) {
             return Err(TunnelError::Binding);
         }
         self.remaining().map(|_| ())

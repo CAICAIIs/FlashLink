@@ -6,6 +6,10 @@ rust-version = "1.89"
 license.workspace = true
 publish = false
 
+# Only the manually linked benchmark loads the pinned native ICE adapter.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(flashlink_ice_lab)'] }
+
 [dependencies]
 bytes = "1"
 flashlink-wan-signaling = { path = "../wan-signaling" }

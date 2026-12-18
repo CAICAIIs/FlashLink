@@ -5,6 +5,8 @@
 //! 50Hz audio packets) over either `crates/wan-tunnel` (BBR / Cubic / NewReno) or an
 //! external legacy `wan_bridge` binary, optionally through a deterministic UDP impairment proxy.
 
+#[cfg(flashlink_ice_lab)]
+mod ice_lab;
 #[path = "../tests/common/identity.rs"]
 mod identity;
 #[path = "../tests/common/impairment.rs"]
@@ -63,6 +65,9 @@ struct BenchReport {
     quic_lost_packets: Option<u64>,
     host_video: Option<RouteSnapshot>,
     client_video_received_packets: Option<u64>,
+    #[cfg(flashlink_ice_lab)]
+    #[serde(flatten)]
+    ice: Option<ice_lab::Measurements>,
 }
 
 struct Args {
@@ -466,7 +471,21 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         quic_lost_packets: None,
         host_video: None,
         client_video_received_packets: None,
+        #[cfg(flashlink_ice_lab)]
+        ice: None,
     })
+}
+
+fn record_quic(report: &mut BenchReport, host: &HostBridge, client: &ClientBridge) {
+    let tel = host.telemetry();
+    if let Some(path) = tel.quic {
+        report.quic_pmtu = Some(path.current_mtu);
+        report.quic_max_datagram_size = Some(path.max_datagram_size);
+        report.quic_max_udp_payload_bytes = Some(path.max_datagram_size.saturating_sub(1));
+        report.quic_lost_packets = Some(path.lost_packets);
+    }
+    report.host_video = Some(tel.video);
+    report.client_video_received_packets = Some(client.telemetry().video.recv_packets);
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -531,15 +550,7 @@ async fn main() -> io::Result<()> {
         };
         let mut report = run_workload(host_base, client_base, &args).await;
         if let Ok(report) = &mut report {
-            let tel = host.telemetry();
-            if let Some(path) = tel.quic {
-                report.quic_pmtu = Some(path.current_mtu);
-                report.quic_max_datagram_size = Some(path.max_datagram_size);
-                report.quic_max_udp_payload_bytes = Some(path.max_datagram_size.saturating_sub(1));
-                report.quic_lost_packets = Some(path.lost_packets);
-            }
-            report.host_video = Some(tel.video);
-            report.client_video_received_packets = Some(client.telemetry().video.recv_packets);
+            record_quic(report, &host, &client);
         }
 
         client.shutdown().await;
@@ -550,6 +561,15 @@ async fn main() -> io::Result<()> {
         report?
     } else if args.target == "legacy-bridge" {
         legacy::run(&args, host_base, client_base, sidecar_port, profile).await?
+    } else if args.target == "ice-quic" {
+        #[cfg(flashlink_ice_lab)]
+        {
+            ice_lab::run(&args, host_base, client_base, &sidecar).await?
+        }
+        #[cfg(not(flashlink_ice_lab))]
+        return Err(io::Error::other(
+            "build the native ICE benchmark per docs/wan-phase-2c.md",
+        ));
     } else {
         panic!("unknown --target {}", args.target);
     };
