@@ -210,16 +210,24 @@ namespace platf::dxgi {
     DXGI_OUTDUPL_FRAME_INFO frame_info;
 
     resource_t::pointer res_p {};
+    const bool redraw_cursor = previous_cursor_visible != cursor_visible;
+    if (redraw_cursor) {
+      timeout = 0ms;
+    }
     auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
     resource_t res {res_p};
 
-    if (capture_status != capture_e::ok) {
+    if (redraw_cursor && capture_status == capture_e::timeout) {
+      // Recompose the cached desktop even when Windows has no new frame or mouse movement.
+      frame_info = {};
+    } else if (capture_status != capture_e::ok) {
       return capture_status;
     }
+    previous_cursor_visible = cursor_visible;
 
     const bool mouse_update_flag = frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0;
     const bool frame_update_flag = frame_info.AccumulatedFrames != 0 || frame_info.LastPresentTime.QuadPart != 0;
-    const bool update_flag = mouse_update_flag || frame_update_flag;
+    const bool update_flag = mouse_update_flag || frame_update_flag || redraw_cursor;
 
     if (!update_flag) {
       return capture_e::timeout;
@@ -229,6 +237,8 @@ namespace platf::dxgi {
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
       // Translate QueryPerformanceCounter() value to steady_clock time point
       frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+    } else if (redraw_cursor) {
+      frame_timestamp = std::chrono::steady_clock::now();
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {

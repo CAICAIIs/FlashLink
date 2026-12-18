@@ -41,6 +41,8 @@ namespace stream {
     std::optional<int> gcmap;  ///< Optional game-controller mapping override from the launch request.
   };
 
+  int video_bitrate_for_total(std::int64_t total_kbps, const audio::config_t &audio_config);
+
   namespace session {
     /**
      * @brief Enumerates supported state options.
@@ -64,10 +66,11 @@ namespace stream {
      * @brief Start a streaming session for the supplied peer address.
      *
      * @param session Active streaming or pairing session for the request.
-     * @param addr_string Addr string.
+     * @param remote_address RTSP peer used to match incoming media pings.
+     * @param local_address RTSP interface used to send media back to this peer.
      * @return Start status.
      */
-    int start(session_t &session, const std::string &addr_string);
+    int start(session_t &session, const boost::asio::ip::address &remote_address, const boost::asio::ip::address &local_address);
     /**
      * @brief Stop a streaming session and prevent more packets from being queued.
      *
@@ -94,5 +97,6 @@ namespace stream {
      * @return PEM certificate associated with the session's client.
      */
     const std::string &client_cert(session_t &session);
+    std::optional<rtsp_stream::active_session_t> active_identity(session_t &session);
   }  // namespace session
 }  // namespace stream

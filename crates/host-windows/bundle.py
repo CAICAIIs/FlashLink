@@ -1,4 +1,4 @@
-"""Package FlashLink.exe with the verified, offline Sunshine runtime."""
+"""Package FlashLink.exe with the verified Windows host engine and runtime assets."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -13,6 +13,12 @@ import tempfile
 import uuid
 import zipfile
 
+if __package__:
+    from . import engine_manifest, service_runtime
+else:
+    import engine_manifest
+    import service_runtime
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ASSETS = pathlib.Path(__file__).resolve().parent / "assets"
 DEFAULT_UI_DIR = ROOT / "apps/flashlink_host/build/windows/x64/runner/Release"
@@ -21,9 +27,7 @@ UI_REQUIRED = ("flashlink_host.exe", "flutter_windows.dll", "data/app.so", "data
                "data/flutter_assets/AssetManifest.bin", "msvcp140.dll", "vcruntime140.dll",
                "vcruntime140_1.dll")
 DIGEST = "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b"
-ENGINE_COMMIT = "63d35f702ee9e362e43263742981836ec0710384"
-ENGINE_PATCH = ROOT / "integrations/sunshine/live-settings.patch"
-ENGINE_MEMBER = "Sunshine/FlashLinkStream.exe"
+ENGINE_MEMBER = service_runtime.ENGINE
 LEGACY_MEMBER = "Sunshine/sunshine.exe"
 VDD_DIGESTS = {
     "MttVDD.inf": "550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d",
@@ -83,8 +87,9 @@ def runtime_libraries(archive):
             if not item.filename.lower().endswith(".dll"):
                 continue
             parts = item.filename.split("/")
-            if (parts[0] != "Sunshine" or len(parts) < 2
-                    or any(not part or part in (".", "..") or "\\" in part or ":" in part for part in parts)):
+            if (parts[0] != "Sunshine" or len(parts) < 2 or not item.file_size
+                    or any(not part or service_runtime.RESERVED.match(part) or part.endswith((" ", "."))
+                           or any(c in part for c in '\\:<>"|?*') or not part.isprintable() for part in parts)):
                 raise ValueError(f"Unexpected engine DLL path: {item.filename}")
             relative = "/".join(parts[1:])
             if relative.casefold() in libraries:
@@ -134,44 +139,48 @@ def build_win_player(build_dir):
     return player, licenses
 
 
-def build_patched_host(original, engine_dir, target, ui_digest, bridge, player, wan_config):
-    # Keep the pinned runtime assets and replace only the executable. The build
-    # script records exactly which source revision and patch produced it.
-    binary = (engine_dir / "sunshine.exe").read_bytes()
-    runner = (engine_dir / "sunshinesvc.exe").read_bytes()
-    runner_hash = hashlib.sha256(runner).hexdigest()
-    exe_hash = hashlib.sha256(binary).hexdigest()
-    patch_hash = hashlib.sha256(ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    if (engine_dir / "flashlink-engine.txt").read_text().split() != [ENGINE_COMMIT, patch_hash, exe_hash, runner_hash]:
-        raise ValueError("Sunshine build does not match the current FlashLink patch. Rebuild the engine.")
+def runtime_archive(original, record, binaries, wan, player):
+    """Keep the pinned lite ZIP's assets, replacing both Windows executables."""
     output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
+        names = base.namelist()
+        for member in (LEGACY_MEMBER, service_runtime.RUNNER):
+            if names.count(member) != 1:
+                raise ValueError(f"Expected one upstream runtime member: {member}")
+        original_exe = base.getinfo(LEGACY_MEMBER)
+        for item in base.infolist():
+            if item.filename == LEGACY_MEMBER:
+                engine.writestr(zipfile.ZipInfo(ENGINE_MEMBER, item.date_time), binaries["sunshine.exe"],
+                                item.compress_type)
+            elif item.filename == service_runtime.RUNNER:
+                engine.writestr(item, binaries["sunshinesvc.exe"])
+            else:
+                engine.writestr(item, base.read(item))
+        info = zipfile.ZipInfo(f"Sunshine/{engine_manifest.MANIFEST}", original_exe.date_time)
+        engine.writestr(info, json.dumps(record, indent=2, sort_keys=True) + "\n", zipfile.ZIP_DEFLATED)
+        engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
+        engine.writestr(zipfile.ZipInfo("Sunshine/flashlink-player.exe", original_exe.date_time),
+                        player, zipfile.ZIP_DEFLATED)
+    return output.getvalue()
+
+
+def build_host(original, verified_engine, target, ui_digest, bridge, player, wan_config):
+    record, binaries = verified_engine
+    exe_hash = record["sha256"]["sunshine.exe"]
+    runner_hash = record["sha256"]["sunshinesvc.exe"]
     wan = bridge.read_bytes()
     wan_hash = hashlib.sha256(wan).hexdigest()
     player_bytes = player.read_bytes()
     player_hash = hashlib.sha256(player_bytes).hexdigest()
-    with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
-        original_exe = base.getinfo(LEGACY_MEMBER)
-        for item in base.infolist():
-            if item.filename == LEGACY_MEMBER:
-                engine.writestr(zipfile.ZipInfo(ENGINE_MEMBER, item.date_time), binary, item.compress_type)
-            elif item.filename == "Sunshine/tools/sunshinesvc.exe":
-                engine.writestr(item, runner)
-            else:
-                engine.writestr(item, base.read(item))
-        info = zipfile.ZipInfo("Sunshine/flashlink-live-settings.patch", original_exe.date_time)
-        engine.writestr(info, ENGINE_PATCH.read_bytes().replace(b"\r\n", b"\n"), zipfile.ZIP_DEFLATED)
-        engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
-        engine.writestr(zipfile.ZipInfo("Sunshine/flashlink-player.exe", original_exe.date_time),
-                        player_bytes, zipfile.ZIP_DEFLATED)
-    version = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["windows"]
+    version = record["inputs"]["windows"]
     major, minor, _ = version["version"].split(".")
-    from service_runtime import build_msi, product_code, service_files
     runtime_version = f"{major}.{minor}.{version['build']}"
-    runtime_archive = output.getvalue()
-    msi = build_msi(runtime_archive, runtime_version)
+    runtime = runtime_archive(original, record, binaries, wan, player_bytes)
+    msi = service_runtime.build_msi(runtime, runtime_version)
     msi_hash = hashlib.sha256(msi).hexdigest()
+    output = io.BytesIO(runtime)
     with zipfile.ZipFile(output, "a") as engine:
-        info = zipfile.ZipInfo("Sunshine/tools/flashlink-stream-runtime.msi", original_exe.date_time)
+        info = zipfile.ZipInfo("Sunshine/tools/flashlink-stream-runtime.msi", engine.getinfo(ENGINE_MEMBER).date_time)
         engine.writestr(info, msi, zipfile.ZIP_STORED)
     archive = output.getvalue()
     dll_manifest = runtime_libraries(archive)
@@ -184,7 +193,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, player, 
     env["FLASHLINK_ENGINE_DLL_MANIFEST"] = dll_manifest
     env["FLASHLINK_STREAM_RUNTIME_SHA256"] = msi_hash
     env["FLASHLINK_STREAM_RUNNER_SHA256"] = runner_hash
-    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = product_code(runtime_version, service_files(runtime_archive))
+    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = service_runtime.product_code(
+        runtime_version, service_runtime.service_files(runtime))
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
          "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
@@ -205,10 +215,8 @@ def build_patched_host(original, engine_dir, target, ui_digest, bridge, player, 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--engine-dir", type=pathlib.Path,
-                      help="Output of build-sunshine.sh. Builds the matching Rust host for distribution.")
-    mode.add_argument("--exe", type=pathlib.Path, help="Existing host for the original, unmodified upstream runtime.")
+    parser.add_argument("--engine-dir", type=pathlib.Path, required=True,
+                        help="Output of build-engine.sh. Builds the matching Rust host for distribution.")
     parser.add_argument("--sunshine-zip", type=pathlib.Path, required=True)
     parser.add_argument("--sunshine-license", type=pathlib.Path, required=True)
     parser.add_argument("--target", default="x86_64-pc-windows-msvc")
@@ -226,8 +234,6 @@ def main():
     parser.add_argument("--output", type=pathlib.Path,
                         help="Write a separate EXE/ZIP pair here. By default update dist/ and install/.")
     args = parser.parse_args()
-    if args.wan_config and not args.engine_dir:
-        parser.error("An already built --exe cannot embed a different --wan-config")
     if args.wan_config and not args.output:
         parser.error("--wan-config requires an explicit --output for the custom package")
     update_install = args.output is None
@@ -242,20 +248,18 @@ def main():
     original = args.sunshine_zip.read_bytes()
     if hashlib.sha256(original).hexdigest() != DIGEST:
         parser.error("Sunshine ZIP digest differs from the pinned upstream release")
-    legacy_launcher = None
-    wan_licenses = []
-    player_licenses = []
-    if args.engine_dir:
-        bridge, wan_licenses = build_wan_bridge(args.wan_build)
-        player, player_licenses = build_win_player(args.player_build)
-        wan_config = args.wan_config or ROOT / "release/wan-service.json"
-        original, host, legacy_launcher = build_patched_host(
-            original, args.engine_dir, args.target, hashlib.sha256(ui).hexdigest(),
-            bridge, player, wan_config)
-    else:
-        host = args.exe.read_bytes()
-        if DIGEST.encode() not in host:
-            parser.error("--exe expects a host built for the unmodified upstream runtime")
+    engine_license = (ROOT / "engines/host/LICENSE").read_bytes()
+    if args.sunshine_license.read_bytes() != engine_license:
+        parser.error("The engine license differs from the checked-in license")
+    try:
+        verified_engine = engine_manifest.verify(ROOT, args.engine_dir)
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        parser.error(str(error))
+    bridge, wan_licenses = build_wan_bridge(args.wan_build)
+    player, player_licenses = build_win_player(args.player_build)
+    wan_config = args.wan_config or ROOT / "release/wan-service.json"
+    original, host, legacy_launcher = build_host(
+        original, verified_engine, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config)
     host = embed_ui(host, ui)
     for name, digest in VDD_DIGESTS.items():
         component = (ASSETS / "mttvdd" / name).read_bytes()
@@ -276,17 +280,15 @@ def main():
             out.writestr("FlashLink.exe", host)
             out.write(ROOT/"LICENSE", "LICENSE")
             out.write(ROOT/"LICENSES/FlashLink-MIT.txt", "licenses/FlashLink-MIT.txt")
-            notice = (ASSETS/"NOTICE.txt").read_text(encoding="utf-8")
-            if args.engine_dir:
-                notice += ("\nFlashLink rebuilt Sunshine from the above source with the modifications in "
-                           "Sunshine/flashlink-live-settings.patch. Build instructions and corresponding patch "
-                           "are also available in the FlashLink repository at the revision of this package.\n")
-            out.writestr("NOTICE.txt", notice)
+            out.write(ASSETS/"NOTICE.txt", "NOTICE.txt")
             out.writestr("使用说明.txt", (ASSETS/"使用说明.txt").read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8-sig"))
             out.write(ASSETS/"mttvdd/LICENSE", "licenses/MttVDD-LICENSE")
             out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")
             out.write(ROOT/"LICENSES/IBM-Plex-OFL-1.1.txt", "licenses/IBM-Plex-OFL-1.1.txt")
-            out.write(args.sunshine_license, "licenses/Sunshine-LICENSE")
+            out.writestr("licenses/Sunshine-LICENSE", engine_license)
+            for name in ("NOTICE", "UPSTREAM.md", "third-party/moonlight-common-c/LICENSE.txt",
+                         "third-party/moonlight-common-c/enet/LICENSE", "third-party/moonlight-common-c/nanors/LICENSE"):
+                out.write(ROOT / "engines/host" / name, f"licenses/host/{name}")
             for license_ in wan_licenses:
                 out.write(license_, f"licenses/wan/{license_.name}")
             for license_ in player_licenses:
@@ -295,8 +297,7 @@ def main():
                 for item in engine.infolist():
                     if not item.is_dir():
                         out.writestr(item.filename, engine.read(item))
-            if legacy_launcher is not None:
-                out.writestr(LEGACY_MEMBER, legacy_launcher)
+            out.writestr(LEGACY_MEMBER, legacy_launcher)
             for license_ in sorted((rust/"licenses").glob("*.txt")):
                 out.write(license_, f"licenses/rust/{license_.name}")
             if (rust/"COPYRIGHT-library.html").exists():

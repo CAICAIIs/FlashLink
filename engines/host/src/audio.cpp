@@ -17,6 +17,12 @@
 #include "thread_safe.h"
 #include "utility.h"
 
+#ifdef _WIN32
+namespace platf::audio {
+  bool controller_capture_active();
+}
+#endif
+
 namespace audio {
   using namespace std::literals;
   /**
@@ -212,6 +218,13 @@ namespace audio {
     if (!ref->sink_flag->exchange(true, std::memory_order_acquire)) {
       // If the selected sink is different than the current one, change sinks.
       ref->restore_sink = ref->sink.host != *sink;
+#ifdef _WIN32
+      // Desktop capture is independent of the configured/virtual sink. Leave
+      // all render destinations in place, including an app's headphone route.
+      if (config.flags[config_t::HOST_AUDIO] && platf::audio::controller_capture_active()) {
+        ref->restore_sink = false;
+      }
+#endif
       if (ref->restore_sink) {
         if (control->set_sink(*sink)) {
           return;

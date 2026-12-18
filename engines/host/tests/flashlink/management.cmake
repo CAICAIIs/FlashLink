@@ -28,7 +28,8 @@ endif()
 
 # See crates/host-core/src/management.rs.
 foreach(route IN ITEMS "GET /api/pin" "POST /api/pin" "DELETE /api/pin"
-                       "GET /api/clients/list" "POST /api/clients/update" "POST /api/clients/unpair")
+                       "GET /api/clients/list" "POST /api/clients/update" "POST /api/clients/unpair"
+                       "POST /api/flashlink/displays")
     if(NOT "${route}$" IN_LIST routes)
         message(FATAL_ERROR "Missing host management route: ${route}")
     endif()

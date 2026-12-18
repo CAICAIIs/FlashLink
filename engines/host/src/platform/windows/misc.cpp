@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iterator>
@@ -144,9 +145,13 @@ namespace platf {
   decltype(WlanSetInterface) *fn_WlanSetInterface = nullptr;  ///< Fn wlan set interface.
 
   std::filesystem::path appdata() {
-    WCHAR sunshine_path[MAX_PATH];
-    GetModuleFileNameW(nullptr, sunshine_path, _countof(sunshine_path));
-    return std::filesystem::path {sunshine_path}.remove_filename() / L"config"sv;
+    // Supplied by the host before config defaults and display recovery are initialized.
+    if (const wchar_t *profile = _wgetenv(L"FLASHLINK_ENGINE_STATE_DIR"); profile && std::filesystem::path(profile).is_absolute()) {
+      return profile;
+    }
+    std::wstring sunshine_path(32768, L'\0');
+    sunshine_path.resize(GetModuleFileNameW(nullptr, sunshine_path.data(), static_cast<DWORD>(sunshine_path.size())));
+    return std::filesystem::path {sunshine_path}.remove_filename() / L"flashlink-config"sv;
   }
 
   std::string from_sockaddr(const sockaddr *const socket_address) {

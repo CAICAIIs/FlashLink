@@ -5,12 +5,28 @@
 #pragma once
 
 // standard includes
+#include <filesystem>
 #include <string>
+#include <boost/property_tree/ptree_fwd.hpp>
 
 /**
  * @brief Responsible for file handling functions.
  */
 namespace file_handler {
+  // A narrow std::filesystem::path may use the C locale on Windows. Treat
+  // engine strings as UTF-8 explicitly, including before main() runs.
+  inline std::filesystem::path utf8_path(std::string_view value) {
+    return std::filesystem::path {std::u8string {value.begin(), value.end()}};
+  }
+
+  inline std::string utf8_string(const std::filesystem::path &path) {
+    const auto bytes = path.u8string();
+    return {bytes.begin(), bytes.end()};
+  }
+
+  void read_json(const std::string &path, boost::property_tree::ptree &tree);
+  void write_json(const std::string &path, const boost::property_tree::ptree &tree);
+
   /**
    * @brief Get the parent directory of a file or directory.
    * @param path The path of the file or directory.

@@ -173,7 +173,7 @@ namespace logging {
     sink->locked_backend()->add_stream(stream);
 #endif
 
-    sink->locked_backend()->add_stream(boost::make_shared<std::ofstream>(log_file));
+    sink->locked_backend()->add_stream(boost::make_shared<std::ofstream>(log_path));
     sink->set_filter(severity >= min_log_level);
     sink->set_formatter(&formatter);
 

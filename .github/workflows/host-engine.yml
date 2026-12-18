@@ -1,4 +1,4 @@
-name: Host engine baseline
+name: Native host engine
 
 on:
   workflow_dispatch:
@@ -7,6 +7,8 @@ on:
     paths:
       - '.github/workflows/host-engine.yml'
       - 'engines/host/**'
+      - 'crates/host-windows/build-engine.sh'
+      - 'crates/host-windows/engine_manifest.py'
       - 'engines/client-core/**'
       - 'apps/flashlink_host/windows/runner/resources/app_icon.ico'
 
@@ -44,6 +46,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             engines/host
+            crates/host-windows
+            release
             apps/flashlink_host/windows/runner/resources
       - name: Install UCRT64 build dependencies
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
@@ -52,30 +56,46 @@ jobs:
           update: true
           path-type: inherit
           install: >-
-            git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            git mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-cppwinrt
-            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-libvpl
             mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-MinHook mingw-w64-ucrt-x86_64-pkgconf
       - name: Build both executables from local sources
         shell: msys2 {0}
-        run: bash engines/host/build.sh target/host-baseline
+        run: bash crates/host-windows/build-engine.sh
+      - name: Check both build identities and measure CLI startup
+        run: |
+          $id = python crates/host-windows/engine_manifest.py verify target/sunshine/engine
+          if ($LASTEXITCODE -or $id -notmatch '^[0-9a-f]{64}$') { throw "Invalid engine manifest" }
+          foreach ($name in @("sunshine.exe", "sunshinesvc.exe")) {
+            $output = & "target/sunshine/engine/$name" --version | Out-String
+            if ($LASTEXITCODE -or -not $output.Contains("FlashLink-Build-ID=$id")) { throw "Wrong build for $name" }
+          }
+          python engines/host/tests/flashlink/bench_windows.py --candidate target/sunshine/engine/sunshine.exe --runs 10
       - name: Check the managed credential format
-        run: python engines/host/tests/flashlink/credentials.py target/host-baseline/sunshine.exe
+        run: python engines/host/tests/flashlink/credentials.py target/sunshine/cmake-build/sunshine.exe
       - name: Rebuild after a host source edit
         shell: msys2 {0}
         run: |
           touch engines/host/src/rtsp.cpp
-          cmake --build target/host-baseline --target sunshine --parallel 4
-          test target/host-baseline/sunshine.exe -nt engines/host/src/rtsp.cpp
+          cmake --build target/sunshine/cmake-build --target sunshine --parallel 4
+          test target/sunshine/cmake-build/sunshine.exe -nt engines/host/src/rtsp.cpp
       - name: Measure host executable bytes after stripping
         shell: msys2 {0}
         run: |
-          cd target/host-baseline
+          cd target/sunshine/cmake-build
           strip -o host.stripped sunshine.exe
           wc -c host.stripped
           strip -o service.stripped tools/sunshinesvc.exe
           wc -c service.stripped
+      - name: Exercise the loopback management API without capturing a desktop
+        shell: msys2 {0}
+        run: |
+          cmake -S engines/host -B target/sunshine/cmake-build -DFLASHLINK_ENGINE_BUILD_ID=local -DFLASHLINK_MANAGEMENT_TEST=ON
+          cmake --build target/sunshine/cmake-build --target sunshine --parallel 4
+          target/sunshine/cmake-build/sunshine.exe --test-native
+          python engines/host/tests/flashlink/management.py target/sunshine/cmake-build/sunshine.exe
       - name: Check source tree
         shell: bash
         run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"
@@ -105,5 +125,11 @@ jobs:
           cd target/host-baseline
           strip -S -x -o host.stripped sunshine
           wc -c host.stripped
+      - name: Exercise the loopback management API without capturing a desktop
+        run: |
+          cmake -S engines/host -B target/host-baseline -DFLASHLINK_MANAGEMENT_TEST=ON
+          cmake --build target/host-baseline --target sunshine --parallel 4
+          target/host-baseline/sunshine --test-native
+          OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl" python3 engines/host/tests/flashlink/management.py target/host-baseline/sunshine
       - name: Check source tree
         run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"

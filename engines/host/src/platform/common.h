@@ -699,6 +699,15 @@ namespace platf {
 
     display_t() noexcept = default;
 
+    /// Whether this display can control composition of the system cursor.
+    virtual bool supports_cursor_control() const { return false; }
+
+    /// Whether the capture loop can adjust its pacing without recreating the display.
+    virtual bool supports_live_framerate() const { return false; }
+
+    /// Called by the capture thread to set its next pacing interval.
+    virtual void set_capture_framerate(int, int) {}
+
     /**
      * @brief Capture a frame.
      * @param push_captured_image_cb The callback that is called with captured image,

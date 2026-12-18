@@ -2,6 +2,14 @@ name: Package Windows host
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-host.yml'
+      - 'crates/host-windows/build-engine.sh'
+      - 'crates/host-windows/engine_manifest.py'
+      - 'crates/host-windows/bundle.py'
+      - 'crates/host-windows/service_runtime.py'
 
 permissions:
   contents: read
@@ -19,6 +27,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Ensure Flutter SDK extraction is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip.exe -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: '3.38.9'
@@ -43,7 +57,7 @@ jobs:
         run: python crates/host-windows/test_lan_profile.py -v
       - name: Test Windows LAN guidance with mock firewall rules
         run: python crates/host-windows/test_check_firewall.py -v
-      - name: Set up the Sunshine toolchain
+      - name: Set up the Windows engine toolchain
         uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
         with:
           msystem: UCRT64
@@ -52,13 +66,24 @@ jobs:
           install: >-
             git curl mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-cppwinrt
-            mingw-w64-ucrt-x86_64-curl-winssl mingw-w64-ucrt-x86_64-miniupnpc
-            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-libvpl
             mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-MinHook mingw-w64-ucrt-x86_64-pkgconf
-      - name: Build patched Sunshine
+      - name: Build the in-tree FlashLink engine and service
         shell: msys2 {0}
-        run: bash crates/host-windows/build-sunshine.sh
+        run: bash crates/host-windows/build-engine.sh
+      - name: Compare startup with the pinned v1.3.0 runtime
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $archive = 'install/FlashLink-Windows-x64.zip'
+          if ((Get-FileHash $archive).Hash -eq '63B546CDD17C4F49AE968CBE28CCEEC45D3EF094C3DE8209768E1434040581F5') {
+            Expand-Archive $archive target/baseline
+            python engines/host/tests/flashlink/bench_windows.py --runs 30 --baseline target/baseline/Sunshine/FlashLinkStream.exe --candidate target/sunshine/engine/sunshine.exe
+          } else {
+            Write-Host "Reference release changed. Skipping the v1.3.0 timing comparison."
+          }
       - name: Prepare Windows Installer build tools
         shell: pwsh
         run: |
@@ -100,6 +125,8 @@ jobs:
           $env:FLASHLINK_TEST_ENGINE = (Resolve-Path target/package-check/Sunshine).Path
           python crates/host-windows/test_engine_unicode.py -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $id = python crates/host-windows/engine_manifest.py verify target/sunshine/engine
+          if ($LASTEXITCODE -or $id -notmatch '^[0-9a-f]{64}$') { throw "Invalid engine manifest" }
           Set-Location target/package-check/Sunshine
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
           # An administrative extraction exercises the MSI without registering it on the runner.
@@ -122,9 +149,11 @@ jobs:
           if ($identity.OriginalFilename -ne 'FlashLinkStream.exe' -or $identity.FileDescription -ne 'FlashLink 串流引擎') {
             throw "The packaged engine is missing its FlashLink identity."
           }
-          $version = .\FlashLinkStream.exe --version | Out-String
-          if ($LASTEXITCODE -or $version -notmatch '63d35f702ee9e362e43263742981836ec0710384') {
-            throw "The FlashLink streaming engine did not start or reported an unexpected version. $version"
+          foreach ($file in @('.\FlashLinkStream.exe', '.\tools\sunshinesvc.exe')) {
+            $version = & $file --version | Out-String
+            if ($LASTEXITCODE -or -not $version.Contains("FlashLink-Build-ID=$id")) {
+              throw "Unexpected component identity for $file. $version"
+            }
           }
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

@@ -21,6 +21,7 @@
 
 // local includes
 #include "config.h"
+#include "confighttp.h"
 #include "entry_handler.h"
 #include "file_handler.h"
 #include "logging.h"
@@ -58,7 +59,7 @@ using namespace std::literals;
 constexpr auto CA_DIR = "credentials";  ///< Subdirectory under app data that stores Sunshine credentials.
 const std::string PRIVATE_KEY_FILE = std::string(CA_DIR) + "/cakey.pem";  ///< Relative path to the persisted private key PEM file.
 const std::string CERTIFICATE_FILE = std::string(CA_DIR) + "/cacert.pem";  ///< Relative path to the persisted certificate PEM file.
-const std::string APPS_JSON_PATH = platf::appdata().string() + "/apps.json";  ///< Default path to the applications JSON file.
+const std::string APPS_JSON_PATH = file_handler::utf8_string(platf::appdata()) + "/apps.json";  ///< Default path to the applications JSON file.
 
 namespace config {
 
@@ -874,12 +875,12 @@ namespace config {
     {},  // Username
     {},  // Password
     {},  // Password Salt
-    platf::appdata().string() + "/sunshine.conf",  // config file
+    file_handler::utf8_string(platf::appdata()) + "/sunshine.conf",  // config file
     {},  // cmd args
     47989,  // Base port number
     "ipv4",  // Address family
     {},  // Bind address
-    platf::appdata().string() + "/sunshine.log",  // log file
+    file_handler::utf8_string(platf::appdata()) + "/sunshine.log",  // log file
     {},  // prep commands
   };
 
@@ -1133,7 +1134,7 @@ namespace config {
     string_f(vars, name, temp);
 
     if (!temp.empty()) {
-      input = temp;
+      input = file_handler::utf8_path(temp);
     }
 
     if (input.is_relative()) {
@@ -1157,11 +1158,11 @@ namespace config {
    * @param input Destination field updated when the setting exists and parses successfully.
    */
   void path_f(std::unordered_map<std::string, std::string> &vars, const std::string &name, std::string &input) {
-    fs::path temp = input;
+    auto temp = file_handler::utf8_path(input);
 
     path_f(vars, name, temp);
 
-    input = temp.string();
+    input = file_handler::utf8_string(temp);
   }
 
   /**
@@ -1883,15 +1884,17 @@ namespace config {
     bool config_loaded = false;
     try {
       // Create appdata folder if it does not exist
-      file_handler::make_directory(platf::appdata().string());
-
-      // Create empty config file if it does not exist
-      if (!fs::exists(sunshine.config_file)) {
-        std::ofstream {sunshine.config_file};
+      fs::create_directories(platf::appdata());
+      const auto path = file_handler::utf8_path(sunshine.config_file);
+      if (!fs::exists(path) && !std::ofstream(path, std::ios::app)) {
+        throw std::runtime_error("Cannot create " + sunshine.config_file);
       }
-
-      // Read config file
-      auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+      std::ifstream input(path);
+      if (!input) {
+        throw std::runtime_error("Cannot read " + sunshine.config_file);
+      }
+      const std::string content {std::istreambuf_iterator<char>(input), {}};
+      auto vars = parse_config(content);
 
       for (auto &[name, value] : cmd_vars) {
         vars.insert_or_assign(std::move(name), std::move(value));
@@ -1902,10 +1905,18 @@ namespace config {
       // the path is incorrect or inaccessible.
       apply_config(std::move(vars));
       config_loaded = true;
-    } catch (const std::filesystem::filesystem_error &err) {
-      BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
-    } catch (const boost::filesystem::filesystem_error &err) {
-      BOOST_LOG(fatal) << "Failed to apply config: "sv << err.what();
+    } catch (const std::exception &err) {
+      // The logging backend has not been initialized yet.
+      const std::string message = "Failed to apply config: "s + err.what();
+      std::cerr << message << '\n';
+#ifdef _WIN32
+      // The service starts us in a different session with no inherited stdio.
+      // Its cwd and machine configuration are fixed by the protected runner.
+      if (argc > 1 && argv[1] == "machine-stream.conf"sv &&
+          confighttp::current_engine_account() == confighttp::engine_account::system) {
+        std::ofstream("flashlink-config/engine.log") << "Fatal: " << message << '\n';
+      }
+#endif
     }
 
     if (!config_loaded) {

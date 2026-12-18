@@ -5,7 +5,11 @@
 #define INITGUID
 
 // standard includes
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <format>
+#include <thread>
 #include <utility>
 
 // platform includes
@@ -16,6 +20,7 @@
 #include <synchapi.h>
 
 // local includes
+#include "flashlink_loopback_timeline.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -336,6 +341,87 @@ namespace platf::audio {
     },
   };
 
+  // The MinGW SDK does not yet ship audioclientactivationparams.h. This is the
+  // AUDIOCLIENT_ACTIVATION_PARAMS blob for EXCLUDE_TARGET_PROCESS_TREE.
+  struct process_loopback_params {
+    DWORD activation_type = 1;
+    DWORD process_id = GetCurrentProcessId();
+    DWORD loopback_mode = 1;
+  };
+
+  class activation_handler_t final: public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
+  public:
+    handle_t completed {CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+      if (!out) {
+        return E_POINTER;
+      }
+      if (iid == IID_IUnknown || iid == IID_IActivateAudioInterfaceCompletionHandler) {
+        *out = static_cast<IActivateAudioInterfaceCompletionHandler *>(this);
+      } else if (iid == IID_IAgileObject) {
+        *out = static_cast<IAgileObject *>(this);
+      } else {
+        *out = nullptr;
+        return E_NOINTERFACE;
+      }
+      AddRef();
+      return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+      return ++refs;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+      auto remaining = --refs;
+      if (!remaining) {
+        delete this;
+      }
+      return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation *) override {
+      SetEvent(completed.get());
+      return S_OK;
+    }
+
+  private:
+    std::atomic<ULONG> refs {1};
+  };
+
+  HRESULT activate_process_loopback(audio_client_t &client) {
+    util::safe_ptr<activation_handler_t, Release<activation_handler_t>> handler {new activation_handler_t()};
+    if (!handler->completed) {
+      return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    process_loopback_params params;
+    PROPVARIANT blob {};
+    blob.vt = VT_BLOB;
+    blob.blob.cbSize = sizeof(params);
+    blob.blob.pBlobData = reinterpret_cast<BYTE *>(&params);
+    using activation_t = IActivateAudioInterfaceAsyncOperation;
+    util::safe_ptr<activation_t, Release<activation_t>> operation;
+    auto hr = ActivateAudioInterfaceAsync(L"VAD\\Process_Loopback", IID_IAudioClient, &blob, handler.get(), &operation);
+    if (FAILED(hr)) {
+      return hr;
+    }
+    // The audio engine owns its reference to the callback until completion,
+    // including if activation runs past our fallback deadline.
+    auto wait = WaitForSingleObject(handler->completed.get(), 3000);
+    if (wait != WAIT_OBJECT_0) {
+      return HRESULT_FROM_WIN32(wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError());
+    }
+    HRESULT activation;
+    util::safe_ptr<IUnknown, Release<IUnknown>> result;
+    hr = operation->GetActivateResult(&activation, &result);
+    if (FAILED(hr) || FAILED(activation)) {
+      return FAILED(hr) ? hr : activation;
+    }
+    return result->QueryInterface(IID_IAudioClient, reinterpret_cast<void **>(&client));
+  }
+
   /**
    * @brief Create audio client.
    *
@@ -343,14 +429,10 @@ namespace platf::audio {
    * @param format Pixel, audio, or protocol format being converted.
    * @return Constructed audio client object.
    */
-  audio_client_t make_audio_client(device_t &device, const format_t &format) {
+  audio_client_t make_audio_client(device_t &device, const format_t &format, bool event_driven = true) {
     audio_client_t audio_client;
-    auto status = device->Activate(
-      IID_IAudioClient,
-      CLSCTX_ALL,
-      nullptr,
-      (void **) &audio_client
-    );
+    auto status = device ? device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void **) &audio_client)
+                         : activate_process_loopback(audio_client);
 
     if (FAILED(status)) {
       BOOST_LOG(error) << "Couldn't activate Device: [0x"sv << util::hex(status).to_string_view() << ']';
@@ -361,7 +443,7 @@ namespace platf::audio {
     WAVEFORMATEXTENSIBLE capture_waveformat =
       create_waveformat(sample_format_e::f32, format.channel_count, format.capture_waveformat_channel_mask);
 
-    {
+    if (device) {
       wave_format_t mixer_waveformat;
       status = audio_client->GetMixFormat(&mixer_waveformat);
       if (FAILED(status)) {
@@ -382,7 +464,7 @@ namespace platf::audio {
 
     status = audio_client->Initialize(
       AUDCLNT_SHAREMODE_SHARED,
-      AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+      AUDCLNT_STREAMFLAGS_LOOPBACK | (event_driven ? AUDCLNT_STREAMFLAGS_EVENTCALLBACK : 0) |
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,  // Enable automatic resampling to 48 KHz
       0,
       0,
@@ -561,17 +643,23 @@ namespace platf::audio {
      * @return Capture status reported to the streaming pipeline.
      */
     capture_e sample(std::vector<float> &sample_out) override {
+      if (controller_route && controller_only() != requested_controller_route) {
+        return capture_e::reinit;
+      }
       auto sample_size = sample_out.size();
 
       // Refill the sample buffer if needed
       while (sample_buf_pos - std::begin(sample_buf) < sample_size) {
         auto capture_result = _fill_buffer();
         if (capture_result == capture_e::timeout && continuous_audio) {
+          waiting_for_render = true;
           // Write silence to sample_buf
           std::fill_n(sample_buf_pos, sample_size, 0.0f);
           sample_buf_pos += sample_size;
         } else if (capture_result != capture_e::ok) {
           return capture_result;
+        } else {
+          waiting_for_render = false;
         }
       }
 
@@ -595,7 +683,7 @@ namespace platf::audio {
      * @param capture_device Endpoint device to capture from; the default render device is used when empty.
      * @return 0 on success; nonzero or negative platform status on failure.
      */
-    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device) {
+    int init(std::uint32_t sample_rate, std::uint32_t frame_size, std::uint32_t channels_out, bool continuous, device_t capture_device, bool process_loopback = false) {
       audio_event.reset(CreateEventA(nullptr, FALSE, FALSE, nullptr));
       if (!audio_event) {
         BOOST_LOG(error) << "Couldn't create Event handle"sv;
@@ -605,30 +693,7 @@ namespace platf::audio {
 
       HRESULT status;
 
-      status = CoCreateInstance(
-        CLSID_MMDeviceEnumerator,
-        nullptr,
-        CLSCTX_ALL,
-        IID_IMMDeviceEnumerator,
-        (void **) &device_enum
-      );
-
-      if (FAILED(status)) {
-        BOOST_LOG(error) << "Couldn't create Device Enumerator [0x"sv << util::hex(status).to_string_view() << ']';
-
-        return -1;
-      }
-
-      status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
-      if (FAILED(status)) {
-        BOOST_LOG(error) << "Couldn't register endpoint notification [0x"sv << util::hex(status).to_string_view() << ']';
-
-        return -1;
-      }
-
-      select_capture_device(std::move(capture_device));
-
-      if (!device) {
+      if (!process_loopback && open_endpoint(std::move(capture_device))) {
         return -1;
       }
 
@@ -654,9 +719,11 @@ namespace platf::audio {
         return -1;
       }
 
-      REFERENCE_TIME default_latency;
-      audio_client->GetDevicePeriod(&default_latency, nullptr);
-      default_latency_ms = default_latency / 1000;
+      // The process-loopback client has no device period. Keep polling bounded
+      // so route changes and shutdown are observed even without render packets.
+      REFERENCE_TIME default_latency {};
+      default_latency_ms = !process_loopback && SUCCEEDED(audio_client->GetDevicePeriod(&default_latency, nullptr))
+                             ? default_latency / 1000 : 100;
       continuous_audio = continuous;
 
       std::uint32_t frames;
@@ -665,6 +732,13 @@ namespace platf::audio {
         BOOST_LOG(error) << "Couldn't acquire the number of audio frames [0x"sv << util::hex(status).to_string_view() << ']';
 
         return -1;
+      }
+
+      if (process_loopback && continuous) {
+        // Let an active render packet arrive before synthesizing silence.
+        // Once idle, emit one silent codec frame at its negotiated cadence.
+        silent_frame_ms = (frame_size * 1000 + sample_rate - 1) / sample_rate;
+        default_latency_ms = std::max(silent_frame_ms, (2 * frames * 1000 + sample_rate - 1) / sample_rate);
       }
 
       // *2 --> needs to fit double
@@ -701,6 +775,37 @@ namespace platf::audio {
       }
 
       return 0;
+    }
+
+    int open_endpoint(device_t capture_device) {
+      auto status = CoCreateInstance(
+        CLSID_MMDeviceEnumerator,
+        nullptr,
+        CLSCTX_ALL,
+        IID_IMMDeviceEnumerator,
+        (void **) &device_enum
+      );
+
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Couldn't create Device Enumerator [0x"sv << util::hex(status).to_string_view() << ']';
+
+        return -1;
+      }
+
+      status = device_enum->RegisterEndpointNotificationCallback(&endpt_notification);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Couldn't register endpoint notification [0x"sv << util::hex(status).to_string_view() << ']';
+
+        return -1;
+      }
+
+      select_capture_device(std::move(capture_device));
+
+      return device ? 0 : -1;
+    }
+
+    bool controller_only() {
+      return controller_route && WaitForSingleObject(controller_route.get(), 0) == WAIT_OBJECT_0;
     }
 
     /**
@@ -760,7 +865,8 @@ namespace platf::audio {
         }
       }
 
-      status = WaitForSingleObjectEx(audio_event.get(), default_latency_ms, FALSE);
+      auto timeout = waiting_for_render && silent_frame_ms ? silent_frame_ms : default_latency_ms;
+      status = WaitForSingleObjectEx(audio_event.get(), timeout, FALSE);
       switch (status) {
         case WAIT_OBJECT_0:
           break;
@@ -845,10 +951,26 @@ namespace platf::audio {
     float *sample_buf_pos;  ///< Current write position in `sample_buf`.
     int channels;  ///< Number of channels in the capture format.
     bool continuous_audio;  ///< Whether audio packets continue during silence.
-    bool follows_default_device;  ///< Whether capture follows the default render device rather than an explicit sink.
+    std::uint32_t silent_frame_ms = 0;
+    bool waiting_for_render = false;
+    handle_t controller_route;
+    bool requested_controller_route = false;
+    bool follows_default_device = false;  ///< Whether capture follows the default render device rather than an explicit sink.
 
     HANDLE mmcss_task_handle = nullptr;  ///< MMCSS task handle for the audio capture thread.
   };
+
+#include "flashlink_endpoint_mix.h"
+
+  handle_t open_controller_route() {
+    auto name = std::format(L"Local\\FlashLinkController-{}", GetCurrentProcessId());
+    return handle_t {OpenEventW(SYNCHRONIZE, FALSE, name.c_str())};
+  }
+
+  bool controller_capture_active() {
+    auto route = open_controller_route();
+    return route && WaitForSingleObject(route.get(), 0) == WAIT_OBJECT_0;
+  }
 
   /**
    * @brief Platform audio controller that manages sinks and microphone capture.
@@ -867,6 +989,9 @@ namespace platf::audio {
       {
         auto device = default_device(device_enum);
         if (!device) {
+          if (controller_capture_active()) {
+            return sink;
+          }
           return std::nullopt;
         }
 
@@ -976,8 +1101,28 @@ namespace platf::audio {
      * @param host_audio_enabled Whether host playback should remain enabled during capture.
      * @return Microphone capture object for the requested audio layout.
      */
-    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, [[maybe_unused]] bool host_audio_enabled) override {
+    std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, bool host_audio_enabled) override {
       auto mic = std::make_unique<mic_wasapi_t>();
+
+      // Managed clients request host playback so FlashLink can mute the physical
+      // outputs itself. A paired client selects desktop capture over the host
+      // control channel, even when the normal stream has a configured sink.
+      handle_t route;
+      if (host_audio_enabled) {
+        route = open_controller_route();
+      }
+      if (route && WaitForSingleObject(route.get(), 0) == WAIT_OBJECT_0) {
+        if (mic->init(sample_rate, frame_size, channels, continuous_audio, nullptr, true) == 0) {
+          mic->controller_route = std::move(route);
+          mic->requested_controller_route = true;
+          BOOST_LOG(info) << "Controller audio: capturing the desktop mix with WASAPI process loopback";
+          return mic;
+        }
+        mic.reset();
+        BOOST_LOG(warning) << "Process loopback unavailable; mixing active render endpoints";
+        return make_endpoint_mix(sample_rate, frame_size, channels, continuous_audio, std::move(route));
+      }
+      mic->controller_route = std::move(route);
 
       // Prefer the sink that was assigned to this capture session since it accounts
       // for the priority between virtual and configured sinks.
@@ -1435,6 +1580,22 @@ namespace platf::audio {
         nullptr
       );
 
+      std::vector<float> sample(1);
+      return mic.sample(sample);
+    }
+  }  // namespace tests
+#endif
+
+#if defined(SUNSHINE_TESTS) || defined(FLASHLINK_MANAGEMENT_TEST)
+  namespace tests {
+    capture_e sample_after_route_update(bool opened_controller_route, bool current_controller_route) {
+      mic_wasapi_t mic;
+      mic.controller_route.reset(CreateEventW(nullptr, TRUE, current_controller_route, nullptr));
+      mic.requested_controller_route = opened_controller_route;
+      // Queue one sample so an unchanged route can be tested without hardware.
+      mic.sample_buf = util::buffer_t<float> {2};
+      mic.sample_buf[0] = 0.0f;
+      mic.sample_buf_pos = std::begin(mic.sample_buf) + 1;
       std::vector<float> sample(1);
       return mic.sample(sample);
     }

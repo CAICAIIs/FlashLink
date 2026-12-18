@@ -27,6 +27,7 @@
 
 // local includes
 #include "misc.h"
+#include "pointer_viewport.h"
 #include "src/config.h"
 #include "src/globals.h"
 #include "src/logging.h"
@@ -621,6 +622,31 @@ namespace platf {
 
   virtualhid::input_context_t &virtualhid::get_input_context(input_t &input) {
     return input->virtualhid;
+  }
+
+  bool position_mouse_in_viewport(int offset_x, int offset_y, int width, int height, bool dragging) {
+    if (GetSystemMetrics(SM_CMONITORS) == 1) {
+      return true;  // All available cursor positions are on the same screen.
+    }
+    // DXGI capture offsets are relative to the virtual desktop's top-left;
+    // Win32 cursor positions and monitor rectangles can have negative origins.
+    POINT origin {GetSystemMetrics(SM_XVIRTUALSCREEN) + offset_x, GetSystemMetrics(SM_YVIRTUALSCREEN) + offset_y};
+    MONITORINFO monitor {sizeof(MONITORINFO)};
+    const auto display = MonitorFromPoint(origin, MONITOR_DEFAULTTONULL);
+    if (!display || !GetMonitorInfoW(display, &monitor) ||
+        monitor.rcMonitor.left != origin.x || monitor.rcMonitor.top != origin.y ||
+        monitor.rcMonitor.right - origin.x != width || monitor.rcMonitor.bottom - origin.y != height) {
+      return false;  // The Windows layout has changed since the last committed frame.
+    }
+
+    auto read = []() -> std::optional<POINT> {
+      POINT point;
+      if (GetPhysicalCursorPos(&point) || (syncThreadDesktop() && GetPhysicalCursorPos(&point))) {
+        return point;
+      }
+      return std::nullopt;
+    };
+    return ensure_pointer_in_rect(monitor.rcMonitor, dragging, read, SetPhysicalCursorPos);
   }
 
   std::optional<util::point_t> get_mouse_loc(input_t & /*input*/) {

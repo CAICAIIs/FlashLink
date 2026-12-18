@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <optional>
+
 // local includes
 #include "nvenc_colorspace.h"
 #include "nvenc_config.h"
@@ -55,6 +57,11 @@ namespace NVENC_NAMESPACE {
      *        Derived classes classes call it in the destructor.
      */
     void destroy_encoder() override;
+
+    bool supports_live_bitrate() const override;
+    bool set_live_bitrate(int kbps) override;
+    bool supports_live_framerate() override;
+    bool set_live_framerate(int fps) override;
 
     /**
      * @brief Encode the next frame using platform-specific input surface.
@@ -120,6 +127,14 @@ namespace NVENC_NAMESPACE {
 
     const NV_ENC_DEVICE_TYPE device_type;  ///< NVENC device backend used by this encoder instance.
 
+    /// Keep rate-control and timing parameters coherent across alternating live updates.
+    bool reconfigure_rate(uint32_t bitrate, int fps, bool change_framerate);
+    NV_ENC_INITIALIZE_PARAMS live_init {};
+    NV_ENC_CONFIG live_config {};
+    bool dynamic_bitrate = false;
+    std::optional<bool> dynamic_framerate;  ///< Lazy capability probe scoped to this encoder.
+    int live_framerate = 0;
+    int live_vbv_increase = 0;
     void *encoder = nullptr;  ///< Opaque NVENC encoder session handle returned by the driver.
 
     struct {

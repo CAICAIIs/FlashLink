@@ -412,6 +412,53 @@ namespace platf::dxgi {
   }
 
   /**
+   * @brief Convert a shader filename to a fully qualified, long-path-capable Win32 name.
+   */
+  static std::filesystem::path shader_path(const std::filesystem::path &file) {
+    auto absolute = std::filesystem::absolute(file).lexically_normal().make_preferred().native();
+    if (absolute.starts_with(LR"(\\?\)")) {
+      return absolute;
+    }
+    if (absolute.starts_with(LR"(\\)")) {
+      return LR"(\\?\UNC\)" + absolute.substr(2);
+    }
+    return LR"(\\?\)" + absolute;
+  }
+
+  /**
+   * @brief Resolve packaged HLSL includes against the top-level shader's directory.
+   * The compiler's default file reader truncates long paths, including nested includes.
+   */
+  class shader_includes_t final: public ID3DInclude {
+  public:
+    explicit shader_includes_t(std::filesystem::path root):
+        root(std::move(root)) {}
+
+    HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE, LPCSTR filename, LPCVOID, LPCVOID *data, UINT *size) override {
+      ID3DBlob *blob = nullptr;
+      auto path = (root / utf_utils::from_utf8(filename)).make_preferred();
+      auto hr = D3DReadFileToBlob(path.c_str(), &blob);
+      if (FAILED(hr)) {
+        return hr;
+      }
+      blob_t owner {blob};
+      *data = blob->GetBufferPointer();
+      *size = static_cast<UINT>(blob->GetBufferSize());
+      buffers.emplace_back(std::move(owner));
+      return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Close(LPCVOID) override {
+      // Keep this shader's include buffers alive until its synchronous compile completes.
+      return S_OK;
+    }
+
+  private:
+    std::filesystem::path root;
+    std::vector<blob_t> buffers;
+  };
+
+  /**
    * @brief Compile an HLSL shader from source text.
    *
    * @param file Optional stdio file handle connected to the child process.
@@ -429,8 +476,15 @@ namespace platf::dxgi {
     flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 #endif
 
-    auto wFile = utf_utils::from_utf8(file);
-    auto status = D3DCompileFromFile(wFile.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
+    const auto path = shader_path(utf_utils::from_utf8(file));
+    ID3DBlob *source_p = nullptr;
+    auto status = D3DReadFileToBlob(path.c_str(), &source_p);
+    if (SUCCEEDED(status)) {
+      blob_t source {source_p};
+      shader_includes_t includes {path.parent_path()};
+      status = D3DCompile(source->GetBufferPointer(), source->GetBufferSize(), file, nullptr, &includes,
+                          entrypoint, shader_model, flags, 0, &compiled_p, &msg_p);
+    }
 
     if (msg_p) {
       BOOST_LOG(warning) << std::string_view {(const char *) msg_p->GetBufferPointer(), msg_p->GetBufferSize() - 1};
@@ -1354,16 +1408,24 @@ namespace platf::dxgi {
     DXGI_OUTDUPL_FRAME_INFO frame_info;
 
     resource_t::pointer res_p {};
+    const bool redraw_cursor = previous_cursor_visible != cursor_visible;
+    if (redraw_cursor) {
+      timeout = 0ms;
+    }
     auto capture_status = dup.next_frame(frame_info, timeout, &res_p);
     resource_t res {res_p};
 
-    if (capture_status != capture_e::ok) {
+    if (redraw_cursor && capture_status == capture_e::timeout) {
+      // Recompose the cached desktop even when Windows has no new frame or mouse movement.
+      frame_info = {};
+    } else if (capture_status != capture_e::ok) {
       return capture_status;
     }
+    previous_cursor_visible = cursor_visible;
 
     const bool mouse_update_flag = frame_info.LastMouseUpdateTime.QuadPart != 0 || frame_info.PointerShapeBufferSize > 0;
     const bool frame_update_flag = frame_info.LastPresentTime.QuadPart != 0;
-    const bool update_flag = mouse_update_flag || frame_update_flag;
+    const bool update_flag = mouse_update_flag || frame_update_flag || redraw_cursor;
 
     if (!update_flag) {
       return capture_e::timeout;
@@ -1373,6 +1435,8 @@ namespace platf::dxgi {
     if (auto qpc_displayed = std::max(frame_info.LastPresentTime.QuadPart, frame_info.LastMouseUpdateTime.QuadPart)) {
       // Translate QueryPerformanceCounter() value to steady_clock time point
       frame_timestamp = std::chrono::steady_clock::now() - qpc_time_difference(qpc_counter(), qpc_displayed);
+    } else if (redraw_cursor) {
+      frame_timestamp = std::chrono::steady_clock::now();
     }
 
     if (frame_info.PointerShapeBufferSize > 0) {

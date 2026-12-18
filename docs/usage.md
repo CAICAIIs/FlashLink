@@ -365,11 +365,11 @@ python3 test/test_flashlink.py --mode field --android
 
 ### Windows 被控端
 
-在 Windows x64 准备 Rust 1.89 或更新版本（MSVC 工具链）、Visual Studio C++ 构建工具、Python 3、Windows 版 Node.js 和 MSYS2。在仓库目录打开 MSYS2 UCRT64 终端，安装构建依赖，然后编译支持会话内画质调整的 Sunshine。确保 Windows 版 npm 在 PATH 中。
+在 Windows x64 准备 Rust 1.89 或更新版本（MSVC 工具链）、Visual Studio C++ 构建工具、Python 3、Flutter 和 MSYS2。在仓库目录打开 MSYS2 UCRT64 终端，安装构建依赖，然后编译[仓内主机引擎](../engines/host/README.md)和服务。
 
 ```bash
-pacman -S --needed git curl mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,cppwinrt,curl-winssl,miniupnpc,nlohmann-json,onevpl,openssl,opus,MinHook,pkgconf}
-bash crates/host-windows/build-sunshine.sh
+pacman -S --needed git curl mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,cppwinrt,python,nlohmann-json,libvpl,openssl,opus,MinHook,pkgconf}
+bash crates/host-windows/build-engine.sh
 ```
 
 下载基线版本的 `Sunshine-Windows-AMD64-lite.zip` 到 Downloads。先构建 Flutter 主机界面，再用编译好的引擎与官方资源一起打包。
@@ -388,7 +388,7 @@ Windows 发行构建使用 WiX 3.14 制作内置串流运行时。构建机的 `
 python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
 ```
 
-打包脚本核验 Sunshine 的 SHA-256 后生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。两种发行格式首次启动时均自动准备内置控制面板，便携版更新沿用原有安装清单。
+打包脚本核验上游资源 ZIP 的 SHA-256、仓内源码、构建记录及两个程序的摘要后，生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。两种发行格式首次启动时均自动准备内置控制面板，便携版更新沿用原有安装清单。
 
 ### Android 控制端
 

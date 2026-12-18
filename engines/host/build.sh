@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Isolated validation build. The shipping launchers and packages still use crates/host-*.
+# Build the shared engine. Windows packaging calls this from build-engine.sh.
 set -euo pipefail
 
 src=$(cd "$(dirname "$0")" && pwd)
 build=${1:-"$src/../../target/host-baseline"}
-args=()
+args=("-DFLASHLINK_ENGINE_BUILD_ID=${FLASHLINK_ENGINE_BUILD_ID:-local}"
+      "-DFLASHLINK_MANAGEMENT_TEST=OFF")
 targets=(sunshine)
 case "$(uname -s)" in
     MINGW*|MSYS*)

@@ -1,6 +1,6 @@
 # Android 播放设置逐项核查
 
-对应 [#106](https://github.com/RicardoMin/FlashLink/issues/106)。按 [Android 播放器源码](../engines/android-player/app/src/main/java/com/limelight/Game.java)、[FlashLink 播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)、[Windows 主机配置](../crates/host-core/src/profile.rs)和[定制 Sunshine](../integrations/sunshine/live-settings.patch) 核查读写路径。以下是源码结论，硬件兼容性仍需真机验证。
+对应 [#106](https://github.com/RicardoMin/FlashLink/issues/106)。按 [Android 播放器源码](../engines/android-player/app/src/main/java/com/limelight/Game.java)、[FlashLink 播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)、[Windows 主机配置](../crates/host-core/src/profile.rs)和[主机控制通道](../engines/host/src/stream.cpp) 核查读写路径。以下是源码结论，硬件兼容性仍需真机验证。
 
 ## 播放设置首页
 

@@ -1,7 +1,8 @@
 # Context lines in unified diffs may be blank or tab-indented, including at EOF.
 *.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab
 *.der binary
-crates/host-windows/build-sunshine.sh text eol=lf
+crates/host-windows/build-engine.sh text eol=lf
+crates/host-windows/engine_manifest.py text eol=lf
 tools/wan-probe/server/configure-turn.sh text eol=lf
 tools/wan-probe/server/install-personal-turn.sh text eol=lf
 engines/client-core/** text eol=lf

@@ -1,11 +1,8 @@
-"""Check the local Android player or apply the Sunshine patch without a native build."""
+"""Check the local Android player and packaging without a native build."""
 
-import argparse
 from pathlib import Path
 import runpy
 import struct
-import subprocess
-import tempfile
 import xml.etree.ElementTree as ET
 
 
@@ -112,32 +109,7 @@ def check_brand_resources(build):
         raise ValueError("The brand resource guard must report brand entries of brand resource types")
 
 
-def check_series(origin, revision, patches):
-    with tempfile.TemporaryDirectory() as repository:
-        def git(*args, **kwargs):
-            subprocess.run(["git", *args], cwd=repository, check=True, **kwargs)
-
-        git("init", "--quiet", "--bare")
-        git("fetch", "--quiet", "--no-tags", "--depth=1", origin, revision)
-        git("read-tree", "FETCH_HEAD")
-        for patch in patches:
-            print(f"Checking {patch.name} against {revision[:12]}", flush=True)
-            git("apply", "--cached", "-", input=patch.read_bytes().replace(b"\r\n", b"\n"))
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["sunshine", "android"])
-    args = parser.parse_args()
-    if args.engine == "sunshine":
-        bundle = runpy.run_path(str(ROOT / "crates/host-windows/bundle.py"))
-        check_series("https://github.com/SunshineStream/Sunshine.git", bundle["ENGINE_COMMIT"],
-                     [bundle["ENGINE_PATCH"]])
-    else:
-        build = runpy.run_path(str(ROOT / "apps/android/build.py"))
-        check_android_player(build)
-        check_brand_resources(build)
-
-
 if __name__ == "__main__":
-    main()
+    build = runpy.run_path(str(ROOT / "apps/android/build.py"))
+    check_android_player(build)
+    check_brand_resources(build)

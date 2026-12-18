@@ -51,7 +51,7 @@ namespace http {
       config::nvhttp.pkey = (dir / ("pkey-"s + unique_id)).string();
     }
 
-    if ((!fs::exists(config::nvhttp.pkey) || !fs::exists(config::nvhttp.cert)) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
+    if ((!fs::exists(file_handler::utf8_path(config::nvhttp.pkey)) || !fs::exists(file_handler::utf8_path(config::nvhttp.cert))) && create_creds(config::nvhttp.pkey, config::nvhttp.cert)) {
       return -1;
     }
     // The Rust host creates the management credentials before starting this engine.
@@ -69,9 +69,9 @@ namespace http {
   int save_user_creds(const std::string &file, const std::string &username, const std::string &password) {
     pt::ptree outputTree;
 
-    if (fs::exists(file)) {
+    if (fs::exists(file_handler::utf8_path(file))) {
       try {
-        pt::read_json(file, outputTree);
+        file_handler::read_json(file, outputTree);
       } catch (std::exception &e) {
         BOOST_LOG(error) << "Couldn't read user credentials: "sv << e.what();
         return -1;
@@ -83,7 +83,7 @@ namespace http {
     outputTree.put("salt", salt);
     outputTree.put("password", util::hex(crypto::hash(password + salt)).to_string());
     try {
-      pt::write_json(file, outputTree);
+      file_handler::write_json(file, outputTree);
     } catch (std::exception &e) {
       BOOST_LOG(error) << "error writing to the credentials file, perhaps try this again as an administrator? Details: "sv << e.what();
       return -1;
@@ -99,7 +99,7 @@ namespace http {
   int reload_user_creds(const std::string &file) {
     pt::ptree inputTree;
     try {
-      pt::read_json(file, inputTree);
+      file_handler::read_json(file, inputTree);
       config::sunshine.username = inputTree.get<std::string>("username");
       config::sunshine.password = inputTree.get<std::string>("password");
       config::sunshine.salt = inputTree.get<std::string>("salt");
@@ -114,8 +114,8 @@ namespace http {
    * @brief Generate HTTPS credential files from the provided key and certificate paths.
    */
   int create_creds(const std::string &pkey, const std::string &cert) {
-    fs::path pkey_path = pkey;
-    fs::path cert_path = cert;
+    const auto pkey_path = file_handler::utf8_path(pkey);
+    const auto cert_path = file_handler::utf8_path(cert);
 
     auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
 

@@ -13,6 +13,7 @@ extern "C" {
 #include <array>
 #include <cctype>
 #include <format>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -27,6 +28,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "network.h"
+#include "nvhttp.h"
 #include "rtsp.h"
 #include "stream.h"
 #include "sync.h"
@@ -553,7 +555,11 @@ namespace rtsp_stream {
 
       auto socket = std::move(next_socket);
 
-      auto launch_session {launch_event.view(0s)};
+      std::shared_ptr<launch_session_t> launch_session;
+      {
+        std::lock_guard lock {launch_mutex};
+        launch_session = pending_launch;
+      }
       if (launch_session) {
         // Associate the current RTSP session with this socket and start reading
         socket->session = launch_session;
@@ -593,21 +599,19 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
-      // If a launch event is still pending, don't overwrite it.
-      if (launch_event.view(0s)) {
+      std::lock_guard lock {launch_mutex};
+      if (pending_launch) {
         return;
       }
 
-      // Raise the new launch session to prepare for the RTSP handshake
-      launch_event.raise(std::move(launch_session));
-
-      // Arm the timer to expire this launch session if the client times out
+      pending_launch = std::move(launch_session);
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
+      raised_timer.async_wait([this, id = pending_launch->id](const boost::system::error_code &ec) {
         if (!ec) {
-          auto discarded = launch_event.pop(0s);
-          if (discarded) {
-            BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
+          std::lock_guard lock {launch_mutex};
+          if (pending_launch && pending_launch->id == id) {
+            BOOST_LOG(debug) << "Event timeout: "sv << pending_launch->unique_id;
+            pending_launch.reset();
           }
         }
       });
@@ -618,16 +622,10 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
-      // We currently only support a single pending RTSP session,
-      // so the ID should always match the one for that session.
-      auto launch_session = launch_event.view(0s);
-      if (launch_session) {
-        if (launch_session->id != launch_session_id) {
-          BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
-        } else {
-          raised_timer.cancel();
-          launch_event.pop();
-        }
+      std::lock_guard lock {launch_mutex};
+      if (pending_launch && pending_launch->id == launch_session_id) {
+        raised_timer.cancel();
+        pending_launch.reset();
       }
     }
 
@@ -640,7 +638,16 @@ namespace rtsp_stream {
       return (int) _session_slots->size();
     }
 
-    safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
+    std::vector<active_session_t> active_sessions() {
+      auto lg = _session_slots.lock();
+      std::vector<active_session_t> sessions;
+      for (const auto &slot : *_session_slots) {
+        if (auto session = stream::session::active_identity(*slot)) {
+          sessions.push_back(std::move(*session));
+        }
+      }
+      return sessions;
+    }
 
     /**
      * @brief Clear launch sessions.
@@ -684,23 +691,18 @@ namespace rtsp_stream {
       }
     }
 
-    /**
-     * @brief Removes the provided session from the set of sessions.
-     * @param session The session to remove.
-     */
-    void remove(const std::shared_ptr<stream::session_t> &session) {
+    // Serialize admission and revocation across the final roster check and publication.
+    int start_session(const std::shared_ptr<stream::session_t> &session, const tcp::socket &sock) {
       auto lg = _session_slots.lock();
-      _session_slots->erase(session);
-    }
-
-    /**
-     * @brief Inserts the provided session into the set of sessions.
-     * @param session The session to insert.
-     */
-    void insert(const std::shared_ptr<stream::session_t> &session) {
-      auto lg = _session_slots.lock();
+      if (!nvhttp::client_may_stream(stream::session::client_cert(*session))) {
+        return 403;
+      }
+      if (stream::session::start(*session, sock.remote_endpoint().address(), sock.local_endpoint().address())) {
+        return 500;
+      }
       _session_slots->emplace(session);
       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+      return 200;
     }
 
     /**
@@ -732,6 +734,8 @@ namespace rtsp_stream {
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
+    std::mutex launch_mutex;
+    std::shared_ptr<launch_session_t> pending_launch;
     boost::asio::steady_timer raised_timer {io_context};
 
     std::shared_ptr<socket_t> next_socket;
@@ -760,6 +764,10 @@ namespace rtsp_stream {
   void terminate_sessions() {
     server.clear(true);
     input::terminate_gamepads();
+  }
+
+  std::vector<active_session_t> active_sessions() {
+    return server.active_sessions();
   }
 
   /**
@@ -1257,23 +1265,9 @@ namespace rtsp_stream {
     if (configuredBitrateKbps) {
       BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
 
-      // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
-      // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
-      if (config::stream.fec_percentage <= 80) {
-        configuredBitrateKbps /= 100.f / (100 - config::stream.fec_percentage);
-      }
-
-      // Adjust the bitrate to account for audio traffic bandwidth usage (capped at 20% reduction).
-      // The bitrate per channel is 256 Kbps for high quality mode and 96 Kbps for normal quality.
-      auto audioBitrateAdjustment = (config.audio.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * config.audio.channels;
-      configuredBitrateKbps -= std::min((std::int64_t) audioBitrateAdjustment, configuredBitrateKbps / 5);
-
-      // Reduce it by another 500Kbps to account for A/V packet overhead and control data
-      // traffic (capped at 10% reduction).
-      configuredBitrateKbps -= std::min((std::int64_t) 500, configuredBitrateKbps / 10);
-
-      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
-      config.monitor.bitrate = (int) configuredBitrateKbps;
+      config.monitor.configured_bitrate = static_cast<int>(configuredBitrateKbps);
+      config.monitor.bitrate = stream::video_bitrate_for_total(configuredBitrateKbps, config.audio);
+      BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << config.monitor.bitrate << " Kbps"sv;
     }
 
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
@@ -1300,13 +1294,9 @@ namespace rtsp_stream {
     }
 
     auto stream_session = stream::session::alloc(config, session);
-    server->insert(stream_session);
-
-    if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
-      BOOST_LOG(error) << "Failed to start a streaming session"sv;
-
-      server->remove(stream_session);
-      respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
+    const auto status = server->start_session(stream_session, sock);
+    if (status != 200) {
+      respond(sock, session, &option, status, status == 403 ? "Forbidden" : "Internal Server Error", req->sequenceNumber, {});
       return;
     }
 

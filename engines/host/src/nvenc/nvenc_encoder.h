@@ -53,6 +53,15 @@ namespace nvenc {
      */
     virtual void destroy_encoder() = 0;
 
+    /// Whether this active encoder can change its bitrate without restarting.
+    virtual bool supports_live_bitrate() const { return false; }
+    /// Whether the driver accepts reconfiguration of the negotiated codec.
+    virtual bool supports_live_framerate() { return false; }
+    /// Reconfigure the active encoder for a new integer rate between pictures.
+    virtual bool set_live_framerate(int) { return false; }
+    /// Called on the encode thread between pictures, with the video-only budget.
+    virtual bool set_live_bitrate(int) { return false; }
+
     /**
      * @brief Encode the next frame using the platform-specific input surface.
      *

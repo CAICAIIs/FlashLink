@@ -310,6 +310,10 @@ namespace platf::dxgi {
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override;
 
+    bool supports_cursor_control() const override { return true; }
+    bool supports_live_framerate() const override { return true; }
+    void set_capture_framerate(int fps, int fps_x100) override;
+
     factory1_t factory;  ///< DXGI factory used to enumerate adapters and outputs.
     adapter_t adapter;  ///< DXGI adapter containing the selected output.
     output_t output;  ///< DXGI output duplicated for capture.
@@ -322,6 +326,8 @@ namespace platf::dxgi {
     int width_before_rotation;  ///< Width before rotation.
     int height_before_rotation;  ///< Height before rotation.
 
+    bool previous_cursor_visible = true;  ///< Last DDA cursor policy used for a snapshot.
+    bool capture_rate_changed = false;  ///< Start a new pacing group on the next iteration.
     int client_frame_rate;  ///< Client frame rate.
     DXGI_RATIONAL client_frame_rate_strict;  ///< Client frame rate strict.
 
@@ -723,6 +729,8 @@ namespace platf::dxgi {
     wgc_capture_t();
     ~wgc_capture_t();
 
+    bool cursor_control_supported = false;  ///< WGC supports IsCursorCaptureEnabled on this Windows version.
+
     /**
      * @brief Initialize D3D cursor rendering resources for GPU capture.
      *
@@ -762,6 +770,8 @@ namespace platf::dxgi {
     wgc_capture_t dup;
 
   public:
+    bool supports_cursor_control() const override { return dup.cursor_control_supported; }
+
     /**
      * @brief Initialize shared D3D capture resources for a GPU frame.
      *
@@ -795,6 +805,8 @@ namespace platf::dxgi {
     wgc_capture_t dup;
 
   public:
+    bool supports_cursor_control() const override { return dup.cursor_control_supported; }
+
     /**
      * @brief Initialize Windows Graphics Capture frame-pool resources.
      *

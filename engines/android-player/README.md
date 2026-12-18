@@ -21,7 +21,7 @@
 按[构建说明](../../docs/usage.md#android-控制端)准备开发环境，在仓库根目录执行。
 
 ```sh
-python3 test/check_engine_patches.py android
+python3 test/check_android_player.py
 python3 -m unittest discover -s apps/android -p test_build.py
 python3 apps/android/build.py --output build/android-test
 python3 apps/android/build.py --abi x86_64 --output build/android-test

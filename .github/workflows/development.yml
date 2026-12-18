@@ -62,7 +62,6 @@ jobs:
             engines/client-core
             LICENSES
             crates
-            integrations/sunshine
             release
             test
             tools/wan-probe
@@ -94,15 +93,8 @@ jobs:
           ctest --test-dir target/client-core-tests --output-on-failure
       - name: Check the local Android player and packaging
         run: |
-          python3 test/check_engine_patches.py android
+          python3 test/check_android_player.py
           python3 -m unittest discover -s apps/android -p test_build.py
-      - name: Check the Sunshine patch when its inputs change
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- \
-            integrations/sunshine crates/host-windows/build-sunshine.sh crates/host-windows/bundle.py \
-            test/check_engine_patches.py .github/workflows/development.yml; then
-            python3 test/check_engine_patches.py sunshine
-          fi
       - name: Test update manifest validation
         run: python3 -m unittest discover -s release -p test_prepare.py
       - name: Check WAN signaling and the direct connection probe
@@ -126,6 +118,8 @@ jobs:
           sparse-checkout: |
             crates
             engines/client-core
+            engines/host
+            apps/flashlink_host/windows/runner/resources
             release
             tools/win-player
       - name: Test Windows remote input, overlay, connection handling and encrypted audio

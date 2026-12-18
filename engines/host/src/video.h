@@ -10,6 +10,7 @@
 
 // local includes
 #include "input.h"
+#include "display_selection.h"
 #include "platform/common.h"
 #include "thread_safe.h"
 #include "video_colorspace.h"
@@ -39,7 +40,74 @@ namespace video {
     int dynamicRange;  ///< Encoding color depth: 0 = 8-bit, 1 = 10-bit.
     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
+    int configured_bitrate = 0;  ///< Client's total stream bandwidth before FEC/audio deductions.
+    uint32_t session_id = 0;  ///< Owner of in-session display requests.
   };
+
+  enum class bitrate_status_e : uint32_t {
+    applied = 0, unsupported = 1, invalid = 2, failed = 3
+  };
+
+  struct bitrate_request_t {
+    uint32_t id;
+    uint32_t total_kbps;  ///< Zero queries the active encoder.
+    int video_kbps;
+  };
+
+  struct bitrate_result_t {
+    uint32_t id;
+    bitrate_status_e status;
+    uint32_t total_kbps;
+  };
+
+  struct framerate_request_t {
+    uint32_t id;
+    uint32_t fps;  ///< Zero queries the active stream.
+  };
+
+  struct framerate_result_t {
+    uint32_t id;
+    bitrate_status_e status;
+    uint32_t fps;
+  };
+
+  struct resolution_request_t {
+    uint32_t id;
+    uint32_t size;  ///< Zero queries the active stream.
+  };
+
+  struct resolution_result_t {
+    uint32_t id;
+    bitrate_status_e status;
+    uint32_t size;
+  };
+
+  struct cursor_request_t {
+    uint32_t id;
+    uint32_t value;  ///< 0 queries, 1 shows and 2 hides the system cursor in capture.
+  };
+
+  struct cursor_result_t {
+    uint32_t id;
+    bitrate_status_e status;
+    uint32_t value;
+  };
+
+  /// Apply a paired viewer's cursor preference without hiding the cursor from another viewer.
+  cursor_result_t apply_cursor_request(bool &show, const cursor_request_t &request, bool supported, bool shared);
+
+  /// Pack two positive dimensions into the paired live-resolution control word.
+  constexpr uint32_t pack_resolution(int width, int height) {
+    return (uint32_t(width) << 16) | uint32_t(height);
+  }
+
+  /// Bound replacement encoder allocations to DCI 4K and even frame dimensions.
+  constexpr bool valid_live_resolution(uint32_t size) {
+    const auto width = size >> 16;
+    const auto height = size & 0xffff;
+    return width >= 64 && width <= 4096 && height >= 64 && height <= 4096 &&
+           ((width | height) & 1) == 0 && width * height <= 4096 * 2160;
+  }
 
   namespace amf {
 
@@ -424,6 +492,12 @@ namespace video {
   struct encode_session_t {
     virtual ~encode_session_t() = default;
 
+    /// Set the frame rate between pictures, or query support when fps is zero.
+    virtual bitrate_status_e set_framerate(int) { return bitrate_status_e::unsupported; }
+
+    /// Apply a video-only budget, or query support when kbps is zero.
+    virtual bitrate_status_e set_video_bitrate(int) { return bitrate_status_e::unsupported; }
+
     /**
      * @brief Convert a captured frame into the encoder's required input representation.
      *
@@ -450,6 +524,15 @@ namespace video {
      */
     virtual void invalidate_ref_frames(int64_t first_frame, int64_t last_frame) = 0;
   };
+
+  /// Runs on the encoder thread. Only accepted targets become the configuration for its next frame/reinit.
+  bitrate_result_t apply_live_bitrate(encode_session_t &session, config_t &config, const bitrate_request_t &request);
+
+  /// Sample a lower-rate stream on a faster shared capture clock, preserving fractional phase.
+  bool capture_frame_due(std::optional<std::chrono::steady_clock::time_point> &next_frame, std::chrono::steady_clock::time_point now, std::chrono::nanoseconds interval, std::chrono::nanoseconds fastest);
+
+  /// Commit the new rate only after the active display and encoder both support it.
+  framerate_result_t apply_live_framerate(encode_session_t &session, config_t &config, bool dynamic_capture, const framerate_request_t &request);
 
   // encoders
   extern encoder_t software;

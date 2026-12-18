@@ -25,6 +25,7 @@
 #include "config.h"
 #include "crypto.h"
 #include "display_device.h"
+#include "file_handler.h"
 #include "input.h"
 #include "logging.h"
 #include "platform/common.h"
@@ -657,7 +658,7 @@ namespace proc {
     pt::ptree tree;
 
     try {
-      pt::read_json(file_name, tree);
+      file_handler::read_json(file_name, tree);
 
       auto &apps_node = tree.get_child("apps"s);
       auto &env_vars = tree.get_child("env"s);

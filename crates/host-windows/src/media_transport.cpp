@@ -1,4 +1,4 @@
-// Sunshine v2026.914.233613 binds base + AUDIO_STREAM_PORT in start_broadcast()
+// engines/host/src/stream.cpp binds base + AUDIO_STREAM_PORT in start_broadcast()
 // and releases the shared broadcast context when the last media session ends.
 #include <winsock2.h>
 #include <ws2tcpip.h>

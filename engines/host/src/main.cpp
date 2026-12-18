@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <vector>
 
 // platform includes
 #ifdef __APPLE__
@@ -41,6 +42,11 @@
 #include "nvhttp.h"
 #include "process.h"
 #include "video.h"
+
+#ifdef _WIN32
+  #include "platform/windows/utf_utils.h"
+  #include <shellapi.h>
+#endif
 
 #ifdef __linux__
   #include "platform/common.h"
@@ -133,6 +139,57 @@ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
 }
 #endif
 
+#ifdef _WIN32
+// Setup needs the same identity as ordinary startup before installing the
+// service. Never overwrite either half of an existing pairing identity.
+static int create_flashlink_identity(const std::filesystem::path &dir) {
+  std::error_code ec;
+  if (!dir.is_absolute() || !std::filesystem::is_directory(dir, ec)) {
+    std::cerr << "Expected an existing absolute profile directory\n";
+    return 1;
+  }
+  auto creds = crypto::gen_creds("Sunshine Gamestream Host"sv, 2048);
+  const auto key_path = dir / L"flashlink-key.pem";
+  const auto cert_path = dir / L"flashlink-cert.pem";
+  // UCRT does not implement the exclusive "x" fopen mode used by
+  // std::ios::noreplace. Keep both handles exclusive until the pair is ready.
+  auto create = [](const std::filesystem::path &path) {
+    return CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  };
+  auto write = [](HANDLE handle, const std::string &data) {
+    DWORD written = 0;
+    return !data.empty() && WriteFile(handle, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
+           written == data.size() && FlushFileBuffers(handle);
+  };
+  auto key = create(key_path);
+  if (key == INVALID_HANDLE_VALUE) {
+    std::cerr << "Cannot create FlashLink private key (Windows error " << GetLastError() << ")\n";
+    return 1;
+  }
+  auto cert = create(cert_path);
+  bool ok = cert != INVALID_HANDLE_VALUE && write(key, creds.pkey) && write(cert, creds.x509);
+  if (!ok) {
+    const auto error = GetLastError();
+    // Remove only files we created, by handle, without reopening a pathname.
+    FILE_DISPOSITION_INFO discard {TRUE};
+    SetFileInformationByHandle(key, FileDispositionInfo, &discard, sizeof(discard));
+    if (cert != INVALID_HANDLE_VALUE) {
+      SetFileInformationByHandle(cert, FileDispositionInfo, &discard, sizeof(discard));
+    }
+    std::cerr << "Cannot write FlashLink identity (Windows error " << error << ")\n";
+  }
+  if (cert != INVALID_HANDLE_VALUE) {
+    CloseHandle(cert);
+  }
+  CloseHandle(key);
+  return ok ? 0 : 1;
+}
+#endif
+
+#ifdef FLASHLINK_MANAGEMENT_TEST
+int flashlink_native_tests();
+#endif
+
 /**
  * @brief Run the main application or worker loop.
  *
@@ -188,8 +245,6 @@ int main(int argc, char *argv[]) {
   }
 #endif
 
-  lifetime::argv = argv;
-
   task_pool_util::TaskPool::task_id_t force_shutdown = nullptr;
 
 #ifdef _WIN32
@@ -198,7 +253,33 @@ int main(int argc, char *argv[]) {
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 
   setlocale(LC_ALL, "C");
+  setlocale(LC_CTYPE, ".UTF8");
+
+  // MSYS2 may supply ANSI argv even with an activeCodePage manifest.
+  // Keep both the strings and null-terminated pointer array alive for main.
+  std::unique_ptr<LPWSTR, decltype(&LocalFree)> wide_argv(
+    CommandLineToArgvW(GetCommandLineW(), &argc), LocalFree
+  );
+  if (!wide_argv) {
+    std::cerr << "Cannot read Unicode command line\n";
+    return 1;
+  }
+  if (argc > 1 && wide_argv.get()[1] == L"--flashlink-identity"sv) {
+    return argc == 3 ? create_flashlink_identity(wide_argv.get()[2]) : 1;
+  }
+  std::vector<std::string> arguments(argc);
+  std::vector<char *> pointers(argc + 1, nullptr);
+  for (int i = 0; i < argc; ++i) {
+    arguments[i] = utf_utils::to_utf8(wide_argv.get()[i]);
+    if (arguments[i].empty() && *wide_argv.get()[i]) {
+      std::cerr << "Invalid Unicode in command line argument " << i << '\n';
+      return 1;
+    }
+    pointers[i] = arguments[i].data();
+  }
+  argv = pointers.data();
 #endif
+  lifetime::argv = argv;
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -209,8 +290,9 @@ int main(int argc, char *argv[]) {
   mail::man = std::make_shared<safe::mail_raw_t>();
 
   // parse config file
-  if (config::parse(argc, argv)) {
-    return 0;
+  if (const int result = config::parse(argc, argv)) {
+    // parse returns +1 only for --help, negative values on error.
+    return result < 0 ? 1 : 0;
   }
 
   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
@@ -221,7 +303,7 @@ int main(int argc, char *argv[]) {
   // logging can begin at this point
   // if anything is logged prior to this point, it will appear in stdout, but not in the log viewer in the UI
   // the version should be printed to the log before anything else
-  BOOST_LOG(info) << PROJECT_NAME << " version: " << PROJECT_VERSION << " commit: " << PROJECT_VERSION_COMMIT;
+  BOOST_LOG(info) << "FlashLink Stream Engine " << PROJECT_VERSION << " FlashLink-Build-ID=" FLASHLINK_BUILD_ID;
 
   // Log publisher metadata
   log_publisher_data();
@@ -229,6 +311,27 @@ int main(int argc, char *argv[]) {
   // Log modified_config_settings
   config::log_config_settings(config::modified_config_settings, false);
   config::modified_config_settings.clear();
+
+#ifdef FLASHLINK_MANAGEMENT_TEST
+  if (config::sunshine.cmd.name == "test-native"sv) {
+    return flashlink_native_tests();
+  }
+
+  // CI exercises the real TLS and pairing routes without capture, input or a system service.
+  if (config::sunshine.cmd.name == "test-local-management"sv) {
+    if (config::sunshine.bind_address != "127.0.0.1" ||
+        confighttp::current_engine_account() != confighttp::engine_account::user || http::init()) {
+      return 1;
+    }
+    auto shutdown = mail::man->event<bool>(mail::shutdown);
+    std::jthread server {nvhttp::start};
+    std::jthread management {confighttp::start};
+    std::string line;
+    std::getline(std::cin, line);
+    shutdown->raise(true);
+    return 0;
+  }
+#endif
 
   if (!config::sunshine.cmd.name.empty()) {
     auto fn = cmd_to_func.find(config::sunshine.cmd.name);
@@ -273,7 +376,7 @@ int main(int argc, char *argv[]) {
     session_monitor_join_thread_promise.set_value_at_thread_exit();
 
     WNDCLASSA wnd_class {};
-    wnd_class.lpszClassName = "SunshineSessionMonitorClass";
+    wnd_class.lpszClassName = "FlashLinkStreamSessionMonitorClass";
     wnd_class.lpfnWndProc = SessionMonitorWindowProc;
     if (!RegisterClassA(&wnd_class)) {
       session_monitor_hwnd_promise.set_value(nullptr);
@@ -284,7 +387,7 @@ int main(int argc, char *argv[]) {
     auto wnd = CreateWindowExA(
       0,
       wnd_class.lpszClassName,
-      "Sunshine Session Monitor Window",
+      "FlashLink Stream Session Monitor",
       0,
       CW_USEDEFAULT,
       CW_USEDEFAULT,
@@ -383,6 +486,12 @@ int main(int argc, char *argv[]) {
   auto platf_deinit_guard = platf::init();
   if (!platf_deinit_guard) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
+#ifdef _WIN32
+    // DXGI initialization owns the shaders required by every Windows encoder probe.
+    task_pool.stop();
+    task_pool.join();
+    return -1;
+#endif
   }
 
   auto proc_deinit_guard = proc::init();

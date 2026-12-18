@@ -65,6 +65,14 @@ namespace rtsp_stream {
    */
   int session_count();
 
+  /// Authenticated identity of a running stream and time since it entered RUNNING.
+  struct active_session_t {
+    std::string cert;
+    uint32_t id;
+    int64_t age_ms;
+  };
+  std::vector<active_session_t> active_sessions();
+
   /**
    * @brief Terminates all running streaming sessions.
    */

@@ -209,6 +209,13 @@ namespace platf::dxgi {
     release_frame();
   }
 
+  void display_base_t::set_capture_framerate(int fps, int fps_x100) {
+    client_frame_rate = fps;
+    const auto rate = fps_x100 ? ::video::framerateX100_to_rational(fps_x100) : AVRational {0, 1};
+    client_frame_rate_strict = {static_cast<UINT>(rate.num), static_cast<UINT>(rate.den)};
+    capture_rate_changed = true;
+  }
+
   capture_e display_base_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
     auto adjust_client_frame_rate = [&]() -> DXGI_RATIONAL {
       // Use exactly the requested rate if the client sent an X100 value
@@ -216,7 +223,7 @@ namespace platf::dxgi {
         return client_frame_rate_strict;
       }
       // Adjust capture frame interval when display refresh rate is not integral but very close to requested fps.
-      if (display_refresh_rate.Denominator > 1) {
+      if (display_refresh_rate.Denominator > 1 && display_refresh_rate_rounded > 0) {
         DXGI_RATIONAL candidate = display_refresh_rate;
         if (client_frame_rate % display_refresh_rate_rounded == 0) {
           candidate.Numerator *= client_frame_rate / display_refresh_rate_rounded;
@@ -259,6 +266,13 @@ namespace platf::dxgi {
 
       platf::capture_e status = capture_e::ok;
       std::shared_ptr<img_t> img_out;
+
+      if (capture_rate_changed) {
+        client_frame_rate_adjusted = adjust_client_frame_rate();
+        frame_pacing_group_start.reset();
+        frame_pacing_group_frames = 0;
+        capture_rate_changed = false;
+      }
 
       // Try to continue frame pacing group, snapshot() is called with zero timeout after waiting for client frame interval
       if (frame_pacing_group_start) {

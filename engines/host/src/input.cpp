@@ -10,6 +10,7 @@ extern "C" {
 
 // standard includes
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <cmath>
@@ -33,6 +34,9 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "platform/common.h"
+#ifdef _WIN32
+  #include "platform/windows/pointer_viewport.h"
+#endif
 #include "platform/virtualhid_input.h"
 #include "thread_pool.h"
 #include "utility.h"
@@ -164,7 +168,10 @@ namespace input {
 
   static task_pool_util::TaskPool::task_id_t key_press_repeat_id {};
   static std::unordered_map<key_press_id_t, bool> key_press {};
-  static std::array<std::uint8_t, 5> mouse_press {};
+  static std::array<std::uint8_t, BUTTON_X2 + 1> mouse_press {};
+  // The host has one cursor. A newer action from either viewer supersedes a
+  // deferred move, even when the input worker hasn't drained that action yet.
+  static std::atomic<uint64_t> latest_input_action {};
 
   static platf::input_t platf_input;
 #ifdef SUNSHINE_TESTS
@@ -298,10 +305,14 @@ namespace input {
 
     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
     std::mutex input_queue_lock;  ///< Input queue lock.
+    uint64_t last_enqueued_action {};  ///< Protected by input_queue_lock.
+    std::bitset<BUTTON_X2 + 1> client_mouse_buttons;  ///< Includes downs withheld during a display switch.
+    thread_pool_util::ThreadPool::task_id_t deferred_move_task {};
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;  ///< Mouse left button timeout.
 
     input::touch_port_t touch_port;  ///< Touch coordinate bounds for the current stream.
+    bool absolute_move_dropped {};  ///< Suppress an unpositioned tap until the next pointer move.
 
     int32_t accumulated_vscroll_delta;  ///< Accumulated vscroll delta.
     int32_t accumulated_hscroll_delta;  ///< Accumulated hscroll delta.
@@ -402,6 +413,10 @@ namespace input {
    * @param mail Mailbox for the resumed stream connection.
    */
   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
+    ++latest_input_action;
+    input->touch_port = {};
+    input->absolute_move_dropped = false;
+    input->client_mouse_buttons.reset();
     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
 
@@ -707,17 +722,38 @@ namespace input {
     }
   }
 
-  /**
-   * @brief Forward a client input packet directly to the platform backend.
-   *
-   * @param input Platform input backend that receives the event.
-   * @param packet Protocol packet being processed.
-   */
+  /// A display change invalidates the previous mapping until a new picture is sent.
+  bool has_pointer_viewport(input_t &input) {
+    if (auto update = input.touch_port_event->try_pop()) {
+      input.touch_port = *update;
+    }
+    return static_cast<bool>(input.touch_port);
+  }
+
+  // Relative moves, button downs and wheel events act at the shared OS cursor.
+  // A published touch port alone does not put that cursor on the streamed screen.
+  bool position_pointer(input_t &input) {
+    if (!has_pointer_viewport(input)) {
+      return false;
+    }
+#ifdef _WIN32
+    const auto &port = input.touch_port;
+    // Remove encoder letterboxing before converting back to desktop pixels.
+    const auto width = std::lround((port.width - 2 * port.client_offsetX) * port.scalar_inv);
+    const auto height = std::lround((port.height - 2 * port.client_offsetY) * port.scalar_inv);
+    const bool dragging = std::ranges::any_of(mouse_press, [](auto down) { return down != 0; });
+    return platf::position_mouse_in_viewport(port.offset_x, port.offset_y, width, height, dragging);
+#else
+    return true;
+#endif
+  }
+
   void passthrough(std::shared_ptr<input_t> &input, PNV_REL_MOUSE_MOVE_PACKET packet) {
-    if (!config::input.mouse) {
+    if (!config::input.mouse || !position_pointer(*input)) {
       return;
     }
 
+    input->absolute_move_dropped = false;
     input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
     platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
   }
@@ -730,12 +766,8 @@ namespace input {
    * @return The host-relative coordinate pair if a touchport is available.
    */
   std::optional<std::pair<float, float>> client_to_touchport(std::shared_ptr<input_t> &input, const std::pair<float, float> &val, const std::pair<float, float> &size) {
-    auto &touch_port_event = input->touch_port_event;
     auto &touch_port = input->touch_port;
-    if (touch_port_event->peek()) {
-      touch_port = *touch_port_event->pop();
-    }
-    if (!touch_port) {
+    if (!has_pointer_viewport(*input)) {
       BOOST_LOG(verbose) << "Ignoring early absolute input without a touch port"sv;
       return std::nullopt;
     }
@@ -816,9 +848,9 @@ namespace input {
    * @param input Platform input backend that receives the event.
    * @param packet Protocol packet being processed.
    */
-  void passthrough(std::shared_ptr<input_t> &input, PNV_ABS_MOUSE_MOVE_PACKET packet) {
+  bool apply_absolute_move(std::shared_ptr<input_t> &input, PNV_ABS_MOUSE_MOVE_PACKET packet) {
     if (!config::input.mouse) {
-      return;
+      return false;
     }
 
     if (input->mouse_left_button_timeout == DISABLE_LEFT_BUTTON_DELAY) {
@@ -833,15 +865,16 @@ namespace input {
     if (!packet->width || !packet->height) {
       BOOST_LOG(warning) << "Moonlight passed invalid dimensions"sv;
 
-      return;
+      return false;
     }
 
     auto width = (float) util::endian::big(packet->width);
     auto height = (float) util::endian::big(packet->height);
 
     auto tpcoords = client_to_touchport(input, {x, y}, {width, height});
+    input->absolute_move_dropped = !tpcoords;
     if (!tpcoords) {
-      return;
+      return false;
     }
 
     auto &touch_port = input->touch_port;
@@ -866,6 +899,30 @@ namespace input {
     };
 
     platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
+    return true;
+  }
+
+  // Only an unbuttoned absolute position can survive a change of viewport.
+  // Keep packet coordinates in client space so they are mapped against the
+  // first visible picture, including its new monitor bounds and letterbox.
+  void retry_absolute_move(std::weak_ptr<input_t> weak, NV_ABS_MOUSE_MOVE_PACKET packet,
+                           uint64_t action, std::chrono::steady_clock::time_point deadline) {
+    auto input = weak.lock();
+    if (!input) {
+      return;
+    }
+    input->deferred_move_task = nullptr;
+    if (action != latest_input_action.load() || !config::input.mouse || !platf_input ||
+        input->client_mouse_buttons.any() || std::ranges::any_of(mouse_press, [](auto down) { return down != 0; }) ||
+        std::chrono::steady_clock::now() >= deadline) {
+      return;
+    }
+    if (has_pointer_viewport(*input) && apply_absolute_move(input, &packet)) {
+      return;
+    }
+    input->deferred_move_task = task_pool.pushDelayed([weak, packet, action, deadline] {
+      retry_absolute_move(weak, packet, action, deadline);
+    }, 25ms).task_id;
   }
 
   /**
@@ -881,6 +938,13 @@ namespace input {
 
     auto release = util::endian::little(packet->header.magic) == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5;
     auto button = util::endian::big(packet->button);
+    if (button > 0 && button < input->client_mouse_buttons.size()) {
+      input->client_mouse_buttons.set(button, !release);
+    }
+    // A button-up still has to release a drag started on the previous display.
+    if (!release && (input->absolute_move_dropped || !position_pointer(*input))) {
+      return;
+    }
     if (button > 0 && button < mouse_press.size()) {
       if (mouse_press[button] != release) {
         // button state is already what we want
@@ -1218,7 +1282,7 @@ namespace input {
    * @param packet The scroll packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PNV_SCROLL_PACKET packet) {
-    if (!config::input.mouse) {
+    if (!config::input.mouse || input->absolute_move_dropped || !position_pointer(*input)) {
       return;
     }
 
@@ -1241,7 +1305,7 @@ namespace input {
    * @param packet The scroll packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_HSCROLL_PACKET packet) {
-    if (!config::input.mouse) {
+    if (!config::input.mouse || input->absolute_move_dropped || !position_pointer(*input)) {
       return;
     }
 
@@ -1410,6 +1474,17 @@ namespace input {
    * @param packet The touch packet.
    */
   void passthrough(std::shared_ptr<input_t> &input, PSS_TOUCH_PACKET packet) {
+#ifdef _WIN32
+    // The Windows backend ends contacts by ID. A display switch can clear the
+    // viewport between DOWN and UP, while the same input session remains alive.
+    if (packet->eventType == LI_TOUCH_EVENT_UP || packet->eventType == LI_TOUCH_EVENT_CANCEL || packet->eventType == LI_TOUCH_EVENT_CANCEL_ALL) {
+      platf::touch_input_t end {};
+      end.eventType = packet->eventType;
+      end.pointerId = util::endian::little(packet->pointerId);
+      platf::touch_update(input->client_context.get(), {}, end);
+      return;
+    }
+#endif
     const auto pointer_data = prepare_absolute_pointer_data(input, packet);
     if (!pointer_data) {
       return;
@@ -2027,6 +2102,7 @@ namespace input {
     // 'entry' backs the 'payload' pointer, so they must remain in scope together
     std::vector<uint8_t> entry;
     PNV_INPUT_HEADER payload;
+    uint64_t latest_move = 0;
 
     // Lock the input queue while batching, but release it before sending
     // the input to the OS. This avoids potentially lengthy lock contention
@@ -2062,8 +2138,15 @@ namespace input {
           i++;
         }
       }
+      if (input->input_queue.empty()) {
+        latest_move = input->last_enqueued_action;
+      }
     }
 
+    if (input->deferred_move_task) {
+      task_pool.cancel(input->deferred_move_task);
+      input->deferred_move_task = nullptr;
+    }
     // Print the final input packet
     input::print((void *) payload);
 
@@ -2072,9 +2155,13 @@ namespace input {
       case MOUSE_MOVE_REL_MAGIC_GEN5:
         passthrough(input, (PNV_REL_MOUSE_MOVE_PACKET) payload);
         break;
-      case MOUSE_MOVE_ABS_MAGIC:
-        passthrough(input, (PNV_ABS_MOUSE_MOVE_PACKET) payload);
+      case MOUSE_MOVE_ABS_MAGIC: {
+        auto *move = (PNV_ABS_MOUSE_MOVE_PACKET) payload;
+        if (!apply_absolute_move(input, move) && move->width && move->height && latest_move) {
+          retry_absolute_move(input, *move, latest_move, std::chrono::steady_clock::now() + 3s);
+        }
         break;
+      }
       case MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5:
       case MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5:
         passthrough(input, (PNV_MOUSE_BUTTON_PACKET) payload);
@@ -2138,6 +2225,7 @@ namespace input {
 
     {
       std::lock_guard<std::mutex> lg(input->input_queue_lock);
+      input->last_enqueued_action = ++latest_input_action;
       input->input_queue.push_back(std::move(input_data));
     }
     task_pool.push(passthrough_next_message, input);
@@ -2200,6 +2288,7 @@ namespace input {
    * @param input Retained stream input state to reset.
    */
   void reset_input_state(const std::shared_ptr<input_t> &input) {
+    input->client_mouse_buttons.reset();
     reset_mouse_buttons();
     reset_keyboard_keys();
     reset_gamepads(input);
@@ -2209,6 +2298,7 @@ namespace input {
    * @brief Reset the object to its initial empty state.
    */
   void reset(std::shared_ptr<input_t> &input) {
+    ++latest_input_action;
     task_pool.cancel(key_press_repeat_id);
     task_pool.cancel(input->mouse_left_button_timeout);
 

@@ -5,7 +5,12 @@
 #define BOOST_BIND_GLOBAL_PLACEHOLDERS
 
 // standard includes
+#include <algorithm>
+#include <filesystem>
 #include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -21,7 +26,9 @@
 #include "config.h"
 #include "confighttp.h"
 #include "crypto.h"
+#include "file_handler.h"
 #include "globals.h"
+#include "httpcommon.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
@@ -29,6 +36,11 @@
 #include "process.h"
 #include "rtsp.h"
 #include "utility.h"
+#ifdef _WIN32
+  #include <windows.h>
+  #include "display_device.h"
+  #include "display_selection.h"
+#endif
 
 using namespace std::literals;
 
@@ -98,10 +110,19 @@ namespace confighttp {
 
     // All management mutations share the same authentication and JSON boundary.
     template<class Handler>
-    auto json_request(Handler handler) {
-      return [handler](const resp_https_t &response, const req_https_t &request) {
+    auto json_request(Handler handler, std::optional<std::string> enrollment = std::nullopt) {
+      return [handler, enrollment = std::move(enrollment)](const resp_https_t &response, const req_https_t &request) {
         if (!authenticate(response, request)) {
           return;
+        }
+        if (enrollment) {
+          const auto supplied = request->header.find("X-FlashLink-Enrollment");
+          if (enrollment->size() != 64 || supplied == request->header.end() ||
+              supplied->second.size() != enrollment->size() ||
+              CRYPTO_memcmp(enrollment->data(), supplied->second.data(), enrollment->size()) != 0) {
+            response->write(StatusCode::client_error_forbidden);
+            return;
+          }
         }
         const auto type = request->header.find("Content-Type");
         if (type == request->header.end()) {
@@ -127,15 +148,75 @@ namespace confighttp {
       };
     }
 
-    void getClients(const resp_https_t &response, const req_https_t &request) {
-      if (authenticate(response, request)) {
-        send_response(response, {{"named_certs", nvhttp::get_all_clients()}, {"status", true}});
+    void getClients(const resp_https_t &response, const req_https_t &request, bool secure_desktop) {
+      if (!authenticate(response, request)) {
+        return;
       }
+      json result = {{"named_certs", nvhttp::get_all_clients()}, {"status", true},
+                     {"secure_desktop", secure_desktop}, {"active_sessions", json::array()}};
+#ifdef _WIN32
+      if (secure_desktop) {
+        result["process_id"] = GetCurrentProcessId();
+      }
+#endif
+      for (const auto &session : rtsp_stream::active_sessions()) {
+        result["active_sessions"].push_back({{"cert", session.cert}, {"id", session.id}, {"age_ms", session.age_ms}});
+      }
+      send_response(response, result);
     }
 
-    void updateClient(const resp_https_t &response, const json &body) {
+    void flashlinkDisplays(const resp_https_t &response, const json &body) {
+#ifdef _WIN32
+      const auto &session = body.at("session");
+      if (!session.is_number_unsigned() || session.get<uint64_t>() > UINT32_MAX) {
+        bad_request(response, "Invalid session");
+        return;
+      }
+      const auto id = session.get<uint32_t>();
+      if (std::ranges::none_of(rtsp_stream::active_sessions(), [id](const auto &item) { return item.id == id; })) {
+        bad_request(response, "Stream ended");
+        return;
+      }
+      if (body.contains("id")) {
+        const auto device_id = body.at("id").get<std::string>();
+        if (device_id.empty() || device_id.size() > 96) {
+          bad_request(response, "Invalid display ID");
+          return;
+        }
+        const auto name = display_device::map_output_name(device_id);
+        if (name.empty() || !video::request_display(name, device_id, id)) {
+          bad_request(response, "Display is no longer available");
+          return;
+        }
+      }
+
+      const auto current = video::current_display();
+      json result = {{"current", current.device_id}, {"displays", json::array()}};
+      if (!current.name.empty()) {
+        // Include hot-plugged devices, leaving encoder probing to the capture thread.
+        std::vector<std::string> sources;
+        for (const auto &device : display_device::enumerate_devices()) {
+          if (!device.m_info || device.m_display_name.empty() || device.m_device_id.empty() ||
+              std::ranges::find(sources, device.m_display_name) != sources.end()) {
+            continue;
+          }
+          sources.push_back(device.m_display_name);
+          result["displays"].push_back({{"id", device.m_device_id}, {"name", device.m_friendly_name}});
+        }
+      }
+      send_response(response, result);
+#else
+      send_response(response, {{"error", "Display switching unavailable"}}, StatusCode::server_error_not_implemented);
+#endif
+    }
+
+    void updateClient(const resp_https_t &response, const json &body, bool allow_enable) {
       const auto uuid = body.at("uuid").get<std::string>();
       const auto enabled = body.at("enabled").get<bool>();
+      if (enabled && !allow_enable) {
+        bad_request(response, "Device enrollment requires local authorization");
+        return;
+      }
       const bool updated = nvhttp::set_client_enabled(uuid, enabled);
       if (updated && !enabled) {
         const auto cert = nvhttp::get_cert_by_uuid(uuid);
@@ -152,7 +233,11 @@ namespace confighttp {
 
     void unpair(const resp_https_t &response, const json &body) {
       const auto uuid = body.at("uuid").get<std::string>();
+      const auto cert = nvhttp::get_cert_by_uuid(uuid);
       const bool removed = nvhttp::unpair_client(uuid);
+      if (removed && !cert.empty()) {
+        rtsp_stream::terminate_sessions_by_cert(cert);
+      }
       if (removed && nvhttp::get_all_clients().empty()) {
         proc::proc.terminate();
       }
@@ -199,12 +284,61 @@ namespace confighttp {
     }
   }  // namespace
 
-  void start() {
+  // Check the process token itself, never a thread's impersonation token.
+  engine_account current_engine_account() {
+#ifdef _WIN32
+    HANDLE token {};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+      return engine_account::unknown;
+    }
+    alignas(TOKEN_USER) BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] {};
+    DWORD size {};
+    const bool queried = GetTokenInformation(token, TokenUser, buffer, sizeof(buffer), &size);
+    CloseHandle(token);
+    if (!queried) {
+      return engine_account::unknown;
+    }
+    const auto user = reinterpret_cast<const TOKEN_USER *>(buffer)->User.Sid;
+    if (!IsValidSid(user)) {
+      return engine_account::unknown;
+    }
+    return IsWellKnownSid(user, WinLocalSystemSid) ? engine_account::system : engine_account::user;
+#else
+    return engine_account::user;
+#endif
+  }
+
+  void start() try {
     platf::set_thread_name("confighttp");
     const auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     const auto port_https = net::map_port(PORT_HTTPS);
 
-    https_server_t server {config::nvhttp.cert, config::nvhttp.pkey};
+    const auto account = current_engine_account();
+    if (account == engine_account::unknown) {
+      BOOST_LOG(fatal) << "Cannot verify the host process identity"sv;
+      shutdown_event->raise(true);
+      return;
+    }
+    const bool user_management = account == engine_account::user;
+    const bool secure_desktop = !user_management && config::video.capture == "ddx";
+    auto management_cert = config::nvhttp.cert;
+    auto management_key = config::nvhttp.pkey;
+    if (!user_management) {
+      // The machine runtime must never authenticate management requests with
+      // the GameStream key imported from the user's portable profile.
+      const auto directory = platf::appdata();
+      const auto key = directory / "enrollment" / "manager.key";
+      const auto cert = directory / "manager.pem";
+      management_key = file_handler::utf8_string(key);
+      management_cert = file_handler::utf8_string(cert);
+      if ((!std::filesystem::exists(key) || !std::filesystem::exists(cert)) &&
+          http::create_creds(management_key, management_cert)) {
+        shutdown_event->raise(true);
+        return;
+      }
+    }
+
+    https_server_t server {management_cert, management_key};
     server.default_resource["GET"] = [](const auto &response, const auto &) {
       constexpr auto code = StatusCode::client_error_not_found;
       send_response(response, {{"status_code", code}, {"error", "Not Found"}}, code);
@@ -215,12 +349,22 @@ namespace confighttp {
       };
     }
 
-    server.resource["^/api/clients/list$"]["GET"] = getClients;
+    server.resource["^/api/clients/list$"]["GET"] = [secure_desktop](const auto &response, const auto &request) {
+      getClients(response, request, secure_desktop);
+    };
+    server.resource["^/api/flashlink/displays$"]["POST"] = json_request(flashlinkDisplays);
     server.resource["^/api/clients/unpair$"]["POST"] = json_request(unpair);
-    server.resource["^/api/clients/update$"]["POST"] = json_request(updateClient);
+    server.resource["^/api/clients/update$"]["POST"] = json_request([user_management](const auto &response, const auto &body) {
+      updateClient(response, body, user_management);
+    });
     server.resource["^/api/pin$"]["DELETE"] = json_request(cancelPairing);
     server.resource["^/api/pin$"]["GET"] = getPendingPairings;
-    server.resource["^/api/pin$"]["POST"] = json_request(savePin);
+    if (user_management) {
+      server.resource["^/api/pin$"]["POST"] = json_request(savePin);
+    } else if (secure_desktop) {
+      const auto path = file_handler::utf8_string(platf::appdata() / "enrollment" / "token");
+      server.resource["^/api/pin$"]["POST"] = json_request(savePin, file_handler::read_file(path.c_str()));
+    }
 
     server.config.reuse_address = true;
     server.config.address = "127.0.0.1";
@@ -244,5 +388,8 @@ namespace confighttp {
     shutdown_event->view();
     server.stop();
     tcp.join();
+  } catch (const std::exception &err) {
+    BOOST_LOG(fatal) << "Host management initialization failed: "sv << err.what();
+    mail::man->event<bool>(mail::shutdown)->raise(true);
   }
 }  // namespace confighttp

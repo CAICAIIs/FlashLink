@@ -10,23 +10,16 @@ use std::{
 };
 
 const MAGIC: &[u8; 16] = b"FLASHLINK-PACK-1";
-// bundle.py binds the two hashes into the host at compile time. Unpacked
-// developer builds retain support for the original upstream release.
+// Only bundle.py pins an embedded engine. A developer can supply an explicit path.
 const ZIP_HASH: &str = match option_env!("FLASHLINK_ENGINE_ZIP_SHA256") {
     Some(value) => value,
-    None => "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b",
+    None => "",
 };
 const EXE_HASH: &str = match option_env!("FLASHLINK_ENGINE_EXE_SHA256") {
     Some(value) => value,
-    None => "a8ddf74e93297529ca5aa9c59234a7043b94587e8d11ea24c521fa69d6f59fd3",
+    None => "",
 };
-const PATCHED_ENGINE: bool = option_env!("FLASHLINK_ENGINE_EXE_SHA256").is_some();
-pub const ENGINE_MEMBER: &str = if PATCHED_ENGINE {
-    "Sunshine/FlashLinkStream.exe"
-} else {
-    // The --exe developer packaging mode pairs this host with the pinned upstream archive.
-    "Sunshine/sunshine.exe"
-};
+pub const ENGINE_MEMBER: &str = "Sunshine/FlashLinkStream.exe";
 
 pub struct Engine {
     pub path: PathBuf,
@@ -101,10 +94,6 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-// The developer --exe package uses the DLL from the pinned upstream ZIP.
-const UPSTREAM_DLLS: &str =
-    r#"{"zlib1.dll":"11cd91171765cd65f1c3362e3df67e5f5a618a6b88c8cdec899b802eaf1c7b0d"}"#;
-
 fn verify_libraries(directory: &Path, manifest: &str) -> io::Result<()> {
     let libraries: std::collections::BTreeMap<String, String> = serde_json::from_str(manifest)?;
     for (name, digest) in libraries {
@@ -132,7 +121,9 @@ pub(crate) fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("引擎目录无效"))?;
     verify_libraries(
         directory,
-        option_env!("FLASHLINK_ENGINE_DLL_MANIFEST").unwrap_or(UPSTREAM_DLLS),
+        option_env!("FLASHLINK_ENGINE_DLL_MANIFEST").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "缺少内置串流引擎依赖清单。")
+        })?,
     )
 }
 
@@ -175,7 +166,9 @@ pub fn win_player(engine: &Path) -> io::Result<PathBuf> {
             return Err(io::Error::other("Windows 播放器组件校验失败"));
         }
     } else if !path.is_file() {
-        return Err(io::Error::other("缺少 Windows 播放器组件 flashlink-player.exe"));
+        return Err(io::Error::other(
+            "缺少 Windows 播放器组件 flashlink-player.exe",
+        ));
     }
     Ok(path)
 }
@@ -378,13 +371,13 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
                 path.display()
             )));
         }
-        let isolated = PATCHED_ENGINE && hash_file(&path)? == EXE_HASH;
+        let isolated = !EXE_HASH.is_empty() && hash_file(&path)? == EXE_HASH;
         return Ok(Engine { path, isolated });
     }
     if let Some(path) = unpack_engine(&appdata()?)? {
         return Ok(Engine {
             path,
-            isolated: PATCHED_ENGINE,
+            isolated: true,
         });
     }
     let current = env::current_exe()?;
@@ -396,7 +389,7 @@ pub fn prepare_engine(explicit: Option<&Path>) -> io::Result<Engine> {
         .map_err(|e| io::Error::new(e.kind(), format!("请重新完整解压 FlashLink 便携包：{e}")))?;
     Ok(Engine {
         path,
-        isolated: PATCHED_ENGINE,
+        isolated: true,
     })
 }
 

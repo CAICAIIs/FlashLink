@@ -364,6 +364,24 @@ namespace stream {
     }
   }
 
+  int video_bitrate_for_total(std::int64_t total_kbps, const audio::config_t &audio_config) {
+    // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
+    // traffic doesn't exceed the user's selected bitrate when the FEC shards are included.
+    if (config::stream.fec_percentage <= 80) {
+      total_kbps /= 100.f / (100 - config::stream.fec_percentage);
+    }
+
+    // Adjust the bitrate to account for audio traffic bandwidth usage (capped at 20% reduction).
+    // The bitrate per channel is 256 Kbps for high quality mode and 96 Kbps for normal quality.
+    auto audioBitrateAdjustment = (audio_config.flags[audio::config_t::HIGH_QUALITY] ? 256 : 96) * audio_config.channels;
+    total_kbps -= std::min((std::int64_t) audioBitrateAdjustment, total_kbps / 5);
+
+    // Reduce it by another 500Kbps to account for A/V packet overhead and control data
+    // traffic (capped at 10% reduction).
+    total_kbps -= std::min((std::int64_t) 500, total_kbps / 10);
+    return static_cast<int>(total_kbps);
+  }
+
   /**
    * @brief ENet control server that routes incoming control packets to stream sessions.
    */
@@ -482,6 +500,40 @@ namespace stream {
     control_server_t control_server;  ///< ENet server for GameStream control packets.
   };
 
+  /// At most one request per setting and per authenticated peer may be in flight.
+  template<class Request, class Result>
+  struct live_setting_channel_t {
+    safe::mail_raw_t::event_t<Request> requests;
+    safe::mail_raw_t::event_t<Result> results;
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+
+    bool submit(Request request) {
+      if (deadline) {
+        return false;
+      }
+      deadline = std::chrono::steady_clock::now() + 1500ms;
+      requests->raise(request);
+      return true;
+    }
+
+    std::optional<Result> poll(std::chrono::steady_clock::time_point now) {
+      if (deadline) {
+        if (auto result = results->try_pop()) {
+          deadline.reset();
+          return result;
+        }
+        if (now >= *deadline) {
+          // Cancel only a request that the encoder hasn't claimed yet.
+          if (auto stale = requests->try_pop()) {
+            deadline.reset();
+            return Result {stale->id, video::bitrate_status_e::failed, 0};
+          }
+        }
+      }
+      return {};
+    }
+  };
+
   /**
    * @brief Runtime state for one audio/video streaming session.
    */
@@ -502,6 +554,7 @@ namespace stream {
     boost::asio::ip::address localAddress;  ///< Local address.
 
     struct {
+      message_queue_t initial_pings = std::make_shared<message_queue_t::element_type>(30);
       std::string ping_payload;  ///< Payload expected from video-channel ping packets.
 
       int lowseq;  ///< Next base sequence number for video RTP packets.
@@ -518,6 +571,7 @@ namespace stream {
 
     struct {
       crypto::cipher::cbc_t cipher;  ///< AES-CBC cipher used for audio-packet encryption.
+      message_queue_t initial_pings = std::make_shared<message_queue_t::element_type>(30);
       std::string ping_payload;  ///< Payload expected from audio-channel ping packets.
 
       std::uint16_t sequenceNumber;  ///< Next RTP sequence number for an audio packet.
@@ -545,11 +599,16 @@ namespace stream {
       net::peer_t peer;  ///< Connected ENet peer for the control channel.
       std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
 
+      live_setting_channel_t<video::bitrate_request_t, video::bitrate_result_t> bitrate;
+      live_setting_channel_t<video::framerate_request_t, video::framerate_result_t> framerate;
+      live_setting_channel_t<video::resolution_request_t, video::resolution_result_t> resolution;
+      live_setting_channel_t<video::cursor_request_t, video::cursor_result_t> cursor;
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
+    std::chrono::steady_clock::time_point started_at;
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
 
@@ -697,18 +756,6 @@ namespace stream {
 
       session_p->control.peer = peer;
 
-      // Use the local address from the control connection as the source address
-      // for other communications to the client. This is necessary to ensure
-      // proper routing on multi-homed hosts.
-      auto local_address = platf::from_sockaddr((sockaddr *) &peer->localAddress.address);
-      try {
-        session_p->localAddress = boost::asio::ip::make_address(local_address);
-      } catch (const boost::system::system_error &e) {
-        BOOST_LOG(error) << "boost::system::system_error in address parsing: " << e.what() << " (code: " << e.code() << ")"sv;
-        throw;
-      }
-
-      BOOST_LOG(debug) << "Control local address ["sv << local_address << ']';
       BOOST_LOG(debug) << "Control peer address ["sv << peer_addr << ':' << peer_port << ']';
 
       // Insert this into the map for O(1) lookups in the future
@@ -1119,6 +1166,48 @@ namespace stream {
     return 0;
   }
 
+  // FlashLink v1 extensions are carried inside a paired peer's encrypted control stream.
+  constexpr uint16_t bitrate_request_type = 0x6A40;
+  constexpr uint16_t bitrate_result_type = 0x6A41;
+
+  constexpr uint16_t framerate_request_type = 0x6A42;
+  constexpr uint16_t framerate_result_type = 0x6A43;
+  constexpr uint16_t resolution_request_type = 0x6A44;
+  constexpr uint16_t resolution_result_type = 0x6A45;
+
+  constexpr uint16_t cursor_request_type = 0x6A46;
+  constexpr uint16_t cursor_result_type = 0x6A47;
+
+  /// Decode two little-endian words only from a paired peer's encrypted control stream.
+  std::optional<std::pair<uint32_t, uint32_t>> read_live_request(const session_t &session, std::string_view payload) {
+    if (session.config.controlProtocolType != 13 || session.client_cert.empty() || payload.size() != 8) {
+      return {};
+    }
+    uint32_t words[2];
+    std::memcpy(words, payload.data(), sizeof(words));
+    const auto id = util::endian::little(words[0]);
+    if (!id) {
+      return {};
+    }
+    return std::pair {id, util::endian::little(words[1])};
+  }
+
+  void send_live_result(session_t *session, uint16_t type, uint32_t id, video::bitrate_status_e status, uint32_t current) {
+    struct {
+      control_header_v2 header;
+      uint32_t id, status, value;
+    } reply {
+      {util::endian::little(type), util::endian::little(uint16_t(12))},
+      util::endian::little(id), util::endian::little(static_cast<uint32_t>(status)), util::endian::little(current)
+    };
+    static_assert(sizeof(reply) == 16);
+    std::array<uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(reply)) + crypto::cipher::tag_size> encrypted;
+    auto payload = encode_control(session, util::view(reply), encrypted);
+    if (!payload.empty()) {
+      session->broadcast_ref->control_server.send(payload, session->control.peer);
+    }
+  }
+
   /**
    * @brief Send the selected HDR mode to the connected client over the control channel.
    *
@@ -1187,6 +1276,65 @@ namespace stream {
         << "time in milli since last report [" << t.count() << ']' << std::endl
         << "last good frame [" << lastGoodFrame << ']' << std::endl
         << "---end stats---";
+    });
+
+    server->map(bitrate_request_type, [](session_t *session, const std::string_view &payload) {
+      auto request = read_live_request(*session, payload);
+      if (!request) {
+        return;
+      }
+      auto [id, total] = *request;
+      if (total && (total < 500 || total > 150000)) {
+        send_live_result(session, bitrate_result_type, id, video::bitrate_status_e::invalid, 0);
+        return;
+      }
+      const int budget = video_bitrate_for_total(total, session->config.audio);
+      if (config::video.max_bitrate > 0 && budget > config::video.max_bitrate) {
+        send_live_result(session, bitrate_result_type, id, video::bitrate_status_e::invalid, 0);
+        return;
+      }
+      if (!session->control.bitrate.submit({id, total, budget})) {
+        send_live_result(session, bitrate_result_type, id, video::bitrate_status_e::failed, 0);
+      }
+    });
+
+    server->map(framerate_request_type, [](session_t *session, const std::string_view &payload) {
+      auto request = read_live_request(*session, payload);
+      if (!request) {
+        return;
+      }
+      auto [id, fps] = *request;
+      if (fps > 240) {
+        send_live_result(session, framerate_result_type, id, video::bitrate_status_e::invalid, 0);
+        return;
+      }
+      if (!session->control.framerate.submit({id, fps})) {
+        send_live_result(session, framerate_result_type, id, video::bitrate_status_e::failed, 0);
+      }
+    });
+
+    server->map(resolution_request_type, [](session_t *session, const std::string_view &payload) {
+      auto request = read_live_request(*session, payload);
+      if (!request) {
+        return;
+      }
+      auto [id, size] = *request;
+      if (size && !video::valid_live_resolution(size)) {
+        send_live_result(session, resolution_result_type, id, video::bitrate_status_e::invalid, 0);
+        return;
+      }
+      if (!session->control.resolution.submit({id, size})) {
+        send_live_result(session, resolution_result_type, id, video::bitrate_status_e::failed, 0);
+      }
+    });
+
+    server->map(cursor_request_type, [](session_t *session, const std::string_view &payload) {
+      if (auto request = read_live_request(*session, payload)) {
+        auto [id, value] = *request;
+        if (!session->control.cursor.submit({id, value})) {
+          send_live_result(session, cursor_result_type, id, video::bitrate_status_e::failed, 0);
+        }
+      }
     });
 
     server->map(packetTypes[IDX_REQUEST_IDR_FRAME], [&](session_t *session, const std::string_view &payload) {
@@ -1360,6 +1508,18 @@ namespace stream {
               send_feedback_msg(session, *feedback_msg);
             }
 
+            if (auto result = session->control.bitrate.poll(now)) {
+              send_live_result(session, bitrate_result_type, result->id, result->status, result->total_kbps);
+            }
+            if (auto result = session->control.framerate.poll(now)) {
+              send_live_result(session, framerate_result_type, result->id, result->status, result->fps);
+            }
+            if (auto result = session->control.resolution.poll(now)) {
+              send_live_result(session, resolution_result_type, result->id, result->status, result->size);
+            }
+            if (auto result = session->control.cursor.poll(now)) {
+              send_live_result(session, cursor_result_type, result->id, result->status, result->value);
+            }
             auto &hdr_queue = session->control.hdr_queue;
             while (session->control.peer && hdr_queue->peek()) {
               auto hdr_info = hdr_queue->pop();
@@ -1407,7 +1567,7 @@ namespace stream {
         }
       }
 
-      session->shutdown_event->raise(true);
+      session::stop(*session);
       session->controlEnd.raise(true);
     }
 
@@ -2070,7 +2230,7 @@ namespace stream {
    * @return Network operation status.
    */
   int recv_ping(session_t *session, decltype(broadcast)::ptr_t ref, socket_e type, std::string_view expected_payload, udp::endpoint &peer, std::chrono::milliseconds timeout) {
-    auto messages = std::make_shared<message_queue_t::element_type>(30);
+    const auto &messages = type == socket_e::video ? session->video.initial_pings : session->audio.initial_pings;
     av_session_id_t session_id = std::string {expected_payload};
 
     // Only allow matches on the peer address for legacy clients
@@ -2092,11 +2252,11 @@ namespace stream {
     auto start_time = std::chrono::steady_clock::now();
     auto current_time = start_time;
 
-    while (current_time - start_time < config::stream.ping_timeout) {
+    while (current_time - start_time < timeout) {
       auto delta_time = current_time - start_time;
 
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
-      if (!msg_opt) {
+      auto msg_opt = messages->pop(timeout - delta_time);
+      if (!msg_opt || session->shutdown_event->peek()) {
         break;
       }
 
@@ -2118,7 +2278,9 @@ namespace stream {
       return 0;
     }
 
-    BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    if (!session->shutdown_event->peek()) {
+      BOOST_LOG(error) << "Initial Ping Timeout"sv;
+    }
     return -1;
   }
 
@@ -2193,6 +2355,16 @@ namespace stream {
       return session.client_cert;
     }
 
+    std::optional<rtsp_stream::active_session_t> active_identity(session_t &session) {
+      if (session.state.load(std::memory_order_acquire) != state_e::RUNNING) {
+        return std::nullopt;
+      }
+      const auto age = std::chrono::steady_clock::now() - session.started_at;
+      return rtsp_stream::active_session_t {
+        session.client_cert, session.launch_session_id, std::chrono::duration_cast<std::chrono::milliseconds>(age).count()
+      };
+    }
+
     /**
      * @brief Stop the active streaming session and prevent new packets from being queued.
      */
@@ -2205,6 +2377,9 @@ namespace stream {
       }
 
       session.shutdown_event->raise(true);
+      // Wake handshake workers even when their UDP route never delivered a first ping.
+      session.video.initial_pings->stop();
+      session.audio.initial_pings->stop();
     }
 
     /**
@@ -2231,6 +2406,9 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
+      // A disconnected client may never have reached ENet to retire its RTSP key.
+      rtsp_stream::launch_session_clear(session.launch_session_id);
+
       // Reset input on session stop to avoid stuck repeated keys
       BOOST_LOG(debug) << "Resetting Input..."sv;
       input::reset(session.input);
@@ -2257,7 +2435,7 @@ namespace stream {
     /**
      * @brief Start the audio, video, and control workers for a streaming session.
      */
-    int start(session_t &session, const std::string &addr_string) {
+    int start(session_t &session, const boost::asio::ip::address &remote_address, const boost::asio::ip::address &local_address) {
       session.input = input::alloc(session.mail, session.input_session_id);
 
       session.broadcast_ref = broadcast.ref();
@@ -2265,8 +2443,12 @@ namespace stream {
         return -1;
       }
 
-      session.control.expected_peer_address = addr_string;
-      BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
+      // Audio pings can arrive before the ENet control handshake. Use the interface
+      // selected by RTSP before publishing the session or starting either media worker.
+      // A dual-stack Windows socket needs IP_PKTINFO for IPv4-mapped destinations.
+      session.localAddress = net::normalize_address(local_address);
+      session.control.expected_peer_address = remote_address.to_string();
+      BOOST_LOG(debug) << "Expecting incoming session connections from "sv << remote_address << " to "sv << session.localAddress;
 
       // Insert this session into the session list
       {
@@ -2274,11 +2456,10 @@ namespace stream {
         session.broadcast_ref->control_server._sessions->push_back(&session);
       }
 
-      auto addr = boost::asio::ip::make_address(addr_string);
-      session.video.peer.address(addr);
+      session.video.peer.address(remote_address);
       session.video.peer.port(0);
 
-      session.audio.peer.address(addr);
+      session.audio.peer.address(remote_address);
       session.audio.peer.port(0);
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
@@ -2286,7 +2467,8 @@ namespace stream {
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
 
-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
+      session.started_at = std::chrono::steady_clock::now();
+      session.state.store(state_e::RUNNING, std::memory_order_release);
 
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
@@ -2310,7 +2492,16 @@ namespace stream {
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
+      session->config.monitor.session_id = launch_session.id;
 
+      session->control.bitrate.requests = mail->event<video::bitrate_request_t>(mail::bitrate_request);
+      session->control.bitrate.results = mail->event<video::bitrate_result_t>(mail::bitrate_result);
+      session->control.framerate.requests = mail->event<video::framerate_request_t>(mail::framerate_request);
+      session->control.resolution.requests = mail->event<video::resolution_request_t>(mail::resolution_request);
+      session->control.framerate.results = mail->event<video::framerate_result_t>(mail::framerate_result);
+      session->control.resolution.results = mail->event<video::resolution_result_t>(mail::resolution_result);
+      session->control.cursor.requests = mail->event<video::cursor_request_t>(mail::cursor_request);
+      session->control.cursor.results = mail->event<video::cursor_result_t>(mail::cursor_result);
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);

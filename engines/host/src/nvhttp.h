@@ -330,6 +330,9 @@ namespace nvhttp {
    */
   bool unpair_client(std::string_view uuid);
 
+  // Revalidate the authenticated peer when its pending RTSP launch becomes a live session.
+  bool client_may_stream(std::string_view canonical_cert);
+
   /**
    * @brief Enable or disable a client.
    * @param uuid The UUID of the client.

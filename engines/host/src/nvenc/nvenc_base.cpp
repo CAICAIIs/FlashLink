@@ -667,6 +667,15 @@ namespace NVENC_NAMESPACE {
       return false;
     }
 
+    if (nvenc->nvEncReconfigureEncoder) {
+      dynamic_bitrate = get_encoder_cap(init_params.encodeGUID, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE);
+      live_config = enc_config;
+      live_init = init_params;
+      live_init.encodeConfig = &live_config;
+      live_framerate = client_config.framerate;
+      live_vbv_increase = config.vbv_percentage_increase;
+    }
+
     auto frame_size_format = stat_trackers::two_digits_after_decimal();
     BOOST_LOG(debug) << "NvEnc: requested encoded frame size "
                      << frame_size_format % (client_config.bitrate / 8. / client_config.framerate) << " kB";
@@ -677,7 +686,63 @@ namespace NVENC_NAMESPACE {
     return true;
   }
 
+  bool nvenc_base::supports_live_bitrate() const {
+    return encoder && live_init.encodeConfig && dynamic_bitrate;
+  }
+
+  bool nvenc_base::supports_live_framerate() {
+    if (!encoder || !live_init.encodeConfig) {
+      return false;
+    }
+    if (!dynamic_framerate.has_value()) {
+      // NVENC has no FPS capability bit. Probe the active hardware session at its
+      // existing (possibly fractional) rate. Each new target is validated again.
+      NV_ENC_RECONFIGURE_PARAMS probe = {.version = NV_ENC_RECONFIGURE_PARAMS_VER};
+      probe.reInitEncodeParams = live_init;
+      dynamic_framerate = !nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &probe));
+    }
+    return *dynamic_framerate;
+  }
+
+  bool nvenc_base::set_live_bitrate(int kbps) {
+    if (!supports_live_bitrate() || kbps <= 0 || live_framerate <= 0) {
+      return false;
+    }
+    return reconfigure_rate(kbps * 1000, live_framerate, false);
+  }
+
+  bool nvenc_base::set_live_framerate(int fps) {
+    return fps > 0 && supports_live_framerate() && reconfigure_rate(live_config.rcParams.averageBitRate, fps, true);
+  }
+
+  bool nvenc_base::reconfigure_rate(uint32_t bitrate, int fps, bool change_framerate) {
+    auto candidate = live_config;
+    candidate.rcParams.averageBitRate = bitrate;
+    if (candidate.rcParams.vbvBufferSize) {
+      const auto per_frame = candidate.rcParams.averageBitRate / fps;
+      candidate.rcParams.vbvBufferSize = per_frame + uint64_t(per_frame) * std::max(0, live_vbv_increase) / 100;
+    }
+    NV_ENC_RECONFIGURE_PARAMS update = {.version = NV_ENC_RECONFIGURE_PARAMS_VER};
+    update.reInitEncodeParams = live_init;
+    if (change_framerate) {
+      update.reInitEncodeParams.frameRateNum = fps;
+      update.reInitEncodeParams.frameRateDen = 1;
+    }
+    update.reInitEncodeParams.encodeConfig = &candidate;
+    if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &update))) {
+      BOOST_LOG(warning) << "NvEnc: rate reconfiguration failed: " << last_nvenc_error_string;
+      return false;
+    }
+    live_init.frameRateNum = update.reInitEncodeParams.frameRateNum;
+    live_init.frameRateDen = update.reInitEncodeParams.frameRateDen;
+    live_framerate = fps;
+    live_config = candidate;
+    return true;
+  }
+
   void nvenc_base::destroy_encoder() {
+    dynamic_framerate.reset();
+    live_init = {};
     if (output_bitstream) {
       if (nvenc_failed(nvenc->nvEncDestroyBitstreamBuffer(encoder, output_bitstream))) {
         BOOST_LOG(error) << "NvEnc: NvEncDestroyBitstreamBuffer() failed: " << last_nvenc_error_string;

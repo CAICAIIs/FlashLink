@@ -12,7 +12,7 @@
 ## 源码范围
 
 - `src/` 保存共用媒体、协议和输入实现，`src/platform/` 区分 Windows 与 macOS。保留 Windows 编码器、`tools/` 中的 Windows 服务、`src_assets/` 中的桌面图像、平台配置、着色器和 macOS 构建输入。未引入其他平台后端、上游网站、Web 管理前端、托盘依赖和发行打包工程。
-- `tests/` 只保留有独立运行入口的 [FlashLink 测试](tests/flashlink/)。上游未接入的单元测试可从导入提交或上表固定版本逐项恢复。后续移植 Windows 回归用例时应核对原始的音频、授权及视频测试。
+- `tests/` 只保留有独立运行入口的 [FlashLink 测试](tests/flashlink/)。上游未接入的单元测试可从导入提交或上表固定版本逐项恢复。Windows 音频、授权及视频回归用例已接入原生 CI。
 - `third-party/moonlight-common-c/` 只保留主机使用的协议子集和配套依赖。[客户端公共核心](../client-core/UPSTREAM.md) 基于 `8af4562a`，使用另一版本的 ENet 和 Reed-Solomon 实现。两侧的 `Input.h`、`Video.h` 字段及控制消息定义有差异。同步前应对照报文布局、RTSP 解析和纠错向量，避免整目录互换。
 
 [产品边界](README.md#产品边界) 记录了后续裁剪。导入后的主机删除了上游 Web 管理界面、系统托盘、自动端口映射、mDNS 广播、Windows 控制面板修改与自动安装音频驱动等路径。依赖同步时请检查这些已删除的路径是否被重新引入。
@@ -21,7 +21,7 @@
 
 FlashLink 维护 [CMake 入口](CMakeLists.txt)、[构建脚本](build.sh) 和 `cmake/` 下的双平台配置。构建直接读取仓内源码。[依赖清单](cmake/dependencies/flashlink.cmake) 记录 Simple-Web-Server、LizardByte 公共库、显示和输入库、Windows NVENC 编码头文件与手柄依赖、macOS TPCircularBuffer 的来源及 SHA-256。FFmpeg 预编译包来自 [build-deps v2026.910.121303](https://github.com/LizardByte/build-deps/releases/tag/v2026.910.121303)，按架构校验。依赖解压到构建目录的 `third-party/`。Boost 的系统查找与固定版本回退见 [Boost_Sunshine.cmake](cmake/dependencies/Boost_Sunshine.cmake)，系统库要求见 [构建说明](README.md)。分发前应核对实际链接的依赖、归档内或对应上游的许可文件与版权声明，并保留与产物匹配的源码和构建记录。
 
-当前阶段只建立独立编译基线。[Windows 运行时补丁](../../integrations/sunshine/live-settings.patch) 尚未迁入。本目录不改变 [Windows](../../crates/host-windows/build-sunshine.sh) 和 [macOS](../../crates/host-macos/build-sunshine.sh) 的现有发布入口。
+Windows 已迁入旧补丁中的会话内设置、配对授权、采集与音频路由、输入、UTF-8 路径和服务适配。迁移依据为 [9e309df 中保留的补丁](https://github.com/RicardoMin/FlashLink/blob/9e309df/integrations/sunshine/live-settings.patch)，已裁剪功能的相关差异未恢复。[Windows 构建](../../crates/host-windows/build-engine.sh) 直接读取本目录，打包仍使用固定摘要的上游 Lite ZIP 提供运行资源。[macOS 发布入口](../../crates/host-macos/build-sunshine.sh) 尚未切换。
 
 ## 同步上游
 
