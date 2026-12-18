@@ -2,6 +2,23 @@ name: Package Android APK
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-apk.yml'
+      - 'apps/android/**'
+      - 'apps/flashlink/**'
+      - 'engines/android-player/**'
+      - 'engines/client-core/**'
+      - 'crates/client/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tools/wan-probe/native/**'
+      - 'release/update-key.der'
+      - 'release/versions.json'
+      - 'release/wan-service.json'
+      - 'LICENSE'
+      - 'LICENSES/**'
 
 permissions:
   contents: read
@@ -37,7 +54,15 @@ jobs:
           flutter config --jdk-dir "$JAVA_HOME"
       - name: Build and verify the arm64 APK
         run: python3 apps/android/build.py --output build/ci-android
+      - name: Check that packaging left the engine and Android sources clean
+        run: |
+          changes=$(git status --porcelain --untracked-files=all -- apps/android engines/android-player engines/client-core)
+          if [[ -n "$changes" ]]; then
+            printf '%s\n' "$changes"
+            exit 1
+          fi
       - name: Upload debug APK
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: flashlink-android-arm64-debug

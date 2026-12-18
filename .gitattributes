@@ -5,3 +5,9 @@ crates/host-windows/build-sunshine.sh text eol=lf
 tools/wan-probe/server/configure-turn.sh text eol=lf
 tools/wan-probe/server/install-personal-turn.sh text eol=lf
 engines/client-core/** text eol=lf
+engines/android-player/** text=auto eol=lf
+engines/android-player/**/*.png binary
+engines/android-player/**/*.a binary
+engines/android-player/**/*.jar binary
+# Preserve the original CRLF blob for upstream comparisons.
+engines/android-player/app/src/main/res/values/styles.xml -text

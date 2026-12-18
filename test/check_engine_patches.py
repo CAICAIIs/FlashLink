@@ -1,4 +1,4 @@
-"""Apply the release patch series to the pinned upstream trees without a native build."""
+"""Check the local Android player or apply the Sunshine patch without a native build."""
 
 import argparse
 from pathlib import Path
@@ -12,10 +12,9 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_backup_rules(repository):
+def check_backup_rules(main):
     def xml(path):
-        source = subprocess.check_output(["git", "show", ":app/src/main/" + path], cwd=repository)
-        return ET.fromstring(source)
+        return ET.parse(main / path).getroot()
 
     android = "{http://schemas.android.com/apk/res/android}"
     application = xml("AndroidManifest.xml").find("application")
@@ -33,19 +32,21 @@ def check_backup_rules(repository):
             raise ValueError(f"Android {rules.tag} could transfer a device identity: {sorted(missing)}")
 
 
-def check_brand_icons(repository, brand):
-    """The patched upstream tree must not keep any Moonlight brand icon resource."""
-    tree = subprocess.check_output(["git", "write-tree"], cwd=repository, text=True).strip()
-    tracked = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", tree, "app/src/main/res"],
-                                      cwd=repository, text=True).split()
-    leftovers = sorted({path for path in tracked if Path(path).stem in brand})
-    if leftovers:
-        raise ValueError(f"The patched Moonlight tree still ships brand icon resources: {leftovers}")
+def check_android_player(build):
+    main = build["PLAYER"] / "app/src/main"
+    check_backup_rules(main)
+    for source in (main, build["ANDROID"] / "src/main"):
+        icons = sorted(path for path in (source / "res").rglob("*")
+                       if path.is_file() and path.stem in build["MOONLIGHT_BRAND_RESOURCES"])
+        if icons:
+            raise ValueError(f"The Android sources still ship Moonlight brand icons: {icons}")
 
-
-def check_moonlight_tree(repository, brand):
-    check_backup_rules(repository)
-    check_brand_icons(repository, brand)
+    jni = main / "jni"
+    if (jni / "moonlight-core/moonlight-common-c").exists() or any(jni.rglob("Limelight.h")):
+        raise ValueError("Android must use engines/client-core instead of a nested client core")
+    for notice in (*build["PLAYER_NOTICES"].values(), *build["CORE_NOTICES"].values()):
+        if not notice.is_file() or not notice.stat().st_size:
+            raise ValueError(f"Missing Android engine notice: {notice}")
 
 
 def string_pool(strings):
@@ -111,7 +112,7 @@ def check_brand_resources(build):
         raise ValueError("The brand resource guard must report brand entries of brand resource types")
 
 
-def check_series(origin, revision, patches, verify=None):
+def check_series(origin, revision, patches):
     with tempfile.TemporaryDirectory() as repository:
         def git(*args, **kwargs):
             subprocess.run(["git", *args], cwd=repository, check=True, **kwargs)
@@ -122,28 +123,20 @@ def check_series(origin, revision, patches, verify=None):
         for patch in patches:
             print(f"Checking {patch.name} against {revision[:12]}", flush=True)
             git("apply", "--cached", "-", input=patch.read_bytes().replace(b"\r\n", b"\n"))
-        if verify:
-            verify(repository)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["sunshine", "moonlight"])
+    parser.add_argument("engine", choices=["sunshine", "android"])
     args = parser.parse_args()
     if args.engine == "sunshine":
         bundle = runpy.run_path(str(ROOT / "crates/host-windows/bundle.py"))
         check_series("https://github.com/SunshineStream/Sunshine.git", bundle["ENGINE_COMMIT"],
                      [bundle["ENGINE_PATCH"]])
     else:
-        android = ROOT / "apps/android"
-        build = runpy.run_path(str(android / "build.py"))
-        check_series(build["ORIGIN"], build["PIN"],
-                     [android / "moonlight-v12.1.patch", android / "moonlight-live-settings.patch"],
-                     verify=lambda repo: check_moonlight_tree(repo, build["MOONLIGHT_BRAND_RESOURCES"]))
+        build = runpy.run_path(str(ROOT / "apps/android/build.py"))
+        check_android_player(build)
         check_brand_resources(build)
-        for notice in build["CORE_NOTICES"].values():
-            if not notice.is_file() or not notice.stat().st_size:
-                raise ValueError(f"Missing client core notice: {notice}")
 
 
 if __name__ == "__main__":

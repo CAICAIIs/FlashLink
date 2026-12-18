@@ -32,7 +32,7 @@ flowchart LR
 | Windows 主机 | Rust 通过本机回环 NDJSON 桥接 Flutter 控制面板，并保留 Win32 主窗口作为界面缺失时的回退。就绪检查涵盖引擎子进程、GameStream 服务和仅本机可用的 HTTPS 管理接口。Job Object 随主机退出清理本次启动的引擎子进程。 | [主机编排](../crates/host-windows/src/service.rs)、[界面桥接](../crates/host-windows/src/ui_bridge.rs)、[本机管理](../crates/host-windows/src/management.rs) |
 | Windows 媒体引擎 | Sunshine 采集 Windows 桌面及系统声音，选择可用编码器，发送加密串流并执行回传输入。专用配置只发布名为 `Desktop` 的桌面入口。 | [引擎配置](../crates/host-windows/src/profile.rs) |
 | Android 界面与状态 | Flutter 展示附近设备、处理刷新和播放设置。Dart 调用 Rust 的 C ABI 校验目标并分配连接编号；同时只允许一个活动的播放器打开请求，重复点击和旧回调按编号处理。 | [Flutter 控制器](../apps/flashlink/lib/connection.dart)、[Rust C ABI](../crates/client/include/flashlink_client.h) |
-| Android 原生串流 | Java 适配器通过平台通道接收设备选择，负责发现、初次确认、查找已配对主机及启动桌面。Moonlight 完成协议握手、原生视频解码、声音播放和输入回传。媒体帧直接进入原生管线。 | [Android 宿主](../apps/android/src/main/java/com/limelight/FlashLinkActivity.java)、[会话入口](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java)、[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch) |
+| Android 原生串流 | Java 适配器通过平台通道接收设备选择，负责发现、初次确认、查找已配对主机及启动桌面。FlashLink 播放器与客户端公共核心完成协议握手、视频解码、声音播放和输入回传。媒体帧直接进入原生管线。 | [Android 宿主](../apps/android/src/main/java/com/limelight/FlashLinkActivity.java)、[会话入口](../apps/android/src/main/java/com/limelight/FlashLinkSessionActivity.java)、[Android 播放器](../engines/android-player/README.md) |
 
 ## 从发现到直连
 
@@ -105,7 +105,7 @@ Windows Desktop Duplication 在静止桌面上也会用缓存的画面重新合�
 
 ## 外设输入链路（Android 控制端）
 
-蓝牙 / USB 键盘、鼠标和手柄由内嵌的 Moonlight 播放器处理，FlashLink 在集成补丁里修正了三类问题。[Moonlight 集成补丁](../apps/android/moonlight-v12.1.patch)
+蓝牙 / USB 键盘、鼠标和手柄由 FlashLink 原生播放器处理，Android 输入适配层针对三类问题做了调整。[Android 播放器](../engines/android-player/README.md)
 
 **鼠标。** `Game.handleMotionEvent` 原本在指针捕获未生效时直接吞掉所有鼠标事件，包括按键和滚轮。现在未捕获时只记录一次告警并继续处理：坐标模式按设备能力决定并记住，能上报相对轴的设备一律按相对位移转发，鼠标静止时只发按键和滚轮而不会先发一次绝对坐标；不能上报相对轴的设备依次尝试设备坐标范围、笔事件和视图坐标，Activity 级事件（`view == null`）改用窗口坐标映射到视频区域。`AndroidNativePointerCaptureProvider` 只跳过非外部的触屏设备，外部复合外设（例如带触控板的蓝牙键盘）可以正常捕获；`requestPointerCapture()` 被拒绝时记录日志并最多重试 4 次，`isCapturingActive()` 只在视图真正持有捕获时返回真。
 
@@ -151,4 +151,4 @@ Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译定制�
 
 Android 与 Windows 播放器直接编译 [FlashLink 客户端公共核心](../engines/client-core/README.md)。两个平台共用建流、加密控制消息、端口偏移、音视频收包和纠错实现。Android 通过 [NDK 构建](../engines/client-core/Android.mk) 将静态库链接进 JNI，Windows 通过 [CMake](../tools/win-player/CMakeLists.txt) 将其链接进播放器。平台各自负责解码、渲染和输入适配。
 
-[Android 构建脚本](../apps/android/build.py) 继续对固定版本的 Moonlight Android `v12.1` 外壳应用两份补丁，将 Flutter AAR、Rust 动态库和 JNI 库打进同一个 APK。客户端公共核心与配套 ENet 直接来自仓库，修改协议时无需重建外壳补丁。
+[Android 构建脚本](../apps/android/build.py) 直接编译[仓内播放器](../engines/android-player/README.md)。产品 Java 和资源仍在 `apps/android/`，与播放器使用同一个 Gradle 应用模块。JNI 只链接 `engines/client-core/` 中的公共核心。Flutter AAR、Rust 客户端和 WAN 桥随包发布，生成的配置、许可和原生库按 ABI 与构建类型隔离。

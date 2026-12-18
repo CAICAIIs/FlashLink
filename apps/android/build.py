@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the arm64 Android app with Flutter, the Rust session manager and Moonlight."""
+"""Build FlashLink for Android from the in-tree player, client core, Rust and Flutter."""
 
 import argparse
 import hashlib
@@ -18,7 +18,7 @@ import zipfile
 
 ANDROID = Path(__file__).resolve().parent
 ROOT = ANDROID.parents[1]
-PIN = "1b1b100e63e8ffcf1496e324ff7b57ee9f2db2a9"
+PLAYER = ROOT / "engines/android-player"
 CLIENT_CORE = ROOT / "engines/client-core"
 CORE_NOTICES = {
     "client-core-GPLv3.txt": CLIENT_CORE / "LICENSE.txt",
@@ -26,7 +26,6 @@ CORE_NOTICES = {
     "client-core-ReedSolomon.txt": CLIENT_CORE / "reedsolomon/LICENSE",
     "client-core-UPSTREAM.md": CLIENT_CORE / "UPSTREAM.md",
 }
-ORIGIN = "https://github.com/moonlight-stream/moonlight-android.git"
 MODULE = ROOT / "apps/flashlink"
 ANDROID_TARGETS = {
     "arm64-v8a": ("aarch64-linux-android", "android-arm64", "arm64"),
@@ -34,6 +33,16 @@ ANDROID_TARGETS = {
 }
 RELEASE_CERT_SHA256 = "aed857abe3a382a0d61111bc9f69df5edcff7ee1f73027a28d773816c52f6bbf"
 PLEX_LICENSE = ROOT / "LICENSES/IBM-Plex-OFL-1.1.txt"
+PLAYER_NOTICES = {
+    "FlashLink-GPLv3.txt": ROOT / "LICENSE",
+    "FlashLink-MIT.txt": ROOT / "LICENSES/FlashLink-MIT.txt",
+    PLEX_LICENSE.name: PLEX_LICENSE,
+    "Moonlight-GPLv3.txt": PLAYER / "LICENSE.txt",
+    "FlashLink-Moonlight.txt": ANDROID / "NOTICE.txt",
+    "android-player-UPSTREAM.md": PLAYER / "UPSTREAM.md",
+    "android-player-OpenSSL.txt": PLAYER / "licenses/OpenSSL.txt",
+    "android-player-Opus.txt": PLAYER / "licenses/Opus.txt",
+}
 DEFAULT_WAN_CONFIG = ROOT / "release/wan-service.json"
 
 
@@ -42,66 +51,27 @@ def run(args, cwd, env=None):
     subprocess.run(list(map(str, args)), cwd=cwd, env=env, check=True)
 
 
-def check_revision(host):
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=host, text=True).strip()
-    if revision != PIN:
-        raise ValueError(f"Unexpected Moonlight revision {revision}; expected {PIN}.")
+def verify_player_libraries(abi):
+    # Only prebuilt dependencies are pinned. Player and client-core sources are editable.
+    pins = json.loads((PLAYER / "prebuilt.json").read_text(encoding="utf-8"))[abi]
+    native = PLAYER / "app/src/main/jni/moonlight-core"
+    for name, path in (("libcrypto.a", "openssl"), ("libopus.a", "libopus")):
+        library = native / path / abi / name
+        if hashlib.sha256(library.read_bytes()).hexdigest() != pins[name]:
+            raise ValueError(f"Unexpected {abi} dependency: {library}")
 
 
-def apply_patch(host, patch, *options):
-    # Git for Windows can check patch files out as CRLF. A blank context line
-    # must end in LF for "git apply" to recognize the next hunk.
-    subprocess.run(["git", "apply", *options, "-"], cwd=host, input=patch, check=True)
-
-
-def verify_patches(host, *patches):
-    # Later integration patches can refine code added by an earlier one. Compare
-    # the cached source to the complete ordered patch series in a temporary index.
-    with tempfile.TemporaryDirectory() as tmp:
-        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        subprocess.run(["git", "read-tree", "HEAD"], cwd=host, env=env, check=True)
-        for patch in patches:
-            subprocess.run(["git", "apply", "--cached", "-"], cwd=host, env=env, input=patch, check=True)
-        paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "-z"],
-                                        cwd=host, env=env).decode().split("\0")
-        subprocess.run(["git", "diff", "--exit-code", "--quiet", "--", *filter(None, paths)],
-                       cwd=host, env=env, check=True)
-
-
-def prepare(output, origin, wan_config=DEFAULT_WAN_CONFIG):
-    # Only the Android shell is cached. ndk-build reads the shared core in place.
-    android_patch, bridge_patch = [
-        (ANDROID / name).read_bytes().replace(b"\r\n", b"\n") for name in
-        ("moonlight-v12.1.patch", "moonlight-live-settings.patch")]
-    suffix = hashlib.sha256(android_patch + bridge_patch).hexdigest()[:16]
-    host = output / f"moonlight-{PIN[:8]}-{suffix}"
-    output.mkdir(parents=True, exist_ok=True)
-    if host.exists():
-        if not (host / ".git/flashlink-generated").is_file():
-            raise ValueError(f"Unmanaged source directory: {host}. Choose another --output.")
-        check_revision(host)
-        verify_patches(host, android_patch, bridge_patch)
-    else:
-        with tempfile.TemporaryDirectory(dir=output) as tmp:
-            checkout = Path(tmp) / "moonlight"
-            run(["git", "clone", "--depth", "1", "--branch", "v12.1", origin, checkout], ROOT)
-            check_revision(checkout)
-            apply_patch(checkout, android_patch)
-            apply_patch(checkout, bridge_patch)
-            (checkout / ".git/flashlink-generated").touch()
-            checkout.rename(host)
-    assets = host / "app/src/main/assets/licenses"
-    assets.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "LICENSE", assets / "FlashLink-GPLv3.txt")
-    shutil.copy2(ROOT / "LICENSES/FlashLink-MIT.txt", assets)
-    shutil.copy2(PLEX_LICENSE, assets)
-    shutil.copy2(host / "LICENSE.txt", assets / "Moonlight-GPLv3.txt")
-    shutil.copy2(ANDROID / "NOTICE.txt", assets / "FlashLink-Moonlight.txt")
-    for name, source in CORE_NOTICES.items():
-        shutil.copy2(source, assets / name)
-    shutil.copy2(ROOT / "release/update-key.der", assets.parent / "flashlink-update-key.der")
-    shutil.copy2(wan_config, assets.parent / "wan-service.json")
-    return host
+def prepare(output, abi, variant, wan_config=DEFAULT_WAN_CONFIG):
+    verify_player_libraries(abi)
+    # Keep generated files outside the source sets shared by all checkouts and ABIs.
+    work = output / "player" / abi / variant
+    assets = work / "generated/assets"
+    (assets / "licenses").mkdir(parents=True, exist_ok=True)
+    for name, source in {**PLAYER_NOTICES, **CORE_NOTICES}.items():
+        shutil.copy2(source, assets / "licenses" / name)
+    shutil.copy2(ROOT / "release/update-key.der", assets / "flashlink-update-key.der")
+    shutil.copy2(wan_config, assets / "wan-service.json")
+    return work
 
 
 def android_ndk(rust_target):
@@ -124,6 +94,17 @@ def flutter_artifact(repo):
     pom = ET.parse(poms[0]).getroot()
     coordinates = ":".join(pom.findtext(f"{{*}}{key}") for key in ("groupId", "artifactId", "version"))
     return coordinates, poms[0].with_suffix(".aar")
+
+
+def check_native_libraries(apk, abi):
+    required = {"libflutter.so", "libapp.so", "libflashlink_client.so", "libmoonlight-core.so", "libwan_bridge.so"}
+    libraries = {name for name in apk.namelist() if name.startswith("lib/") and name.endswith(".so")}
+    missing = {f"lib/{abi}/{name}" for name in required} - libraries
+    if missing:
+        raise ValueError(f"Incomplete APK. Missing native libraries: {sorted(missing)}")
+    other = sorted(name for name in libraries if not name.startswith(f"lib/{abi}/"))
+    if other:
+        raise ValueError(f"Unexpected ABI in {abi} APK: {other}")
 
 
 def check_flutter_payload(compiler, aar, apk, abi):
@@ -278,7 +259,9 @@ def sign_release(apk, config, destination, official):
         signed.replace(destination)
 
 
-def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG):
+def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG):
+    variant = "release" if signing_config else "debug"
+    work = prepare(output, abi, variant, wan_config)
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
     compiler, version = android_ndk(rust_target)
     rust_env = os.environ.copy()
@@ -286,7 +269,7 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
     target = output / "cargo"
     run(["cargo", "build", "--locked", "--release", "--target", rust_target,
          "--target-dir", target, "-p", "flashlink-client"], ROOT, rust_env)
-    libs = host / "app/src/main/jniLibs" / abi
+    libs = work / "generated/jniLibs" / abi
     libs.mkdir(parents=True, exist_ok=True)
     shutil.copy2(target / rust_target / "release/libflashlink_client.so", libs)
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"])
@@ -303,7 +286,7 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
     run(["cmake", "--build", bridge, "--target", "wan_bridge", "--parallel", "4"], ROOT)
     shutil.copy2(bridge / "wan_bridge", libs / "libwan_bridge.so")
     notices = bridge / "wan-licenses"
-    shutil.copytree(notices, host / "app/src/main/assets/licenses/wan", dirs_exist_ok=True)
+    shutil.copytree(notices, work / "generated/assets/licenses/wan", dirs_exist_ok=True)
 
     flutter = os.environ.get("FLUTTER_BIN") or shutil.which("flutter")
     if not flutter:
@@ -312,33 +295,27 @@ def build(output, host, signing_config=None, official=False, abi="arm64-v8a", wa
          f"--target-platform={flutter_target}"], MODULE)
     repo = MODULE / "build/host/outputs/repo"
     artifact, aar = flutter_artifact(repo)
-    gradle = host / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    variant = "release" if signing_config else "debug"
+    gradle = PLAYER / ("gradlew.bat" if os.name == "nt" else "gradlew")
     product = json.loads((ROOT / "release/versions.json").read_text(encoding="utf-8"))["android"]
-    run([gradle, f":app:assembleNonRoot{variant.title()}", f"-PflashlinkNdkVersion={version}",
+    run([gradle, "--project-cache-dir", work / "gradle-cache", f"-PflashlinkWork={work.as_posix()}",
+         f":app:assembleNonRoot{variant.title()}", f"-PflashlinkNdkVersion={version}",
          f"-PflashlinkVersionName={product['version']}", f"-PflashlinkVersionCode={product['build']}", f"-PflashlinkAbi={abi}",
          f"-PflashlinkJavaSrc={ANDROID / 'src/main/java'}", f"-PflashlinkClientCore={CLIENT_CORE.as_posix()}",
-         f"-PflashlinkFlutterArtifact={artifact}", f"-PflashlinkFlutterRepo={repo}"], host)
+         f"-PflashlinkFlutterArtifact={artifact}", f"-PflashlinkFlutterRepo={repo}"], PLAYER)
     suffix = "-unsigned" if signing_config else ""
-    apk = host / f"app/build/outputs/apk/nonRoot/{variant}/app-nonRoot-{variant}{suffix}.apk"
+    apk = work / f"app/outputs/apk/nonRoot/{variant}/app-nonRoot-{variant}{suffix}.apk"
     with zipfile.ZipFile(apk) as package:
-        required = {"libflutter.so", "libapp.so", "libflashlink_client.so", "libmoonlight-core.so", "libwan_bridge.so"}
-        missing = [name for name in required if f"lib/{abi}/{name}" not in package.namelist()]
-        if missing:
-            raise ValueError("Incomplete APK. Missing native libraries: " + ", ".join(missing))
+        check_native_libraries(package, abi)
         if package.read("assets/flashlink-update-key.der") != (ROOT / "release/update-key.der").read_bytes():
             raise ValueError("APK update verification key does not match this release")
         if package.read("assets/wan-service.json") != wan_config.read_bytes():
             raise ValueError("APK WAN service config does not match this release")
-        for name, source in CORE_NOTICES.items():
+        for name, source in {**PLAYER_NOTICES, **CORE_NOTICES}.items():
             if package.read(f"assets/licenses/{name}") != source.read_bytes():
-                raise ValueError(f"APK client core notice mismatch: {name}")
+                raise ValueError(f"APK license or source notice mismatch: {name}")
         for notice in notices.glob("*.txt"):
             if package.read(f"assets/licenses/wan/{notice.name}") != notice.read_bytes():
                 raise ValueError(f"APK WAN license mismatch: {notice.name}")
-        font_notice = f"assets/licenses/{PLEX_LICENSE.name}"
-        if font_notice not in package.namelist() or package.read(font_notice) != PLEX_LICENSE.read_bytes():
-            raise ValueError("APK is missing the complete IBM Plex copyright and font license")
         if "resources.arsc" not in package.namelist():
             raise ValueError("APK is missing its resource table")
         leftovers = moonlight_brand_resources(package.read("resources.arsc"))
@@ -361,9 +338,7 @@ def main():
     signing.add_argument("--sign-verification-apk", type=Path, metavar="TEMPLATE.apk",
                          help="Sign a verification APK supplied by a developer portal with the official release key.")
     parser.add_argument("--prepare-only", action="store_true",
-                        help="Apply and verify integration against the pinned host; skip compilation.")
-    parser.add_argument("--upstream", default=ORIGIN,
-                        help="Clone source (may be a local Moonlight git mirror containing tag v12.1).")
+                        help="Verify player dependencies and stage assets without compiling.")
     parser.add_argument("--abi", choices=tuple(ANDROID_TARGETS), default="arm64-v8a",
                         help="Build for a phone (default) or an x86_64 development emulator.")
     parser.add_argument("--output", type=Path,
@@ -396,12 +371,12 @@ def main():
         print(f"Signed verification APK: {signed}")
         return
     output = (args.output or ROOT / "build/android").resolve()
-    host = prepare(output, args.upstream, wan_config)
     if args.prepare_only:
-        print(f"Patched Moonlight {PIN} in {host}")
+        work = prepare(output, args.abi, "release" if args.release else "debug", wan_config)
+        print(f"Prepared Android player inputs in {work}")
     else:
         official = args.release and args.output is None
-        apk = build(output, host, signing_config, official, args.abi, wan_config)
+        apk = build(output, signing_config, official, args.abi, wan_config)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 

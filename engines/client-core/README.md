@@ -29,7 +29,7 @@ cmake --build target/win-player-build --config Release --target flashlink-player
 python tools/win-player/test_encrypted_rtsp.py target/win-player-build/Release/flashlink-player.exe
 ```
 
-Android 按[项目构建说明](../../docs/usage.md#从源码构建)准备开发环境后运行 `python apps/android/build.py --output build/android-test`。构建脚本将公共核心路径交给 [NDK](Android.mk)，静态库链接进 `libmoonlight-core.so`。播放器外壳仍由 `apps/android` 下的补丁生成。修改核心后重新执行同一条构建命令即可，无需清理外壳缓存。
+Android 按[项目构建说明](../../docs/usage.md#从源码构建)准备开发环境后运行 `python apps/android/build.py --output build/android-test`。构建脚本将公共核心路径交给 [NDK](Android.mk)，静态库链接进 `libmoonlight-core.so`。[Android 播放器](../android-player/README.md)直接编译仓内源码。修改核心后重新执行同一条构建命令即可。
 
 ## 同步上游
 

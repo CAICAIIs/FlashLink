@@ -58,7 +58,9 @@ jobs:
           fetch-depth: 2
           sparse-checkout: |
             apps/android
+            engines/android-player
             engines/client-core
+            LICENSES
             crates
             integrations/sunshine
             release
@@ -77,22 +79,29 @@ jobs:
           for test in "${tests[@]}"; do
             java -ea -cp "$classes" "com.limelight.$(basename "$test" .java)"
           done
+      - name: Test Android decoder frame pacing on the JVM
+        run: |
+          player=engines/android-player/app/src
+          classes="$RUNNER_TEMP/player-tests"
+          mkdir -p "$classes"
+          javac --release 17 -encoding UTF-8 -sourcepath "$player/main/java" -d "$classes" \
+            "$player/test/java/com/limelight/binding/video/OutputFrameQueueTest.java"
+          java -ea -cp "$classes" com.limelight.binding.video.OutputFrameQueueTest
       - name: Test the shared client core
         run: |
           cmake -S engines/client-core/tests -B target/client-core-tests -DCMAKE_BUILD_TYPE=Release
           cmake --build target/client-core-tests --parallel 4
           ctest --test-dir target/client-core-tests --output-on-failure
-      - name: Check changed streaming engine patches
+      - name: Check the local Android player and packaging
         run: |
-          changed() {
-            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
-              ! git diff --quiet HEAD^1 HEAD -- "$@" test/check_engine_patches.py .github/workflows/development.yml
-          }
-          if changed integrations/sunshine crates/host-windows/build-sunshine.sh crates/host-windows/bundle.py; then
+          python3 test/check_engine_patches.py android
+          python3 -m unittest discover -s apps/android -p test_build.py
+      - name: Check the Sunshine patch when its inputs change
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- \
+            integrations/sunshine crates/host-windows/build-sunshine.sh crates/host-windows/bundle.py \
+            test/check_engine_patches.py .github/workflows/development.yml; then
             python3 test/check_engine_patches.py sunshine
-          fi
-          if changed apps/android/build.py 'apps/android/*.patch'; then
-            python3 test/check_engine_patches.py moonlight
           fi
       - name: Test update manifest validation
         run: python3 -m unittest discover -s release -p test_prepare.py

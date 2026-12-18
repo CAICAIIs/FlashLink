@@ -47,7 +47,7 @@
 | **自建服务器（可选）** | Linux x64（Ubuntu 22.04 / Debian 12+） | `FlashLink-Server-linux-x64.tar.gz` · [部署信令或个人中继](tools/wan-probe/README.md#自建信令服务器) |
 
 > [!NOTE]
-> Windows 端内置基于 Sunshine 二次开发的串流引擎和防窥驱动，Android 端内置 Moonlight 播放器。电脑已有 Sunshine 时可共存。
+> Windows 端内置基于 Sunshine 二次开发的串流引擎和防窥驱动，Android 端内置基于 Moonlight Android 的 FlashLink 播放器。电脑已有 Sunshine 时可共存。
 
 1. **在电脑上**双击 `FlashLink-Windows-x64.exe`。看到[安装向导](docs/usage.md#安装-windows-主机)后，选择目录、快捷方式和开机自启选项，确认 Windows 管理员授权，完成后打开主机。便携版请完整解压 ZIP，运行 `FlashLink.exe`。等主机显示「已就绪」。
 2. **局域网首次配对**：同一局域网打开 Android 端，在「我的设备」选择电脑（搜不到可点 `+` 手动填 IPv4）。
@@ -156,6 +156,7 @@
 
 * [使用说明（docs/usage.md）](docs/usage.md) — 配对、跨网连接、手势表、防窥、排查、卸载与[从源码构建](docs/usage.md#从源码构建)
 * [跨网与服务端部署（tools/wan-probe/README.md）](tools/wan-probe/README.md) — 自建信令服务器与个人 TURN 中继部署指南
+* [Android 播放器（engines/android-player）](engines/android-player/README.md) — 原生解码、帧同步、音频和输入
 * [客户端公共核心（engines/client-core）](engines/client-core/README.md) — Android 和 Windows 控制端共用的协议源码及测试
 * [技术架构（docs/architecture.md）](docs/architecture.md) — 双端模块、协议与会话控制说明
 * [发布流程（docs/releasing.md）](docs/releasing.md) — 版本管理与签名清单发布流程

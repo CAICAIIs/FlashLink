@@ -10,7 +10,7 @@ Windows 控制端可通过跨网配对码连接另一台 Windows 电脑，也可
 | Windows 控制端 | Windows 10/11 x64 | 与被控电脑使用相同的 Windows 版 FlashLink |
 | 手机或平板 | Android 7.0 及以上，arm64 | [Android 正式签名 APK](../install/FlashLink-Android-arm64.apk?raw=true) |
 
-将 EXE 和 APK 分别复制到对应设备。Windows 单文件 EXE 和便携 ZIP 均内含基于 Sunshine 二次开发的 **FlashLink 串流引擎**（`FlashLinkStream.exe`）和防窥显示驱动，安卓应用内含 Moonlight。若使用便携 ZIP，请先完整解压，再双击其中的 `FlashLink.exe`。从 Git 克隆项目的开发者可以按下方步骤生成安装包。
+将 EXE 和 APK 分别复制到对应设备。Windows 单文件 EXE 和便携 ZIP 均内含基于 Sunshine 二次开发的 **FlashLink 串流引擎**（`FlashLinkStream.exe`）和防窥显示驱动，安卓应用内置基于 Moonlight Android 的 FlashLink 播放器。若使用便携 ZIP，请先完整解压，再双击其中的 `FlashLink.exe`。从 Git 克隆项目的开发者可以按下方步骤生成安装包。
 
 电脑上已有 Sunshine 时，可以让它继续运行。FlashLink 使用自己的配对记录和显示恢复目录，启动时会选择可用端口。手机和平板在 FlashLink 的「我的设备」中选择电脑即可。
 
@@ -393,6 +393,8 @@ python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunsh
 ### Android 控制端
 
 Android 构建使用 Flutter 3.38.9、JDK 17、Rust、Python 3 和 Git。Android SDK 需包含 Platform 36、Build Tools 35.0.0 和 36.0.0、NDK 28.2.13676358、CMake 3.22.1。设置 `ANDROID_HOME` 和 `JAVA_HOME`，并确保可以调用 `flutter`。
+
+[Android 播放器](../engines/android-player/README.md)和[公共协议核心](../engines/client-core/README.md)直接从仓库编译。修改 Java、JNI、资源或公共核心后，重复运行相同的构建命令即可。
 
 跨网传输组件还需要在 PATH 中提供 CMake 3.24 或更高版本和 Ninja。首次配置会下载固定版本的原生依赖。在 x86_64 模拟器上测试时，安装 Rust 目标 `x86_64-linux-android`，再运行 `python apps/android/build.py --abi x86_64 --output build/android-emulator`。
 

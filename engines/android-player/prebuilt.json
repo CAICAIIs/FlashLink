@@ -1,0 +1,10 @@
+{
+  "arm64-v8a": {
+    "libopus.a": "02cb7f5053006f259238357ab7c404fa019f854aabd72c524211370ce20be1a2",
+    "libcrypto.a": "46a39544ba1a6097a8adcec432978bb9c2efedef4f80117a7081942a87881aaa"
+  },
+  "x86_64": {
+    "libopus.a": "a30cbc1682d23fa63171e03e79056f58e1a938faab37460e818f0192c629fb82",
+    "libcrypto.a": "5c28662d7d8e3afeecdebebe87a6bfa75c6a6a8e5139f74e7383ee4cf3603675"
+  }
+}

@@ -9,10 +9,11 @@ and nlohmann/json. Their license notices are included in assets/licenses/wan/.
 The bundled IBM Plex Sans SC and IBM Plex Mono fonts are distributed under
 the SIL Open Font License 1.1. See assets/licenses/IBM-Plex-OFL-1.1.txt for
 the IBM copyright notice and the complete license.
-FlashLink source, patches and build instructions are in the same repository
+FlashLink source and build instructions are in the same repository
 revision as the APK in install/ at https://github.com/RicardoMin/FlashLink.
 
-FlashLink Android integrates Moonlight Android v12.1 (GPLv3).
+The in-tree FlashLink player derives from Moonlight Android v12.1 (GPLv3).
+See android-player-UPSTREAM.md, android-player-OpenSSL.txt and android-player-Opus.txt.
 Upstream source and copyright notices:
 https://github.com/moonlight-stream/moonlight-android/tree/1b1b100e63e8ffcf1496e324ff7b57ee9f2db2a9
 FlashLink's shared client core in engines/client-core/ is based on moonlight-common-c:
@@ -35,11 +36,13 @@ renderer pacing updates and seamless display refresh requests on Android.
 2026-12-12: replace the Moonlight settings entry with FlashLink playback,
 peripheral and advanced preferences shared with the in-stream controls.
 2026-12-13: build the shared FlashLink client core directly from engines/client-core/,
-including live controls, port offsets and the RTSP length fix. The Android shell
-patches and build script remain under apps/android/. See assets/licenses/client-core-UPSTREAM.md
+including live controls, port offsets and the RTSP length fix. The product code and
+build script remain under apps/android/. See assets/licenses/client-core-UPSTREAM.md
 for source revisions, and client-core-GPLv3.txt, client-core-ENet.txt and
 client-core-ReedSolomon.txt in the same directory for license texts.
 FlashLink also supports adaptive H.264 resolution changes and confirms the new
 dimensions when a decoded output buffer is submitted to the display.
+FlashLink maintains the player in engines/android-player. Balanced pacing uses
+a bounded two-slot frame queue. Audio backlog checks share one JNI sample.
 Distributors of the combined APK should provide the complete corresponding source
 and build scripts for the exact binary with the distribution.

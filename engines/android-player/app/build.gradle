@@ -1,0 +1,118 @@
+apply plugin: 'com.android.application'
+
+def work = file(project.property('flashlinkWork'))
+layout.buildDirectory.set(new File(work, 'app'))
+
+android {
+    sourceSets.main.assets.srcDir(new File(work, 'generated/assets'))
+    sourceSets.main.jniLibs.srcDir(new File(work, 'generated/jniLibs'))
+    ndkVersion project.property("flashlinkNdkVersion")
+    sourceSets.main.java.srcDir(project.property("flashlinkJavaSrc"))
+    sourceSets.main.res.srcDir(new File(project.property("flashlinkJavaSrc"), "../res"))
+    packagingOptions.jniLibs.useLegacyPackaging = true
+
+    compileSdk 36
+
+    namespace 'com.limelight'
+
+    defaultConfig {
+        minSdk 24
+        ndk { abiFilters project.findProperty("flashlinkAbi") ?: "arm64-v8a" }
+        externalNativeBuild {
+            ndkBuild {
+                arguments("FLASHLINK_CLIENT_CORE=" + project.property("flashlinkClientCore"))
+            }
+        }
+        targetSdk 34
+
+        versionName project.property("flashlinkVersionName") + "-dev"
+        versionCode = project.property("flashlinkVersionCode").toInteger()
+
+        // Generate native debug symbols to allow Google Play to symbolicate our native crashes
+        ndk.debugSymbolLevel = 'FULL'
+    }
+
+    flavorDimensions.add("root")
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    productFlavors {
+        nonRoot {
+            applicationId "dev.flashlink.demo"
+            dimension "root"
+            buildConfigField "boolean", "ROOT_BUILD", "false"
+        }
+    }
+
+    compileOptions {
+        encoding "UTF-8"
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    lint {
+        disable 'MissingTranslation'
+        lintConfig file('lint.xml')
+    }
+
+    bundle {
+        language {
+            // Avoid splitting by language, since we allow users
+            // to manually switch language in settings.
+            enableSplit = false
+        }
+        density {
+            // FIXME: This should not be necessary but we get
+            // weird crashes due to missing drawable resources
+            // when this split is enabled.
+            enableSplit = false
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            resValue "string", "app_label", "FlashLink"
+
+            minifyEnabled false
+        }
+        release {
+            resValue "string", "app_label", "FlashLink"
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    externalNativeBuild {
+        ndkBuild {
+            path "src/main/jni/Android.mk"
+            buildStagingDirectory new File(work, 'native')
+        }
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType('release')) { variant ->
+    // Assign the public FlashLink identity only to the distributed non-root variant.
+    if (variant.name == 'nonRootRelease') {
+        variant.applicationId.set('io.github.ricardomin.flashlink')
+        variant.outputs.each { output ->
+            output.versionName.set(project.property("flashlinkVersionName").toString())
+            output.versionCode.set(project.property("flashlinkVersionCode").toInteger())
+        }
+    }
+}
+
+dependencies {
+    implementation project.property('flashlinkFlutterArtifact')
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'org.bouncycastle:bcprov-jdk15on:1.70'
+    implementation 'org.bouncycastle:bcpkix-jdk15on:1.70'
+    implementation 'org.jcodec:jcodec:0.2.3'
+    implementation 'com.squareup.okhttp3:okhttp:3.12.13'
+    implementation 'com.squareup.okio:okio:1.17.5'
+    // 3.5.8 requires minSdk 19, uses StandardCharsets.UTF_8 internally
+    implementation 'org.jmdns:jmdns:3.5.7'
+    implementation 'com.github.cgutman:ShieldControllerExtensions:1.0.1'
+}
