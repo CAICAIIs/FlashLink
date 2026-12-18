@@ -8,7 +8,6 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
-import android.content.Intent;
 import android.net.Uri;
 import android.content.SharedPreferences;
 import android.text.InputType;
@@ -34,6 +33,10 @@ final class FlashLinkWanSettings {
 
     static String lastEndpoint(Context context, String id) {
         return prefs(context).getString("endpoint-" + id, "");
+    }
+
+    static String quicEndpoint(Context context, String id) {
+        return prefs(context).getString("quic-" + id, "");
     }
 
     static void record(Context context, Intent game) {
@@ -76,13 +79,26 @@ final class FlashLinkWanSettings {
         layout.addView(signal);
         Button relay = new Button(builder.getContext());
         layout.addView(relay);
+        Button quic = new Button(builder.getContext());
+        layout.addView(quic);
         Runnable refresh = () -> {
             signal.setText("信令服务器 · " + (FlashLinkSignalStore.custom(activity, id) ? "自建" : "官方"));
             relay.setText("自建 TURN 中继 · " + (FlashLinkTurnStore.enabled(activity, id) ? "已启用" : "未启用"));
+            String mode = "未设置";
+            if (!quicEndpoint(activity, id).isEmpty()) {
+                try {
+                    FlashLinkTurn turn = FlashLinkTurnStore.active(activity, id);
+                    mode = turn != null && turn.relayOnly ? "强制中继期间暂停" : "自动选择";
+                } catch (Exception unreadable) {
+                    mode = "请检查中继设置";
+                }
+            }
+            quic.setText("QUIC 直连 · " + mode);
         };
         refresh.run();
         signal.setOnClickListener(v -> showSignal(activity, id, refresh));
         relay.setOnClickListener(v -> showTurn(activity, id, refresh));
+        quic.setOnClickListener(v -> showQuic(activity, id, refresh));
         if (!FlashLinkWanDiagnostics.latest(activity, id).isEmpty()) {
             Button copy = new Button(builder.getContext());
             copy.setText("复制最近跨网诊断");
@@ -105,6 +121,44 @@ final class FlashLinkWanSettings {
                 catch (IllegalArgumentException e) { field.setError(e.getMessage()); return; }
                 prefs.edit().putString(key, value).apply();
             }
+            dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
+    private static void showQuic(Activity activity, String id, Runnable refresh) {
+        AlertDialog.Builder builder = FlashLinkDesign.dialogBuilder(activity, false);
+        EditText field = new EditText(builder.getContext());
+        field.setSingleLine();
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field.setHint("例如 192.0.2.1:44330");
+        field.setText(quicEndpoint(activity, id));
+        field.setSelection(field.length());
+        LinearLayout layout = new LinearLayout(builder.getContext());
+        int pad = FlashLinkDesign.dp(activity, 24);
+        layout.setPadding(pad, 0, pad, 0);
+        layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        String key = "quic-" + id;
+        AlertDialog dialog = builder.setTitle("QUIC 直连（实验）")
+                .setMessage("仅在电脑已开启 QUIC 时填写它的 UDP 地址。已知地址直连仍优先。跨网时自动选择可用通道，"
+                        + "网络无响应时改用原跨网连接。始终使用自建中继时不尝试 QUIC。")
+                .setView(layout).setNegativeButton("取消", null)
+                .setNeutralButton("停用 QUIC", (d, w) -> {
+                    prefs(activity).edit().remove(key).apply();
+                    FlashLinkQuicExperiment.cooldown.reset(id);
+                    refresh.run();
+                }).setPositiveButton("保存", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = field.getText().toString().trim();
+            try {
+                FlashLinkQuicExperiment.parse(value, BuildConfig.DEBUG);
+            } catch (java.io.IOException | IllegalArgumentException invalid) {
+                field.setError("请填写 IP 和 UDP 端口。IPv6 示例为 [2001:db8::1]:44330");
+                return;
+            }
+            prefs(activity).edit().putString(key, value).apply();
+            FlashLinkQuicExperiment.cooldown.reset(id);
+            refresh.run();
             dialog.dismiss();
         }));
         dialog.show();

@@ -24,6 +24,9 @@ use std::{fs, thread};
 
 const MAX_SESSIONS: usize = 4;
 const POLL: Duration = Duration::from_secs(9);
+// One extra poll for a still-pending direct answer can catch a fresh
+// signed ICE offer if UDP was blackholed. Keep the usual heartbeat.
+const DIRECT_RECHECK: Duration = Duration::from_secs(4);
 // The bridge has a 120s ICE/secure-channel budget once it applies the remote description.
 // Keep a separate guard for a child that never responds.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(135);
@@ -508,6 +511,19 @@ fn presence(turn: bool, direct_ready: bool, discovered: Option<bool>) -> Option<
     Some(Operation::presence(turn, supported))
 }
 
+// Keep v2 advertised while the first client retrieves its signed answer, but
+// don't consume a second direct nonce until its own socket is reserved.
+// The coordinator redelivers unanswered offers. Nothing is queued locally:
+// every delivery still needs a fresh roster, signature and expiration check.
+fn can_take_offer(
+    seen: &HashMap<String, Instant>,
+    session: &str,
+    data: &str,
+    reserved: bool,
+) -> bool {
+    seen.len() < 256 && !seen.contains_key(session) && (data != PairedSession::OFFER || reserved)
+}
+
 struct Reply {
     op: Option<Operation>, // None if capability discovery failed before the POST.
     session: String,       // Empty for presence/pair polls.
@@ -688,6 +704,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let mut polling = false;
     let mut try_turn_after = Instant::now();
     let mut next_poll = Instant::now();
+    let mut direct_recheck = None;
     let mut refresh = next_poll;
     let mut retry_delay = POLL;
     let mut failed = false;
@@ -830,6 +847,13 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                         Ok(None) => {
                             session.answered = true;
                             session.trace.record("answer_post_acked");
+                            if !failed
+                                && matches!(session.backend, Backend::Direct(_))
+                                && !session.ready()
+                            {
+                                direct_recheck =
+                                    Some((now + DIRECT_RECHECK, event.session.clone()));
+                            }
                         }
                         Ok(Some(_)) => session
                             .trace
@@ -946,6 +970,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             }
             polling = false;
+            direct_recheck = None;
             if !event.op.is_some_and(Operation::supports_transport_v2) || event.result.is_err() {
                 reserved = None;
             }
@@ -990,8 +1015,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             let Some(response) = response else { continue };
             let offer = response.offer();
             if sessions.len() == MAX_SESSIONS
-                || seen.len() >= 256
-                || seen.contains_key(&offer.session)
+                || !can_take_offer(&seen, &offer.session, &offer.data, reserved.is_some())
                 || offer.op != "offer"
                 || offer.host != id.id()
                 || !allowed.contains(&offer.client)
@@ -1072,14 +1096,18 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 pair.last_reported = Some(info);
             }
         }
-        if !polling && now >= next_poll && (!allowed.is_empty() || advertised) {
-            // Keep an in-flight direct room alive until binding. After admission
-            // this single configured endpoint cannot accept a second connection.
+        let recheck = direct_recheck.as_ref().is_some_and(|(at, token)| {
+            now >= *at && sessions.get(token).is_some_and(|s| !s.ready())
+        });
+        if !polling && (now >= next_poll || recheck) && (!allowed.is_empty() || advertised) {
+            // Withdrawing v2 also retires the room at the coordinator. Let any
+            // in-flight answer POST finish first, including a retry that raced
+            // READY after a lost HTTP acknowledgement.
             let direct_ready = if let Some(active) = sessions
                 .values()
                 .find(|s| matches!(s.backend, Backend::Direct(_)))
             {
-                !active.ready()
+                active.posting || !active.ready()
             } else {
                 if !allowed.is_empty() && reserved.is_none() {
                     reserved = direct.as_ref().and_then(|endpoint| endpoint.reserve(dir));
@@ -1100,7 +1128,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     .map_err(io::Error::other)?;
                 exchange(&server, &send, poll, None)?;
                 poll_had_clients = !allowed.is_empty();
-                next_poll = now + POLL;
+                // A slower ICE gather may miss the early check. Keep the
+                // ordinary poll unless that would reuse the same timestamp.
+                if now + Duration::from_secs(1) >= next_poll {
+                    next_poll = now + POLL;
+                }
             } else {
                 discover(&server, &send)?;
             }
@@ -1219,6 +1251,22 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_direct_slot_defers_only_new_direct_offers_without_consuming_their_nonce() {
+        let first = "a".repeat(32);
+        let next = "b".repeat(32);
+        let mut seen = HashMap::from([(first.clone(), Instant::now())]);
+        let direct = PairedSession::OFFER;
+        let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        assert!(!can_take_offer(&seen, &next, direct, false));
+        assert!(can_take_offer(&seen, &"c".repeat(32), sdp, false));
+        assert!(!can_take_offer(&seen, &first, direct, true));
+        assert!(can_take_offer(&seen, &next, direct, true));
+        seen.insert(next.clone(), Instant::now());
+        assert!(!can_take_offer(&seen, &next, direct, true));
+        assert!(!can_take_offer(&seen, &next, sdp, false));
+    }
 
     #[test]
     fn a_single_presence_preserves_turn_and_requires_both_direct_capabilities() {

@@ -7,13 +7,25 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 
-/** A debug-only, per-pair override. The coordinator cannot provide or change this endpoint. */
+/** Per-pair local policy. Only debug builds accept a forced comparison. */
 final class FlashLinkQuicExperiment {
     final InetSocketAddress endpoint; // null forces the existing ICE bridge for comparison
+    final boolean automatic;
 
-    private FlashLinkQuicExperiment(InetSocketAddress endpoint) {
+    private FlashLinkQuicExperiment(InetSocketAddress endpoint, boolean automatic) {
         this.endpoint = endpoint;
+        this.automatic = automatic;
+    }
+
+    static FlashLinkQuicExperiment choose(File files, boolean debug, String pairedPin,
+                                          FlashLinkTurn turn, String saved) throws IOException {
+        if (pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")
+                || !FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
+        FlashLinkQuicExperiment forced = load(files, debug, pairedPin, turn);
+        if (forced != null || saved.isEmpty()) return forced;
+        return new FlashLinkQuicExperiment(parse(saved, debug), true);
     }
 
     static FlashLinkQuicExperiment load(File files, boolean debug, String pairedPin, FlashLinkTurn turn)
@@ -32,9 +44,13 @@ final class FlashLinkQuicExperiment {
             }
         }
         String line = new String(bytes, 0, size, StandardCharsets.US_ASCII).replaceFirst("\\r?\\n\\z", "");
-        if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(null);
+        if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(null, false);
         if (!line.startsWith("quic-v2 ")) throw new IOException("Unsupported WAN test configuration");
-        String value = line.substring("quic-v2 ".length());
+        return new FlashLinkQuicExperiment(parse(line.substring("quic-v2 ".length()), true), false);
+    }
+
+    static InetSocketAddress parse(String value, boolean allowLoopback) throws IOException {
+        if (value.length() > 64) throw new IOException("Oversized endpoint");
         int separator = value.lastIndexOf(':');
         if (separator <= 0 || !value.substring(separator + 1).matches("[1-9][0-9]{0,4}"))
             throw new IOException("Missing QUIC port");
@@ -43,18 +59,53 @@ final class FlashLinkQuicExperiment {
         InetAddress ip = literal.matches("\\[[a-f0-9:]*:[a-f0-9:]*\\]")
                 ? InetAddress.getByName(literal.substring(1, literal.length() - 1))
                 : FlashLinkHotspot.parseIpv4(literal);
-        if (ip == null) throw new IOException("Missing numeric QUIC address");
+        if (ip == null || (!allowLoopback && (ip.isLoopbackAddress() || ip.isLinkLocalAddress())))
+            throw new IOException("Invalid QUIC address");
         InetSocketAddress endpoint = new InetSocketAddress(ip, Integer.parseInt(value.substring(separator + 1)));
         if (!value.equals(FlashLinkQuicDescription.endpoint(endpoint))) throw new IOException("Invalid QUIC endpoint");
-        return new FlashLinkQuicExperiment(endpoint);
+        return endpoint;
     }
 
     String selection() {
-        return endpoint == null ? "bridge-v1" : "quic-v2 " + FlashLinkQuicDescription.endpoint(endpoint);
+        if (endpoint == null) return "bridge-v1";
+        return (automatic ? "auto " : "quic-v2 ") + FlashLinkQuicDescription.endpoint(endpoint);
+    }
+
+    // Only the native initial-flight observer can authorize a second signed
+    // room. In particular a generic timeout might hide a failed TLS exchange.
+    boolean maySwitch(String error, boolean closed, long now, long deadline) {
+        return automatic && "no_response".equals(error) && !closed && now < deadline;
+    }
+
+    // Keep failures in memory only. A new network, paired device or endpoint
+    // gets a new chance immediately, as does an explicit settings change.
+    static final class Cooldown {
+        private final LinkedHashMap<String, Long> until = new LinkedHashMap<>();
+
+        synchronized void missed(String key, long now) {
+            until.remove(key);
+            if (until.size() >= 8) until.remove(until.keySet().iterator().next());
+            until.put(key, now + 120_000);
+        }
+
+        synchronized boolean active(String key, long now) {
+            Long end = until.get(key);
+            return end != null && now < end;
+        }
+
+        synchronized void reset(String host) {
+            until.keySet().removeIf(key -> key.startsWith(host + "/"));
+        }
+    }
+
+    static final Cooldown cooldown = new Cooldown();
+
+    String key(String host, long network) {
+        return host + "/" + network + "/" + selection();
     }
 
     static String safeStats(String raw) {
-        return raw != null && raw.matches("state=(ready|connecting|closed|revoked|cancelled|identity|binding|"
+        return raw != null && raw.matches("state=(ready|connecting|closed|revoked|cancelled|identity|binding|no_response|"
                 + "protocol|timeout|network|unknown|local)( video_rx=[0-9]{1,20} audio_rx=[0-9]{1,20}"
                 + " control_tx=[0-9]{1,20} control_rx=[0-9]{1,20} video_bytes=[0-9]{1,20})?")
                 ? raw : "state=unknown";

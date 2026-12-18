@@ -2,6 +2,9 @@
 -dontobfuscate
 
 # Our code
+-keepclassmembers class com.limelight.FlashLinkQuicSigner {
+    byte[] sign(byte[]);
+}
 -keep class com.limelight.binding.input.evdev.* {*;}
 
 # Moonlight common

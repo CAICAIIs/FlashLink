@@ -542,6 +542,37 @@ public final class FlashLinkSessionActivity extends Activity {
         return wan;
     }
 
+    // The first room has closed. Re-read trust and preferences before signing anything else.
+    private FlashLinkWanRoute newFallbackRoute(FlashLinkWanRoute first, ComputerDatabaseManager pairedDevices,
+            X509Certificate paired, String digest, String uuid, byte[] scope, String path) throws Exception {
+        boolean stillPaired = false;
+        for (ComputerDetails current : pairedDevices.getAllComputers()) {
+            if (uuid.equals(current.uuid) && current.serverCert != null
+                    && paired.equals(current.serverCert)) {
+                stillPaired = true;
+                break;
+            }
+        }
+        if (!stillPaired) throw new UserVisibleError(REVOKED);
+        LimelightCryptoProvider currentIdentity = PlatformBinding.getCryptoProvider(this);
+        FlashLinkTurn currentTurn = FlashLinkTurnStore.active(this, digest);
+        byte[] currentScope = FlashLinkReconnect.scope(digest, uuid,
+                FlashLinkConsent.fingerprint(currentIdentity.getClientCertificate()),
+                new IdentityManager(this).getUniqueId(),
+                FlashLinkSignalStore.active(this, digest), currentTurn,
+                FlashLinkWanSettings.address(this, digest),
+                FlashLinkQuicExperiment.choose(getFilesDir(), BuildConfig.DEBUG, digest,
+                        currentTurn, FlashLinkWanSettings.quicEndpoint(this, digest)));
+        synchronized (this) {
+            if (wan != first || scope == null
+                    || !java.security.MessageDigest.isEqual(scope, currentScope))
+                throw new UserVisibleError("连接设置已变更，请重新连接。");
+            FlashLinkWanRoute next = newWanRoute(paired, currentIdentity);
+            next.diagnostic.mark(path);
+            return next;
+        }
+    }
+
     private List<ComputerDetails.AddressTuple> knownAddresses(String digest, ComputerDetails saved,
             ComputerDetails.AddressTuple address, FlashLinkHotspot.LocalRoute discoveredRoute,
             ComputerDetails.AddressTuple manual) {
@@ -612,11 +643,16 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
             }
             FlashLinkQuicExperiment experiment;
+            boolean invalidEndpoint = false;
             try {
-                experiment = FlashLinkQuicExperiment.load(getFilesDir(), BuildConfig.DEBUG,
-                        saved == null ? null : digest, turn);
+                experiment = FlashLinkQuicExperiment.choose(getFilesDir(), BuildConfig.DEBUG,
+                        saved == null ? null : digest, turn, FlashLinkWanSettings.quicEndpoint(this, digest));
             } catch (IOException | IllegalArgumentException invalid) {
-                throw new UserVisibleError("跨网测试配置无效。请检查或移除此电脑的调试文件。");
+                if (BuildConfig.DEBUG || recovery.deadline > 0)
+                    throw new UserVisibleError("QUIC 设置无效。请检查此电脑的高级连接设置或调试文件。");
+                // A damaged optional setting must not break native LAN access.
+                invalidEndpoint = true;
+                experiment = null;
             }
             if (recovery.deadline > 0) {
                 if (saved == null) throw new UserVisibleError(REVOKED);
@@ -630,7 +666,8 @@ public final class FlashLinkSessionActivity extends Activity {
             }
             // A locate miss only retries that lookup, without repeating discovery or trying
             // another route. Reload the pairing and settings even on those retries.
-            boolean tryKnownAddresses = experiment == null && !recovery.waitingForRegistration()
+            boolean forcedTest = experiment != null && !experiment.automatic;
+            boolean tryKnownAddresses = !forcedTest && !recovery.waitingForRegistration()
                     && FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
             if (recovery.attempts > 1 && tryKnownAddresses) {
                 try {
@@ -713,14 +750,25 @@ public final class FlashLinkSessionActivity extends Activity {
                     break;
                 }
                 if (details == null && !revoked) {
+                    if (invalidEndpoint)
+                        throw new UserVisibleError("请在高级连接设置中重新保存或停用 QUIC 直连。");
                     stage = "协商跨网连接";
                     setProgressDetail("正在查找电脑…");
-                    attempt = newWanRoute(trusted, identity);
-                    attempt.diagnostic.mark(experiment == null ? FlashLinkWanProbe.pathFallback(useIce, turn)
-                            : "path_fallback=none");
-                    address = experiment != null && experiment.endpoint != null
-                            ? attempt.openQuic(turn, signal, experiment.endpoint, this::setProgressDetail)
-                            : attempt.open(turn, signal, this::setProgressDetail);
+                    X509Certificate paired = trusted;
+                    FlashLinkWanRoute first = newWanRoute(paired, identity);
+                    attempt = first;
+                    String path = forcedTest ? "path_fallback=none" : FlashLinkWanProbe.pathFallback(useIce, turn);
+                    first.diagnostic.mark(path);
+                    String uuid = saved.uuid;
+                    ComputerDatabaseManager pairedDevices = database;
+                    byte[] scope = experiment != null && experiment.automatic
+                            ? FlashLinkReconnect.scope(digest, uuid, clientId, uid, signal, turn,
+                                    configuredAddress, experiment) : null;
+                    FlashLinkWanRoute.Opened opened = first.openPreferred(experiment, turn, signal,
+                            this::setProgressDetail, () -> newFallbackRoute(first, pairedDevices, paired,
+                                    digest, uuid, scope, path));
+                    attempt = opened.route;
+                    address = opened.address;
                     bridged = true;
                     activeRoute = null;
                     route = attempt.selectedRoute();
@@ -738,7 +786,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     synchronized (this) {
                         if (wan != null) wan.diagnostic.mark("host_tls_verified");
                     }
-                    Log.i(FlashLinkGame.LOG, experiment != null && experiment.endpoint != null
+                    Log.i(FlashLinkGame.LOG, attempt.usingQuic()
                             ? "WAN_QUIC_VERIFIED" : "WAN_BRIDGE_VERIFIED");
                 }
             }
@@ -851,7 +899,8 @@ public final class FlashLinkSessionActivity extends Activity {
                         FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port,
                                 trusted.getEncoded(), activeRoute);
             } catch (IOException unavailable) {
-                if (experiment != null || recovery.deadline > 0 || FlashLinkWanProbe.identityFailure(unavailable))
+                if (forcedTest || (attempt != null && attempt.usingQuic()) || recovery.deadline > 0
+                        || FlashLinkWanProbe.identityFailure(unavailable))
                     throw unavailable;
                 boolean allowCompatibility = !FlashLinkAudio.knownManaged(this, digest);
                 runOnUiThread(() -> audioUnavailable(game, allowCompatibility));

@@ -5,6 +5,7 @@ use flashlink_wan_signaling::{quic, unix_time, Envelope, CLOCK_SKEW_SECS};
 use quinn::Connection;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
@@ -21,6 +22,9 @@ pub enum TunnelError {
     Revoked,
     Protocol,
     Timeout,
+    /// Auto mode only: an Initial was sent to the pinned endpoint but no
+    /// bytes arrived from it. Never used for TLS, BIND/READY or idle timeouts.
+    NoResponse,
     Network,
     Local,
     Cancelled,
@@ -75,6 +79,7 @@ pub struct PairedSession {
     base: u16,
     context: [u8; 32],
     expires: u64,
+    admission_deadline: Option<Instant>,
 }
 
 impl PairedSession {
@@ -137,7 +142,18 @@ impl PairedSession {
             base,
             context: digest.finalize().into(),
             expires: offer.time.min(answer.time).saturating_add(CLOCK_SKEW_SECS),
+            admission_deadline: None,
         })
+    }
+
+    /// Shorten the local admission window without changing either signed
+    /// message. A completed binding has no such lifetime limit.
+    pub fn with_admission_deadline(mut self, deadline: Instant) -> Self {
+        self.admission_deadline = Some(
+            self.admission_deadline
+                .map_or(deadline, |d| d.min(deadline)),
+        );
+        self
     }
 
     pub(crate) fn check(
@@ -156,12 +172,20 @@ impl PairedSession {
         self.remaining().map(|_| ())
     }
 
-    pub(crate) fn remaining(&self) -> Result<std::time::Duration, TunnelError> {
+    pub(crate) fn remaining(&self) -> Result<Duration, TunnelError> {
         let seconds = self
             .expires
             .checked_sub(unix_time())
             .ok_or(TunnelError::Timeout)?;
-        Ok(std::time::Duration::from_secs(seconds + 1))
+        let remaining = Duration::from_secs(seconds + 1);
+        let Some(deadline) = self.admission_deadline else {
+            return Ok(remaining);
+        };
+        let local = deadline.saturating_duration_since(Instant::now());
+        if local.is_zero() {
+            return Err(TunnelError::Timeout);
+        }
+        Ok(local.min(remaining))
     }
 
     fn proof(&self, conn: &Connection, label: &[u8]) -> Result<[u8; 32], TunnelError> {

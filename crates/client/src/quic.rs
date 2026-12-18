@@ -5,7 +5,7 @@ use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, Identity, PairedSession, TunnelError,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::{jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -77,6 +77,7 @@ fn category(error: TunnelError) -> &'static str {
         TunnelError::Revoked => "revoked",
         TunnelError::Protocol => "protocol",
         TunnelError::Timeout => "timeout",
+        TunnelError::NoResponse => "no_response",
         TunnelError::Network => "network",
         TunnelError::Local => "local",
         TunnelError::Cancelled => "cancelled",
@@ -117,6 +118,7 @@ impl Attempt {
         identity: Identity,
         config: ClientBridgeConfig,
         session: PairedSession,
+        automatic: bool,
     ) -> Result<(), TunnelError> {
         let mut phase = self.phase.lock().map_err(|_| TunnelError::Local)?;
         if !matches!(*phase, Phase::Reserved) {
@@ -124,17 +126,26 @@ impl Attempt {
         }
         *phase = Phase::Ended;
         let mut stop = self.stop.subscribe();
-        let bridge = self.runtime.block_on(async {
+        let result = self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|cancel| *cancel) => Err(TunnelError::Cancelled),
-                result = ClientBridge::connect_bound(&identity, config, session) => result,
+                result = async {
+                    if automatic {
+                        ClientBridge::connect_bound_auto(&identity, config, session).await
+                    } else {
+                        ClientBridge::connect_bound(&identity, config, session).await
+                    }
+                } => result,
             }
-        })?;
+        });
         if *self.stop.borrow() {
-            self.runtime.block_on(bridge.shutdown());
+            if let Ok(bridge) = result {
+                self.runtime.block_on(bridge.shutdown());
+            }
             return Err(TunnelError::Cancelled);
         }
+        let bridge = result?;
         if let Some(error) = bridge.close_reason() {
             self.runtime.block_on(bridge.shutdown());
             return Err(error);
@@ -178,6 +189,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connect(
     base: jint,
     cert: JByteArray,
     signer: JObject,
+    automatic: jboolean,
 ) -> jstring {
     let result = (|| {
         let attempt = lookup(id).ok_or(TunnelError::Cancelled)?;
@@ -205,7 +217,12 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connect(
             expected_host_fingerprint: read(&host_pin)?,
             tuning: Default::default(),
         };
-        attempt.connect(identity(&mut env, cert, signer)?, config, session)
+        attempt.connect(
+            identity(&mut env, cert, signer)?,
+            config,
+            session,
+            automatic == JNI_TRUE,
+        )
     })();
     match result {
         Ok(()) => std::ptr::null_mut(),

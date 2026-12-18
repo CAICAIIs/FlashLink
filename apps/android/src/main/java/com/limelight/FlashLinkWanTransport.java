@@ -21,13 +21,18 @@ final class FlashLinkWanTransport {
         Selection(String fallback) { this.fallback = fallback; }
 
         String readyEvent(String route) {
+            return readyEvent(route, null);
+        }
+
+        String readyEvent(String route, String reason) {
             String path;
             switch (route) {
                 case "relay": path = "personal_turn"; break;
                 case "direct": case "ipv4": case "ipv6": path = "ice_direct"; break;
                 default: throw new IllegalArgumentException("Unknown bridge route");
             }
-            return "bridge_ready path=" + path + " transport=" + BRIDGE + " fallback=" + fallback;
+            return "bridge_ready path=" + path + " transport=" + BRIDGE + " fallback="
+                    + (reason == null ? fallback : reason);
         }
     }
 

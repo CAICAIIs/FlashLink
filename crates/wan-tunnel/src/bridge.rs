@@ -900,6 +900,25 @@ impl ClientBridge {
         config: ClientBridgeConfig,
         session: PairedSession,
     ) -> Result<Self, TunnelError> {
+        Self::connect_paired(identity, config, session, false).await
+    }
+
+    /// As for connect_bound, but distinguish a completely unanswered Initial
+    /// from a failed handshake. The caller decides whether to start a new room.
+    pub async fn connect_bound_auto(
+        identity: &Identity,
+        config: ClientBridgeConfig,
+        session: PairedSession,
+    ) -> Result<Self, TunnelError> {
+        Self::connect_paired(identity, config, session, true).await
+    }
+
+    async fn connect_paired(
+        identity: &Identity,
+        config: ClientBridgeConfig,
+        session: PairedSession,
+        automatic: bool,
+    ) -> Result<Self, TunnelError> {
         session.check(
             &config.expected_host_fingerprint,
             identity.fingerprint(),
@@ -912,19 +931,41 @@ impl ClientBridge {
                 .map_err(|_| TunnelError::Identity)?;
         let socket = create_quic_udp_socket(config.bind_addr, config.tuning.loopback_udp_buf_size)
             .map_err(|_| TunnelError::Local)?;
-        let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(|_| TunnelError::Local)?;
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let (endpoint, observation) = if automatic {
+            let io = crate::first_flight::InitialSocket::new(socket, config.remote_addr)
+                .map_err(|_| TunnelError::Local)?;
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                io.clone(),
+                runtime,
+            );
+            (endpoint, Some(io))
+        } else {
+            (
+                quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime),
+                None,
+            )
+        };
+        let endpoint = endpoint.map_err(|_| TunnelError::Local)?;
         let attempt = endpoint
             .connect_with(client, config.remote_addr, SERVER_SNI)
             .map_err(|_| TunnelError::Local)?;
-        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt)
-            .await
-            .map_err(|_| TunnelError::Timeout)??;
+        let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, attempt);
+        let connection = if let Some(io) = observation {
+            tokio::select! {
+                biased;
+                result = handshake => result,
+                true = io.unanswered() => {
+                    session.remaining()?;
+                    return Err(TunnelError::NoResponse);
+                }
+            }
+        } else {
+            handshake.await
+        }
+        .map_err(|_| TunnelError::Timeout)??;
         tokio::time::timeout(HEADER_READ_TIMEOUT, session.bind_client(&connection))
             .await
             .map_err(|_| TunnelError::Timeout)??;

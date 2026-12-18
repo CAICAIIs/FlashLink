@@ -186,6 +186,57 @@ async fn connect(
 }
 
 #[tokio::test]
+async fn local_admission_budget_releases_an_idle_host_and_does_not_end_a_bound_room() {
+    use std::time::Instant;
+
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let socket = StdUdpSocket::bind((IP, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let base = 47989;
+    let (permit, authorized) = watch::channel(true);
+    let waiting = HostBridge::start_bound(
+        &host().tunnel(),
+        host_config(addr, base, &sidecar),
+        socket,
+        transcript(A, addr, base)
+            .with_admission_deadline(Instant::now() + Duration::from_millis(250))
+            .with_admission_deadline(Instant::now() + Duration::from_secs(60)),
+        authorized,
+    )
+    .await
+    .unwrap();
+    timeout(LIMIT, waiting.wait_closed()).await.unwrap();
+    assert_eq!(waiting.failure(), Some(TunnelError::Timeout));
+    assert!(!waiting.is_ready());
+    waiting.shutdown().await;
+    drop(permit);
+
+    // Reuse the endpoint under a fresh permit and transcript.
+    let socket = StdUdpSocket::bind(addr).unwrap();
+    let (permit, authorized) = watch::channel(true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let active = HostBridge::start_bound(
+        &host().tunnel(),
+        host_config(addr, base, &sidecar),
+        socket,
+        transcript(B, addr, base).with_admission_deadline(deadline),
+        authorized,
+    )
+    .await
+    .unwrap();
+    let viewer = connect(&client().tunnel(), B, &active, base, free_base(34100))
+        .await
+        .unwrap();
+    tokio::time::sleep_until(deadline.into()).await;
+    assert!(active.is_ready());
+    permit.send(false).unwrap();
+    timeout(LIMIT, active.wait_closed()).await.unwrap();
+    assert_eq!(active.failure(), Some(TunnelError::Revoked));
+    viewer.shutdown().await;
+    active.shutdown().await;
+}
+
+#[tokio::test]
 async fn paired_host_cannot_substitute_a_local_pairing_source() {
     let unavailable = Ipv4Addr::new(192, 0, 2, 1);
     if StdUdpSocket::bind((unavailable, 0)).is_ok() {
@@ -300,6 +351,147 @@ async fn same_nonce_but_different_signed_answer_fails_before_forwarding() {
     timeout(LIMIT, server.wait_closed()).await.unwrap();
     assert_eq!(server.failure(), Some(TunnelError::Binding));
     assert_eq!(server.telemetry().tcp_streams_opened, 0);
+}
+
+#[tokio::test]
+async fn auto_only_reports_no_response_after_sending_an_unanswered_initial() {
+    let blackhole = UdpSocket::bind((IP, 0)).await.unwrap();
+    let addr = blackhole.local_addr().unwrap();
+    let base = free_base(31000);
+    let identity = client().tunnel();
+    let room = transcript(A, addr, 47989);
+    let start = std::time::Instant::now();
+    let pending = ClientBridge::connect_bound_auto(&identity, client_config(addr, base), room);
+    tokio::pin!(pending);
+    let mut buf = [0; 2048];
+    let (n, peer) = tokio::select! {
+        r = blackhole.recv_from(&mut buf) => r.unwrap(),
+        _ = &mut pending => panic!("reported a failure before transmitting"),
+    };
+    assert!(n >= 1200);
+    // A packet from a different port is not a response by this host.
+    let unrelated = UdpSocket::bind((IP, 0)).await.unwrap();
+    unrelated.send_to(b"unrelated", peer).await.unwrap();
+    let result = timeout(Duration::from_secs(4), pending).await.unwrap();
+    assert!(matches!(result, Err(TunnelError::NoResponse)));
+    eprintln!("unanswered Initial after {:?}", start.elapsed());
+    assert!(start.elapsed() >= Duration::from_millis(1500));
+    assert_eq!(free_base(base), base);
+}
+
+#[tokio::test]
+async fn auto_never_reclassifies_partial_responses_or_forced_timeouts() {
+    let host = UdpSocket::bind((IP, 0)).await.unwrap();
+    let addr = host.local_addr().unwrap();
+    let identity = client().tunnel();
+    let auto = ClientBridge::connect_bound_auto(
+        &identity,
+        client_config(addr, free_base(32000)),
+        transcript(A, addr, 47989),
+    );
+    let silent = UdpSocket::bind((IP, 0)).await.unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let forced = ClientBridge::connect_bound(
+        &identity,
+        client_config(silent_addr, free_base(33000)),
+        transcript(B, silent_addr, 47989),
+    );
+    let partial = async {
+        let mut buf = [0; 2048];
+        tokio::pin!(auto);
+        let (_, peer) = tokio::select! {
+            r = host.recv_from(&mut buf) => r.unwrap(),
+            _ = &mut auto => panic!("setup completed without a reply"),
+        };
+        host.send_to(b"?", peer).await.unwrap();
+        auto.await
+    };
+    let (auto, forced) = tokio::join!(partial, forced);
+    assert!(matches!(auto, Err(TunnelError::Timeout)));
+    assert!(matches!(forced, Err(TunnelError::Timeout)));
+}
+
+#[tokio::test]
+async fn auto_requires_a_valid_identity_target_and_admission_window() {
+    let blackhole = UdpSocket::bind((IP, 0)).await.unwrap();
+    let addr = blackhole.local_addr().unwrap();
+    let base = free_base(34000);
+    let identity = client().tunnel();
+    let config = || client_config(addr, base);
+    let wrong =
+        ClientBridge::connect_bound_auto(&host().tunnel(), config(), transcript(A, addr, 47989))
+            .await;
+    assert!(matches!(wrong, Err(TunnelError::Identity)));
+    let changed = UdpSocket::bind((IP, 0))
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let unbound =
+        ClientBridge::connect_bound_auto(&identity, config(), transcript(A, changed, 47989)).await;
+    assert!(matches!(unbound, Err(TunnelError::Binding)));
+    let local = ClientBridge::connect_bound_auto(
+        &identity,
+        client_config(addr, 0),
+        transcript(A, addr, 47989),
+    )
+    .await;
+    assert!(matches!(local, Err(TunnelError::Local)));
+    let mut buf = [0; 2048];
+    assert!(
+        timeout(Duration::from_millis(50), blackhole.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    let room = transcript(A, addr, 47989)
+        .with_admission_deadline(std::time::Instant::now() + Duration::from_millis(750));
+    let expired = ClientBridge::connect_bound_auto(&identity, config(), room).await;
+    assert!(matches!(expired, Err(TunnelError::Timeout)));
+}
+
+#[tokio::test]
+async fn auto_cancellation_and_signing_failure_do_not_open_player_ports() {
+    let blackhole = UdpSocket::bind((IP, 0)).await.unwrap();
+    let addr = blackhole.local_addr().unwrap();
+    let base = free_base(35000);
+    let identity = client().tunnel();
+    let mut pending = Box::pin(ClientBridge::connect_bound_auto(
+        &identity,
+        client_config(addr, base),
+        transcript(A, addr, 47989),
+    ));
+    let mut buf = [0; 2048];
+    tokio::select! {
+        r = blackhole.recv_from(&mut buf) => assert!(r.unwrap().0 >= 1200),
+        _ = &mut pending => panic!("premature handshake completion"),
+    }
+    drop(pending);
+    assert_eq!(free_base(base), base);
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let (server, permit) = listen(B, 47989, &sidecar).await;
+    let addr = server.local_addr();
+    let locked = Identity::from_platform_client(client().cert_der.clone().into(), |_| {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    });
+    let denied = ClientBridge::connect_bound_auto(
+        &locked,
+        client_config(addr, base),
+        transcript(B, addr, 47989),
+    )
+    .await;
+    assert!(matches!(denied, Err(TunnelError::Identity)));
+    assert_eq!(free_base(base), base);
+    let viewer = ClientBridge::connect_bound_auto(
+        &identity,
+        client_config(addr, base),
+        transcript(B, addr, 47989),
+    )
+    .await
+    .unwrap();
+    permit.send(false).unwrap();
+    timeout(LIMIT, viewer.wait_closed()).await.unwrap();
+    assert_eq!(viewer.close_reason(), Some(TunnelError::Revoked));
+    server.shutdown().await;
 }
 
 #[tokio::test]

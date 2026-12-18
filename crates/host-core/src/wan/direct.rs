@@ -6,15 +6,20 @@ use flashlink_wan_tunnel::{
     parse_fingerprint, HostBridge, HostBridgeConfig, Identity as TunnelIdentity, PairedSession,
     TelemetrySnapshot, TransportTuning, TunnelError,
 };
-use std::io;
+use std::ffi::OsString;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
 // Sunshine uses this source address to reject /pair on paired WAN streams.
 const WAN_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const LISTEN_FILE: &str = "quic-listen.txt";
+// A new SDP from the same client doesn't prove it supersedes this room.
+// Let the tunnel itself expire incomplete admissions, never a ready session.
+const ADMISSION_LIMIT: Duration = Duration::from_secs(20);
 
 pub(super) struct Endpoint {
     address: SocketAddr,
@@ -29,12 +34,44 @@ fn parse_address(input: &str, base: u16) -> Option<SocketAddr> {
     Some(address)
 }
 
+fn listen_address(
+    dir: &Path,
+    base: u16,
+    explicit: Option<OsString>,
+) -> io::Result<Option<SocketAddr>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let input = if let Some(value) = explicit {
+        // An invalid override disables the endpoint. Never silently listen
+        // on a different interface selected by an older saved setting.
+        value.into_string().map_err(|_| invalid())?
+    } else {
+        let file = match std::fs::File::open(dir.join(LISTEN_FILE)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut value = String::new();
+        file.take(129).read_to_string(&mut value)?;
+        if value.len() > 128 {
+            return Err(invalid());
+        }
+        let line = value.strip_prefix('\u{feff}').unwrap_or(&value);
+        line.strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line)
+            .to_owned()
+    };
+    parse_address(&input, base).map(Some).ok_or_else(invalid)
+}
+
 impl Endpoint {
     pub(super) fn configured(dir: &Path, base: u16, cert: &[u8], key: &[u8]) -> Option<Self> {
-        let input = std::env::var_os("FLASHLINK_QUIC_LISTEN")?;
-        let Some(address) = input.to_str().and_then(|s| parse_address(s, base)) else {
-            note(dir, "QUIC 实验未启用 (invalid_endpoint)");
-            return None;
+        let address = match listen_address(dir, base, std::env::var_os("FLASHLINK_QUIC_LISTEN")) {
+            Ok(address) => address?,
+            Err(_) => {
+                note(dir, "QUIC 直连未启用 (invalid_endpoint)");
+                return None;
+            }
         };
         let identity = TunnelIdentity::from_pem(cert, key).ok()?;
         Some(Self {
@@ -46,12 +83,12 @@ impl Endpoint {
 
     pub(super) fn reserve(&self, dir: &Path) -> Option<Reservation> {
         if UdpSocket::bind((WAN_SOURCE, 0)).is_err() {
-            note(dir, "QUIC 实验端点暂不可用 (wan_source)");
+            note(dir, "QUIC 直连端点暂不可用 (wan_source)");
             return None;
         }
         Reservation::bind(self.address)
             .map_err(|_| {
-                note(dir, "QUIC 实验端点暂不可用 (local_bind)");
+                note(dir, "QUIC 直连端点暂不可用 (local_bind)");
             })
             .ok()
     }
@@ -103,7 +140,7 @@ impl Endpoint {
             &self.identity,
             config,
             reserved.socket,
-            binding,
+            binding.with_admission_deadline(Instant::now() + ADMISSION_LIMIT),
             authorized,
         ))?;
         trace.record("answer_generated");
@@ -247,6 +284,42 @@ mod tests {
         for address in ["127.0.0.1:1234", "[::1]:1234"] {
             assert_eq!(parse_address(address, 47989), address.parse().ok());
         }
+    }
+
+    #[test]
+    fn listen_file_is_optional_bounded_and_does_not_override_the_environment() {
+        use std::fs;
+
+        let dir =
+            std::env::temp_dir().join(format!("flashlink-quic-config-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join(LISTEN_FILE);
+        let load = |value: Option<&str>| listen_address(&dir, 47989, value.map(OsString::from));
+        assert_eq!(load(None).unwrap(), None);
+        fs::write(&config, "\u{feff}192.0.2.1:44330\r\n").unwrap();
+        assert_eq!(
+            load(None).unwrap(),
+            Some("192.0.2.1:44330".parse().unwrap())
+        );
+        assert_eq!(
+            load(Some("[::1]:44331")).unwrap(),
+            Some("[::1]:44331".parse().unwrap())
+        );
+        for explicit in ["", "0.0.0.0:44330", "localhost:44330"] {
+            assert!(load(Some(explicit)).is_err());
+        }
+        for invalid in [
+            "",
+            "127.0.0.1:44330\n\n",
+            "127.0.0.1:1\n127.0.0.1:2",
+            &"x".repeat(129),
+        ] {
+            fs::write(&config, invalid).unwrap();
+            assert!(load(None).is_err());
+        }
+        assert!(load(Some("127.0.0.1:44330")).unwrap().is_some());
+        fs::remove_file(config).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

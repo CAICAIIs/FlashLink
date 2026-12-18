@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Local emulator fixture. Real host supervisor and sidecar, loopback echo
-//! endpoints in place of Sunshine. No default server or legacy bridge.
+//! endpoints in place of Sunshine. Allow the old bridge only for fallback tests.
 use flashlink_host_core::{lan::Nearby, wan};
 use flashlink_wan_signaling::fingerprint;
 use flashlink_wan_tunnel::validate_base_port;
@@ -12,12 +12,14 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::{env, fs, sync::Arc, thread};
 
-struct RejectLegacy;
+struct TestBridge(bool);
 
-impl wan::BridgeSpawner for RejectLegacy {
-    fn spawn(&self, _: &mut Command) -> io::Result<(Child, Box<dyn Send>)> {
-        eprintln!("unexpected legacy bridge launch");
-        Err(io::Error::other("QUIC probe cannot start a legacy bridge"))
+impl wan::BridgeSpawner for TestBridge {
+    fn spawn(&self, command: &mut Command) -> io::Result<(Child, Box<dyn Send>)> {
+        if !self.0 {
+            return Err(io::Error::other("unexpected legacy bridge launch"));
+        }
+        Ok((command.spawn()?, Box::new(())))
     }
 }
 
@@ -53,8 +55,20 @@ fn echo(base: u16) -> io::Result<()> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let [folder, port, endpoint, base] = args.as_slice() else {
-        return Err("expected <temporary folder> <HTTPS port> <loopback IP:port> <base>".into());
+    let [folder, port, endpoint, base, bridge @ ..] = args.as_slice() else {
+        return Err(
+            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy]"
+                .into(),
+        );
+    };
+    let (bridge, stun, direct) = match bridge {
+        [] => (None, 3478, true),
+        [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy") => (
+            Some(fs::canonicalize(path)?),
+            stun.parse::<u16>()?,
+            mode == "fallback",
+        ),
+        _ => return Err("unexpected arguments".into()),
     };
     let folder = PathBuf::from(folder);
     let port: u16 = port.parse()?;
@@ -82,12 +96,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &profile,
         json!({
             "url": format!("https://127.0.0.1:{port}"),
-            "stun": "stun:127.0.0.1:3478", "certSha256": pin, "caPem": server
+            "stun": format!("stun:127.0.0.1:{stun}"), "certSha256": pin, "caPem": server
         })
         .to_string(),
     )?;
     env::set_var("FLASHLINK_WAN_CONFIG", profile);
-    env::set_var("FLASHLINK_QUIC_LISTEN", endpoint.to_string());
+    env::remove_var("FLASHLINK_QUIC_LISTEN");
+    if direct {
+        fs::write(dir.join("quic-listen.txt"), endpoint.to_string())?;
+    }
     echo(base)?;
     let nearby = Nearby::listen(
         Ipv4Addr::LOCALHOST,
@@ -102,10 +119,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("listening");
     let _host = wan::Host::start(
         &dir,
-        Ok(dir.join("disabled")),
+        Ok(bridge.clone().unwrap_or_else(|| dir.join("disabled"))),
         base,
         nearby.session_controls.clone(),
-        RejectLegacy,
+        TestBridge(bridge.is_some()),
         |s| {
             if s.registration == wan::Registration::Registered {
                 println!("registered");

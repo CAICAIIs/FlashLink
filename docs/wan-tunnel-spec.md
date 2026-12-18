@@ -140,7 +140,11 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 ## 7. QUIC 直连实验与后续工作
 
-[Phase 2B 已配对直连实验](wan-phase-2b.md)沿用 WAN/2 信封，通过三方能力检查后才允许实验描述。Windows 与 Android 调试包可显式启用进程内隧道，使用双向证书固定和会话绑定。旧 SDP 的选择规则仍按第 6 节执行。官方服务只处理信令和 STUN 发现，实验 QUIC 数据直接在两端之间传输。见[传输对照数据](wan-phase-2b-performance.md)。
+[Phase 2B 已配对直连实验](wan-phase-2b.md)沿用 WAN/2 信封，通过三方能力检查后才允许实验描述。Windows 和 Android 可为已配对设备显式配置同一 UDP 端点，使用双向证书固定和会话绑定。官方服务只处理信令和 STUN 发现，QUIC 数据直接在两端之间传输。见[传输对照数据](wan-phase-2b-performance.md)。
+
+自动模式下，旧主机或旧服务缺少能力时在提议前沿用第 6 节的 SDP 流程。已发送签名 QUIC 提议后，仅在应答已验证、实际发出 Initial 且目标持续 1.5 秒无任何回包时允许另建一次独立的签名 SDP 会话。复核配对和设置，使用新的随机会话号，沿用原时间预算。任何身份、授权、签名、绑定或协议错误均不能降级。已就绪的会话不允许更换承载。
+
+### 后续验证
 
 1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。
 2. 让 QUIC 复用打洞后的双向数据报路径、原 socket 和收包分发。个人 TURN 需保留分配、续租与转发封装。复制 ICE 地址无法保证保留 NAT 映射。

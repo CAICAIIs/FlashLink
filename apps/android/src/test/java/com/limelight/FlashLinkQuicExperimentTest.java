@@ -36,6 +36,47 @@ public final class FlashLinkQuicExperimentTest {
             assert Arrays.equals(scope(null), FlashLinkReconnect.scope(PIN, "uuid", "client", "uid", null, null, ""));
 
             FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "u", "p", true);
+            String ip = "192.0.2.1:443";
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, null, null, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, "bad", null, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, forced, "bad") == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, "") == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip).endpoint == null;
+            FlashLinkQuicExperiment auto = FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, ip);
+            assert auto.automatic && auto.endpoint.equals(v4.endpoint);
+            assert !Arrays.equals(scope(auto), scope(v4));
+            assert auto.maySwitch("no_response", false, 100, 101);
+            assert !v4.maySwitch("no_response", false, 100, 101);
+            assert !auto.maySwitch("no_response", true, 100, 101);
+            assert !auto.maySwitch("no_response", false, 101, 101);
+            for (String status : new String[]{"identity", "binding", "revoked", "network", "timeout", "ready",
+                    "protocol", "unknown", "cancelled", "local", "closed", null})
+                assert !auto.maySwitch(status, false, 100, 101);
+            for (String bad : new String[]{"127.0.0.1:443", "[::1]:443", "169.254.3.4:443", "[fe80::1]:443",
+                    "host.test:443", "192.0.2.1:0443", "192.0.2.1:65536", "192.0.2.1:443\n"}) {
+                try {
+                    FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, bad);
+                    throw new AssertionError("invalid automatic endpoint accepted");
+                } catch (IOException | IllegalArgumentException expected) { }
+            }
+            FlashLinkQuicExperiment.Cooldown cooldown = new FlashLinkQuicExperiment.Cooldown();
+            String key = auto.key(PIN, 1);
+            cooldown.missed(key, 10);
+            assert cooldown.active(key, 120009);
+            assert !cooldown.active(key, 120010);
+            assert !cooldown.active(auto.key(PIN, 2), 11);
+            assert !cooldown.active(auto.key("cd".repeat(32), 1), 11);
+            assert !cooldown.active(FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null,
+                    "[2001:db8::2]:34567").key(PIN, 1), 11);
+            for (int n = 2; n <= 9; n++) cooldown.missed(auto.key(PIN, n), 11);
+            assert !cooldown.active(key, 12);
+            assert cooldown.active(auto.key(PIN, 2), 12);
+            cooldown.reset(PIN);
+            assert !cooldown.active(auto.key(PIN, 2), 13);
+            assert FlashLinkWanTransport.Selection.NEGOTIATED.readyEvent("direct", "quic_no_response")
+                    .equals("bridge_ready path=ice_direct transport=bridge-v1 fallback=quic_no_response");
+            assert FlashLinkWanTransport.Selection.LEGACY.readyEvent("relay", "quic_cooldown")
+                    .equals("bridge_ready path=personal_turn transport=bridge-v1 fallback=quic_cooldown");
             for (String bad : new String[]{"", "bridge-v1\n\n", "x".repeat(128), "quic-v2 192.0.2.1:443\nbridge-v1",
                     "quic-v2 192.0.2.1", "quic-v2 192.0.2.1:0", "quic-v2 192.0.2.1:65536", "quic-v2 service.test:123",
                     "quic-v2 0.0.0.0:123", "quic-v2 224.0.0.1:123", "quic-v2 [::ffff:c000:201]:123",

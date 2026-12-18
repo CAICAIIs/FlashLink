@@ -11,7 +11,6 @@ import com.limelight.nvstream.http.LimelightCryptoProvider;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -71,36 +70,41 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         X509Certificate host = certificate("host");
         String pin = FlashLinkConsent.fingerprint(host);
         FlashLinkSignalProfile profile = new FlashLinkSignalProfile(
-                "https://127.0.0.1:" + args.getString("port"), "stun:127.0.0.1:3478", "",
+                "https://127.0.0.1:" + args.getString("port"), "stun:10.0.2.2:" + args.getString("stun"), "",
                 FlashLinkConsent.fingerprint(certificate("server")),
                 "-----BEGIN CERTIFICATE-----\n" + args.getString("server") + "\n-----END CERTIFICATE-----");
         File files = getTargetContext().getFilesDir();
-        File config = new File(files, "wan-test-" + pin + ".txt");
-        check(config.createNewFile());
+        String mode = args.getString("mode");
+        String saved = "127.0.0.1:" + port;
+        android.content.SharedPreferences settings = getTargetContext()
+                .getSharedPreferences("flashlink-wan-routes", 0);
+        check(settings.edit().putString("quic-" + pin, saved).commit());
         try {
-            try (FileOutputStream out = new FileOutputStream(config)) {
-                out.write(("quic-v2 127.0.0.1:" + port + "\n").getBytes(StandardCharsets.US_ASCII));
-            }
             FlashLinkTurn forced = new FlashLinkTurn("turn.invalid", 3478, "u", "p", true);
-            check(FlashLinkQuicExperiment.load(files, BuildConfig.DEBUG, pin, forced) == null);
-            FlashLinkQuicExperiment test = FlashLinkQuicExperiment.load(files, BuildConfig.DEBUG, pin, null);
-            check(test != null && test.endpoint != null);
+            check(FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, forced, saved) == null);
+            FlashLinkQuicExperiment test = FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, null,
+                    FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin));
+            check(test != null && test.automatic);
             try (DatagramSocket local = new DatagramSocket(test.endpoint);
                  DatagramSocket remote = new DatagramSocket();
                  FlashLinkWanRoute route = new FlashLinkWanRoute(getTargetContext(), host, identity,
                          new FlashLinkReconnect())) {
                 // 10.0.2.2 is the emulator alias of the host's 127.0.0.1.
                 remote.connect(InetAddress.getByName("10.0.2.2"), port);
-                new Forwarder(local, remote).start();
-                String mode = args.getString("mode");
+                if (mode.equals("direct")) new Forwarder(local, remote).start();
                 stage = "reservation";
                 long stale = FlashLinkQuicTunnel.create();
                 check(stale > 0 && FlashLinkQuicTunnel.create() == 0);
                 FlashLinkQuicTunnel.close(stale);
                 stage = "connect";
                 ComputerDetails.AddressTuple address;
+                long started = SystemClock.elapsedRealtime();
                 try {
-                    address = route.openQuic(null, profile, test.endpoint, ignored -> {});
+                    if (mode.equals("blackhole") || mode.equals("legacy"))
+                        return bridge(route, test, profile, local, host, pin, identity, base, mode.equals("legacy"));
+                    address = route.openPreferred(test, null, profile, ignored -> {}, () -> {
+                        throw new AssertionError("unexpected bridge retry");
+                    }).address;
                 } catch (Exception rejected) {
                     if (mode.equals("badpin") && FlashLinkWanProbe.identityFailure(rejected)) return "rejected";
                     stage = "connect " + FlashLinkWanDiagnostics.latest(getTargetContext(), pin).replaceFirst(".*\\n", "");
@@ -108,6 +112,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 }
                 check(!mode.equals("badpin") && address.port == base && address.address.equals("127.0.0.1"));
                 check(route.canStartPlayback());
+                long readyMs = SystemClock.elapsedRealtime() - started;
                 long revokeStart, revokeEnd;
                 String id = FlashLinkWanRoute.beginPlayback(route);
                 try {
@@ -134,7 +139,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             && diagnostic.contains(stats) && !diagnostic.contains("127.0.0.1"));
                     stage = "revoke";
                     Bundle ready = new Bundle();
-                    ready.putString("echo", stats + " sidecar=" + capability);
+                    ready.putString("echo", stats + " sidecar=" + capability + " ready_ms=" + readyMs);
                     revokeStart = SystemClock.elapsedRealtime();
                     sendStatus(1, ready);
                     long end = revokeStart + 25000;
@@ -158,7 +163,54 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         + " cleanup_ms=" + (SystemClock.elapsedRealtime() - revokeEnd);
             }
         } finally {
-            check(config.delete());
+            check(settings.edit().remove("quic-" + pin).commit());
+        }
+    }
+
+    private String bridge(FlashLinkWanRoute route, FlashLinkQuicExperiment test, FlashLinkSignalProfile profile,
+                          DatagramSocket sink, X509Certificate host, String pin,
+                          LimelightCryptoProvider identity, int base, boolean legacy) throws Exception {
+        // Swallow the entire QUIC flight. The two real ICE bridges must still
+        // exchange separately signed SDP and reach the original paired host.
+        long start = SystemClock.elapsedRealtime();
+        long[] flight = {0}, switched = {0};
+        FlashLinkWanRoute[] second = {null};
+        try {
+            FlashLinkWanRoute.Opened opened = route.openPreferred(test, null, profile, detail -> {
+                if (detail.equals("正在建立 QUIC 直连…")) flight[0] = SystemClock.elapsedRealtime();
+            }, () -> {
+                check(!legacy && second[0] == null && flight[0] > 0);
+                switched[0] = SystemClock.elapsedRealtime();
+                stage = "fallback";
+                sink.setSoTimeout(1000);
+                DatagramPacket packet = new DatagramPacket(new byte[2048], 2048);
+                sink.receive(packet);
+                check(packet.getLength() >= 1200);
+                return second[0] = new FlashLinkWanRoute(getTargetContext(), host, identity, new FlashLinkReconnect());
+            });
+            check((legacy ? route : second[0]) == opened.route && !opened.route.usingQuic() && opened.address.port == base);
+            long ready = SystemClock.elapsedRealtime();
+            String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
+            if (legacy) {
+                check(flight[0] == 0 && diagnostic.contains("transport=bridge-v1 fallback=quic_description_host_unavailable"));
+                sink.setSoTimeout(100);
+                try {
+                    sink.receive(new DatagramPacket(new byte[2048], 2048));
+                    throw new AssertionError("unexpected legacy QUIC packet");
+                } catch (java.net.SocketTimeoutException expected) { }
+            } else {
+                check(diagnostic.contains("transport=bridge-v1 fallback=quic_no_response"));
+                android.net.Network network = getTargetContext().getSystemService(android.net.ConnectivityManager.class)
+                        .getActiveNetwork();
+                check(FlashLinkQuicExperiment.cooldown.active(test.key(pin, network == null ? 0 : network.getNetworkHandle()),
+                        SystemClock.elapsedRealtime()));
+            }
+            check(FlashLinkPrivacyLease.audioCapability(getTargetContext(), "127.0.0.1", base, host.getEncoded()) >= 1);
+            tcp(base + 21);
+            udp(base + 10, 80);
+            return "bridge flight_ms=" + (switched[0] - flight[0]) + " ready_ms=" + (ready - start);
+        } finally {
+            if (second[0] != null) second[0].close();
         }
     }
 

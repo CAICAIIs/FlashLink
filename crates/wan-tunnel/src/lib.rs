@@ -11,6 +11,7 @@ pub mod auth;
 mod binding;
 pub mod bridge;
 pub mod config;
+mod first_flight;
 mod pacing;
 pub mod protocol;
 pub mod telemetry;
