@@ -192,6 +192,10 @@ def exercise_cache(directory, files, zip_hash, notice_hash):
         run("missing desktop image")
         (runtime / "tools/unexpected.DLL").write_bytes(b"obsolete")
         run("unregistered service DLL")
+        runner = runtime / RUNNER
+        data = runner.read_bytes()
+        runner.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        run("same-size service executable corruption")
 
         # Seed the actual v1.3.0 cache when the pinned release is still in the tree.
         # A later release must still exercise replacement of a stale cache.

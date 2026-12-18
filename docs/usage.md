@@ -365,7 +365,7 @@ python3 test/test_flashlink.py --mode field --android
 
 下载测试包后，可在 GitHub 打开该文件所在的提交，取得同一提交中的 FlashLink 源码、补丁和构建脚本。重新分发安装包时，请随包保留许可证与版权声明，并在下载处一并提供与该构建匹配的完整对应源码，或指明其可免费下载的位置。修改版应包含实际使用的上游版本、改动和构建脚本。
 
-以下命令均从仓库根目录执行。Android 播放器、客户端公共核心和主机引擎均从本仓库编译。首次构建需要联网获取独立的第三方依赖。发布时，请把更新的安装包和对应源码放进同一个 PR。[安装包](../install/) · [Android 第三方组件](../apps/android/NOTICE.txt) · [Windows 第三方组件](../crates/host-windows/assets/NOTICE.txt)
+以下命令均从仓库根目录执行。[Android 播放器、客户端公共核心和主机引擎](../engines/README.md)均从本仓库编译。首次构建需要联网获取独立的第三方依赖。发布时，请把更新的安装包和对应源码放进同一个 PR。[安装包](../install/) · [Android 第三方组件](../apps/android/NOTICE.txt) · [Windows 第三方组件](../crates/host-windows/assets/NOTICE.txt)
 
 ### Windows 被控端
 

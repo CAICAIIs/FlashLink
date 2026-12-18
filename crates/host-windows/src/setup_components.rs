@@ -48,7 +48,7 @@ pub(crate) fn install(component: &str, root: &Path, pid: u32) -> Outcome {
             Ok((reboot, note.into()))
         }
         "stream" => {
-            let msi = root.join("Engines/Current/Sunshine/tools/flashlink-stream-runtime.msi");
+            let msi = root.join("Engines/Current").join(bundle::STREAM_INSTALLER);
             let reboot = stream_runtime::install_at(pid, &root.join("DemoHost"), &msi)
                 .map_err(|e| e.to_string())?;
             Ok((reboot, String::new()))

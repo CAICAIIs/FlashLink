@@ -1,5 +1,5 @@
 use crate::{
-    bundle,
+    bundle::{self, MSI_HASH, STREAM_INSTALLER},
     management::{Api, Credentials},
     privacy_driver,
 };
@@ -42,9 +42,6 @@ use windows_sys::Win32::{
 
 pub const SETUP_ARGUMENT: &str = "--prepare-stream-runtime";
 pub const PAIR_ARGUMENT: &str = "--approve-stream-pair";
-const INSTALLER: &str = "tools/flashlink-stream-runtime.msi";
-const MSI_HASH: Option<&str> = option_env!("FLASHLINK_STREAM_RUNTIME_SHA256");
-const RUNNER_HASH: Option<&str> = option_env!("FLASHLINK_STREAM_RUNNER_SHA256");
 const REGISTRY: &str = r"SOFTWARE\FlashLink\Stream";
 const ACCESS: &str = "host-access";
 const ROSTER_CHECKPOINT: &str = "stream-roster-sha256";
@@ -234,18 +231,14 @@ fn install_package(mut source: fs::File, root: &Path, digest: &str) -> io::Resul
 
 fn verify_installation(root: &Path) -> io::Result<()> {
     if root.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || RUNNER_HASH.is_none_or(|digest| {
-            bundle::hash_file(&root.join("tools/sunshinesvc.exe"))
-                .ok()
-                .as_deref()
-                != Some(digest)
-        })
         || fs::read(root.join("machine-stream.conf"))?
             != include_bytes!("../assets/machine-stream.conf")
     {
         return Err(io::Error::other("系统串流组件版本不匹配"));
     }
-    bundle::verify_bundled_engine(&root.join("sunshine.exe"))
+    let engine = root.join("sunshine.exe");
+    bundle::verify_stream_runner(&engine)?;
+    bundle::verify_bundled_engine(&engine)
 }
 
 pub(crate) fn check_owner() -> io::Result<()> {
@@ -285,23 +278,14 @@ pub(crate) fn caller(pid: u32) -> io::Result<(OwnedHandle, String)> {
 pub fn install(pid: u32) -> io::Result<()> {
     let profile =
         crate::service::profile_dir(&crate::Options::default()).map_err(io::Error::other)?;
-    let portable = std::env::current_exe()?
-        .with_file_name("Sunshine")
-        .join(INSTALLER);
-    let extracted = profile
-        .with_file_name("Engines")
-        .join("Current/Sunshine")
-        .join(INSTALLER);
-    install_at(
-        pid,
-        &profile,
-        if crate::bundle::single_file()? {
-            &extracted
-        } else {
-            &portable
-        },
-    )
-    .map(|_| ())
+    let source = if bundle::single_file()? {
+        profile
+            .with_file_name("Engines/Current")
+            .join(STREAM_INSTALLER)
+    } else {
+        std::env::current_exe()?.with_file_name(STREAM_INSTALLER)
+    };
+    install_at(pid, &profile, &source).map(|_| ())
 }
 
 pub(crate) fn install_at(pid: u32, profile: &Path, source: &Path) -> io::Result<bool> {
@@ -505,10 +489,10 @@ impl Runtime {
         })
     }
 
-    pub fn prepare(engine: &Path, profile: &Path) -> Option<Self> {
-        if MSI_HASH.is_none() || !engine.with_file_name(INSTALLER).is_file() {
-            return None;
-        }
+    pub fn prepare(profile: &Path) -> Option<Self> {
+        MSI_HASH?;
+        // The installed service is verified independently of the installer.
+        // Only an actual installation attempt should read or repair the MSI.
         if let Some(runtime) = Self::find() {
             return Some(runtime);
         }
@@ -521,6 +505,7 @@ impl Runtime {
         {
             return None;
         }
+        bundle::prepare_stream_installer(profile.parent()?).ok()?;
         let command = format!("{SETUP_ARGUMENT} {}", std::process::id());
         match privacy_driver::launch_elevated(ptr::null_mut(), &command) {
             Ok(0) => Self::find(),

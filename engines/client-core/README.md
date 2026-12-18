@@ -1,6 +1,6 @@
 # FlashLink 客户端公共核心
 
-Android 和 Windows 播放器都从本目录编译 `flashlink-client-core`。修改公共协议时直接编辑 `src/`，重新编译两个客户端。Android 的 JNI 和 Windows 的播放器回调共用 [Limelight.h](src/Limelight.h)，回调结构变化后不能混用旧头文件或旧二进制。
+Android、Windows 和 [Apple 播放器](../apple-player/README.md)都从本目录编译 `flashlink-client-core`。修改公共协议时直接编辑 `src/`，重新编译两个客户端。Android 的 JNI 和 Windows 的播放器回调共用 [Limelight.h](src/Limelight.h)，回调结构变化后不能混用旧头文件或旧二进制。
 
 | 改动 | 入口 | 注意事项 |
 |---|---|---|
@@ -24,8 +24,9 @@ Windows 播放器使用 Mbed TLS。下面的 PowerShell 命令适用于 Visual S
 
 ```powershell
 cmake -S tools/win-player -B target/win-player-build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-cmake --build target/win-player-build --config Release --target flashlink-player test_audio --parallel 4
+cmake --build target/win-player-build --config Release --target flashlink-player test_audio test_video_queue --parallel 4
 ./target/win-player-build/Release/test_audio.exe
+./target/win-player-build/Release/test_video_queue.exe
 python tools/win-player/test_encrypted_rtsp.py target/win-player-build/Release/flashlink-player.exe
 ```
 

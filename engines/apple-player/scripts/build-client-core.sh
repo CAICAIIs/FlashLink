@@ -424,7 +424,7 @@ run_host_client_core_tests() {
     fi
 
     echo "[apple-player] Running engines/client-core/tests against $lib_path"
-    for t in control rtsp video connection; do
+    for t in control rtsp video video_queue connection audio; do
         clang -std=c11 -O2 -arch "$HOST_ARCH" -isysroot "$sdk" \
             -DHAS_SOCKLEN_T -DNDEBUG \
             -I"$CLIENT_CORE_DIR/src" \

@@ -487,9 +487,7 @@ fn run_engine(
     gamepad.show(ui, engine_forwards_gamepads);
     let mut startup = StartupCommands::default();
     let supports_runtime = options.sunshine.is_none() && options.state_dir.is_none();
-    let mut runtime = supports_runtime
-        .then(|| Runtime::prepare(&engine.path, dir))
-        .flatten();
+    let mut runtime = supports_runtime.then(|| Runtime::prepare(dir)).flatten();
     if super::privacy_shutdown::ending() {
         super::privacy_vdd_service::notify_ending();
         return Ok(Exit::Stop);
@@ -626,7 +624,7 @@ fn run_engine(
             }
         };
         drop(log);
-        if supports_runtime && needs_identity && Runtime::prepare(&engine.path, dir).is_some() {
+        if supports_runtime && needs_identity && Runtime::prepare(dir).is_some() {
             return pause_engine(&engine_handle);
         }
         runtime = None;

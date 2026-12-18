@@ -8,6 +8,7 @@
 #include <opus_multistream.h>
 #include <android/log.h>
 
+#include "frame_buffer.h"
 
 static OpusMSDecoder* Decoder;
 static OPUS_MULTISTREAM_CONFIGURATION OpusConfig;
@@ -41,7 +42,7 @@ static jmethodID BridgeClBitrateResultMethod;
 static jmethodID BridgeClCursorResultMethod;
 static jmethodID BridgeClResolutionResultMethod;
 static jmethodID BridgeClFrameRateResultMethod;
-static jbyteArray DecodedFrameBuffer;
+static FrameBuffer DecodedFrameBuffer;
 static jshortArray DecodedAudioBuffer;
 
 void DetachThread(void* context) {
@@ -125,7 +126,11 @@ int BridgeDrSetup(int videoFormat, int width, int height, int redrawRate, void* 
     }
 
     // Use a 32K frame buffer that will increase if needed
-    DecodedFrameBuffer = (*env)->NewGlobalRef(env, (*env)->NewByteArray(env, 32768));
+    if (!reserveFrameBuffer(env, &DecodedFrameBuffer, 32768)) {
+        // The core does not call cleanup when setup itself fails.
+        (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeDrCleanupMethod);
+        return -1;
+    }
 
     return 0;
 }
@@ -145,7 +150,7 @@ void BridgeDrStop(void) {
 void BridgeDrCleanup(void) {
     JNIEnv* env = GetThreadEnv();
 
-    (*env)->DeleteGlobalRef(env, DecodedFrameBuffer);
+    releaseFrameBuffer(env, &DecodedFrameBuffer);
 
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeDrCleanupMethod);
 }
@@ -154,11 +159,10 @@ int BridgeDrSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     JNIEnv* env = GetThreadEnv();
     int ret;
 
-    // Increase the size of our frame data buffer if our frame won't fit
-    if ((*env)->GetArrayLength(env, DecodedFrameBuffer) < decodeUnit->fullLength) {
-        (*env)->DeleteGlobalRef(env, DecodedFrameBuffer);
-        DecodedFrameBuffer = (*env)->NewGlobalRef(env, (*env)->NewByteArray(env, decodeUnit->fullLength));
+    if (!reserveFrameBuffer(env, &DecodedFrameBuffer, decodeUnit->fullLength)) {
+        return DR_NEED_IDR;
     }
+    jbyteArray frame = DecodedFrameBuffer.data;
 
     PLENTRY currentEntry;
     int offset;
@@ -170,10 +174,10 @@ int BridgeDrSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
         if (currentEntry->bufferType != BUFFER_TYPE_PICDATA) {
             // Use the beginning of the buffer each time since this is a separate
             // invocation of the decoder each time.
-            (*env)->SetByteArrayRegion(env, DecodedFrameBuffer, 0, currentEntry->length, (jbyte*)currentEntry->data);
+            (*env)->SetByteArrayRegion(env, frame, 0, currentEntry->length, (jbyte*)currentEntry->data);
 
             ret = (*env)->CallStaticIntMethod(env, GlobalBridgeClass, BridgeDrSubmitDecodeUnitMethod,
-                                              DecodedFrameBuffer, currentEntry->length, currentEntry->bufferType,
+                                              frame, currentEntry->length, currentEntry->bufferType,
                                               decodeUnit->frameNumber, decodeUnit->frameType, (jchar)decodeUnit->frameHostProcessingLatency,
                                               (jlong)decodeUnit->receiveTimeMs, (jlong)decodeUnit->enqueueTimeMs);
             if ((*env)->ExceptionCheck(env)) {
@@ -186,7 +190,7 @@ int BridgeDrSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
             }
         }
         else {
-            (*env)->SetByteArrayRegion(env, DecodedFrameBuffer, offset, currentEntry->length, (jbyte*)currentEntry->data);
+            (*env)->SetByteArrayRegion(env, frame, offset, currentEntry->length, (jbyte*)currentEntry->data);
             offset += currentEntry->length;
         }
 
@@ -194,7 +198,7 @@ int BridgeDrSubmitDecodeUnit(PDECODE_UNIT decodeUnit) {
     }
 
     ret = (*env)->CallStaticIntMethod(env, GlobalBridgeClass, BridgeDrSubmitDecodeUnitMethod,
-                                       DecodedFrameBuffer, offset, BUFFER_TYPE_PICDATA,
+                                       frame, offset, BUFFER_TYPE_PICDATA,
                                        decodeUnit->frameNumber, decodeUnit->frameType, (jchar)decodeUnit->frameHostProcessingLatency,
                                        (jlong)decodeUnit->receiveTimeMs, (jlong)decodeUnit->enqueueTimeMs);
     if ((*env)->ExceptionCheck(env)) {

@@ -18,6 +18,9 @@ typedef struct _RTPV_QUEUE_LIST {
     uint32_t count;
 } RTPV_QUEUE_LIST, *PRTPV_QUEUE_LIST;
 
+// The wire format reserves 10 bits for the shard index within a block.
+#define RTPV_MAX_BLOCK_PACKETS 1024
+
 typedef struct _RTP_VIDEO_QUEUE {
     RTPV_QUEUE_LIST pendingFecBlockList;
     RTPV_QUEUE_LIST completedFecBlockList;
@@ -34,8 +37,11 @@ typedef struct _RTP_VIDEO_QUEUE {
     uint32_t fecPercentage;
     uint32_t nextContiguousSequenceNumber;
     uint32_t missingPackets; // # of holes behind receivedHighestSequenceNumber
+    // Non-owning index, initialized only on the first gap in a block.
+    PRTPV_QUEUE_ENTRY pendingByIndex[RTPV_MAX_BLOCK_PACKETS];
     bool useFastQueuePath;
     bool reportedLostFrame;
+    bool invalidRecovery;
 
     uint32_t currentFrameNumber;
 

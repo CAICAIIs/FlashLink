@@ -109,46 +109,44 @@ static void reportFinalFrameFecStatus(PRTP_VIDEO_QUEUE queue) {
 
 // newEntry is contained within the packet buffer so we free the whole entry by freeing entry->packet
 static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP_PACKET packet, int length, bool isParity, bool isFecRecovery) {
-    PRTPV_QUEUE_ENTRY entry;
     bool outOfSequence;
     
     LC_ASSERT(!(isFecRecovery && isParity));
     LC_ASSERT(!isBefore16(packet->sequenceNumber, queue->nextContiguousSequenceNumber));
 
-    // If the packet is in order, we can take the fast path and avoid having
-    // to loop through the whole list. If we get an out of order or missing
-    // packet, the fast path will stop working and we'll use the loop instead.
-    //
-    // NB: It's not enough to just check next contiguous sequence number because
-    // it's possible that we hit the OOS path earlier which doesn't update the
-    // next contiguous sequence number. If that happens, we need to use the slow
-    // path for this entire frame to avoid possibly mishandling a duplicate packet.
+    // Ordered blocks never touch the index. Keep nextContiguousSequenceNumber
+    // at the first gap for the existing FEC status and admission checks.
     if (queue->useFastQueuePath && packet->sequenceNumber == queue->nextContiguousSequenceNumber) {
         queue->nextContiguousSequenceNumber = U16(packet->sequenceNumber + 1);
         outOfSequence = false;
     }
     else {
-        outOfSequence = false;
-
-        // Check for duplicates
-        entry = queue->pendingFecBlockList.head;
-        while (entry != NULL) {
-            if (packet->sequenceNumber == entry->packet->sequenceNumber) {
-                return false;
-            }
-            else if (isBefore16(packet->sequenceNumber, entry->packet->sequenceNumber)) {
-                outOfSequence = true;
-            }
-
-            entry = entry->next;
+        unsigned int index = U16(packet->sequenceNumber - queue->bufferLowestSequenceNumber);
+        unsigned int total = queue->bufferDataPackets + queue->bufferParityPackets;
+        if (index >= total) {
+            return false;
         }
 
-        // If we make it here, we cannot use the fast queue path for this frame because
-        // we're about to queue a non-duplicate packet out of order. This will not update
-        // nextContiguousSequenceNumber which the fast path relies on.
-        queue->useFastQueuePath = false;
+        if (queue->useFastQueuePath) {
+            // The list still owns all packets. Index its contiguous prefix
+            // once, then both duplicate checks and reordering are O(1) per shard.
+            memset(queue->pendingByIndex, 0, total * sizeof(queue->pendingByIndex[0]));
+            unsigned int i = 0;
+            for (PRTPV_QUEUE_ENTRY entry = queue->pendingFecBlockList.head; entry; entry = entry->next) {
+                queue->pendingByIndex[i++] = entry;
+            }
+            queue->useFastQueuePath = false;
+        }
+        if (queue->pendingByIndex[index] != NULL) {
+            return false;
+        }
+        queue->pendingByIndex[index] = newEntry;
+        outOfSequence = queue->pendingFecBlockList.count != 0 &&
+                        isBefore16(packet->sequenceNumber, queue->receivedHighestSequenceNumber);
     }
 
+    // Preserve first-arrival timing even when a block is reordered.
+    newEntry->receiveTimeMs = queue->bufferFirstRecvTimeMs;
     newEntry->packet = packet;
     newEntry->length = length;
     newEntry->isParity = isParity;
@@ -180,19 +178,16 @@ static bool queuePacket(PRTP_VIDEO_QUEUE queue, PRTPV_QUEUE_ENTRY newEntry, PRTP
     return true;
 }
 
-#define PACKET_RECOVERY_FAILURE()                     \
-    ret = -1;                                         \
-    Limelog("FEC recovery returned corrupt packet %d" \
-            " (frame %d)", rtpPacket->sequenceNumber, \
-            queue->currentFrameNumber);               \
-    free(packets[i]);                                 \
-    continue
-
 // Returns 0 if the frame is completely constructed
 static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     unsigned int totalPackets = queue->bufferDataPackets + queue->bufferParityPackets;
     unsigned int neededPackets = queue->bufferDataPackets;
     int ret;
+
+    // After a corrupt recovery, only real data can complete this block.
+    if (queue->invalidRecovery) {
+        return queue->receivedDataPackets == queue->bufferDataPackets ? 0 : -1;
+    }
 
     LC_ASSERT(totalPackets == U16(queue->bufferHighestSequenceNumber - queue->bufferLowestSequenceNumber) + 1U);
     
@@ -317,7 +312,8 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
     }
 
     unsigned int i;
-    for (i = 0; i < totalPackets; i++) {
+    // The decoder only writes missing data. Missing parity is never read.
+    for (i = 0; i < queue->bufferDataPackets; i++) {
         if (marks[i]) {
             packets[i] = malloc(packetBufferSize);
             if (packets[i] == NULL) {
@@ -344,109 +340,107 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
         reportFinalFrameFecStatus(queue);
     }
 
-cleanup_packets:
-    for (i = 0; i < totalPackets; i++) {
+    // Validate the entire recovery before making any shard visible to the
+    // duplicate filter. Otherwise a later failure can mask real late arrivals.
+    for (i = 0; ret == 0 && i < queue->bufferDataPackets; ++i) {
         if (marks[i]) {
-            // Only submit frame data, not FEC packets
-            if (ret == 0 && i < queue->bufferDataPackets) {
-                PRTPV_QUEUE_ENTRY queueEntry = (PRTPV_QUEUE_ENTRY)&packets[i][receiveSize];
-                PRTP_PACKET rtpPacket = (PRTP_PACKET) packets[i];
-                rtpPacket->sequenceNumber = U16(i + queue->bufferLowestSequenceNumber);
-                rtpPacket->header = queue->pendingFecBlockList.head->packet->header;
-                rtpPacket->timestamp = queue->pendingFecBlockList.head->packet->timestamp;
-                rtpPacket->ssrc = queue->pendingFecBlockList.head->packet->ssrc;
-                
-                int dataOffset = sizeof(*rtpPacket);
-                if (rtpPacket->header & FLAG_EXTENSION) {
-                    dataOffset += 4; // 2 additional fields
-                }
+            PRTP_PACKET rtpPacket = (PRTP_PACKET) packets[i];
+            rtpPacket->sequenceNumber = U16(i + queue->bufferLowestSequenceNumber);
+            rtpPacket->header = queue->pendingFecBlockList.head->packet->header;
+            rtpPacket->timestamp = queue->pendingFecBlockList.head->packet->timestamp;
+            rtpPacket->ssrc = queue->pendingFecBlockList.head->packet->ssrc;
 
-                PNV_VIDEO_PACKET nvPacket = (PNV_VIDEO_PACKET)(((char*)rtpPacket) + dataOffset);
-                nvPacket->frameIndex = queue->currentFrameNumber;
-                nvPacket->multiFecBlocks =
-                        ((queue->multiFecLastBlockNumber << 2) | queue->multiFecCurrentBlockNumber) << 4;
-                // TODO: nvPacket->multiFecFlags?
+            int dataOffset = sizeof(*rtpPacket);
+            if (rtpPacket->header & FLAG_EXTENSION) {
+                dataOffset += 4; // 2 additional fields
+            }
+
+            PNV_VIDEO_PACKET nvPacket = (PNV_VIDEO_PACKET)(((char*)rtpPacket) + dataOffset);
+            nvPacket->frameIndex = queue->currentFrameNumber;
+            nvPacket->multiFecBlocks =
+                    ((queue->multiFecLastBlockNumber << 2) | queue->multiFecCurrentBlockNumber) << 4;
+            // TODO: nvPacket->multiFecFlags?
 
 #ifdef FEC_VALIDATION_MODE
-                if (i == dropIndex && droppedRtpPacket != NULL) {
-                    // Check the packet contents if this was our known drop
-                    PNV_VIDEO_PACKET droppedNvPacket = (PNV_VIDEO_PACKET)(((char*)droppedRtpPacket) + dataOffset);
-                    int droppedDataLength = droppedRtpPacketLength - dataOffset - sizeof(*nvPacket);
-                    int recoveredDataLength = StreamConfig.packetSize - sizeof(*nvPacket);
-                    int j;
-                    int recoveryErrors = 0;
+            if (i == dropIndex && droppedRtpPacket != NULL) {
+                // Check the packet contents if this was our known drop
+                PNV_VIDEO_PACKET droppedNvPacket = (PNV_VIDEO_PACKET)(((char*)droppedRtpPacket) + dataOffset);
+                int droppedDataLength = droppedRtpPacketLength - dataOffset - sizeof(*nvPacket);
+                int recoveredDataLength = StreamConfig.packetSize - sizeof(*nvPacket);
+                int j;
+                int recoveryErrors = 0;
 
-                    LC_ASSERT_VT(droppedDataLength <= recoveredDataLength);
-                    LC_ASSERT_VT(droppedDataLength == recoveredDataLength || (nvPacket->flags & FLAG_EOF));
+                LC_ASSERT_VT(droppedDataLength <= recoveredDataLength);
+                LC_ASSERT_VT(droppedDataLength == recoveredDataLength || (nvPacket->flags & FLAG_EOF));
 
-                    // Check all NV_VIDEO_PACKET fields except FEC stuff which differs in the recovered packet
-                    LC_ASSERT_VT(nvPacket->flags == droppedNvPacket->flags);
-                    LC_ASSERT_VT(nvPacket->frameIndex == droppedNvPacket->frameIndex);
-                    LC_ASSERT_VT(nvPacket->streamPacketIndex == droppedNvPacket->streamPacketIndex);
-                    LC_ASSERT_VT(nvPacket->reserved == droppedNvPacket->reserved);
-                    LC_ASSERT_VT(!queue->multiFecCapable || nvPacket->multiFecBlocks == droppedNvPacket->multiFecBlocks);
+                // Check all NV_VIDEO_PACKET fields except FEC stuff which differs in the recovered packet
+                LC_ASSERT_VT(nvPacket->flags == droppedNvPacket->flags);
+                LC_ASSERT_VT(nvPacket->frameIndex == droppedNvPacket->frameIndex);
+                LC_ASSERT_VT(nvPacket->streamPacketIndex == droppedNvPacket->streamPacketIndex);
+                LC_ASSERT_VT(nvPacket->reserved == droppedNvPacket->reserved);
+                LC_ASSERT_VT(!queue->multiFecCapable || nvPacket->multiFecBlocks == droppedNvPacket->multiFecBlocks);
 
-                    // Check the data itself - use memcmp() and only loop if an error is detected
-                    if (memcmp(nvPacket + 1, droppedNvPacket + 1, droppedDataLength)) {
-                        unsigned char* actualData = (unsigned char*)(nvPacket + 1);
-                        unsigned char* expectedData = (unsigned char*)(droppedNvPacket + 1);
-                        for (j = 0; j < droppedDataLength; j++) {
-                            if (actualData[j] != expectedData[j]) {
-                                Limelog("Recovery error at %d: expected 0x%02x, actual 0x%02x\n",
-                                        j, expectedData[j], actualData[j]);
-                                recoveryErrors++;
-                            }
-                        }
-                    }
-
-                    // If this packet is at the end of the frame, the remaining data should be zeros.
-                    for (j = droppedDataLength; j < recoveredDataLength; j++) {
-                        unsigned char* actualData = (unsigned char*)(nvPacket + 1);
-                        if (actualData[j] != 0) {
-                            Limelog("Recovery error at %d: expected 0x00, actual 0x%02x\n",
-                                    j, actualData[j]);
+                // Check the data itself - use memcmp() and only loop if an error is detected
+                if (memcmp(nvPacket + 1, droppedNvPacket + 1, droppedDataLength)) {
+                    unsigned char* actualData = (unsigned char*)(nvPacket + 1);
+                    unsigned char* expectedData = (unsigned char*)(droppedNvPacket + 1);
+                    for (j = 0; j < droppedDataLength; j++) {
+                        if (actualData[j] != expectedData[j]) {
+                            Limelog("Recovery error at %d: expected 0x%02x, actual 0x%02x\n",
+                                    j, expectedData[j], actualData[j]);
                             recoveryErrors++;
                         }
                     }
-
-                    LC_ASSERT_VT(recoveryErrors == 0);
-
-                    // This drop was fake, so we don't want to actually submit it to the depacketizer.
-                    // It will get confused because it's already seen this packet before.
-                    free(packets[i]);
-                    continue;
                 }
+
+                // If this packet is at the end of the frame, the remaining data should be zeros.
+                for (j = droppedDataLength; j < recoveredDataLength; j++) {
+                    unsigned char* actualData = (unsigned char*)(nvPacket + 1);
+                    if (actualData[j] != 0) {
+                        Limelog("Recovery error at %d: expected 0x00, actual 0x%02x\n",
+                                j, actualData[j]);
+                        recoveryErrors++;
+                    }
+                }
+
+                LC_ASSERT_VT(recoveryErrors == 0);
+
+                // This drop was fake, so we don't want to actually submit it to the depacketizer.
+                // It will get confused because it's already seen this packet before.
+                free(packets[i]);
+                packets[i] = NULL;
+                continue;
+            }
 #endif
 
-                // Do some rudamentary checks to see that the recovered packet is sane.
-                // In some cases (4K 30 FPS 80 Mbps), we seem to get some odd failures
-                // here in rare cases where FEC recovery is required. I'm unsure if it
-                // is our bug, NVIDIA's, or something else, but we don't want the corrupt
-                // packet to by ingested by our depacketizer (or worse, the decoder).
-                if (i == 0 && !(nvPacket->flags & FLAG_SOF)) {
-                    PACKET_RECOVERY_FAILURE();
-                }
-                if (i == queue->bufferDataPackets - 1 && !(nvPacket->flags & FLAG_EOF)) {
-                    PACKET_RECOVERY_FAILURE();
-                }
-                if (i > 0 && i < queue->bufferDataPackets - 1 && !(nvPacket->flags & FLAG_CONTAINS_PIC_DATA)) {
-                    PACKET_RECOVERY_FAILURE();
-                }
-                if (nvPacket->flags & ~(FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA)) {
-                    PACKET_RECOVERY_FAILURE();
-                }
-
-                // FEC recovered frames may have extra zero padding at the end. This is
-                // fine per H.264 Annex B which states trailing zero bytes must be
-                // discarded by decoders. It's not safe to strip all zero padding because
-                // it may be a legitimate part of the H.264 bytestream.
-
-                LC_ASSERT(isBefore16(rtpPacket->sequenceNumber, queue->bufferFirstParitySequenceNumber));
-                queuePacket(queue, queueEntry, rtpPacket, StreamConfig.packetSize + dataOffset, false, true);
-            } else if (packets[i] != NULL) {
-                free(packets[i]);
+            if ((i == 0 && !(nvPacket->flags & FLAG_SOF)) ||
+                (i == queue->bufferDataPackets - 1 && !(nvPacket->flags & FLAG_EOF)) ||
+                (i > 0 && i < queue->bufferDataPackets - 1 && !(nvPacket->flags & FLAG_CONTAINS_PIC_DATA)) ||
+                (nvPacket->flags & ~(FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA))) {
+                Limelog("FEC recovery returned corrupt packet %u (frame %u)\n",
+                        rtpPacket->sequenceNumber, queue->currentFrameNumber);
+                queue->invalidRecovery = true;
+                ret = -1;
             }
         }
+    }
+
+cleanup_packets:
+    for (i = 0; i < queue->bufferDataPackets; ++i) {
+        if (!marks[i] || !packets[i]) {
+            continue;
+        }
+        if (ret == 0) {
+            PRTP_PACKET packet = (PRTP_PACKET)packets[i];
+            PRTPV_QUEUE_ENTRY recovered = (PRTPV_QUEUE_ENTRY)&packets[i][receiveSize];
+            int headerSize = sizeof(*packet) + ((packet->header & FLAG_EXTENSION) ? 4 : 0);
+            // Keep zero padding on the final packet, as required for reassembly.
+            if (queuePacket(queue, recovered, packet, StreamConfig.packetSize + headerSize, false, true)) {
+                continue;
+            }
+            ret = -1;
+        }
+        free(packets[i]);
     }
 
 cleanup:
@@ -462,64 +456,40 @@ cleanup:
 }
 
 static void stageCompleteFecBlock(PRTP_VIDEO_QUEUE queue) {
-    unsigned int nextSeqNum = queue->bufferLowestSequenceNumber;
-
-    while (queue->pendingFecBlockList.count > 0) {
-        PRTPV_QUEUE_ENTRY entry = queue->pendingFecBlockList.head;
-
-        unsigned int lowestRtpSequenceNumber = entry->packet->sequenceNumber;
-
-        do {
-            // We should never encounter a packet that's lower than our next seq num
-            LC_ASSERT(!isBefore16(entry->packet->sequenceNumber, nextSeqNum));
-
-            // Never return parity packets
-            if (entry->isParity) {
-                PRTPV_QUEUE_ENTRY parityEntry = entry;
-
-                // Skip this entry
-                entry = parityEntry->next;
-
-                // Remove this entry
-                removeEntryFromList(&queue->pendingFecBlockList, parityEntry);
-
-                // Free the entry and packet
-                free(parityEntry->packet);
-
-                continue;
-            }
-
-            // Check for the next packet in sequence. This will be O(1) for non-reordered packet streams.
-            if (entry->packet->sequenceNumber == nextSeqNum) {
-                removeEntryFromList(&queue->pendingFecBlockList, entry);
-
-                // To avoid having to sample the system time for each packet, we cheat
-                // and use the first packet's receive time for all packets. This ends up
-                // actually being better for the measurements that the depacketizer does,
-                // since it properly handles out of order packets.
-                LC_ASSERT(queue->bufferFirstRecvTimeMs != 0);
-                entry->receiveTimeMs = queue->bufferFirstRecvTimeMs;
-
-                // Move this packet to the completed FEC block list
-                insertEntryIntoList(&queue->completedFecBlockList, entry);
-                break;
-            }
-            else if (isBefore16(entry->packet->sequenceNumber, lowestRtpSequenceNumber)) {
-                lowestRtpSequenceNumber = entry->packet->sequenceNumber;
-            }
-
-            entry = entry->next;
-        } while (entry != NULL);
-
-        if (entry == NULL) {
-            // Start at the lowest we found last enumeration
-            nextSeqNum = lowestRtpSequenceNumber;
+    PRTPV_QUEUE_LIST pending = &queue->pendingFecBlockList;
+    PRTPV_QUEUE_LIST completed = &queue->completedFecBlockList;
+    if (queue->useFastQueuePath) {
+        // In-order blocks are already linked in decode order. Debug FEC
+        // validation can leave an extra parity shard at the tail.
+        while (pending->count > queue->bufferDataPackets) {
+            PRTPV_QUEUE_ENTRY parity = pending->tail;
+            LC_ASSERT(parity->isParity);
+            removeEntryFromList(pending, parity);
+            free(parity->packet);
+        }
+        if (completed->tail) {
+            completed->tail->next = pending->head;
+            pending->head->prev = completed->tail;
         }
         else {
-            // We found this packet so move on to the next one in sequence
-            nextSeqNum = U16(nextSeqNum + 1);
+            completed->head = pending->head;
         }
+        completed->tail = pending->tail;
+        completed->count += pending->count;
+        memset(pending, 0, sizeof(*pending));
+        return;
     }
+
+    // Successful reconstruction guarantees all data shards, including
+    // recovered ones, are present. Only parity may remain after this loop.
+    for (unsigned int i = 0; i < queue->bufferDataPackets; ++i) {
+        PRTPV_QUEUE_ENTRY entry = queue->pendingByIndex[i];
+        LC_ASSERT(entry && !entry->isParity);
+        LC_ASSERT(entry->packet->sequenceNumber == U16(queue->bufferLowestSequenceNumber + i));
+        removeEntryFromList(pending, entry);
+        insertEntryIntoList(completed, entry);
+    }
+    purgeListEntries(pending);
 }
 
 static void submitCompletedFrame(PRTP_VIDEO_QUEUE queue) {
@@ -591,6 +561,15 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
     // if we can't finish a frame before receiving the next one.
     if (queue->pendingFecBlockList.count == 0 || queue->currentFrameNumber != nvPacket->frameIndex ||
             queue->multiFecCurrentBlockNumber != fecCurrentBlockNumber) {
+        // Bound the index before replacing a pending block. A block with no
+        // data, or more shards than can be numbered, cannot be reconstructed.
+        unsigned int dataPackets = (nvPacket->fecInfo & 0xFFC00000) >> 22;
+        unsigned int fecPercentage = (nvPacket->fecInfo & 0xFF0) >> 4;
+        unsigned int parityPackets = (dataPackets * fecPercentage + 99) / 100;
+        if (dataPackets + parityPackets > RTPV_MAX_BLOCK_PACKETS || fecIndex >= dataPackets + parityPackets) {
+            return RTPF_RET_REJECTED;
+        }
+
         if (queue->pendingFecBlockList.count != 0) {
             // Report the final status of the FEC queue before dropping this frame
             reportFinalFrameFecStatus(queue);
@@ -699,9 +678,10 @@ int RtpvAddPacket(PRTP_VIDEO_QUEUE queue, PRTP_PACKET packet, int length, PRTPV_
         queue->missingPackets = 0;
         queue->useFastQueuePath = true;
         queue->reportedLostFrame = false;
-        queue->bufferDataPackets = (nvPacket->fecInfo & 0xFFC00000) >> 22;
-        queue->fecPercentage = (nvPacket->fecInfo & 0xFF0) >> 4;
-        queue->bufferParityPackets = (queue->bufferDataPackets * queue->fecPercentage + 99) / 100;
+        queue->invalidRecovery = false;
+        queue->bufferDataPackets = dataPackets;
+        queue->fecPercentage = fecPercentage;
+        queue->bufferParityPackets = parityPackets;
         queue->bufferFirstParitySequenceNumber = U16(queue->bufferLowestSequenceNumber + queue->bufferDataPackets);
         queue->bufferHighestSequenceNumber = U16(queue->bufferFirstParitySequenceNumber + queue->bufferParityPackets - 1);
         queue->multiFecCurrentBlockNumber = fecCurrentBlockNumber;

@@ -78,7 +78,7 @@ jobs:
           for test in "${tests[@]}"; do
             java -ea -cp "$classes" "com.limelight.$(basename "$test" .java)"
           done
-      - name: Test Android decoder frame pacing on the JVM
+      - name: Test Android decoder frame pacing and JNI buffer lifetime on the JVM
         run: |
           player=engines/android-player/app/src
           classes="$RUNNER_TEMP/player-tests"
@@ -86,6 +86,10 @@ jobs:
           javac --release 17 -encoding UTF-8 -sourcepath "$player/main/java" -d "$classes" \
             "$player/test/java/com/limelight/binding/video/OutputFrameQueueTest.java"
           java -ea -cp "$classes" com.limelight.binding.video.OutputFrameQueueTest
+          cc -std=c11 -Wall -Wextra -Werror -fPIC -shared -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            "$player/test/jni/frame_buffer_test.c" -o "$classes/libframe_buffer_test.so"
+          javac --release 17 -d "$classes" "$player/test/jni/FrameBufferTest.java"
+          java -Xcheck:jni -Xmx32m -cp "$classes" FrameBufferTest "$classes/libframe_buffer_test.so"
       - name: Test the shared client core
         run: |
           cmake -S engines/client-core/tests -B target/client-core-tests -DCMAKE_BUILD_TYPE=Release
@@ -123,11 +127,11 @@ jobs:
             apps/flashlink_host/windows/runner/resources
             release
             tools/win-player
-      - name: Test Windows remote input, overlay, connection handling and encrypted audio
+      - name: Test Windows remote input, overlay, connection handling, encrypted audio and video queue
         run: |
           cmake -S tools/win-player -B target/player -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build target/player --config Release --target test_keyboard test_connection_events test_overlay test_audio
+          cmake --build target/player --config Release --target test_keyboard test_connection_events test_overlay test_audio test_video_queue
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./target/player/Release/test_keyboard.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -136,6 +140,8 @@ jobs:
           ./target/player/Release/test_overlay.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./target/player/Release/test_audio.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/player/Release/test_video_queue.exe
       # Start Windows PowerShell 5.1 before the Rust proxy test's timed listener.
       - name: Test Windows update and rollback
         run: python -m unittest discover -s release -p test_windows_install.py

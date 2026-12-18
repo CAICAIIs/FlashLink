@@ -51,11 +51,13 @@ FetchContent_MakeAvailable(mbedtls)
 set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
 add_subdirectory("${client_core}" client-core)
 
-# Run the shared audio regression against the player's actual crypto backend.
-add_executable(test_audio EXCLUDE_FROM_ALL "${client_core}/tests/test_audio.c")
-target_compile_definitions(test_audio PRIVATE $<TARGET_PROPERTY:flashlink-client-core,COMPILE_DEFINITIONS>)
-target_include_directories(test_audio PRIVATE "${client_core}/reedsolomon")
-target_link_libraries(test_audio PRIVATE flashlink-client-core enet mbedcrypto)
+# Run shared media regressions with the same client and crypto backend as the player.
+foreach(test IN ITEMS audio video_queue)
+    add_executable(test_${test} EXCLUDE_FROM_ALL "${client_core}/tests/test_${test}.c")
+    target_compile_definitions(test_${test} PRIVATE $<TARGET_PROPERTY:flashlink-client-core,COMPILE_DEFINITIONS>)
+    target_include_directories(test_${test} PRIVATE "${client_core}/reedsolomon")
+    target_link_libraries(test_${test} PRIVATE flashlink-client-core enet mbedcrypto)
+endforeach()
 
 set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)

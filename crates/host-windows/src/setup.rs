@@ -432,7 +432,9 @@ impl Plan {
             }
             send(socket, json!({"type":"working","id":id}))?;
             if !self.uninstall && id == "stream" {
-                if let Err(e) = files::identity(&self.root) {
+                if let Err(e) = bundle::prepare_stream_installer(&self.root)
+                    .and_then(|()| files::identity(&self.root))
+                {
                     self.report(socket, id, Err(e.to_string()))?;
                     success = false;
                     continue;

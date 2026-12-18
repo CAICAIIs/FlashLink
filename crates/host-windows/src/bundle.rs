@@ -21,6 +21,8 @@ const EXE_HASH: &str = match option_env!("FLASHLINK_ENGINE_EXE_SHA256") {
     None => "",
 };
 pub const ENGINE_MEMBER: &str = "Sunshine/FlashLinkStream.exe";
+pub(crate) const STREAM_INSTALLER: &str = "Sunshine/tools/flashlink-stream-runtime.msi";
+pub(crate) const MSI_HASH: Option<&str> = option_env!("FLASHLINK_STREAM_RUNTIME_SHA256");
 
 pub struct Engine {
     pub path: PathBuf,
@@ -182,8 +184,17 @@ pub(crate) fn verify_bundled_engine(exe: &Path) -> io::Result<()> {
     verify_engine_files(exe)
 }
 
+pub(crate) fn verify_stream_runner(engine: &Path) -> io::Result<()> {
+    let digest = hash_file(&engine.with_file_name("tools/sunshinesvc.exe"))?;
+    if Some(digest.as_str()) != option_env!("FLASHLINK_STREAM_RUNNER_SHA256") {
+        return Err(io::Error::other("系统串流服务程序校验失败"));
+    }
+    Ok(())
+}
+
 fn verify_embedded_runtime(exe: &Path) -> io::Result<()> {
     verify_bundled_engine(exe)?;
+    verify_stream_runner(exe)?;
     if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
         wan_bridge(exe)?;
     }
@@ -504,13 +515,19 @@ impl Bundle {
         Ok(unpack)
     }
 
-    // The Windows client tools are statically linked. A missing bridge must
-    // neither invalidate the cached player nor be extracted during LAN repair.
-    fn client_tool(&mut self, base: &Path, member: &str, hash: &str) -> io::Result<PathBuf> {
+    // Repair one component without replacing the rest of the active runtime.
+    fn cached_member(&mut self, base: &Path, member: &str, hash: &str) -> io::Result<PathBuf> {
         let (root, _lock) = lock_runtime(base)?;
         let installed = root.join("Current").join(member);
         if hash_file(&installed).is_ok_and(|actual| actual == hash) {
             return Ok(installed);
+        }
+        // A setup or update may have replaced Current since the host started.
+        // Never write an older installer into a different build's runtime.
+        if member == STREAM_INSTALLER
+            && fs::read_to_string(root.join("Current/.zip-sha256"))?.trim() != ZIP_HASH
+        {
+            return Err(io::Error::other("串流引擎已更新，请重新启动 FlashLink"));
         }
         let stage = root.join(format!("unpack-{}", nonce()?));
         fs::create_dir(&stage)?;
@@ -561,13 +578,29 @@ fn prepare_tool(
     let current = env::current_exe()?;
     if let Some(hash) = digest {
         if let Some(mut bundle) = Bundle::open(&current)? {
-            return bundle.client_tool(&appdata()?, member, hash);
+            return bundle.cached_member(&appdata()?, member, hash);
         }
     }
     let directory = current
         .parent()
         .ok_or_else(|| io::Error::other("无法定位主机目录"))?;
     locate(&directory.join(ENGINE_MEMBER))
+}
+
+// Called only from the interactive host or setup wizard, never by the elevated
+// helper. Portable downloads have no recovery archive and must remain read-only.
+pub(crate) fn prepare_stream_installer(base: &Path) -> io::Result<()> {
+    let hash = MSI_HASH.ok_or_else(|| io::Error::other("缺少系统串流组件"))?;
+    prepare_installer_from(&env::current_exe()?, base, hash)
+}
+
+fn prepare_installer_from(current: &Path, base: &Path, hash: &str) -> io::Result<()> {
+    if let Some(mut bundle) = Bundle::open(current)? {
+        bundle.cached_member(base, STREAM_INSTALLER, hash)?;
+    } else if hash_file(&current.with_file_name(STREAM_INSTALLER))? != hash {
+        return Err(io::Error::other("请重新完整解压 FlashLink 便携包"));
+    }
+    Ok(())
 }
 
 pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
@@ -648,15 +681,37 @@ mod tests {
             notice_len: 0,
         };
         assert_eq!(
-            bundle.client_tool(&base, PLAYER_MEMBER, &digest).unwrap(),
+            bundle.cached_member(&base, PLAYER_MEMBER, &digest).unwrap(),
             player
         );
         assert!(!current.join(BRIDGE_MEMBER).exists());
-        assert!(bundle.client_tool(&base, BRIDGE_MEMBER, "missing").is_err());
+        assert!(bundle
+            .cached_member(&base, BRIDGE_MEMBER, "missing")
+            .is_err());
         fs::write(&player, b"modified").unwrap();
-        assert!(bundle.client_tool(&base, PLAYER_MEMBER, &digest).is_err());
+        assert!(bundle.cached_member(&base, PLAYER_MEMBER, &digest).is_err());
         drop(bundle);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn portable_installer_is_verified_without_writing_to_either_runtime() {
+        let root = env::temp_dir().join(format!("flashlink-msi-{}", nonce().unwrap()));
+        let current = root.join("FlashLink.exe");
+        let installer = root.join(STREAM_INSTALLER);
+        let base = root.join("user");
+        fs::create_dir_all(installer.parent().unwrap()).unwrap();
+        fs::write(&current, b"portable host").unwrap();
+        fs::write(&installer, b"correct").unwrap();
+        let hash = hash_file(&installer).unwrap();
+        prepare_installer_from(&current, &base, &hash).unwrap();
+        fs::write(&installer, b"damaged").unwrap();
+        assert!(prepare_installer_from(&current, &base, &hash).is_err());
+        assert_eq!(fs::read(&installer).unwrap(), b"damaged");
+        fs::remove_file(&installer).unwrap();
+        assert!(prepare_installer_from(&current, &base, &hash).is_err());
+        assert!(!installer.exists() && !base.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -12,6 +12,10 @@ store and CI assets, 32-bit ABIs, unused libssl and upstream library build helpe
 The only client protocol implementation comes from engines/client-core.
 The package identity, product sources and resources remain under FlashLink control.
 
+The FlashLink JNI video bridge reuses its frame array, releases local
+references on the attached decoder thread and retains the previous buffer
+if a larger allocation fails.
+
 ## Prebuilt dependencies
 
 The Android NDK consumes the following archives and headers from the pinned
