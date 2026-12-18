@@ -153,11 +153,21 @@ pub struct Profile {
     pub auth: PathBuf,
     pub paired_devices: PathBuf,
     pub overrides: Vec<String>,
-    _lock: File,
+    _lock: ProfileLock,
+}
+
+struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the underlying open file description alive
+        // until exec. Release ownership when the host ends, not on the last close.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Profile {
-    fn lock(directory: &Path) -> io::Result<File> {
+    fn lock(directory: &Path) -> io::Result<ProfileLock> {
         fs::create_dir_all(directory)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -168,7 +178,7 @@ impl Profile {
         lock.try_lock().map_err(|e| {
             io::Error::other(format!("无法锁定主机配置目录 {}：{e}", directory.display()))
         })?;
-        Ok(lock)
+        Ok(ProfileLock(lock))
     }
 
     // Port selection or package verification can fail before the engine opens its log.
@@ -311,6 +321,22 @@ fn invalid_path(path: &Path) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_unlock_does_not_wait_for_an_inherited_descriptor() {
+        let dir = std::env::temp_dir().join(format!("flashlink-lock-{}", std::process::id()));
+        let guard = Profile::lock(&dir).unwrap();
+        // Like a concurrent fork before exec, dup retains the open file description.
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(Profile::lock(&dir).is_err());
+        drop(guard);
+        let next = Profile::lock(&dir).unwrap();
+        drop(inherited);
+        assert!(Profile::lock(&dir).is_err());
+        drop(next);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn restart_retains_last_stream_diagnostics_without_overwriting_with_idle_startup() {

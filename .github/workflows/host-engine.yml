@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/host-engine.yml'
       - 'engines/host/**'
+      - 'crates/host-macos/**'
       - 'crates/host-windows/build-engine.sh'
       - 'crates/host-windows/engine_manifest.py'
       - 'engines/client-core/**'
@@ -108,28 +109,37 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-          sparse-checkout: engines/host
+          sparse-checkout: |
+            engines/host
+            crates
+            release
       - name: Install native build dependencies
         run: brew install cmake ninja pkgconf openssl@3 opus nlohmann-json
-      - name: Build the command-line host
-        run: bash engines/host/build.sh target/host-baseline
-      - name: Check the managed credential format
-        run: python3 engines/host/tests/flashlink/credentials.py target/host-baseline/sunshine
+      - name: Build and verify the managed macOS engine
+        id: engine
+        run: |
+          bash crates/host-macos/build-engine.sh
+          python3 crates/host-macos/engine_manifest.py verify target/host-macos/engine
+          python3 engines/host/tests/flashlink/credentials.py target/host-macos/engine/FlashLinkStream
+      - name: Resolve the staged and relocated engine from the Rust launcher
+        run: |
+          cargo build --locked -p flashlink-host-macos
+          python3 crates/host-macos/test_engine.py target/debug/flashlink-host-macos target/host-macos/engine
+      - name: Measure command startup, CPU time and peak memory
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        run: python3 engines/host/tests/flashlink/bench_macos.py --candidate target/host-macos/engine/FlashLinkStream --runs 30
       - name: Rebuild after a host source edit
         run: |
           touch engines/host/src/rtsp.cpp
-          cmake --build target/host-baseline --target sunshine --parallel 4
-          test target/host-baseline/sunshine -nt engines/host/src/rtsp.cpp
-      - name: Measure host executable bytes after stripping
+          cmake --build target/host-macos/cmake-build --target sunshine --parallel 4
+          test target/host-macos/cmake-build/sunshine -nt engines/host/src/rtsp.cpp
+      - name: Test native settings, in-memory video frames and loopback management
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
         run: |
-          cd target/host-baseline
-          strip -S -x -o host.stripped sunshine
-          wc -c host.stripped
-      - name: Exercise the loopback management API without capturing a desktop
-        run: |
-          cmake -S engines/host -B target/host-baseline -DFLASHLINK_MANAGEMENT_TEST=ON
-          cmake --build target/host-baseline --target sunshine --parallel 4
-          target/host-baseline/sunshine --test-native
-          OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl" python3 engines/host/tests/flashlink/management.py target/host-baseline/sunshine
+          build=target/host-macos/cmake-build
+          cmake -S engines/host -B "$build" -DFLASHLINK_ENGINE_BUILD_ID=local -DFLASHLINK_MANAGEMENT_TEST=ON
+          cmake --build "$build" --target sunshine --parallel 4
+          "$build/sunshine" --test-native
+          OPENSSL_EXE="$(brew --prefix openssl@3)/bin/openssl" python3 engines/host/tests/flashlink/management.py "$build/sunshine"
       - name: Check source tree
         run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"

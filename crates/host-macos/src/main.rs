@@ -16,7 +16,8 @@ const HELP: &str = "flashlink-host-macos [OPTIONS]
 启动 FlashLink macOS 14.2+ 被控端（阶段一局域网预览），允许同一局域网内的手机/平板连接这台 Mac。
 
 OPTIONS:
-  --sunshine PATH        手动指定兼容的串流引擎（FlashLinkStream 或 sunshine）
+  --engine PATH          指定带构建清单的 FlashLinkStream（旧参数 --sunshine 仍可用）
+  --check-engine         只校验并显示引擎路径、版本和构建 ID
   --state-dir DIR        指定 FlashLink 配对和日志目录（默认 ~/Library/Application Support/FlashLink/Host）
   --port PORT            首选串流基准端口（默认 47989）
   --check-permissions    仅检查 macOS 系统版本和 TCC 权限状态并退出
@@ -28,6 +29,7 @@ OPTIONS:
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Cli {
     options: Options,
+    check_engine: bool,
     check_permissions: bool,
     request_permissions: bool,
     ui_bridge: bool,
@@ -37,9 +39,23 @@ struct Cli {
 fn parse_cli(args: impl IntoIterator<Item = OsString>) -> Result<Option<Cli>, String> {
     let mut cli = Cli::default();
     let mut core_args = Vec::new();
-    for arg in args {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(None),
+            Some("--check-engine") => cli.check_engine = true,
+            Some("--engine" | "--sunshine" | "--state-dir" | "--port") => {
+                // A path can itself be named after a flag such as --experimental-wan.
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("missing value for {}", arg.to_string_lossy()))?;
+                core_args.push(if arg == "--engine" {
+                    "--sunshine".into()
+                } else {
+                    arg
+                });
+                core_args.push(value);
+            }
             Some("--check-permissions") => cli.check_permissions = true,
             Some("--request-permissions") => cli.request_permissions = true,
             Some("--ui-bridge") => cli.ui_bridge = true,
@@ -230,6 +246,23 @@ fn main() -> ExitCode {
 
     #[cfg(target_os = "macos")]
     {
+        if cli.check_engine {
+            return match engine::resolve_engine(cli.options.sunshine.as_deref()) {
+                Ok(engine) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "path":engine.path, "version":engine.version, "build_id":engine.build_id
+                        })
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         if cli.check_permissions || cli.request_permissions {
             match native::ensure_supported_os() {
                 Ok(version) => println!("macOS 版本: {version} (符合 >= 14.2 要求)"),
@@ -317,6 +350,33 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(wan_cli.experimental_wan);
+    }
+
+    #[test]
+    fn managed_engine_option_preserves_flag_like_path_values() {
+        let cli = parse_cli(
+            [
+                "--check-engine",
+                "--engine",
+                "目录/FlashLinkStream",
+                "--state-dir",
+                "--experimental-wan",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli.check_engine);
+        assert_eq!(
+            cli.options.sunshine.unwrap(),
+            std::path::Path::new("目录/FlashLinkStream")
+        );
+        assert_eq!(
+            cli.options.state_dir.unwrap(),
+            std::path::Path::new("--experimental-wan")
+        );
+        assert!(!cli.experimental_wan);
+        assert!(parse_cli([OsString::from("--engine")]).is_err());
     }
 
     #[test]

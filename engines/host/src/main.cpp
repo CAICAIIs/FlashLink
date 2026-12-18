@@ -188,6 +188,9 @@ static int create_flashlink_identity(const std::filesystem::path &dir) {
 
 #ifdef FLASHLINK_MANAGEMENT_TEST
 int flashlink_native_tests();
+  #ifdef __APPLE__
+int flashlink_macos_frame_tests();
+  #endif
 #endif
 
 /**
@@ -207,8 +210,7 @@ int main(int argc, char *argv[]) {
 #endif
 
 #ifdef __APPLE__
-  // Bundle assets are referenced relative to the executable
-  // (e.g. ../Resources/assets), so anchor cwd to Contents/MacOS.
+  // FlashLinkStream loads its assets directory relative to the executable.
   {
     char executable[2048];
     uint32_t size = sizeof(executable);
@@ -314,6 +316,11 @@ int main(int argc, char *argv[]) {
 
 #ifdef FLASHLINK_MANAGEMENT_TEST
   if (config::sunshine.cmd.name == "test-native"sv) {
+  #ifdef __APPLE__
+    if (flashlink_macos_frame_tests() != 0) {
+      return 1;
+    }
+  #endif
     return flashlink_native_tests();
   }
 

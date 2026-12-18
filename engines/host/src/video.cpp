@@ -36,6 +36,7 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#include "platform/live_video.h"
 #include "sync.h"
 #include "video.h"
 
@@ -225,6 +226,12 @@ namespace video {
   util::Either<avcodec_buffer_t, int> vulkan_init_avcodec_hardware_input_buffer(platf::avcodec_encode_device_t *);
 
   int avcodec_software_encode_device_t::convert(platf::img_t &img) {
+#ifdef __APPLE__
+    // A VideoToolbox surface has no software-readable plane mapping.
+    if (!img.data || img.row_pitch <= 0 || img.pixel_pitch != 4) {
+      return -1;
+    }
+#endif
     // If we need to add aspect ratio padding, we need to scale into an intermediate output buffer
     bool requires_padding = (sw_frame->width != sws_output_frame->width || sw_frame->height != sws_output_frame->height);
 
@@ -713,6 +720,9 @@ namespace video {
   /// One captured frame is shared by these encoders. Restore ordinary composition while a second viewer is present.
   template<class Contexts, class CursorFor>
   bool capture_cursor_visible(Contexts &contexts, const platf::display_t &display, CursorFor cursor_for) {
+    if constexpr (!platf::live_video.cursor) {
+      return true;
+    }
     const bool shared = contexts.size() > 1;
     bool visible = false;
     for (auto &ctx : contexts) {
@@ -741,12 +751,18 @@ namespace video {
         size_results(session_mail->event<resolution_result_t>(mail::resolution_result)) {}
 
     void reject_resize() {
+      if constexpr (!platf::live_video.resolution) {
+        return;
+      }
       if (auto request = size_requests->try_pop()) {
         size_results->raise(resolution_result_t {request->id, bitrate_status_e::unsupported, 0});
       }
     }
 
     void poll(encode_session_t &session, config_t &config, std::atomic<int> *capture_rate = nullptr) {
+      if constexpr (!platf::live_video.bitrate && !platf::live_video.framerate) {
+        return;
+      }
       if (auto request = requests->try_pop()) {
         results->raise(apply_live_bitrate(session, config, *request));
       }
@@ -3460,6 +3476,11 @@ namespace video {
       if (!display) {
         std::this_thread::sleep_for(20ms);
         continue;
+      }
+
+      if (!display->can_share_capture(config)) {
+        BOOST_LOG(warning) << "This session needs a different capture size or pixel format"sv;
+        return;
       }
 
       const auto &preferred = *ref->encoder_p;

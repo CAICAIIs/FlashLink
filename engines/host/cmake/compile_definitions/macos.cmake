@@ -2,7 +2,7 @@
 
 add_compile_definitions(SUNSHINE_PLATFORM="macos")
 
-set(SUNSHINE_ASSETS_DIR "${CMAKE_INSTALL_PREFIX}/${SUNSHINE_ASSETS_DIR}")
+# main.cpp anchors the working directory to FlashLinkStream, including after relocation.
 
 set(MACOS_LINK_DIRECTORIES
         /opt/homebrew/lib

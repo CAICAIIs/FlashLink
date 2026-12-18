@@ -48,9 +48,9 @@ namespace platf {
       return display_id;
     }
 
-    OSType videotoolbox_pixel_format(const video::config_t &config) {
+    videotoolbox_surface_t videotoolbox_surface(const video::config_t &config) {
       const auto colorspace {video::colorspace_from_client_config(config, false)};
-      return colorspace.bit_depth == 10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      return {config.width, config.height, colorspace.bit_depth == 10 ? pix_fmt_e::p010 : pix_fmt_e::nv12};
     }
   }  // namespace
 
@@ -62,48 +62,31 @@ namespace platf {
     CGDirectDisplayID display_id {};  ///< Display ID.
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;  ///< Display power guard.
 
+    std::optional<videotoolbox_surface_t> surface;
+
+    bool can_share_capture(const video::config_t &config) const override {
+      return !surface || *surface == videotoolbox_surface(config);
+    }
+
     ~av_display_t() override {
       [av_capture release];
     }
 
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
       auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
-        auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
-
         std::shared_ptr<img_t> img_out;
         if (!pull_free_image_cb(img_out)) {
-          // got interrupt signal
-          // returning false here stops capture backend
-          return false;
-        }
-        auto av_img = std::static_pointer_cast<av_img_t>(img_out);
-
-        auto old_data_retainer = std::make_shared<temp_retain_av_img_t>(
-          av_img->sample_buffer,
-          av_img->pixel_buffer,
-          img_out->data
-        );
-
-        av_img->sample_buffer = new_sample_buffer;
-        av_img->pixel_buffer = new_pixel_buffer;
-        img_out->data = new_pixel_buffer->data();
-
-        img_out->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
-        img_out->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
-        img_out->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
-        img_out->pixel_pitch = img_out->row_pitch / img_out->width;
-
-        old_data_retainer = nullptr;
-
-        if (!push_captured_image_cb(std::move(img_out), true)) {
-          // got interrupt signal
-          // returning false here stops capture backend
           return false;
         }
 
-        return true;
+        // The delegate keeps sampleBuffer valid while we wait for a pool slot.
+        // A missing or unusable image must never republish the previous frame.
+        const bool captured = static_cast<av_img_t &>(*img_out).assign(sampleBuffer);
+        return push_captured_image_cb(std::move(img_out), captured);
       }];
+      if (!signal) {
+        return capture_e::error;
+      }
 
       // FIXME: We should time out if an image isn't returned for a while
       dispatch_semaphore_wait(signal, DISPATCH_TIME_FOREVER);
@@ -127,16 +110,10 @@ namespace platf {
      * @return Constructed AVCodec encode device object.
      */
     std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
-      if (pix_fmt == pix_fmt_e::yuv420p) {
-        av_capture.pixelFormat = kCVPixelFormatType_32BGRA;
-
+      if (!surface && pix_fmt == pix_fmt_e::yuv420p) {
         return std::make_unique<avcodec_encode_device_t>();
-      } else if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
-        auto device = std::make_unique<nv12_zero_device>();
-
-        device->init(static_cast<void *>(av_capture), pix_fmt, setResolution, setPixelFormat);
-
-        return device;
+      } else if (surface && surface->format == pix_fmt) {
+        return std::make_unique<nv12_zero_device>(*surface);
       } else {
         BOOST_LOG(error) << "Unsupported Pixel Format."sv;
         return nullptr;
@@ -157,60 +134,17 @@ namespace platf {
         return 1;
       }
 
+      __block bool captured = false;
       auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
-        auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
-
-        auto av_img = (av_img_t *) img;
-
-        auto old_data_retainer = std::make_shared<temp_retain_av_img_t>(
-          av_img->sample_buffer,
-          av_img->pixel_buffer,
-          img->data
-        );
-
-        av_img->sample_buffer = new_sample_buffer;
-        av_img->pixel_buffer = new_pixel_buffer;
-        img->data = new_pixel_buffer->data();
-
-        img->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
-        img->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
-        img->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
-        img->pixel_pitch = img->row_pitch / img->width;
-
-        old_data_retainer = nullptr;
-
-        // returning false here stops capture backend
+        captured = static_cast<av_img_t *>(img)->assign(sampleBuffer);
         return false;
       }];
+      if (!signal) {
+        return 1;
+      }
 
       dispatch_semaphore_wait(signal, DISPATCH_TIME_FOREVER);
-
-      return 0;
-    }
-
-    /**
-     * A bridge from the pure C++ code of the hwdevice_t class to the pure Objective C code.
-     *
-     * display --> an opaque pointer to an object of this class
-     * width --> the intended capture width
-     * height --> the intended capture height
-     * @param display Display object or identifier associated with the operation.
-     * @param width Frame or display width in pixels.
-     * @param height Frame or display height in pixels.
-     */
-    static void setResolution(void *display, int width, int height) {
-      [static_cast<AVVideo *>(display) setFrameWidth:width frameHeight:height];
-    }
-
-    /**
-     * @brief Set pixel format.
-     *
-     * @param display Display object or identifier associated with the operation.
-     * @param pixelFormat Pixel format.
-     */
-    static void setPixelFormat(void *display, OSType pixelFormat) {
-      static_cast<AVVideo *>(display).pixelFormat = pixelFormat;
+      return captured ? 0 : 1;
     }
   };
 
@@ -272,9 +206,9 @@ namespace platf {
     display->env_height = display->height;
 
     if (hwdevice_type == platf::mem_type_e::videotoolbox) {
-      const auto pixel_format {videotoolbox_pixel_format(config)};
+      display->surface = videotoolbox_surface(config);
       [display->av_capture setFrameWidth:config.width frameHeight:config.height];
-      display->av_capture.pixelFormat = pixel_format;
+      display->av_capture.pixelFormat = display->surface->pixel_format();
     }
 
     return display;

@@ -777,6 +777,12 @@ namespace platf {
       return false;
     }
 
+    // A zero-copy backend can require all subscribers to use the same surface.
+    // Reject an incompatible subscriber without reconfiguring an active capture.
+    virtual bool can_share_capture(const ::video::config_t &config) const {
+      return true;
+    }
+
     /**
      * @brief Check that a given codec is supported by the display device.
      * @param name The FFmpeg codec name (or similar for non-FFmpeg codecs).

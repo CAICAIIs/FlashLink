@@ -1,4 +1,4 @@
-//! macOS 14.2+ host service orchestration: supervises Sunshine, LAN discovery/mTLS,
+//! macOS 14.2+ host service orchestration: supervises FlashLinkStream, LAN discovery/mTLS,
 //! optional experimental WAN P2P bridge, screen-lock pause/resume, and idle-sleep prevention.
 #[cfg(target_os = "macos")]
 use crate::{
@@ -10,20 +10,26 @@ use crate::{
 };
 use flashlink_host_core::management::PairedDevice;
 use flashlink_host_core::wan;
+#[cfg(any(target_os = "macos", test))]
+use flashlink_host_core::{
+    lan::StreamOp,
+    profile::{Profile, AUTOMATIC_PORTS},
+};
 #[cfg(target_os = "macos")]
 use flashlink_host_core::{
-    lan::{Approval, Nearby, StreamOp},
+    lan::{Approval, Nearby},
     management::{Api, Credentials},
-    profile::{
-        check_legacy_recovery, check_ports, lan_address, log_note, ready, select_port, Options,
-        Profile,
-    },
+    profile::{check_ports, lan_address, log_note, ready, select_port, Options},
     wallpaper::NoopWallpaperProvider,
 };
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", test))]
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
 #[cfg(target_os = "macos")]
 use std::{
-    process::{Command, Stdio},
     sync::{
         mpsc::{Receiver, RecvTimeoutError, Sender},
         Arc,
@@ -85,7 +91,7 @@ fn permission_summary(perms: Permissions) -> Option<String> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 enum Exit {
     Stop,
     DesktopChanged,
@@ -105,17 +111,48 @@ pub fn serve(
     if let Some(warning) = permission_summary(permissions()) {
         let _ = ui.send(Event::Status(warning));
     }
-    let engine = resolve_engine(options.sunshine.as_deref())?;
+    // Reject missing or stale installs before creating any user state.
+    let mut initial = Some(resolve_engine(options.sunshine.as_deref())?);
     let dir = std::path::absolute(profile_dir(options)?).map_err(|e| e.to_string())?;
     let _sleep_guard = SleepGuard::acquire();
-    loop {
-        if !wait_for_unlocked_desktop(ui, commands) {
-            return Ok(());
+    with_profile(&dir, |profile| {
+        if screen_locked() == Some(true) {
+            initial = None;
+            if !wait_for_unlocked_desktop(ui, commands) {
+                return Ok(Exit::Stop);
+            }
         }
-        let _ = ui.send(Event::Status("正在启动并验证 macOS 串流引擎…".into()));
-        match run_engine(options, experimental_wan, &engine, &dir, ui, commands)? {
+        // The bundle might have changed while the previous process was stopped.
+        let engine = match initial.take() {
+            Some(engine) => engine,
+            None => resolve_engine(options.sunshine.as_deref())?,
+        };
+        let base = select_port(options.port, check_ports)?;
+        let _ = ui.send(Event::Status(format!(
+            "已验证 FlashLinkStream {}（构建 {}），正在启动…",
+            engine.version, engine.build_id
+        )));
+        run_engine(base, profile, experimental_wan, &engine, &dir, ui, commands)
+    })
+}
+
+// One service owns the profile even while the screen is locked and its child is stopped.
+#[cfg(any(target_os = "macos", test))]
+fn with_profile(
+    dir: &Path,
+    mut run: impl FnMut(&Profile) -> Result<Exit, String>,
+) -> Result<(), String> {
+    let mut profile =
+        Profile::prepare_with_overrides(dir, AUTOMATIC_PORTS[0], &["controller=disabled"])
+            .map_err(|e| format!("无法打开主机配置。请确认 FlashLink 只运行了一次。\n{e}"))?;
+    // A port may be taken during sleep. Supply it once per launch instead.
+    profile
+        .overrides
+        .retain(|setting| !setting.starts_with("port="));
+    loop {
+        match run(&profile)? {
             Exit::Stop => return Ok(()),
-            Exit::DesktopChanged => {}
+            Exit::DesktopChanged => continue,
         }
     }
 }
@@ -140,65 +177,49 @@ fn wait_for_unlocked_desktop(ui: &Sender<Event>, commands: &Receiver<Action>) ->
     }
 }
 
-#[cfg(target_os = "macos")]
-fn handle_stream_requests(nearby: &Nearby, api: &Api, active_sessions_supported: &mut bool) {
-    for req in nearby.control_requests() {
-        let reply = match req.op {
-            StreamOp::Privacy(_) => {
-                "PRIVACY/1 UNAVAILABLE macOS 端暂不启用防窥模式\n".to_owned()
-            }
-            StreamOp::Gamepad => {
-                "GAMEPAD/1 UNAVAILABLE macOS 主机暂不支持虚拟手柄。\n".to_owned()
-            }
-            StreamOp::Shortcut(..) => "SHORTCUT/1 UNAVAILABLE\n".into(),
-            StreamOp::Desktop | StreamOp::VirtualDesktop(_) => "DESKTOP/1 UNAVAILABLE\n".into(),
-            StreamOp::Displays(selection) => {
-                if !*active_sessions_supported {
-                    "DISPLAYS/1 UNAVAILABLE\n".into()
-                } else {
-                    match api.media_sessions() {
-                        Ok(sessions) => {
-                            let matching: Vec<_> =
-                                sessions.iter().filter(|s| s.owner == req.owner).collect();
-                            if matching.len() == 1 && req.received_at >= matching[0].started_by {
-                                api.displays(matching[0].id, selection.as_deref(), req.deadline)
-                                    .unwrap_or_else(|_| "DISPLAYS/1 UNAVAILABLE\n".into())
-                            } else {
-                                "DISPLAYS/1 UNAVAILABLE\n".into()
-                            }
-                        }
-                        Err(err) => {
-                            // Upstream Sunshine does not expose `active_sessions`; stop retrying
-                            // management TLS requests for this engine instance once detected.
-                            if err.contains("活跃会话") {
-                                *active_sessions_supported = false;
-                            }
-                            "DISPLAYS/1 UNAVAILABLE\n".into()
-                        }
-                    }
-                }
-            }
-        };
-        let _ = req.reply.send(reply);
+#[cfg(any(target_os = "macos", test))]
+fn stream_reply(op: StreamOp) -> &'static str {
+    match op {
+        StreamOp::Privacy(_) => "PRIVACY/1 UNAVAILABLE macOS 端暂不启用防窥模式\n",
+        StreamOp::Gamepad => "GAMEPAD/1 UNAVAILABLE macOS 主机暂不支持虚拟手柄。\n",
+        StreamOp::Shortcut(..) => "SHORTCUT/1 UNAVAILABLE\n",
+        StreamOp::Desktop | StreamOp::VirtualDesktop(_) => "DESKTOP/1 UNAVAILABLE\n",
+        // confighttp's display route is Windows-only. Neither a session lookup
+        // nor the subsequent display request can make it available on macOS.
+        StreamOp::Displays(_) => "DISPLAYS/1 UNAVAILABLE\n",
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn engine_command(
+    engine: &Path,
+    dir: &Path,
+    profile: &Profile,
+    base: u16,
+) -> Result<Command, String> {
+    let engine_dir = engine.parent().ok_or("引擎目录无效")?;
+    let mut cmd = Command::new(engine);
+    cmd.current_dir(engine_dir)
+        .env("FLASHLINK_ENGINE_STATE_DIR", dir)
+        .arg(&profile.config)
+        .arg(format!("port={base}"))
+        .args(&profile.overrides)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(cmd)
 }
 
 #[cfg(target_os = "macos")]
 fn run_engine(
-    options: &Options,
+    base: u16,
+    profile: &Profile,
     experimental_wan: bool,
     engine: &Engine,
-    dir: &std::path::Path,
+    dir: &Path,
     ui: &Sender<Event>,
     commands: &Receiver<Action>,
 ) -> Result<Exit, String> {
-    let base = select_port(options.port, check_ports)?;
-    let engine_dir = engine.path.parent().ok_or("引擎目录无效")?;
-    if !engine.isolated {
-        check_legacy_recovery(engine_dir, None)?;
-    }
-    let profile = Profile::prepare_with_overrides(dir, base, &["controller=disabled"])
-        .map_err(|e| format!("无法打开主机配置。请确认 FlashLink 只运行了一次。\n{e}"))?;
     let cert = dir.join("flashlink-cert.pem");
     let key = dir.join("flashlink-key.pem");
     let creds = Credentials::create(&profile.auth)?;
@@ -209,14 +230,7 @@ fn run_engine(
         name
     };
     profile.remember_stream_log();
-    let mut cmd = Command::new(&engine.path);
-    cmd.current_dir(engine_dir)
-        .env("FLASHLINK_ENGINE_STATE_DIR", dir)
-        .arg(&profile.config)
-        .args(&profile.overrides)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut cmd = engine_command(&engine.path, dir, profile, base)?;
     let (mut child, guard) = ProcessGuard::spawn(&mut cmd)
         .map_err(|e| format!("启动串流引擎 {} 失败：{e}", engine.path.display()))?;
     let result = supervise_engine(
@@ -224,7 +238,7 @@ fn run_engine(
         experimental_wan,
         dir,
         base,
-        &profile,
+        profile,
         &cert,
         &key,
         creds,
@@ -288,7 +302,7 @@ fn supervise_engine(
         }
     };
 
-    // Phase 1 keeps basic system audio streaming via Sunshine/Moonlight and leaves automatic
+    // Keep basic system audio streaming enabled and leave automatic
     // CoreAudio host muting/recovery disabled until per-channel mute and UID recovery land.
     let nearby = Nearby::start_with_audio_control(
         base,
@@ -301,9 +315,7 @@ fn supervise_engine(
         Arc::new(|| false),
         false,
     )
-    .map_err(|e| {
-        format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\n{e}")
-    })?;
+    .map_err(|e| format!("无法开启附近发现或安全配对。请关闭另一个 FlashLink 后重试。\n{e}"))?;
     let _ = ui.send(Event::Online {
         base,
         exe: engine.path.clone(),
@@ -334,7 +346,6 @@ fn supervise_engine(
     };
     let mut wan = start_wan();
     let mut active: Option<(String, Approval, Instant)> = None;
-    let mut active_sessions_supported = true;
     let mut next_poll = Instant::now();
     let mut failures = 0;
 
@@ -387,7 +398,9 @@ fn supervise_engine(
             _ => {}
         }
 
-        handle_stream_requests(&nearby, &api, &mut active_sessions_supported);
+        for request in nearby.control_requests() {
+            let _ = request.reply.send(stream_reply(request.op).into());
+        }
 
         if Instant::now() < next_poll {
             continue;
@@ -437,5 +450,74 @@ fn supervise_engine(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_queries_and_switches_are_unavailable_on_macos() {
+        for id in [None, Some("display-1".to_owned())] {
+            assert_eq!(
+                stream_reply(StreamOp::Displays(id)),
+                "DISPLAYS/1 UNAVAILABLE\n"
+            );
+        }
+    }
+
+    #[test]
+    fn child_restarts_reuse_one_locked_profile_outside_the_engine_bundle() {
+        use std::fs;
+        let root =
+            std::env::temp_dir().join(format!("flashlink-mac-service-{}", std::process::id()));
+        let dir = root.join("Application Support/FlashLink/Host");
+        let engine = root.join("Helpers/FlashLinkStream");
+        let mut launches = 0;
+        with_profile(&dir, |profile| {
+            launches += 1;
+            assert!(
+                Profile::prepare_with_overrides(&dir, 49100, &[]).is_err(),
+                "a second host acquired the suspended profile"
+            );
+            let base = if launches == 1 { 49000 } else { 49100 };
+            let cmd = engine_command(&engine, &dir, profile, base)?;
+            assert_eq!(cmd.get_current_dir(), engine.parent());
+            assert_eq!(
+                cmd.get_envs()
+                    .find(|(key, _)| *key == "FLASHLINK_ENGINE_STATE_DIR")
+                    .and_then(|(_, value)| value),
+                Some(dir.as_os_str())
+            );
+            let mut args = cmd.get_args();
+            assert_eq!(args.next(), Some(profile.config.as_os_str()));
+            let settings: Vec<_> = args.map(|arg| arg.to_str().unwrap()).collect();
+            assert!(settings.contains(&"controller=disabled"));
+            let ports: Vec<_> = settings
+                .iter()
+                .filter_map(|arg| arg.strip_prefix("port="))
+                .collect();
+            assert_eq!(ports, [base.to_string()]);
+            if launches == 1 {
+                fs::write(&profile.paired_devices, b"existing pairing").unwrap();
+                Ok(Exit::DesktopChanged)
+            } else {
+                assert_eq!(
+                    fs::read(&profile.paired_devices).unwrap(),
+                    b"existing pairing"
+                );
+                Ok(Exit::Stop)
+            }
+        })
+        .unwrap();
+        assert_eq!(launches, 2);
+        let reopened = Profile::prepare_with_overrides(&dir, 49000, &[]).unwrap();
+        assert_eq!(
+            fs::read(&reopened.paired_devices).unwrap(),
+            b"existing pairing"
+        );
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
     }
 }

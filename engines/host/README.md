@@ -2,7 +2,7 @@
 
 这里维护 Windows 和 macOS 共用的采集、编码、会话、输入和串流实现。平台相关代码位于 `src/platform/`，Rust 主机保留设备身份、授权、生命周期和产品配置。变更协议时请同时检查 [客户端公共核心](../client-core/README.md) 和下方的互通测试。上游版本、第三方许可与裁剪范围见 [UPSTREAM.md](UPSTREAM.md)。
 
-[Windows 发布构建](../../crates/host-windows/build-engine.sh) 直接编译这里的主程序和 Windows 服务。[macOS 发布脚本](../../crates/host-macos/build-sunshine.sh) 仍独立维护。双平台共用源码的变更都要运行下文的构建和回归测试。迁移进度见 [#134](https://github.com/RicardoMin/FlashLink/issues/134)。
+[Windows 发布构建](../../crates/host-windows/build-engine.sh) 直接编译这里的主程序和 Windows 服务。[macOS 被控端](../../crates/host-macos/README.md) 从这里生成受管的 `FlashLinkStream`。双平台共用源码的变更都要运行下文的构建和回归测试。迁移进度见 [#134](https://github.com/RicardoMin/FlashLink/issues/134)。
 
 ## 产品边界
 
@@ -34,10 +34,11 @@ bash crates/host-windows/build-engine.sh
 
 ```bash
 brew install cmake ninja pkgconf openssl@3 opus nlohmann-json
-bash engines/host/build.sh target/host-baseline
+bash crates/host-macos/build-engine.sh
+cargo run --locked -p flashlink-host-macos -- --check-engine
 ```
 
-产物为命令行程序 `target/host-baseline/sunshine`。签名、应用打包与权限申请由后续主机接入处理。
+中间目录为 `target/host-macos/cmake-build`。受管引擎、资源和构建清单位于 `target/host-macos/engine`。脚本使用本地临时签名，尚未提供签名公证的应用安装包。
 
 ## 主机和客户端互通测试
 
@@ -51,7 +52,7 @@ ctest --test-dir target/host-wire --output-on-failure
 
 两个进程分别编译主机和客户端实际使用的协议头、RTSP 解析器和纠错实现，避免同名符号冲突。主机写出音频 4+2、视频 8+2 的校验分片，客户端用这些分片恢复数据。测试覆盖报文布局和选定的纠错组合，无法代替硬件编码、端到端串流和弱网实测。
 
-[原生 CI](../../.github/workflows/host-engine.yml) 还检查 `--creds` 生成的管理凭据与 Rust 客户端约定一致，重编 `rtsp.cpp`，并在单独的测试构建里运行原生回归及回环 TLS 测试。按上文完成 Windows 编译后，在 MSYS2 UCRT64 中执行以下命令。macOS 请改用对应的构建目录和可执行文件名，按 CI 指定 Homebrew 的 OpenSSL。
+[原生 CI](../../.github/workflows/host-engine.yml) 还检查 `--creds` 生成的管理凭据与 Rust 客户端约定一致，重编 `rtsp.cpp`，并在单独的测试构建里运行原生回归及回环 TLS 测试。按上文完成 Windows 编译后，在 MSYS2 UCRT64 中执行以下命令。macOS 使用 `target/host-macos/cmake-build` 和 `sunshine`，配合 `python3`，按 CI 指定 Homebrew 的 OpenSSL。
 
 ```bash
 build=target/sunshine/cmake-build

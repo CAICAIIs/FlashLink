@@ -1,11 +1,12 @@
-//! macOS state directory, Sunshine engine discovery, and `wan_bridge` location resolution.
+//! macOS state directory, managed engine discovery, and `wan_bridge` location resolution.
 use flashlink_host_core::profile::Options;
 use std::path::{Path, PathBuf};
 use std::{env, io};
 
 pub struct Engine {
     pub path: PathBuf,
-    pub isolated: bool,
+    pub build_id: String,
+    pub version: String,
 }
 
 /// Default macOS profile directory: `~/Library/Application Support/FlashLink/Host`.
@@ -42,68 +43,107 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn candidate_engine_paths(exe_dir: Option<&Path>) -> Vec<(PathBuf, bool)> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = exe_dir {
-        // Inside FlashLink.app/Contents/MacOS -> ../Helpers/FlashLinkStream
-        if let Some(contents) = dir.parent() {
-            candidates.push((contents.join("Helpers").join("FlashLinkStream"), true));
+// Resolve managed engines relative to the launcher, never the caller's working
+// directory, PATH or a third-party application installed on this machine.
+fn candidate_engine_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(parent) = dir.parent() {
+        if dir.ends_with("MacOS") && parent.ends_with("Contents") {
+            paths.push(parent.join("Helpers/FlashLinkStream"));
         }
-        candidates.push((dir.join("FlashLinkStream"), true));
-        candidates.push((dir.join("sunshine"), false));
     }
-    if let Some(dev_engine) = env::var_os("FLASHLINK_SUNSHINE_BIN") {
-        candidates.push((PathBuf::from(dev_engine), false));
+    paths.push(dir.join("FlashLinkStream"));
+    if dir.ends_with("debug") || dir.ends_with("release") {
+        if let Some(target) = dir.parent() {
+            paths.push(target.join("host-macos/engine/FlashLinkStream"));
+        }
     }
-    // Workspace dev build or extracted upstream Sunshine.app under target/sunshine-macos.
-    candidates.push((
-        PathBuf::from("target/sunshine-macos/engine/FlashLinkStream"),
-        true,
-    ));
-    candidates.push((
-        PathBuf::from("target/sunshine-macos/engine/sunshine"),
-        true,
-    ));
-    candidates.push((
-        PathBuf::from("target/sunshine-macos/app/Sunshine.app/Contents/MacOS/Sunshine"),
-        true,
-    ));
-    // Standard Homebrew & upstream macOS Sunshine installations for Phase 1 local MVP testing.
-    for path in [
-        "/opt/homebrew/bin/sunshine",
-        "/usr/local/bin/sunshine",
-        "/Applications/Sunshine.app/Contents/MacOS/Sunshine",
-        "/Applications/Sunshine.app/Contents/MacOS/sunshine",
-    ] {
-        candidates.push((PathBuf::from(path), false));
+    paths
+}
+
+#[derive(serde::Deserialize)]
+struct Manifest {
+    schema: u32,
+    inputs: serde_json::Value,
+    build_id: String,
+    marker_offset: u64,
+    sha256: String,
+}
+
+fn verified_engine(path: &Path) -> Result<Engine, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
+    if !is_executable_file(path) || path.is_symlink() {
+        return Err(format!(
+            "指定的串流引擎不存在、是符号链接或不可执行：{}",
+            path.display()
+        ));
     }
-    candidates
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let source = path.with_file_name("flashlink-engine.json");
+    let manifest = std::fs::read(&source)
+        .map_err(|e| format!("无法读取引擎清单 {}：{e}", source.display()))?;
+    let record: Manifest =
+        serde_json::from_slice(&manifest).map_err(|e| format!("引擎清单格式错误：{e}"))?;
+    let inputs = &record.inputs;
+    // The producer writes sorted keys. Hash the compact UTF-8 representation.
+    let bytes = serde_json::to_vec(inputs).map_err(|e| e.to_string())?;
+    let version = inputs["version"].as_str().unwrap_or_default();
+    if record.schema != 1
+        || inputs["platform"] != "macos"
+        || inputs["configuration"] != "Release"
+        || version.is_empty()
+        || format!("{:x}", Sha256::digest(bytes)) != record.build_id
+    {
+        return Err(format!(
+            "FlashLink 引擎构建记录不匹配：{}",
+            source.display()
+        ));
+    }
+
+    // Verify without executing a candidate, prompting for TCC or allocating a
+    // second copy of the entire Mach-O. The marker binds the image to its recipe.
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    let marker = format!("FlashLink-Build-ID={}\0", record.build_id);
+    let mut stored = vec![0; marker.len()];
+    if format!("{:x}", hash.finalize()) != record.sha256
+        || file.seek(SeekFrom::Start(record.marker_offset)).is_err()
+        || file.read_exact(&mut stored).is_err()
+        || stored != marker.as_bytes()
+    {
+        return Err(format!(
+            "引擎校验失败，请重新构建 FlashLinkStream：{}",
+            path.display()
+        ));
+    }
+    Ok(Engine {
+        path,
+        version: version.to_owned(),
+        build_id: record.build_id,
+    })
+}
+
+fn discover_engine(dir: &Path) -> Result<Engine, String> {
+    for path in candidate_engine_paths(dir) {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("无法读取 {}：{e}", path.display())),
+            // Never fall through to a second binary on a bad or incomplete install.
+            Ok(_) => return verified_engine(&path),
+        }
+    }
+    Err("未找到 FlashLinkStream。请运行 `bash crates/host-macos/build-engine.sh`，或使用 --engine 指定已构建的引擎。".into())
 }
 
 pub fn resolve_engine(explicit: Option<&Path>) -> Result<Engine, String> {
     if let Some(path) = explicit {
-        if !is_executable_file(path) {
-            return Err(format!("指定的串流引擎不存在或不可执行：{}", path.display()));
-        }
-        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        return Ok(Engine {
-            path,
-            isolated: false,
-        });
+        return verified_engine(path);
     }
-    let current_exe = env::current_exe().ok();
-    let exe_dir = current_exe.as_deref().and_then(Path::parent);
-    for (candidate, isolated) in candidate_engine_paths(exe_dir) {
-        if is_executable_file(&candidate) {
-            let path = std::path::absolute(&candidate).map_err(|e| e.to_string())?;
-            return Ok(Engine { path, isolated });
-        }
-    }
-    Err(
-        "未找到 macOS 串流引擎（FlashLinkStream / sunshine）。\n\
-         请运行 `bash crates/host-macos/build-sunshine.sh` 编译内置引擎，或使用 `--sunshine PATH` 指定路径。"
-            .into(),
-    )
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    discover_engine(exe.parent().ok_or("主程序目录无效")?)
 }
 
 pub fn resolve_wan_bridge(engine: &Path) -> io::Result<PathBuf> {
@@ -147,7 +187,10 @@ mod tests {
             state_dir: Some(PathBuf::from("/tmp/custom-state")),
             ..Options::default()
         };
-        assert_eq!(profile_dir(&opts).unwrap(), PathBuf::from("/tmp/custom-state"));
+        assert_eq!(
+            profile_dir(&opts).unwrap(),
+            PathBuf::from("/tmp/custom-state")
+        );
     }
 
     #[test]
@@ -160,19 +203,59 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_non_executable_engine_file() {
-        use std::os::unix::fs::PermissionsExt;
+    fn verifies_identity_and_never_falls_back_from_a_broken_install() {
+        use sha2::{Digest, Sha256};
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let path = std::env::temp_dir().join(format!(
-            "flashlink-engine-mode-test-{}",
-            std::process::id()
+        let root = env::temp_dir().join(format!(
+            "flashlink-engine-{}-{}",
+            std::process::id(),
+            getrandom::u64().unwrap()
         ));
-        std::fs::write(&path, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(resolve_engine(Some(&path)).is_err());
+        let dir = root.join("中文 空格.app/Contents/MacOS");
+        let helpers = dir.parent().unwrap().join("Helpers");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&helpers).unwrap();
+        let binary = dir.join("FlashLinkStream");
+        let inputs =
+            serde_json::json!({"platform":"macos", "configuration":"Release", "version":"1.2.3"});
+        let id = format!("{:x}", Sha256::digest(serde_json::to_vec(&inputs).unwrap()));
+        let image = format!("prefix-FlashLink-Build-ID={id}\0");
+        let manifest = dir.join("flashlink-engine.json");
+        let mut record = serde_json::json!({"schema":1, "build_id":id, "inputs":inputs,
+            "marker_offset":7, "sha256":format!("{:x}", Sha256::digest(image.as_bytes()))});
+        let save = |value: &serde_json::Value| fs::write(&manifest, value.to_string()).unwrap();
 
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(resolve_engine(Some(&path)).is_ok());
-        std::fs::remove_file(path).unwrap();
+        fs::write(dir.join("sunshine"), &image).unwrap();
+        fs::set_permissions(dir.join("sunshine"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(discover_engine(&dir).is_err());
+        fs::write(&binary, &image).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verified_engine(&binary).is_err());
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verified_engine(&binary).is_err());
+        save(&record);
+        let found = discover_engine(&dir).unwrap();
+        assert_eq!(found.path, binary.canonicalize().unwrap());
+        assert_eq!(found.build_id, id);
+        assert_eq!(found.version, "1.2.3");
+
+        let bad = helpers.join("FlashLinkStream");
+        symlink(&binary, &bad).unwrap();
+        assert!(discover_engine(&dir).is_err());
+        fs::remove_file(&bad).unwrap();
+        record["inputs"]["version"] = "different".into();
+        save(&record);
+        assert!(discover_engine(&dir).is_err());
+        record["inputs"]["version"] = "1.2.3".into();
+        record["marker_offset"] = 0.into();
+        save(&record);
+        assert!(discover_engine(&dir).is_err());
+        record["marker_offset"] = 7.into();
+        save(&record);
+        fs::write(&binary, format!("{image}altered")).unwrap();
+        assert!(discover_engine(&dir).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

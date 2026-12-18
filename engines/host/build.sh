@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Build the shared engine. Windows packaging calls this from build-engine.sh.
+# Shared build used by the Windows and macOS staging scripts.
 set -euo pipefail
 
 src=$(cd "$(dirname "$0")" && pwd)

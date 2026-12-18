@@ -34,6 +34,7 @@ extern "C" {
 #include "input.h"
 #include "logging.h"
 #include "platform/common.h"
+#include "platform/live_video.h"
 #ifdef _WIN32
   #include "platform/windows/pointer_viewport.h"
 #endif
@@ -449,10 +450,9 @@ namespace input {
       return 1;
     }
 
-    switch (keyCode) {
-      case 0x4E /* VKEY_N */:
-        display_cursor = !display_cursor;
-        return 1;
+    if (platf::live_video.cursor && keyCode == 0x4E /* VKEY_N */) {
+      display_cursor = !display_cursor;
+      return 1;
     }
 
     return 0;

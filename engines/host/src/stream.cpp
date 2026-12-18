@@ -32,6 +32,7 @@ extern "C" {
 #include "platform/common.h"
 #include "process.h"
 #include "stream.h"
+#include "live_setting.h"
 #include "sync.h"
 #include "thread_safe.h"
 #include "utility.h"
@@ -500,40 +501,6 @@ namespace stream {
     control_server_t control_server;  ///< ENet server for GameStream control packets.
   };
 
-  /// At most one request per setting and per authenticated peer may be in flight.
-  template<class Request, class Result>
-  struct live_setting_channel_t {
-    safe::mail_raw_t::event_t<Request> requests;
-    safe::mail_raw_t::event_t<Result> results;
-    std::optional<std::chrono::steady_clock::time_point> deadline;
-
-    bool submit(Request request) {
-      if (deadline) {
-        return false;
-      }
-      deadline = std::chrono::steady_clock::now() + 1500ms;
-      requests->raise(request);
-      return true;
-    }
-
-    std::optional<Result> poll(std::chrono::steady_clock::time_point now) {
-      if (deadline) {
-        if (auto result = results->try_pop()) {
-          deadline.reset();
-          return result;
-        }
-        if (now >= *deadline) {
-          // Cancel only a request that the encoder hasn't claimed yet.
-          if (auto stale = requests->try_pop()) {
-            deadline.reset();
-            return Result {stale->id, video::bitrate_status_e::failed, 0};
-          }
-        }
-      }
-      return {};
-    }
-  };
-
   /**
    * @brief Runtime state for one audio/video streaming session.
    */
@@ -599,10 +566,10 @@ namespace stream {
       net::peer_t peer;  ///< Connected ENet peer for the control channel.
       std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
 
-      live_setting_channel_t<video::bitrate_request_t, video::bitrate_result_t> bitrate;
-      live_setting_channel_t<video::framerate_request_t, video::framerate_result_t> framerate;
-      live_setting_channel_t<video::resolution_request_t, video::resolution_result_t> resolution;
-      live_setting_channel_t<video::cursor_request_t, video::cursor_result_t> cursor;
+      bitrate_channel_t bitrate;
+      framerate_channel_t framerate;
+      resolution_channel_t resolution;
+      cursor_channel_t cursor;
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
@@ -1293,8 +1260,8 @@ namespace stream {
         send_live_result(session, bitrate_result_type, id, video::bitrate_status_e::invalid, 0);
         return;
       }
-      if (!session->control.bitrate.submit({id, total, budget})) {
-        send_live_result(session, bitrate_result_type, id, video::bitrate_status_e::failed, 0);
+      if (auto error = session->control.bitrate.submit({id, total, budget})) {
+        send_live_result(session, bitrate_result_type, id, *error, 0);
       }
     });
 
@@ -1308,8 +1275,8 @@ namespace stream {
         send_live_result(session, framerate_result_type, id, video::bitrate_status_e::invalid, 0);
         return;
       }
-      if (!session->control.framerate.submit({id, fps})) {
-        send_live_result(session, framerate_result_type, id, video::bitrate_status_e::failed, 0);
+      if (auto error = session->control.framerate.submit({id, fps})) {
+        send_live_result(session, framerate_result_type, id, *error, 0);
       }
     });
 
@@ -1323,16 +1290,20 @@ namespace stream {
         send_live_result(session, resolution_result_type, id, video::bitrate_status_e::invalid, 0);
         return;
       }
-      if (!session->control.resolution.submit({id, size})) {
-        send_live_result(session, resolution_result_type, id, video::bitrate_status_e::failed, 0);
+      if (auto error = session->control.resolution.submit({id, size})) {
+        send_live_result(session, resolution_result_type, id, *error, 0);
       }
     });
 
     server->map(cursor_request_type, [](session_t *session, const std::string_view &payload) {
       if (auto request = read_live_request(*session, payload)) {
         auto [id, value] = *request;
-        if (!session->control.cursor.submit({id, value})) {
-          send_live_result(session, cursor_result_type, id, video::bitrate_status_e::failed, 0);
+        if (!platf::live_video.cursor && value > 2) {
+          send_live_result(session, cursor_result_type, id, video::bitrate_status_e::invalid, 0);
+          return;
+        }
+        if (auto error = session->control.cursor.submit({id, value})) {
+          send_live_result(session, cursor_result_type, id, *error, 0);
         }
       }
     });

@@ -13,6 +13,8 @@
 #endif
 
 // standard includes
+#include <cstdlib>
+#include <stdexcept>
 #include <fcntl.h>
 #include <ifaddrs.h>
 
@@ -103,12 +105,18 @@ namespace platf {
   }
 
   fs::path appdata() {
-    const char *homedir;
-    if ((homedir = getenv("HOME")) == nullptr) {
-      homedir = getpwuid(geteuid())->pw_dir;
+    if (const auto *state = std::getenv("FLASHLINK_ENGINE_STATE_DIR"); state && fs::path {state}.is_absolute()) {
+      return fs::path {state};
     }
-
-    return fs::path {homedir} / ".config/sunshine"sv;
+    const auto *home = std::getenv("HOME");
+    if (!home || !*home) {
+      const auto *user = getpwuid(geteuid());
+      if (!user || !user->pw_dir) {
+        throw std::runtime_error("No home directory for FlashLink host");
+      }
+      home = user->pw_dir;
+    }
+    return fs::path {home} / "Library/Application Support/FlashLink/Host";
   }
 
   using ifaddr_t = util::safe_ptr<ifaddrs, freeifaddrs>;

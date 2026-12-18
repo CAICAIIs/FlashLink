@@ -16,6 +16,7 @@
 #include <src/platform/windows/flashlink_loopback_timeline.h>
 #include <src/platform/windows/pointer_viewport.h>
 #include <src/video.h>
+#include <src/live_setting.h>
 
 #ifdef _WIN32
 namespace platf::audio::tests {
@@ -175,6 +176,46 @@ namespace {
       FL_CHECK(result == outcome);
       FL_CHECK(attempts == 1);
     }
+  }
+
+  // No capture or encoder worker runs during this probe. A disabled setting
+  // must reply immediately, even if the first image never arrives.
+  template<class Request, class Result, bool Supported>
+  void check_live_channel(stream::live_setting_channel_t<Request, Result, Supported> channel, Request update) {
+    using status = video::bitrate_status_e;
+    auto mail = std::make_shared<safe::mail_raw_t>();
+    channel.requests = mail->event<Request>("request");
+    channel.results = mail->event<Result>("result");
+    Request probe {};
+    probe.id = 41;
+    const auto later = std::chrono::steady_clock::now() + 10s;
+
+#ifdef _WIN32
+    FL_CHECK(!channel.submit(probe));
+    FL_CHECK(channel.submit(update) == status::failed);
+    auto pending = channel.requests->try_pop();
+    FL_CHECK(pending && pending->id == probe.id);
+    // The active Windows backend remains authoritative for each query.
+    channel.results->raise(Result {probe.id, status::unsupported, 0});
+    auto reply = channel.poll(later);
+    FL_CHECK(reply && reply->id == probe.id && reply->status == status::unsupported);
+    FL_CHECK(!channel.submit(update));
+    reply = channel.poll(later);
+    FL_CHECK(reply && reply->id == update.id && reply->status == status::failed);
+#else
+    FL_CHECK(channel.submit(probe) == status::unsupported);
+    FL_CHECK(channel.submit(update) == status::unsupported);
+#endif
+    FL_CHECK(!channel.requests->peek());
+    FL_CHECK(!channel.deadline);
+    FL_CHECK(!channel.poll(later));
+  }
+
+  void live_settings_without_frames() {
+    check_live_channel(stream::bitrate_channel_t {}, video::bitrate_request_t {42, 8000, 5708});
+    check_live_channel(stream::framerate_channel_t {}, video::framerate_request_t {42, 60});
+    check_live_channel(stream::resolution_channel_t {}, video::resolution_request_t {42, video::pack_resolution(1920, 1080)});
+    check_live_channel(stream::cursor_channel_t {}, video::cursor_request_t {42, 2});
   }
 
   void per_viewer_cursor() {
@@ -430,6 +471,7 @@ int flashlink_native_tests() {
     [] { display_fixture {}.rejection_and_teardown(); },
     retry_compatible_encoder,
     no_retry_after_publication,
+    live_settings_without_frames,
     per_viewer_cursor,
     live_resolution_bounds,
     live_bitrate_commit,
