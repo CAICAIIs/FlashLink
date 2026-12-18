@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::config::Limits;
+use crate::paired::{OfferWait, Reply};
 use bytes::Bytes;
 pub(super) use flashlink_wan_signaling::valid_sdp;
-use flashlink_wan_signaling::{Envelope, Operation, PROTOCOL_VERSION, SERVER_CAPABILITIES};
+use flashlink_wan_signaling::{
+    Envelope, Operation, OFFER_WAIT_HEADER, OFFER_WAIT_SECS, PROTOCOL_VERSION, SERVER_CAPABILITIES,
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
 use std::{
@@ -12,9 +15,10 @@ use std::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 const MAX_SDP: usize = 32 * 1024;
 
@@ -37,6 +41,7 @@ pub struct Coordinator {
     bearer: Option<Vec<u8>>,
     rooms: Mutex<HashMap<String, Room>>,
     paired: Mutex<super::paired::Directory>,
+    waits: Semaphore,
     budgets: Mutex<HashMap<IpAddr, (Instant, u16)>>,
     pub traffic: Counters,
 }
@@ -71,6 +76,8 @@ impl Coordinator {
             bearer: token.map(|t| format!("Bearer {t}").into_bytes()),
             rooms: Mutex::default(),
             paired: Mutex::new(super::paired::Directory::with_limits(limits)),
+            // Leave capacity for short-lived polls, offers, answers and pairing.
+            waits: Semaphore::new(limits.max_connections / 2),
             budgets: Mutex::default(),
             traffic: Counters::default(),
         }
@@ -177,7 +184,8 @@ impl Coordinator {
             | Operation::PollTransportV2
             | Operation::PollTurnTransportV2
             | Operation::PollQuicIce
-            | Operation::PollTurnQuicIce => {
+            | Operation::PollTurnQuicIce
+            | Operation::WaitOffer => {
                 if self.paired.lock().unwrap().knows_host(&message.host) {
                     0
                 } else {
@@ -190,6 +198,38 @@ impl Coordinator {
             | Operation::PairAnswer
             | Operation::PairRead => 0,
         }
+    }
+
+    // Advisory only. Other hosts may take the last permit before this one
+    // returns; try_acquire enforces the bound without queuing more sockets.
+    fn advertise_wait(&self, op: Option<Operation>) -> bool {
+        op.is_some_and(Operation::is_presence) && self.waits.available_permits() > 0
+    }
+
+    async fn wait_for_offer(&self, message: &Envelope, duration: Duration) -> Reply {
+        let _permit = self
+            .waits
+            .try_acquire()
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let pending = self.paired.lock().unwrap().begin_wait(
+            message,
+            Instant::now(),
+            flashlink_wan_signaling::unix_time(),
+        )?;
+        let receiver = match pending {
+            OfferWait::Immediate(bytes) => return Ok(Some(bytes)),
+            OfferWait::Pending(receiver) => receiver,
+        };
+        // Never hold the directory lock across a wait. A newer registration
+        // cancels the old subscription by dropping its sender.
+        if !matches!(tokio::time::timeout(duration, receiver).await, Ok(Ok(()))) {
+            return Ok(None);
+        }
+        self.paired.lock().unwrap().finish_wait(
+            message,
+            Instant::now(),
+            flashlink_wan_signaling::unix_time(),
+        )
     }
 
     pub async fn handle(&self, peer: IpAddr, request: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -237,16 +277,27 @@ impl Coordinator {
             if message.verify(now).is_err() {
                 return empty(StatusCode::UNAUTHORIZED);
             }
-            return match self
-                .paired
-                .lock()
-                .unwrap()
-                .exchange(message, Instant::now(), now)
-            {
+            let op = message.operation();
+            let result = if op == Some(Operation::WaitOffer) {
+                self.wait_for_offer(&message, Duration::from_secs(OFFER_WAIT_SECS))
+                    .await
+            } else {
+                self.paired
+                    .lock()
+                    .unwrap()
+                    .exchange(message, Instant::now(), now)
+            };
+            let mut response = match result {
                 Ok(Some(body)) => reply(StatusCode::OK, body, "application/json"),
                 Ok(None) => empty(StatusCode::NO_CONTENT),
-                Err(status) => empty(status),
+                Err(status) => return empty(status),
             };
+            if self.advertise_wait(op) {
+                response
+                    .headers_mut()
+                    .insert(OFFER_WAIT_HEADER, header::HeaderValue::from_static("1"));
+            }
+            return response;
         }
         let auth = parts
             .headers
@@ -323,7 +374,71 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[tokio::test]
+    async fn wait_capacity_is_bounded_and_released_on_timeout_or_cancellation() {
+        let service = Coordinator::with_limits(
+            None,
+            Limits {
+                max_connections: 2,
+                ..Limits::default()
+            },
+        );
+        let time = flashlink_wan_signaling::unix_time();
+        let register = |host: &str| {
+            let poll = Envelope {
+                op: "poll".into(),
+                host: host.repeat(64),
+                client: String::new(),
+                session: String::new(),
+                time,
+                data: format!("47989\n{}", "f".repeat(64)),
+                cert: String::new(),
+                sig: String::new(),
+            };
+            service
+                .paired
+                .lock()
+                .unwrap()
+                .exchange(poll.clone(), Instant::now(), time)
+                .unwrap();
+            Envelope {
+                op: "wait-offer".into(),
+                data: time.to_string(),
+                ..poll
+            }
+        };
+        let first = register("a");
+        let second = register("b");
+        assert!(service.advertise_wait(Some(Operation::Poll)));
+        assert!(!service.advertise_wait(Some(Operation::PairOpen)));
+        let mut future = Box::pin(service.wait_for_offer(&first, Duration::from_secs(8)));
+        tokio::select! {
+            biased;
+            _ = &mut future => panic!("first request must wait"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(!service.advertise_wait(Some(Operation::Poll)));
+        assert_eq!(
+            service.wait_for_offer(&second, Duration::ZERO).await,
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        drop(future);
+        assert!(service.advertise_wait(Some(Operation::Poll)));
+        assert_eq!(
+            service.wait_for_offer(&first, Duration::ZERO).await,
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(
+            service.wait_for_offer(&second, Duration::ZERO).await,
+            Ok(None)
+        );
+        assert_eq!(service.waits.available_permits(), 1);
+        assert_eq!(
+            service.wait_for_offer(&second, Duration::ZERO).await,
+            Err(StatusCode::CONFLICT)
+        );
+    }
 
     #[test]
     fn request_budgets_are_per_source_and_expire() {

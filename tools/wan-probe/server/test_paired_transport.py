@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Local HTTPS matrix for legacy, SDP negotiation and experimental paired QUIC peers."""
 import base64
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import http.client
 import itertools
@@ -71,6 +72,7 @@ class Exchange:
         self.port = port
         self.now = int(time.time())
         self.poll_times = itertools.count()
+        self.wait_supported = None
 
     def signed(self, op, data, session="", offset=0):
         signer = self.host if not session or op in ("answer", "pair-answer") else self.client
@@ -82,23 +84,33 @@ class Exchange:
                     cert=signer[1], sig=base64.b64encode(sig).decode())
 
     def request(self, method, path, expected, message=None):
-        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=5)
+        timeout = 12 if message and message["op"] == "wait-offer" else 5
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=timeout)
         try:
             body = json.dumps(message) if message else None
             conn.request(method, path, body, {"Content-Type": "application/json"})
             res = conn.getresponse()
             if res.status not in expected:
                 raise AssertionError((message["op"] if message else path, res.status, expected))
+            advertised = res.getheader("flashlink-offer-wait")
+            if message and message["op"].startswith("poll") and res.status in (200, 204):
+                if advertised not in (None, "1"):
+                    raise AssertionError("invalid offer wait header")
+                # A busy server can omit this hint for a single registration.
+                self.wait_supported = advertised == "1"
+            elif advertised is not None:
+                raise AssertionError("offer wait support outside successful host registration")
+            reply = None
             if res.status == 200:
                 reply = json.loads(res.read())
                 if not isinstance(reply, dict):
                     raise AssertionError("unexpected coordinator response")
-                return reply
+            return res.status, reply
         finally:
             conn.close()
 
     def post(self, message, expected):
-        return self.request("POST", "/v2/exchange", (expected,), message)
+        return self.request("POST", "/v2/exchange", (expected,), message)[1]
 
     def poll(self, op, expected=204, revoke=False):
         # Poll timestamps must increase, even for several changes in the same second.
@@ -106,7 +118,7 @@ class Exchange:
         return self.post(self.signed(op, roster, offset=next(self.poll_times)), expected)
 
     def capabilities(self):
-        caps = self.request("GET", "/v2/capabilities", (200, 404))
+        _, caps = self.request("GET", "/v2/capabilities", (200, 404))
         if caps is None:  # v1.2.0
             return []
         features = caps["capabilities"]
@@ -182,6 +194,68 @@ def exercise(service, require_current):
         quic_boundaries(service, supports_ice)
     else:
         post(signed("offer", QUIC, secrets.token_hex(16)), 400)
+    if service.wait_supported:
+        offer_wait_boundaries(service)
+    elif require_current:
+        raise AssertionError("built coordinator did not advertise signed offer waits")
+    else:
+        print("No wait support advertised, periodic polls only")
+
+
+def offer_wait_boundaries(service):
+    signed, post = service.signed, service.post
+
+    def register(op, roster):
+        offset = next(service.poll_times)
+        poll = signed(op, roster, offset=offset)
+        post(poll, 204)
+        return signed("wait-offer", str(poll["time"]), offset=offset)
+
+    def pending(pool, message):
+        # Two identical signed requests race. The first 409 proves the other
+        # request has subscribed. No sleep or latency threshold is needed.
+        jobs = [pool.submit(service.request, "POST", "/v2/exchange", (200, 204, 409), message)
+                for _ in range(2)]
+        done, waiting = wait(jobs, return_when=FIRST_COMPLETED)
+        if len(done) != 1 or done.pop().result() != (409, None):
+            raise AssertionError("expected one pending wait and one rejected replay")
+        return waiting.pop()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # A failed signature cannot consume a registration's one permitted wait.
+        message = register("poll-turn", service.roster)
+        post(dict(message, data=str(message["time"] - 1)), 401)
+        post(dict(message, cert=service.client[1]), 401)
+        post(signed("wait-offer", "0" + message["data"], offset=message["time"] - service.now), 401)
+        future = pending(pool, message)
+        session = secrets.token_hex(16)
+        offer = signed("offer", SDP, session)
+        post(dict(offer, data=BRIDGE), 401)
+        post(offer, 204)
+        if future.result() != (200, offer):
+            raise AssertionError("pending wait did not return the signed legacy offer")
+        post(signed("answer", SDP, session), 204)
+        # Replaying the original poll must not re-arm the same wait.
+        post(signed("poll-turn", service.roster, offset=message["time"] - service.now), 204)
+        post(message, 409)
+
+        # A wait belongs to one signed roster. Re-adding the same client cannot
+        # let that waiter intercept an offer for the new registration.
+        stale = register(POLL_TURN_ICE, service.roster)
+        future = pending(pool, stale)
+        withdrawn = register(POLL_TURN_ICE, "47989")
+        post(withdrawn, 404)
+        current = register(POLL_TURN_ICE, service.roster)
+        session = secrets.token_hex(16)
+        offer = signed("offer", ICE, session)
+        post(offer, 204)
+        if future.result() != (204, None):
+            raise AssertionError("withdrawn wait received a new offer")
+        post(stale, 409)
+        if post(current, 200) != offer:
+            raise AssertionError("a queued ICE offer was lost between registration and wait")
+        post(signed("answer", ice_answer(), session), 204)
+    print("Signed HTTPS offer wait, wakeup, replay and revocation OK")
 
 
 def ice_boundaries(service):

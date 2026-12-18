@@ -146,8 +146,10 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 [Phase 2C-2](wan-phase-2c-paired.md) 为已配对的 Windows 和 Android 增加单独启用的 ICE 直连实验。`paired-quic-ice-v1` 与固定 UDP 端点能力独立。仅在本地启用、协调端支持、主机已签名注册时发送 `ice-udp` 提议。使用 ICE 提名后的原套接字承载 QUIC，完成双向认证和 BIND/READY 后记录 `path=ice_direct transport=quic-v2`。强制对照测试不自动换路。
 
+[已配对主机的签名长轮询](wan-offer-wait.md)在常规注册之间等待新的提议。该能力只影响信令交付时机，独立于网络路径、传输协商和首次配对。支持该能力的主机和协调端可配合现有 Android 客户端使用。
+
 ### 后续验证
 
 1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。
 2. [Phase 2C-1](wan-phase-2c.md) 在本机用真实 libjuice 提名和收发。下一步验证公网多候选、地址变化，以及个人 TURN 的分配、续租与释放。复制 ICE 地址无法保证保留 NAT 映射。
-3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询和自适应。
+3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询在共享出口下的容量和自适应。

@@ -8,6 +8,7 @@ use flashlink_wan_signaling::{ice, quic, transport::Negotiation, Envelope, Opera
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
+use tokio::sync::oneshot;
 
 pub(crate) type Reply = Result<Option<Bytes>, StatusCode>;
 
@@ -17,6 +18,20 @@ struct Host {
     clients: BTreeSet<String>,
     signed_at: u64,
     last_seen: Instant,
+    wait: Wait,
+}
+
+// A registration gives its owner one wait. Replacing the Host drops the
+// sender, cancelling that wait even when a revoked client is later re-added.
+enum Wait {
+    Available,
+    Pending(oneshot::Sender<()>),
+    Used,
+}
+
+pub(crate) enum OfferWait {
+    Immediate(Bytes),
+    Pending(oneshot::Receiver<()>),
 }
 
 // The signed offer fixes the format for this room. The coordinator only checks
@@ -74,12 +89,26 @@ impl Description {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Poll(Instant),
+    Wait(Instant),
+}
+
+impl Delivery {
+    fn at(self) -> Instant {
+        match self {
+            Self::Poll(at) | Self::Wait(at) => at,
+        }
+    }
+}
+
 struct Session {
     offer: Envelope,
     description: Description,
     answer: Option<Envelope>,
     created: Instant,
-    last_delivery: Option<Instant>,
+    last_delivery: Option<Delivery>,
     answer_served: bool,
     revoked: bool,
 }
@@ -193,10 +222,13 @@ impl Directory {
         if op.is_pairing() {
             return self.pairing.exchange(op, message, now, unix);
         }
+        if op == Operation::WaitOffer {
+            return Err(StatusCode::BAD_REQUEST);
+        }
 
         let host = self
             .hosts
-            .get(&message.host)
+            .get_mut(&message.host)
             .filter(|h| {
                 now.duration_since(h.last_seen) < self.limits.online_ttl
                     && h.clients.contains(&message.client)
@@ -294,6 +326,13 @@ impl Directory {
                 revoked: false,
             },
         );
+        if matches!(host.wait, Wait::Pending(_)) {
+            if let Wait::Pending(tx) = std::mem::replace(&mut host.wait, Wait::Used) {
+                // Wake only on a newly accepted authorized offer. The receiver
+                // re-checks the registration and chooses under this same lock.
+                let _ = tx.send(());
+            }
+        }
         Ok(None)
     }
 
@@ -335,27 +374,87 @@ impl Directory {
                 clients,
                 signed_at: message.time,
                 last_seen: now,
+                wait: Wait::Available,
             },
         );
+        self.deliver(&message.host, Delivery::Poll(now), unix)
+    }
+
+    // Called under the directory lock, after verification. Never register,
+    // extend the online TTL or grant a second wait for a replayed poll.
+    pub(crate) fn begin_wait(
+        &mut self,
+        request: &Envelope,
+        now: Instant,
+        unix: u64,
+    ) -> Result<OfferWait, StatusCode> {
+        let host = self.wait_host(request, now)?;
+        if !matches!(host.wait, Wait::Available) {
+            return Err(StatusCode::CONFLICT);
+        }
+        if let Some(bytes) = self.deliver(&request.host, Delivery::Wait(now), unix)? {
+            self.hosts.get_mut(&request.host).unwrap().wait = Wait::Used;
+            return Ok(OfferWait::Immediate(bytes));
+        }
+        // The offer scan and subscription must be atomic with respect to POST.
+        let (sender, receiver) = oneshot::channel();
+        self.hosts.get_mut(&request.host).unwrap().wait = Wait::Pending(sender);
+        Ok(OfferWait::Pending(receiver))
+    }
+
+    fn wait_host(&self, request: &Envelope, now: Instant) -> Result<&Host, StatusCode> {
+        let host = self
+            .hosts
+            .get(&request.host)
+            .filter(|h| {
+                !h.clients.is_empty() && now.duration_since(h.last_seen) < self.limits.online_ttl
+            })
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if request.wait_registration() != Some(host.signed_at) {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(host)
+    }
+
+    pub(crate) fn finish_wait(&mut self, request: &Envelope, now: Instant, unix: u64) -> Reply {
+        if self.wait_host(request, now).is_err()
+            || unix.abs_diff(request.time) > flashlink_wan_signaling::CLOCK_SKEW_SECS
+        {
+            return Ok(None);
+        }
+        self.deliver(&request.host, Delivery::Wait(now), unix)
+    }
+
+    fn deliver(&mut self, host: &str, delivery: Delivery, unix: u64) -> Reply {
+        let now = delivery.at();
         let delivery_retry = self.limits.delivery_retry;
         let next = self
             .sessions
             .values_mut()
             .filter(|s| {
-                s.offer.host == message.host
+                s.offer.host == host
                     && !s.revoked
                     && s.answer.is_none()
+                    && now.duration_since(s.created) < self.limits.history_ttl
                     && unix.abs_diff(s.offer.time) <= flashlink_wan_signaling::CLOCK_SKEW_SECS
-                    && s.last_delivery
-                        .is_none_or(|last| now.duration_since(last) >= delivery_retry)
+                    && s.last_delivery.is_none_or(|last| {
+                        // A new registration can cancel the previous wait while
+                        // its HTTP response is in flight. Retry once via poll.
+                        matches!((delivery, last), (Delivery::Poll(_), Delivery::Wait(_)))
+                            || now.duration_since(last.at()) >= delivery_retry
+                    })
             })
-            .min_by_key(|s| (s.last_delivery, s.created));
+            .min_by_key(|s| (s.last_delivery.map(Delivery::at), s.created));
         if let Some(s) = next {
             let reply = json(&s.offer)?;
             if s.last_delivery.is_none() {
-                trace_session(&s.offer.session, unix, "offer_in_poll_response");
+                let event = match delivery {
+                    Delivery::Poll(_) => "offer_in_poll_response",
+                    Delivery::Wait(_) => "offer_in_wait_response",
+                };
+                trace_session(&s.offer.session, unix, event);
             }
-            s.last_delivery = Some(now);
+            s.last_delivery = Some(delivery);
             return Ok(reply);
         }
         Ok(None)
@@ -395,6 +494,211 @@ mod tests {
 
     fn quic_answer(base: u16) -> String {
         quic::answer_data("192.0.2.1:45000".parse().unwrap(), base).unwrap()
+    }
+
+    fn wait(time: u64) -> Envelope {
+        Envelope {
+            op: "wait-offer".into(),
+            data: time.to_string(),
+            ..poll(time)
+        }
+    }
+
+    #[test]
+    fn offer_between_poll_and_wait_is_delivered_once_without_refreshing_presence() {
+        let mut d = Directory::default();
+        let now = Instant::now();
+        assert!(matches!(
+            d.begin_wait(&wait(100), now, 100),
+            Err(StatusCode::NOT_FOUND)
+        ));
+        let presence = v2_poll(100, false);
+        d.exchange(presence.clone(), now, 100).unwrap();
+        let later = now + d.limits.online_ttl - std::time::Duration::from_secs(1);
+        let offer = msg("offer", 144, quic::OFFER);
+        d.exchange(offer.clone(), later, 144).unwrap();
+        let request = Envelope {
+            time: 144,
+            ..wait(100)
+        };
+        assert_eq!(
+            d.exchange(request.clone(), later, 144),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert!(matches!(
+            d.begin_wait(&wait(99), later, 144),
+            Err(StatusCode::CONFLICT)
+        ));
+        let OfferWait::Immediate(bytes) = d.begin_wait(&request, later, 144).unwrap() else {
+            panic!("queued offer should be immediate");
+        };
+        assert_eq!(Some(bytes), json(&offer).unwrap());
+        d.exchange(presence, later, 144).unwrap();
+        assert!(matches!(
+            d.begin_wait(&request, later, 144),
+            Err(StatusCode::CONFLICT)
+        ));
+        let expiry = now + d.limits.online_ttl;
+        assert_eq!(d.snapshot(expiry).online_hosts, 0);
+        assert!(matches!(
+            d.begin_wait(&request, expiry, 145),
+            Err(StatusCode::NOT_FOUND)
+        ));
+    }
+
+    #[test]
+    fn only_new_accepted_offers_wake_their_own_host() {
+        use oneshot::error::TryRecvError;
+        let mut d = Directory::default();
+        let now = Instant::now();
+        d.exchange(poll(100), now, 100).unwrap();
+        let other = "c".repeat(64);
+        d.exchange(
+            Envelope {
+                host: other.clone(),
+                ..poll(100)
+            },
+            now,
+            100,
+        )
+        .unwrap();
+        let request = wait(100);
+        let OfferWait::Pending(mut rx) = d.begin_wait(&request, now, 100).unwrap() else {
+            panic!()
+        };
+        let offer = msg("offer", 101, SDP);
+        d.exchange(
+            Envelope {
+                host: other,
+                ..offer.clone()
+            },
+            now,
+            101,
+        )
+        .unwrap();
+        assert_eq!(
+            d.exchange(msg("offer", 101, quic::OFFER), now, 101),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            d.exchange(
+                Envelope {
+                    client: "d".repeat(64),
+                    ..offer.clone()
+                },
+                now,
+                101
+            ),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(matches!(
+            d.begin_wait(&request, now, 101),
+            Err(StatusCode::CONFLICT)
+        ));
+        d.exchange(offer.clone(), now, 101).unwrap();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(d.finish_wait(&request, now, 101), json(&offer));
+        // An in-flight wait response can be lost during re-registration.
+        assert_eq!(d.exchange(poll(100), now, 101), Ok(None));
+        assert_eq!(d.exchange(poll(102), now, 102), json(&offer));
+        let OfferWait::Pending(mut rx) = d.begin_wait(&wait(102), now, 102).unwrap() else {
+            panic!()
+        };
+        d.exchange(offer, now, 102).unwrap();
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(d.exchange(poll(103), now, 103), Ok(None));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+        d.exchange(msg("poll", 104, "47989"), now, 104).unwrap();
+        assert!(matches!(
+            d.begin_wait(&wait(104), now, 104),
+            Err(StatusCode::NOT_FOUND)
+        ));
+    }
+
+    #[test]
+    fn wait_retry_yields_to_fresh_offers_and_respects_answers_and_revocation() {
+        let now = Instant::now();
+        let offer = msg("offer", 100, SDP);
+        let fresh = Envelope {
+            session: "2".repeat(32),
+            ..msg("offer", 101, SDP)
+        };
+        let queued = || {
+            let mut d = Directory::default();
+            d.exchange(poll(100), now, 100).unwrap();
+            d.exchange(offer.clone(), now, 100).unwrap();
+            assert!(matches!(
+                d.begin_wait(&wait(100), now, 100),
+                Ok(OfferWait::Immediate(_))
+            ));
+            d
+        };
+
+        let mut d = queued();
+        d.exchange(fresh.clone(), now, 101).unwrap();
+        assert_eq!(d.exchange(poll(101), now, 101), json(&fresh));
+        assert!(matches!(
+            d.begin_wait(&wait(101), now, 101),
+            Ok(OfferWait::Pending(_))
+        ));
+
+        let mut d = queued();
+        d.exchange(msg("answer", 101, SDP), now, 101).unwrap();
+        assert_eq!(d.exchange(poll(101), now, 101), Ok(None));
+
+        let mut d = queued();
+        assert_eq!(d.exchange(msg("poll", 101, "47989"), now, 101), Ok(None));
+        assert_eq!(d.exchange(poll(102), now, 102), Ok(None));
+    }
+
+    #[test]
+    fn notified_wait_rechecks_host_expiry_and_both_signature_clocks() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let ttl = Limits::default().online_ttl;
+        for (arrival, offer_time, elapsed) in [
+            (100, 100, ttl),
+            (190, 190, Duration::from_secs(1)),
+            (100, 10, Duration::from_secs(1)),
+        ] {
+            let mut d = Directory::default();
+            let request = wait(100);
+            d.exchange(poll(100), now, arrival).unwrap();
+            let OfferWait::Pending(mut rx) = d.begin_wait(&request, now, arrival).unwrap() else {
+                panic!();
+            };
+            d.exchange(msg("offer", offer_time, SDP), now, arrival)
+                .unwrap();
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert_eq!(
+                d.finish_wait(&request, now + elapsed, arrival + elapsed.as_secs()),
+                Ok(None)
+            );
+            assert!(d.sessions.values().all(|s| s.last_delivery.is_none()));
+        }
+    }
+
+    #[test]
+    fn notification_cannot_cross_a_revocation_even_after_reauthorization() {
+        let mut d = Directory::default();
+        let now = Instant::now();
+        d.exchange(poll(100), now, 100).unwrap();
+        let request = wait(100);
+        let OfferWait::Pending(mut rx) = d.begin_wait(&request, now, 100).unwrap() else {
+            panic!()
+        };
+        d.exchange(msg("offer", 100, SDP), now, 100).unwrap();
+        assert_eq!(rx.try_recv(), Ok(()));
+        d.exchange(msg("poll", 101, "47989"), now, 101).unwrap();
+        d.exchange(poll(102), now, 102).unwrap();
+        let fresh = Envelope {
+            session: "2".repeat(32),
+            ..msg("offer", 102, SDP)
+        };
+        d.exchange(fresh.clone(), now, 102).unwrap();
+        assert_eq!(d.finish_wait(&request, now, 102), Ok(None));
+        assert_eq!(d.exchange(poll(103), now, 103), json(&fresh));
     }
 
     #[test]

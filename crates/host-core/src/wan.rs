@@ -7,7 +7,7 @@ mod ice;
 pub use diagnostics::native_event;
 
 use crate::lan::{SessionControls, SessionListener};
-use crate::wan_http::{Coordinator, OfferResponse};
+use crate::wan_http::{Coordinator, OfferResponse, WaitSocket};
 use diagnostics::Trace;
 use flashlink_wan_signaling::transport::{is_plain, Negotiation};
 use flashlink_wan_signaling::{
@@ -535,10 +535,71 @@ fn can_take_offer(
 }
 
 struct Reply {
+    source: Source,
     op: Option<Operation>, // None if capability discovery failed before the POST.
     session: String,       // Empty for presence/pair polls.
     pair_seq: Option<u64>, // Identifies which ActivePair instance a pair-open poll belonged to.
     result: io::Result<Option<Box<OfferResponse>>>,
+}
+
+enum Source {
+    Exchange,
+    /// A successful presence on a server supporting a follow-up wait.
+    Registered(u64),
+    /// The original registration operation determines which offers may run.
+    Waited(Arc<WaitSocket>),
+}
+
+/// One optional reader per supervisor. Its lifetime is independent of the
+/// registration heartbeat, direct UDP reservation and temporary pairing code.
+struct OfferWait(Arc<WaitSocket>);
+
+impl Drop for OfferWait {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl OfferWait {
+    fn take_current(active: &mut Option<Self>, reader: &Arc<WaitSocket>) -> bool {
+        active.take_if(|w| Arc::ptr_eq(&w.0, reader)).is_some()
+    }
+
+    fn start(
+        server: &Arc<Coordinator>,
+        output: &mpsc::Sender<Event>,
+        id: &Identity,
+        registration: Operation,
+        signed_at: u64,
+    ) -> io::Result<Self> {
+        let request = id
+            .sign(
+                Operation::WaitOffer.as_str(),
+                id.id(),
+                "",
+                "",
+                &signed_at.to_string(),
+            )
+            .map_err(io::Error::other)?;
+        let socket = Arc::new(WaitSocket::default());
+        let (server, output, reader) = (server.clone(), output.clone(), socket.clone());
+        thread::Builder::new()
+            .name("FlashLink offer wait".into())
+            .spawn(move || {
+                let result = server
+                    .host_exchange(&request, Some(&reader))
+                    .map(|(response, _)| response.map(Box::new));
+                reader.cancel();
+                let _ = output.send(Event::Reply(Reply {
+                    source: Source::Waited(reader),
+                    op: Some(registration),
+                    session: String::new(),
+                    pair_seq: None,
+                    result,
+                }));
+            })?;
+        Ok(Self(socket))
+    }
 }
 
 struct ActivePair {
@@ -648,10 +709,17 @@ fn exchange(
     thread::Builder::new()
         .name("FlashLink rendezvous".into())
         .spawn(move || {
+            let mut source = Source::Exchange;
             let result = server
-                .exchange(&request)
-                .map(|response| response.map(Box::new));
+                .host_exchange(&request, None)
+                .map(|(response, can_wait)| {
+                    if can_wait {
+                        source = Source::Registered(request.time);
+                    }
+                    response.map(Box::new)
+                });
             let _ = output.send(Event::Reply(Reply {
+                source,
                 op: request.operation(),
                 session: request.session,
                 pair_seq,
@@ -676,6 +744,7 @@ fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>, ice: bool) 
             let event = match result {
                 Ok(supported) => Event::Discovered(supported),
                 Err(error) => Event::Reply(Reply {
+                    source: Source::Exchange,
                     op: None,
                     session: String::new(),
                     pair_seq: None,
@@ -727,6 +796,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let mut advertised = false;
     let mut poll_had_clients = false;
     let mut polling = false;
+    let mut waiting: Option<OfferWait> = None;
     let mut try_turn_after = Instant::now();
     let mut next_poll = Instant::now();
     let mut direct_recheck = None;
@@ -760,6 +830,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 .map(|cert| fingerprint(cert.as_ref()))
                 .collect();
             if current != allowed {
+                waiting = None;
                 // Revoke before waiting for unrelated native children to exit.
                 for session in sessions.values() {
                     if !current.contains(&session.client) {
@@ -995,16 +1066,35 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 }
                 continue;
             }
-            polling = false;
-            direct_recheck = None;
-            if !event.op.is_some_and(Operation::supports_transport_v2) || event.result.is_err() {
-                reserved = None;
+            let via_wait = matches!(event.source, Source::Waited(_));
+            if let Source::Waited(reader) = &event.source {
+                // A late result for a retired registration must not touch
+                // polling state, including a new reservation for the same pin.
+                if !OfferWait::take_current(&mut waiting, reader) {
+                    continue;
+                }
+            } else {
+                polling = false;
+                direct_recheck = None;
+                if !event.op.is_some_and(Operation::supports_transport_v2) || event.result.is_err()
+                {
+                    reserved = None;
+                }
             }
             let response = match event.result {
+                // A missed wakeup is harmless. Never retry it in a loop or
+                // infer a different transport from a wait's HTTP status.
+                Ok(value) if via_wait => value,
+                Err(_) if via_wait => continue,
                 Ok(value) => {
                     advertised = poll_had_clients;
                     failed = false;
                     retry_delay = POLL;
+                    if let (Source::Registered(stamp), Some(op)) = (event.source, event.op) {
+                        if advertised && !allowed.is_empty() && now < next_poll {
+                            waiting = OfferWait::start(&server, &send, &id, op, stamp).ok();
+                        }
+                    }
                     value
                 }
                 Err(e) => {
@@ -1057,6 +1147,15 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             };
             trace.record("offer_verified");
+            if via_wait {
+                trace.record("offer_received_by_wait");
+                // A second paired session (e.g. starting playback after the
+                // app list) should not have to wait a full idle heartbeat.
+                // Leave the single fixed UDP slot on its own recheck timer.
+                if direct.is_none() {
+                    next_poll = next_poll.min(now + Duration::from_secs(1));
+                }
+            }
             if offer.data == PairedSession::OFFER {
                 // A direct room never enters the SDP path, including on setup failure.
                 let (Some(endpoint), Some(socket)) = (&direct, reserved.take()) else {
@@ -1141,6 +1240,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             now >= *at && sessions.get(token).is_some_and(|s| !s.ready())
         });
         if !polling && (now >= next_poll || recheck) && (!allowed.is_empty() || advertised) {
+            waiting = None;
             // Withdrawing v2 also retires the room at the coordinator. Let any
             // in-flight answer POST finish first, including a retry that raced
             // READY after a lost HTTP acknowledgement.
@@ -1301,6 +1401,19 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_wait_result_cannot_disarm_a_replacement_or_run_twice() {
+        let old = Arc::new(WaitSocket::default());
+        let current = Arc::new(WaitSocket::default());
+        let mut waiting = Some(OfferWait(old.clone()));
+        drop(waiting.take());
+        assert!(!OfferWait::take_current(&mut waiting, &old));
+        waiting = Some(OfferWait(current.clone()));
+        assert!(!OfferWait::take_current(&mut waiting, &old));
+        assert!(OfferWait::take_current(&mut waiting, &current));
+        assert!(!OfferWait::take_current(&mut waiting, &current));
+    }
 
     #[test]
     fn busy_direct_slot_defers_only_new_direct_offers_without_consuming_their_nonce() {

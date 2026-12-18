@@ -1,14 +1,16 @@
 //! Short, bounded signaling requests. Media and peer traffic never enter this connection.
-use flashlink_wan_signaling::{fingerprint, quic, Envelope, Operation, PROTOCOL_VERSION};
+use flashlink_wan_signaling::{
+    fingerprint, quic, Envelope, Operation, OFFER_WAIT_HEADER, OFFER_WAIT_SECS, PROTOCOL_VERSION,
+};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PROFILE: &str = "wan-signaling.json";
@@ -168,6 +170,37 @@ pub struct Coordinator {
     pub stun_alternate: Option<String>,
 }
 
+/// The supervisor can interrupt an idle HTTPS read without waiting for
+/// the worker thread. A cancellation before connect also prevents a POST.
+#[derive(Default)]
+pub(crate) struct WaitSocket(Mutex<WaitState>);
+
+#[derive(Default)]
+enum WaitState {
+    #[default]
+    Connecting,
+    Reading(TcpStream),
+    Cancelled,
+}
+
+impl WaitSocket {
+    fn attach(&self, stream: &TcpStream) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if !matches!(*state, WaitState::Connecting) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *state = WaitState::Reading(stream.try_clone()?);
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let WaitState::Reading(stream) = std::mem::replace(&mut *state, WaitState::Cancelled) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 // Older coordinators may wrap the signed offer with TURN credentials. Accept
 // either response shape, but only deserialize the signed offer.
 #[derive(Deserialize)]
@@ -306,10 +339,24 @@ impl Coordinator {
     }
 
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
-        match self.request(Some(request))? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        }
+        Ok(self.host_exchange(request, None)?.0)
+    }
+
+    pub(crate) fn host_exchange(
+        &self,
+        request: &Envelope,
+        wait: Option<&WaitSocket>,
+    ) -> io::Result<(Option<OfferResponse>, bool)> {
+        let response = self.request_with_headers(Some(request), wait)?;
+        let offer = response
+            .body
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?;
+        Ok((
+            offer,
+            response.can_wait && request.operation().is_some_and(Operation::is_presence),
+        ))
     }
 
     pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
@@ -321,6 +368,14 @@ impl Coordinator {
 
     // Both operations have fixed paths on the same pinned HTTPS origin.
     fn request(&self, request: Option<&Envelope>) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.request_with_headers(request, None)?.body)
+    }
+
+    fn request_with_headers(
+        &self,
+        request: Option<&Envelope>,
+        wait: Option<&WaitSocket>,
+    ) -> io::Result<SignalResponse> {
         let time = Duration::from_secs(5);
         let address = (self.host.as_str(), self.port).to_socket_addrs()?;
         let socket = address
@@ -331,6 +386,9 @@ impl Coordinator {
             })?;
         socket.set_read_timeout(Some(time))?;
         socket.set_write_timeout(Some(time))?;
+        if let Some(wait) = wait {
+            wait.attach(&socket)?;
+        }
         let name = ServerName::try_from(self.host.clone()).map_err(io::Error::other)?;
         let tls = ClientConnection::new(self.tls.clone(), name).map_err(io::Error::other)?;
         let mut conn = StreamOwned::new(tls, socket);
@@ -362,7 +420,11 @@ impl Coordinator {
             )?;
         }
         conn.flush()?;
-        read_response_bytes(conn)
+        if wait.is_some() {
+            conn.sock
+                .set_read_timeout(Some(Duration::from_secs(OFFER_WAIT_SECS + 2)))?;
+        }
+        read_signal_response(conn)
     }
 }
 
@@ -407,7 +469,17 @@ fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<b
     Ok(caps.capabilities.iter().any(|v| v == name))
 }
 
+struct SignalResponse {
+    body: Option<Vec<u8>>,
+    can_wait: bool,
+}
+
+#[cfg(test)]
 fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
+    Ok(read_signal_response(stream)?.body)
+}
+
+fn read_signal_response(stream: impl Read) -> io::Result<SignalResponse> {
     // The coordinator returns a fixed-length JSON envelope or an empty 204.
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(stream);
@@ -440,8 +512,18 @@ fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
         ));
     }
     let status = status_line.next().filter(|s| s.len() == 3);
+    // A missing, duplicated or unrecognized hint keeps ordinary polling.
+    let mut hints = lines
+        .clone()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.eq_ignore_ascii_case(OFFER_WAIT_HEADER))
+        .map(|(_, value)| value.trim());
+    let can_wait = hints.next() == Some("1") && hints.next().is_none();
     match status {
-        Some("204") => Ok(None),
+        Some("204") => Ok(SignalResponse {
+            body: None,
+            can_wait,
+        }),
         Some("200") => {
             let size = lines
                 .filter_map(|line| line.split_once(':'))
@@ -451,7 +533,10 @@ fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
                 .ok_or_else(|| io::Error::other("invalid signaling response size"))?;
             let mut data = vec![0; size];
             reader.read_exact(&mut data)?;
-            Ok(Some(data))
+            Ok(SignalResponse {
+                body: Some(data),
+                can_wait,
+            })
         }
         _ => {
             let code = status
@@ -545,6 +630,50 @@ pub fn redact_builtin_endpoints(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_recognized_wait_hint_on_success_opts_in() {
+        for (headers, enabled) in [
+            ("", false),
+            ("FlashLink-Offer-Wait: 1\r\n", true),
+            ("flashlink-offer-wait: 2\r\n", false),
+            ("flashlink-offer-wait: 1, 1\r\n", false),
+            (
+                "flashlink-offer-wait: 1\r\nFLASHLINK-OFFER-WAIT: 1\r\n",
+                false,
+            ),
+        ] {
+            let empty = format!("HTTP/1.1 204 No Content\r\n{headers}\r\n");
+            let reply = read_signal_response(empty.as_bytes()).unwrap();
+            assert_eq!(reply.can_wait, enabled);
+            assert!(reply.body.is_none());
+            let full = format!("HTTP/1.1 200 OK\r\n{headers}Content-Length: 2\r\n\r\n{{}}");
+            let reply = read_signal_response(full.as_bytes()).unwrap();
+            assert_eq!(reply.can_wait, enabled);
+            assert_eq!(reply.body.unwrap(), b"{}");
+        }
+        let rejected = b"HTTP/1.1 401 Unauthorized\r\nFlashLink-Offer-Wait: 1\r\n\r\n";
+        assert!(read_signal_response(&rejected[..]).is_err());
+    }
+
+    #[test]
+    fn retiring_a_wait_cancels_a_connection_before_or_after_attach() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let retired = WaitSocket::default();
+        retired.cancel();
+        assert_eq!(
+            retired.attach(&stream).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let active = WaitSocket::default();
+        active.attach(&stream).unwrap();
+        active.cancel();
+        active.cancel();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn new_ice_capability_never_enables_a_fixed_udp_poll_or_vice_versa() {

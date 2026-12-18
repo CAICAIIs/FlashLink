@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from test_quic_signer import installed_probe
 
@@ -88,7 +89,7 @@ def local_stun():
             server.shutdown()
 
 
-def exercise(adb, args, folder):
+def exercise(adb, args, folder, offset=0):
     spec = importlib.util.spec_from_file_location("wire", "tools/wan-probe/server/test_paired_transport.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
@@ -119,6 +120,8 @@ def exercise(adb, args, folder):
             with process(command) as (windows, events):
                 if "registered" not in events:
                     raise RuntimeError("Host did not register")
+                if offset:
+                    time.sleep(offset)
                 modes = [("badpin", "rejected")]
                 if bridge:
                     modes.append(("blackhole" if args.fallback_bridge else "legacy", "bridge"))
@@ -154,6 +157,8 @@ def exercise(adb, args, folder):
                 ids = {line.split(" id=")[1].split()[0] for line in trace.splitlines() if "offer_verified" in line}
                 if len(ids) != (2 if args.fallback_bridge else 1):
                     raise AssertionError("unexpected signed room count")
+                waits = trace.count("event=offer_received_by_wait")
+                print(f"host offers={len(ids)} offers_by_wait={waits}", flush=True)
                 if bridge:
                     if "path=ice_direct transport=bridge-v1" not in trace or "transport=quic-v2" in trace:
                         raise AssertionError("unexpected bridge transport")
@@ -166,8 +171,36 @@ def exercise(adb, args, folder):
                         or "transport=bridge-v1" in trace):
                     raise AssertionError("Host did not report direct QUIC and its counters exclusively")
                 print("host", stats[0], flush=True)
+                return waits
         finally:
             subprocess.run([*adb, "reverse", "--remove", f"tcp:{device}"], check=True)
+
+
+def compare_wait(adb, args):
+    # Keep the APK and transport fixed. Only change the two signaling peers.
+    old_coordinator, old_host = args.compare_wait
+
+    def run(number, coordinator, host, offset=0):
+        trial = argparse.Namespace(**vars(args))
+        trial.ice = True
+        if coordinator == "old":
+            trial.coordinator = old_coordinator
+        if host == "old":
+            trial.host = old_host
+        print(f"round={number} coordinator={coordinator} host={host} mode=ice offset_s={offset}", flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            waits = exercise(adb, trial, Path(tmp), offset)
+        # Late arrivals may legitimately land between a timeout and the next heartbeat.
+        if not offset and waits != int(coordinator == host == "new"):
+            raise AssertionError("unexpected signed wait count in fresh registration trial")
+
+    offsets = args.wait_offsets or [0] * args.rounds
+    for number, offset in enumerate(offsets, 1):
+        for version in (("old", "new") if number % 2 else ("new", "old")):
+            run(number, version, version, offset)
+    if not args.wait_offsets:
+        run(0, "old", "new")
+        run(0, "new", "old")
 
 
 def main():
@@ -181,11 +214,20 @@ def main():
     bridge.add_argument("--fallback-bridge", type=Path, help="drop QUIC packets and run this local wan_bridge")
     bridge.add_argument("--legacy-bridge", type=Path, help="use this local wan_bridge with no QUIC registration")
     bridge.add_argument("--compare-ice", type=Path, help="alternate --ice and --legacy-bridge with this wan_bridge")
-    parser.add_argument("--rounds", type=int, default=1, help="number of independent paired trials for --compare-ice")
+    bridge.add_argument("--compare-wait", nargs=2, type=Path, metavar=("OLD_COORDINATOR", "OLD_HOST"),
+                        help="compare signaling with --ice on both versions, then test mixed versions")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--rounds", type=int, default=1, help="number of independent paired trials for comparisons")
+    timing.add_argument("--wait-offsets", type=float, nargs="+", metavar="SECONDS",
+                        help="run one --compare-wait pair per extra delay after registration, skip mixed versions")
     args = parser.parse_args()
-    if args.rounds < 1 or (args.rounds != 1 and not args.compare_ice):
-        parser.error("--rounds must be positive and requires --compare-ice")
+    if args.wait_offsets and (not args.compare_wait or not all(0 <= t <= 9 for t in args.wait_offsets)):
+        parser.error("--wait-offsets requires --compare-wait and delays between 0 and 9 seconds")
+    if args.rounds < 1 or (args.rounds != 1 and not (args.compare_ice or args.compare_wait)):
+        parser.error("--rounds must be positive and requires --compare-ice or --compare-wait")
     with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
+        if args.compare_wait:
+            return compare_wait(adb, args)
         for number in range(1, args.rounds + 1):
             order = (True, False) if number % 2 else (False, True)
             for ice in (order if args.compare_ice else (args.ice,)):
