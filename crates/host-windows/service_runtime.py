@@ -1,22 +1,25 @@
-"""Build the private, per-machine Sunshine runtime carried by the FlashLink host."""
+"""Build the private, per-machine stream runtime carried by the FlashLink host."""
 import hashlib
-import io
 import os
 from pathlib import Path
 import shutil
-import re
 import subprocess
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
-import zipfile
+
+
+if __package__:
+    from . import runtime_assets as runtime
+else:
+    import runtime_assets as runtime
 
 
 WIX = "http://schemas.microsoft.com/wix/2006/wi"
 UPGRADE_CODE = "0056B5CF-8B48-4CF1-9982-9DC41078E5EE"
-ENGINE = "Sunshine/FlashLinkStream.exe"
-RUNNER = "Sunshine/tools/sunshinesvc.exe"
-RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.IGNORECASE)
+SERVICE_MEMBERS = {"sunshine.exe": runtime.ENGINE, runtime.RUNNER: runtime.RUNNER,
+                   runtime.MANIFEST: runtime.MANIFEST, **{name: name for name in runtime.ASSETS}}
+
 
 def product_code(version, files):
     # A rebuilt binary can differ within the same release number. Give that
@@ -27,43 +30,18 @@ def product_code(version, files):
     return "{" + str(uuid.uuid5(uuid.UUID(UPGRADE_CODE), f"{version}:{payload.hexdigest()}")).upper() + "}"
 
 
-def service_files(archive):
-    # SunshineSvc resolves sunshine.exe one directory above tools. The portable
-    # ZIP's compatibility launcher has the same name and opens the Flutter UI.
-    files = {}
-    with zipfile.ZipFile(io.BytesIO(archive)) as package:
-        for entry in package.infolist():
-            name = entry.filename
-            if entry.is_dir():
-                continue
-            if name == ENGINE:
-                relative = "sunshine.exe"
-            elif name == RUNNER or name.startswith("Sunshine/assets/") or (
-                    name.startswith("Sunshine/") and name.count("/") == 1 and name.lower().endswith(".dll")):
-                relative = name.removeprefix("Sunshine/")
-            else:
-                continue
-            parts = relative.split("/")
-            if any(not part or RESERVED.match(part) or part.endswith((" ", ".")) or any(c in part for c in '\\:<>"|?*')
-                   or not part.isprintable() for part in parts):
-                raise ValueError(f"Invalid service runtime member: {name}")
-            if relative in files:
-                raise ValueError(f"Duplicate service runtime member: {name}")
-            files[relative] = package.read(entry)
-    for required in ("sunshine.exe", "tools/sunshinesvc.exe", "zlib1.dll", "assets/desktop.png"):
-        if not files.get(required):
-            raise ValueError(f"Missing service runtime member: {required}")
-    if len({name.casefold() for name in files}) != len(files):
-        raise ValueError("Service runtime contains colliding Windows paths")
-    # The machine runtime only offers the same desktop entry as the user host.
-    assets = Path(__file__).parent / "assets"
-    files["assets/apps.json"] = (assets / "desktop-apps.json").read_bytes()
-    files["machine-stream.conf"] = (assets / "machine-stream.conf").read_bytes()
+def service_files(payload):
+    # The service resolves sunshine.exe above tools/. Never use the portable
+    # compatibility launcher, the UI, user profiles or arbitrary ZIP members.
+    files = {name: payload[source] for name, source in SERVICE_MEMBERS.items()}
+    files["machine-stream.conf"] = runtime.read_asset(Path(__file__).parent, "assets/machine-stream.conf")
     return files
 
 
-def build_msi(archive, version, wix_bin=None):
-    files = service_files(archive)
+def build_msi(files, version, wix_bin=None):
+    # No input-supplied path may reach the WiX staging directory.
+    if set(files) != {*SERVICE_MEMBERS, "machine-stream.conf"} or not all(files.values()):
+        raise ValueError("Unexpected or missing service runtime member")
     if wix_bin is None:
         wix_bin = Path(os.environ["WIX"]) / "bin" if os.environ.get("WIX") else None
     candle = shutil.which("candle.exe", path=str(wix_bin) if wix_bin else None)

@@ -365,7 +365,7 @@ python3 test/test_flashlink.py --mode field --android
 
 下载测试包后，可在 GitHub 打开该文件所在的提交，取得同一提交中的 FlashLink 源码、补丁和构建脚本。重新分发安装包时，请随包保留许可证与版权声明，并在下载处一并提供与该构建匹配的完整对应源码，或指明其可免费下载的位置。修改版应包含实际使用的上游版本、改动和构建脚本。
 
-以下命令均从仓库根目录执行。首次构建需要联网获取上游源码和构建依赖。发布时，请把更新的安装包和对应源码放进同一个 PR。[安装包](../install/) · [Android 第三方组件](../apps/android/NOTICE.txt) · [Windows 第三方组件](../crates/host-windows/assets/NOTICE.txt)
+以下命令均从仓库根目录执行。Android 播放器、客户端公共核心和主机引擎均从本仓库编译。首次构建需要联网获取独立的第三方依赖。发布时，请把更新的安装包和对应源码放进同一个 PR。[安装包](../install/) · [Android 第三方组件](../apps/android/NOTICE.txt) · [Windows 第三方组件](../crates/host-windows/assets/NOTICE.txt)
 
 ### Windows 被控端
 
@@ -376,7 +376,7 @@ pacman -S --needed git curl mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,cppwinrt,pyth
 bash crates/host-windows/build-engine.sh
 ```
 
-下载基线版本的 `Sunshine-Windows-AMD64-lite.zip` 到 Downloads。先构建 Flutter 主机界面，再用编译好的引擎与官方资源一起打包。
+回到仓库根目录，在 PowerShell 构建 Flutter 主机界面。运行资源取自[仓内清单](../crates/host-windows/runtime_assets.py)，无需单独下载引擎发行包。
 
 ```powershell
 cd apps/flashlink_host
@@ -384,15 +384,15 @@ flutter build windows --release
 cd ../..
 ```
 
-构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会将它嵌入两种发行格式的主程序，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`data/app.so`、Flutter 资源或 VC++ 运行库 时会直接报错。[Sunshine 发行包](https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613)
+构建产物位于 `apps/flashlink_host/build/windows/x64/runner/Release`。打包脚本会将它嵌入两种发行格式的主程序，也可以用 `--ui-dir` 指定其他构建目录；缺少 `flashlink_host.exe`、`data/app.so`、Flutter 资源或 VC++ 运行库时会直接报错。
 
 Windows 发行构建使用 WiX 3.14 制作内置串流运行时。构建机的 `WIX` 环境变量应指向含有 `bin/candle.exe` 和 `bin/light.exe` 的安装目录。
 
 ```powershell
-python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip "$env:USERPROFILE\Downloads\Sunshine-Windows-AMD64-lite.zip" --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
+python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
 ```
 
-打包脚本核验上游资源 ZIP 的 SHA-256、仓内源码、构建记录及两个程序的摘要后，生成单文件 EXE 和便携 ZIP，默认同步到 `install/`，并保留 `dist/` 中的构建副本。两种发行格式首次启动时均自动准备内置控制面板，便携版更新沿用原有安装清单。
+打包脚本核验仓内源码、构建记录、许可和两个程序的摘要后，从同一组文件生成系统服务 MSI、单文件 EXE 及便携 ZIP。默认将 EXE 和 ZIP 同步到 `install/`，并保留 `dist/` 中的构建副本。测试构建可加 `--output dist/FlashLink-Windows-x64.zip`，只写入指定目录。两种发行格式首次启动时均自动准备内置控制面板，便携版更新沿用原有安装清单。
 
 ### Android 控制端
 

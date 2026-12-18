@@ -29,21 +29,14 @@ FlashLink Windows player
 
 FlashLink host engine (derived from Sunshine)
   Developed by the Sunshine authors and contributors, modified by FlashLink.
-  Release: v2026.914.233613
-  Both the single-file Windows application and the portable ZIP include Sunshine
-  runtime assets from Sunshine-Windows-AMD64-lite.zip. FlashLink builds its own
-  engine and service from engines/host in the corresponding FlashLink revision.
-  See engines/host/UPSTREAM.md and crates/host-windows/build-engine.sh.
-  The upstream GPL version 3 text is in
-  licenses/Sunshine-LICENSE. Upstream archive SHA-256: 233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b
-  Release and build artifacts:
-    https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613
-  FlashLink source and build instructions (use the revision matching this build)
-    https://github.com/RicardoMin/FlashLink/tree/main/engines/host
-  Original upstream source and submodule revisions
-    https://github.com/SunshineStream/Sunshine/tree/v2026.914.233613
-  To check out this version with its pinned submodules:
-    git clone --branch v2026.914.233613 --recurse-submodules https://github.com/SunshineStream/Sunshine.git
+  Upstream base: v2026.914.233613 (63d35f702ee9e362e43263742981836ec0710384)
+  https://github.com/SunshineStream/Sunshine/tree/63d35f702ee9e362e43263742981836ec0710384
+  Both Windows distributions use the host and service built from engines/host,
+  including the Direct3D shaders and artwork maintained in that directory.
+  See licenses/Sunshine-LICENSE and licenses/host/ for the original notices,
+  source revisions, local changes and per-file Windows runtime inventory.
+  Use the matching FlashLink revision and crates/host-windows/build-engine.sh
+  followed by crates/host-windows/bundle.py to build the Windows packages.
 
 The licenses directory contains notices for the Rust dependencies, standard
 library and LLVM-MinGW runtime used to compile FlashLink.exe.

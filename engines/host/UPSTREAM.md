@@ -21,7 +21,7 @@
 
 FlashLink 维护 [CMake 入口](CMakeLists.txt)、[构建脚本](build.sh) 和 `cmake/` 下的双平台配置。构建直接读取仓内源码。[依赖清单](cmake/dependencies/flashlink.cmake) 记录 Simple-Web-Server、LizardByte 公共库、显示和输入库、Windows NVENC 编码头文件与手柄依赖、macOS TPCircularBuffer 的来源及 SHA-256。FFmpeg 预编译包来自 [build-deps v2026.910.121303](https://github.com/LizardByte/build-deps/releases/tag/v2026.910.121303)，按架构校验。依赖解压到构建目录的 `third-party/`。Boost 的系统查找与固定版本回退见 [Boost_Sunshine.cmake](cmake/dependencies/Boost_Sunshine.cmake)，系统库要求见 [构建说明](README.md)。分发前应核对实际链接的依赖、归档内或对应上游的许可文件与版权声明，并保留与产物匹配的源码和构建记录。
 
-Windows 已迁入旧补丁中的会话内设置、配对授权、采集与音频路由、输入、UTF-8 路径和服务适配。迁移依据为 [9e309df 中保留的补丁](https://github.com/RicardoMin/FlashLink/blob/9e309df/integrations/sunshine/live-settings.patch)，已裁剪功能的相关差异未恢复。[Windows 构建](../../crates/host-windows/build-engine.sh) 直接读取本目录，打包仍使用固定摘要的上游 Lite ZIP 提供运行资源。[macOS CLI 构建](../../crates/host-macos/build-engine.sh) 同样使用仓内代码，携带本目录的许可、声明与两张桌面资源图片。
+Windows 已迁入旧补丁中的会话内设置、配对授权、采集与音频路由、输入、UTF-8 路径和服务适配。迁移依据为 [9e309df 中保留的补丁](https://github.com/RicardoMin/FlashLink/blob/9e309df/integrations/sunshine/live-settings.patch)，已裁剪功能的相关差异未恢复。[Windows 构建](../../crates/host-windows/build-engine.sh) 直接读取本目录，[Windows 运行清单](../../crates/host-windows/runtime_assets.py) 仅从仓内取用着色器、两张图片和 FlashLink 桌面清单。原先包含 Steam 启动命令的两份上游应用示例已移除。[macOS CLI 构建](../../crates/host-macos/build-engine.sh) 同样使用仓内代码，携带本目录的许可、声明与两张桌面资源图片。
 
 ## 同步上游
 

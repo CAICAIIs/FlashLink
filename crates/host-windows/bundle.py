@@ -14,9 +14,10 @@ import uuid
 import zipfile
 
 if __package__:
-    from . import engine_manifest, service_runtime
+    from . import engine_manifest, runtime_assets, service_runtime
 else:
     import engine_manifest
+    import runtime_assets
     import service_runtime
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -26,9 +27,8 @@ UI_MAGIC = b"FLASHLINK-UI-001"
 UI_REQUIRED = ("flashlink_host.exe", "flutter_windows.dll", "data/app.so", "data/icudtl.dat",
                "data/flutter_assets/AssetManifest.bin", "msvcp140.dll", "vcruntime140.dll",
                "vcruntime140_1.dll")
-DIGEST = "233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b"
-ENGINE_MEMBER = service_runtime.ENGINE
-LEGACY_MEMBER = "Sunshine/sunshine.exe"
+ENGINE_MEMBER = "Sunshine/" + runtime_assets.ENGINE
+LEGACY_MEMBER = "Sunshine/" + runtime_assets.LEGACY
 VDD_DIGESTS = {
     "MttVDD.inf": "550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d",
     "MttVDD.dll": "c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05",
@@ -79,27 +79,6 @@ def embed_ui(host, archive):
     return host + archive + footer
 
 
-def runtime_libraries(archive):
-    """Pin the DLLs from the final engine archive directly into the matching host."""
-    libraries = {}
-    with zipfile.ZipFile(io.BytesIO(archive)) as engine:
-        for item in engine.infolist():
-            if not item.filename.lower().endswith(".dll"):
-                continue
-            parts = item.filename.split("/")
-            if (parts[0] != "Sunshine" or len(parts) < 2 or not item.file_size
-                    or any(not part or service_runtime.RESERVED.match(part) or part.endswith((" ", "."))
-                           or any(c in part for c in '\\:<>"|?*') or not part.isprintable() for part in parts)):
-                raise ValueError(f"Unexpected engine DLL path: {item.filename}")
-            relative = "/".join(parts[1:])
-            if relative.casefold() in libraries:
-                raise ValueError(f"Duplicate Windows engine DLL: {relative}")
-            libraries[relative.casefold()] = hashlib.sha256(engine.read(item)).hexdigest()
-    if "zlib1.dll" not in libraries:
-        raise ValueError("Engine archive is missing zlib1.dll")
-    return json.dumps(libraries, sort_keys=True, separators=(",", ":"))
-
-
 def build_wan_bridge(build_dir):
     source = ROOT / "tools/wan-probe/native"
     subprocess.run(["cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
@@ -139,32 +118,20 @@ def build_win_player(build_dir):
     return player, licenses
 
 
-def runtime_archive(original, record, binaries, wan, player):
-    """Keep the pinned lite ZIP's assets, replacing both Windows executables."""
+def runtime_archive(files):
+    # No app-local DLLs are needed by these static builds. Refuse additional
+    # files rather than automatically trusting anything in the build directory.
+    if files.keys() != runtime_assets.SOURCES.keys() or not all(files.values()):
+        raise ValueError("Unexpected or missing Windows runtime member")
     output = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(original)) as base, zipfile.ZipFile(output, "w") as engine:
-        names = base.namelist()
-        for member in (LEGACY_MEMBER, service_runtime.RUNNER):
-            if names.count(member) != 1:
-                raise ValueError(f"Expected one upstream runtime member: {member}")
-        original_exe = base.getinfo(LEGACY_MEMBER)
-        for item in base.infolist():
-            if item.filename == LEGACY_MEMBER:
-                engine.writestr(zipfile.ZipInfo(ENGINE_MEMBER, item.date_time), binaries["sunshine.exe"],
-                                item.compress_type)
-            elif item.filename == service_runtime.RUNNER:
-                engine.writestr(item, binaries["sunshinesvc.exe"])
-            else:
-                engine.writestr(item, base.read(item))
-        info = zipfile.ZipInfo(f"Sunshine/{engine_manifest.MANIFEST}", original_exe.date_time)
-        engine.writestr(info, json.dumps(record, indent=2, sort_keys=True) + "\n", zipfile.ZIP_DEFLATED)
-        engine.writestr(zipfile.ZipInfo("Sunshine/wan_bridge.exe", original_exe.date_time), wan, zipfile.ZIP_DEFLATED)
-        engine.writestr(zipfile.ZipInfo("Sunshine/flashlink-player.exe", original_exe.date_time),
-                        player, zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(output, "w") as engine:
+        for name, data in sorted(files.items()):
+            compression = zipfile.ZIP_STORED if name == runtime_assets.MSI else zipfile.ZIP_DEFLATED
+            engine.writestr(zipfile.ZipInfo("Sunshine/" + name), data, compression)
     return output.getvalue()
 
 
-def build_host(original, verified_engine, target, ui_digest, bridge, player, wan_config):
+def build_host(verified_engine, target, ui_digest, bridge, player, wan_config):
     record, binaries = verified_engine
     exe_hash = record["sha256"]["sunshine.exe"]
     runner_hash = record["sha256"]["sunshinesvc.exe"]
@@ -175,26 +142,24 @@ def build_host(original, verified_engine, target, ui_digest, bridge, player, wan
     version = record["inputs"]["windows"]
     major, minor, _ = version["version"].split(".")
     runtime_version = f"{major}.{minor}.{version['build']}"
-    runtime = runtime_archive(original, record, binaries, wan, player_bytes)
-    msi = service_runtime.build_msi(runtime, runtime_version)
+    files = runtime_assets.collect(ROOT, record, binaries, wan, player_bytes)
+    service = service_runtime.service_files(files)
+    msi = service_runtime.build_msi(service, runtime_version)
     msi_hash = hashlib.sha256(msi).hexdigest()
-    output = io.BytesIO(runtime)
-    with zipfile.ZipFile(output, "a") as engine:
-        info = zipfile.ZipInfo("Sunshine/tools/flashlink-stream-runtime.msi", engine.getinfo(ENGINE_MEMBER).date_time)
-        engine.writestr(info, msi, zipfile.ZIP_STORED)
-    archive = output.getvalue()
-    dll_manifest = runtime_libraries(archive)
+    files[runtime_assets.MSI] = msi
+    archive = runtime_archive(files)
+    assets = runtime_assets.asset_manifest(files)
     zip_hash = hashlib.sha256(archive).hexdigest()
     env = {**os.environ, "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
            "FLASHLINK_WAN_BUILD_CONFIG": str(wan_config.resolve(strict=True)),
            "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_PLAYER_EXE_SHA256": player_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
-    env["FLASHLINK_ENGINE_DLL_MANIFEST"] = dll_manifest
+    env["FLASHLINK_ENGINE_DLL_MANIFEST"] = "{}"
+    env["FLASHLINK_ENGINE_ASSET_MANIFEST"] = assets
     env["FLASHLINK_STREAM_RUNTIME_SHA256"] = msi_hash
     env["FLASHLINK_STREAM_RUNNER_SHA256"] = runner_hash
-    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = service_runtime.product_code(
-        runtime_version, service_runtime.service_files(runtime))
+    env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = service_runtime.product_code(runtime_version, service)
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
          "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
@@ -204,21 +169,20 @@ def build_host(original, verified_engine, target, ui_digest, bridge, player, wan
         if message.get("executable"):
             executables[message["target"]["name"]] = pathlib.Path(message["executable"])
     host = executables["flashlink-host"].read_bytes()
-    if dll_manifest.encode() not in host:
-        raise ValueError("Host does not contain the packaged DLL manifest")
+    if assets.encode() not in host:
+        raise ValueError("Host does not contain the packaged asset manifest")
     if wan_config.read_bytes() not in host:
         raise ValueError("Host does not contain the selected WAN service configuration")
     if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash, player_hash, msi_hash, runner_hash)):
         raise ValueError("Host does not contain the expected runtime digests")
-    return archive, host, executables["portable-launcher"].read_bytes()
+    launcher = executables["portable-launcher"].read_bytes()
+    return archive, host, launcher, runtime_assets.inventory(files, launcher, service)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine-dir", type=pathlib.Path, required=True,
                         help="Output of build-engine.sh. Builds the matching Rust host for distribution.")
-    parser.add_argument("--sunshine-zip", type=pathlib.Path, required=True)
-    parser.add_argument("--sunshine-license", type=pathlib.Path, required=True)
     parser.add_argument("--target", default="x86_64-pc-windows-msvc")
     parser.add_argument("--rust-sysroot", type=pathlib.Path)
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
@@ -245,12 +209,7 @@ def main():
         ui = ui_archive(ui_files(args.ui_dir))
     except ValueError as error:
         parser.error(str(error))
-    original = args.sunshine_zip.read_bytes()
-    if hashlib.sha256(original).hexdigest() != DIGEST:
-        parser.error("Sunshine ZIP digest differs from the pinned upstream release")
     engine_license = (ROOT / "engines/host/LICENSE").read_bytes()
-    if args.sunshine_license.read_bytes() != engine_license:
-        parser.error("The engine license differs from the checked-in license")
     try:
         verified_engine = engine_manifest.verify(ROOT, args.engine_dir)
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
@@ -258,8 +217,8 @@ def main():
     bridge, wan_licenses = build_wan_bridge(args.wan_build)
     player, player_licenses = build_win_player(args.player_build)
     wan_config = args.wan_config or ROOT / "release/wan-service.json"
-    original, host, legacy_launcher = build_host(
-        original, verified_engine, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config)
+    runtime, host, legacy_launcher, inventory = build_host(
+        verified_engine, args.target, hashlib.sha256(ui).hexdigest(), bridge, player, wan_config)
     host = embed_ui(host, ui)
     for name, digest in VDD_DIGESTS.items():
         component = (ASSETS / "mttvdd" / name).read_bytes()
@@ -286,6 +245,7 @@ def main():
             out.write(ASSETS/"Flutter-LICENSE.txt", "licenses/Flutter-LICENSE.txt")
             out.write(ROOT/"LICENSES/IBM-Plex-OFL-1.1.txt", "licenses/IBM-Plex-OFL-1.1.txt")
             out.writestr("licenses/Sunshine-LICENSE", engine_license)
+            out.writestr("licenses/host/windows-runtime.json", inventory)
             for name in ("NOTICE", "UPSTREAM.md", "third-party/moonlight-common-c/LICENSE.txt",
                          "third-party/moonlight-common-c/enet/LICENSE", "third-party/moonlight-common-c/nanors/LICENSE"):
                 out.write(ROOT / "engines/host" / name, f"licenses/host/{name}")
@@ -293,7 +253,7 @@ def main():
                 out.write(license_, f"licenses/wan/{license_.name}")
             for license_ in player_licenses:
                 out.write(license_, f"licenses/player/{license_.name}")
-            with zipfile.ZipFile(io.BytesIO(original)) as engine:
+            with zipfile.ZipFile(io.BytesIO(runtime)) as engine:
                 for item in engine.infolist():
                     if not item.is_dir():
                         out.writestr(item.filename, engine.read(item))
@@ -332,10 +292,10 @@ def main():
             notices = "\n\n".join(sections).encode("utf-8-sig")
         if len(notices) > 16 * 1024**2:
             raise ValueError("Bundled notices exceed the host's 16 MiB limit")
-        footer = struct.pack("<QQ16s", len(original), len(notices), b"FLASHLINK-PACK-1")
+        footer = struct.pack("<QQ16s", len(runtime), len(notices), b"FLASHLINK-PACK-1")
         with application.open("wb") as f:
             f.write(host)
-            f.write(original)
+            f.write(runtime)
             f.write(notices)
             f.write(footer)
         directories = [args.output.parent]

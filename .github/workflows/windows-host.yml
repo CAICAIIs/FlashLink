@@ -10,6 +10,16 @@ on:
       - 'crates/host-windows/engine_manifest.py'
       - 'crates/host-windows/bundle.py'
       - 'crates/host-windows/service_runtime.py'
+      - 'crates/host-windows/runtime_assets.py'
+      - 'crates/host-windows/assets/desktop-apps.json'
+      - 'crates/host-windows/assets/machine-stream.conf'
+      - 'crates/host-windows/src/bundle.rs'
+      - 'crates/host-windows/src/stream_runtime.rs'
+      - 'crates/host-windows/test_bundle.py'
+      - 'crates/host-windows/test_packaged_runtime.py'
+      - 'crates/host-windows/test_packaged_ui.ps1'
+      - 'engines/host/src_assets/windows/assets/shaders/**'
+      - 'engines/host/src_assets/common/assets/*.png'
 
 permissions:
   contents: read
@@ -49,6 +59,8 @@ jobs:
         run: flutter build windows --release
       - name: Run workspace tests on Windows
         run: cargo test --locked --workspace
+      - name: Test Windows package assembly
+        run: python -m unittest crates/host-windows/test_bundle.py
       - name: Test Windows update and rollback
         run: python -m unittest discover -s release -p test_windows_install.py
       - name: Test Windows setup integration with temporary shortcuts and a mock registry
@@ -97,10 +109,7 @@ jobs:
           "WIX=$wixRoot" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Package Windows x64 host
         shell: pwsh
-        run: |
-          curl.exe -fL --retry 3 -o target/sunshine/upstream.zip https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-Windows-AMD64-lite.zip
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --sunshine-zip target/sunshine/upstream.zip --sunshine-license target/sunshine/engine/Sunshine-LICENSE --ui-dir apps/flashlink_host/build/windows/x64/runner/Release --output dist/FlashLink-Windows-x64.zip
+        run: python crates/host-windows/bundle.py --engine-dir target/sunshine/engine --ui-dir apps/flashlink_host/build/windows/x64/runner/Release --output dist/FlashLink-Windows-x64.zip
       - name: Smoke test the Flutter window in both Windows downloads
         shell: pwsh
         run: ./crates/host-windows/test_packaged_ui.ps1 -PackageDirectory dist
@@ -118,10 +127,21 @@ jobs:
           $env:FLASHLINK_V040_INSTALLER = (Resolve-Path target/v040/crates/host-windows/assets/install-update.ps1)
           $env:FLASHLINK_PORTABLE_ZIP = (Resolve-Path dist/FlashLink-Windows-x64.zip)
           python -m unittest discover -s release -p test_windows_install.py -k v040
-      - name: Launch the packaged engine without the build toolchain on PATH
+      - name: Verify both downloads, extracted service and launcher cache lifecycle
         shell: pwsh
         run: |
           Expand-Archive dist/FlashLink-Windows-x64.zip target/package-check
+          # An administrative extraction exercises the MSI without registering it on the runner.
+          $layout = Join-Path $env:RUNNER_TEMP flashlink-service-layout
+          $msi = (Resolve-Path target/package-check/Sunshine/tools/flashlink-stream-runtime.msi).Path
+          $argsForMsi = @('/a', ('"' + $msi + '"'), '/qn', ('TARGETDIR="' + $layout + '"'))
+          $extract = Start-Process "$env:SystemRoot/System32/msiexec.exe" -ArgumentList $argsForMsi -Wait -PassThru -WindowStyle Hidden
+          if ($extract.ExitCode) { throw "Service runtime extraction failed ($($extract.ExitCode))." }
+          $runtime = Join-Path $layout 'FlashLink Stream'
+          python crates/host-windows/test_packaged_runtime.py --package-directory dist --engine-dir target/sunshine/engine --msi-layout $runtime
+      - name: Launch the packaged engine without the build toolchain on PATH
+        shell: pwsh
+        run: |
           $env:FLASHLINK_TEST_ENGINE = (Resolve-Path target/package-check/Sunshine).Path
           python crates/host-windows/test_engine_unicode.py -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -129,22 +149,6 @@ jobs:
           if ($LASTEXITCODE -or $id -notmatch '^[0-9a-f]{64}$') { throw "Invalid engine manifest" }
           Set-Location target/package-check/Sunshine
           $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-          # An administrative extraction exercises the MSI without registering it on the runner.
-          $layout = Join-Path $env:RUNNER_TEMP flashlink-service-layout
-          $msi = (Resolve-Path tools/flashlink-stream-runtime.msi).Path
-          $argsForMsi = @('/a', ('"' + $msi + '"'), '/qn', ('TARGETDIR="' + $layout + '"'))
-          $extract = Start-Process "$env:SystemRoot/System32/msiexec.exe" -ArgumentList $argsForMsi -Wait -PassThru -WindowStyle Hidden
-          if ($extract.ExitCode) { throw "Service runtime extraction failed ($($extract.ExitCode))." }
-          $runtime = Join-Path $layout 'FlashLink Stream'
-          foreach ($pair in @(
-            @{ source = '.\FlashLinkStream.exe'; installed = 'sunshine.exe' },
-            @{ source = '.\tools\sunshinesvc.exe'; installed = 'tools\sunshinesvc.exe' },
-            @{ source = '.\zlib1.dll'; installed = 'zlib1.dll' }
-          )) {
-            if ((Get-FileHash $pair.source).Hash -ne (Get-FileHash (Join-Path $runtime $pair.installed)).Hash) {
-              throw "Unexpected installed component $($pair.installed)"
-            }
-          }
           $identity = (Get-Item .\FlashLinkStream.exe).VersionInfo
           if ($identity.OriginalFilename -ne 'FlashLinkStream.exe' -or $identity.FileDescription -ne 'FlashLink 串流引擎') {
             throw "The packaged engine is missing its FlashLink identity."

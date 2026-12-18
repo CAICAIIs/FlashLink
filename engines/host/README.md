@@ -26,6 +26,10 @@ bash crates/host-windows/build-engine.sh
 
 中间文件保留在 `target/sunshine/cmake-build`。脚本将去除符号的 `sunshine.exe`、`sunshinesvc.exe`、许可证和 `flashlink-engine.json` 放进 `target/sunshine/engine`，不会安装服务。[打包工具](../../crates/host-windows/bundle.py) 会重新计算输入摘要，核对两个程序的角色、构建 ID 和文件摘要，将主程序命名为 `FlashLinkStream.exe`。新增源文件请先加入 Git 索引。构建记录用于检测混用或过期的产物，不能代替发行签名。
 
+Windows 打包从[运行清单](../../crates/host-windows/runtime_assets.py)取用 `src_assets/windows/assets/shaders/directx/` 下的 25 个着色器入口、9 个包含文件及 `src_assets/common/assets/` 下的两张图片。增删着色器时同步调整清单和整包验证。服务和普通主机均使用[桌面清单](../../crates/host-windows/assets/desktop-apps.json)。便携包的 `Sunshine/sunshine.exe` 是历史更新器需要的界面启动器。MSI 内的 `sunshine.exe` 则对应 `FlashLinkStream.exe`。
+
+便携包的 `licenses/host/windows-runtime.json` 记录每个运行文件的仓内来源、用途、许可位置和 SHA-256，单文件版将同一份记录嵌入声明。当前引擎没有同目录 DLL。若新增运行库，应同时固定其来源和摘要，更新清单、许可及缓存和 MSI 检查。打包步骤见[使用说明](../../docs/usage.md#从源码构建)。
+
 只做增量开发时也可以运行 `bash engines/host/build.sh target/host-baseline`。此时 ID 为 `local`，产物不可用于打包。
 
 ### macOS

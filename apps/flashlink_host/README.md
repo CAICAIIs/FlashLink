@@ -45,7 +45,6 @@ build/windows/x64/runner/Release/
 
 ```powershell
 python crates/host-windows/bundle.py --engine-dir target/sunshine/engine `
-  --sunshine-zip target/sunshine/upstream.zip --sunshine-license target/sunshine/engine/Sunshine-LICENSE `
   --ui-dir apps/flashlink_host/build/windows/x64/runner/Release
 ```
 
