@@ -296,6 +296,7 @@ name = "flashlink-wan-tunnel"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flashlink-host-core",
  "flashlink-wan-signaling",
  "quinn",
  "rcgen",

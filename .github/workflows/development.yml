@@ -107,10 +107,12 @@ jobs:
         run: python3 -m unittest discover -s release -p test_prepare.py
       - name: Check WAN signaling and the direct connection probe
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- tools/wan-probe crates/wan-signaling; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^1 HEAD -- tools/wan-probe crates/wan-signaling crates/wan-tunnel crates/host-core/src/wan_http.rs; then
             python3 -m compileall -q tools/wan-probe
             python3 -m unittest discover -s tools/wan-probe/server -p test_turn_config.py
             cargo test --locked --manifest-path tools/wan-probe/server/Cargo.toml
+            cargo build --locked --manifest-path tools/wan-probe/server/Cargo.toml
+            cargo test --locked -p flashlink-wan-tunnel --test paired signed_https_then_quic_without_coordinator -- --ignored
           fi
 
   windows:

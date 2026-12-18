@@ -32,6 +32,8 @@ public final class FlashLinkWanTransportTest {
         assert FlashLinkWanTransport.offer(BASE, true).equals(offer +
                 "a=x-flashlink-relay:1\r\na=x-flashlink-client-turn:1\r\n");
         rejects(() -> FlashLinkWanTransport.offer(offer, false));
+        rejects(() -> FlashLinkWanTransport.offer(BASE + "a=FlashLink-QUIC/1 offer quic-v2 direct\r\n", false));
+        rejects(() -> FlashLinkWanTransport.selection(HASH, session("a=opaque:FlAsHlInK-qUiC/1 answer")));
         rejects(() -> FlashLinkWanTransport.offer(BASE + "x".repeat(32768 - BASE.length()), false));
 
         FlashLinkWanTransport.Selection choice = FlashLinkWanTransport.selection(HASH, session(ANSWER));

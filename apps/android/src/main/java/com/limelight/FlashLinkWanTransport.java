@@ -3,6 +3,7 @@ package com.limelight;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 
 /** Session-level attributes covered by the paired WAN/2 SDP signature. */
@@ -69,7 +70,8 @@ final class FlashLinkWanTransport {
         boolean media = false;
         String value = null;
         for (String line : sdp.split("\r?\n")) {
-            if (line.indexOf('\r') >= 0) throw new IllegalArgumentException("Invalid SDP line ending");
+            if (line.indexOf('\r') >= 0 || line.toLowerCase(Locale.ROOT).contains("flashlink-quic/"))
+                throw new IllegalArgumentException("Invalid or mixed SDP");
             String trimmed = line.trim();
             if (trimmed.regionMatches(true, 0, "m=", 0, 2)) {
                 if (media || !trimmed.regionMatches(true, 0, "m=application ", 0, "m=application ".length()))

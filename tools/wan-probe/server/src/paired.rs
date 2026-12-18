@@ -4,7 +4,7 @@ use crate::config::Limits;
 use crate::pairing::PairingDirectory;
 use crate::rooms::{lower_hex, valid_sdp};
 use bytes::Bytes;
-use flashlink_wan_signaling::{transport::Negotiation, Envelope, Operation, MAX_DATA};
+use flashlink_wan_signaling::{quic, transport::Negotiation, Envelope, Operation, MAX_DATA};
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -13,16 +13,64 @@ pub(crate) type Reply = Result<Option<Bytes>, StatusCode>;
 
 struct Host {
     base: u16,
-    relay_supported: bool,
+    registration: Operation,
     clients: BTreeSet<String>,
     signed_at: u64,
     last_seen: Instant,
 }
 
+// The signed offer fixes the format for this room. The coordinator only checks
+// descriptions. It never connects to the endpoint or supplies a TURN server.
+enum Description {
+    Bridge {
+        negotiation: Negotiation,
+        client_turn: bool,
+    },
+    DirectQuic,
+}
+
+impl Description {
+    fn from_offer(data: &str, registration: Operation) -> Result<Self, StatusCode> {
+        if data == quic::OFFER {
+            return registration
+                .supports_transport_v2()
+                .then_some(Self::DirectQuic)
+                .ok_or(StatusCode::BAD_REQUEST);
+        }
+        // The generic relay attribute can be present even for direct sessions.
+        // Only the signed client-TURN marker permits personal relay candidates.
+        let client_turn = registration.supports_client_turn()
+            && flashlink_wan_signaling::uses_personal_turn(data);
+        if !valid_sdp(data.as_bytes(), client_turn) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Self::Bridge {
+            negotiation: Negotiation::from_offer(data).map_err(|_| StatusCode::BAD_REQUEST)?,
+            client_turn,
+        })
+    }
+
+    fn supported_by(&self, registration: Operation) -> bool {
+        match self {
+            Self::Bridge { client_turn, .. } => !client_turn || registration.supports_client_turn(),
+            Self::DirectQuic => registration.supports_transport_v2(),
+        }
+    }
+
+    fn check_answer(&self, data: &str, base: u16) -> Result<(), StatusCode> {
+        let valid = match self {
+            Self::Bridge { negotiation, .. } => {
+                valid_sdp(data.as_bytes(), false) && negotiation.check_answer(data).is_ok()
+            }
+            Self::DirectQuic => quic::parse_answer(data).is_ok_and(|(_, port)| port == base),
+        };
+        valid.then_some(()).ok_or(StatusCode::BAD_REQUEST)
+    }
+}
+
 struct Session {
     offer: Envelope,
-    transport: Negotiation,
-    client_turn: bool,
+    description: Description,
     answer: Option<Envelope>,
     created: Instant,
     last_delivery: Option<Instant>,
@@ -150,7 +198,10 @@ impl Directory {
             .ok_or(StatusCode::NOT_FOUND)?;
         if op == Operation::Locate {
             let mut response = serde_json::json!({ "base": host.base });
-            if host.relay_supported {
+            if host.registration.supports_transport_v2() {
+                response["pairedTransportV2"] = true.into();
+            }
+            if host.registration.supports_client_turn() {
                 response["relaySupported"] = true.into();
                 response["clientTurnSupported"] = true.into();
             }
@@ -162,14 +213,7 @@ impl Directory {
             message.client.clone(),
             message.session.clone(),
         );
-        // The generic relay capability in a v1.1.0 offer is also sent for P2P.
-        // Only the signed client-TURN marker opts this session into a personal relay.
-        let client_turn = op == Operation::Offer
-            && host.relay_supported
-            && flashlink_wan_signaling::uses_personal_turn(&message.data);
-        if matches!(op, Operation::Offer | Operation::Answer)
-            && (message.data.len() > MAX_DATA || !valid_sdp(message.data.as_bytes(), client_turn))
-        {
+        if message.data.len() > MAX_DATA {
             return Err(StatusCode::BAD_REQUEST);
         }
         if let Some(room) = self.sessions.get_mut(&id) {
@@ -185,9 +229,7 @@ impl Directory {
                             return Err(StatusCode::CONFLICT);
                         }
                     } else {
-                        room.transport
-                            .check_answer(&message.data)
-                            .map_err(|_| StatusCode::BAD_REQUEST)?;
+                        room.description.check_answer(&message.data, host.base)?;
                         trace_session(&message.session, unix, "answer_accepted");
                         room.answer = Some(message);
                     }
@@ -225,17 +267,13 @@ impl Directory {
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        // Check the signed attributes without rewriting either SDP. A legacy
-        // coordinator can forward the same messages without understanding them.
-        let transport =
-            Negotiation::from_offer(&message.data).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let description = Description::from_offer(&message.data, host.registration)?;
         trace_session(&message.session, unix, "offer_accepted");
         self.sessions.insert(
             id,
             Session {
                 offer: message,
-                transport,
-                client_turn,
+                description,
                 answer: None,
                 created: now,
                 last_delivery: None,
@@ -248,54 +286,44 @@ impl Directory {
 
     fn poll(&mut self, op: Operation, message: Envelope, now: Instant, unix: u64) -> Reply {
         let (base, clients) = roster(&message.data, self.limits.max_clients_per_host)?;
-        let relay_supported = op == Operation::PollTurn;
-        if let Some(host) = self.hosts.get_mut(&message.host) {
+        let previous = self.hosts.get(&message.host);
+        if let Some(host) = previous {
             if message.time < host.signed_at
                 || (message.time == host.signed_at
-                    && (host.clients != clients
-                        || host.base != base
-                        || host.relay_supported != relay_supported))
+                    && (host.clients != clients || host.base != base || host.registration != op))
             {
                 return Err(StatusCode::CONFLICT);
             }
             if message.time == host.signed_at {
                 return Ok(None);
-            } else {
-                for s in self
-                    .sessions
-                    .values_mut()
-                    .filter(|s| s.offer.host == message.host)
-                {
-                    if !clients.contains(&s.offer.client)
-                        || host.base != base
-                        || (!relay_supported && s.client_turn)
-                    {
-                        s.revoked = true;
-                    }
-                }
-                *host = Host {
-                    base,
-                    relay_supported,
-                    clients,
-                    signed_at: message.time,
-                    last_seen: now,
-                };
             }
-        } else {
-            if self.hosts.len() >= self.limits.max_hosts {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
-            self.hosts.insert(
-                message.host.clone(),
-                Host {
-                    base,
-                    relay_supported,
-                    clients,
-                    signed_at: message.time,
-                    last_seen: now,
-                },
-            );
+        } else if self.hosts.len() >= self.limits.max_hosts {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        // An offer may be younger than its host's retained presence. Retire
+        // these orphans too, before delivering anything to a new registration.
+        for s in self
+            .sessions
+            .values_mut()
+            .filter(|s| s.offer.host == message.host)
+        {
+            if previous.is_none_or(|h| h.base != base)
+                || !clients.contains(&s.offer.client)
+                || !s.description.supported_by(op)
+            {
+                s.revoked = true;
+            }
+        }
+        self.hosts.insert(
+            message.host.clone(),
+            Host {
+                base,
+                registration: op,
+                clients,
+                signed_at: message.time,
+                last_seen: now,
+            },
+        );
         let delivery_retry = self.limits.delivery_retry;
         let next = self
             .sessions
@@ -344,6 +372,130 @@ mod tests {
     }
     fn poll(time: u64) -> Envelope {
         msg("poll", time, &format!("47989\n{}", "b".repeat(64)))
+    }
+
+    fn v2_poll(time: u64, turn: bool) -> Envelope {
+        let mut host = poll(time);
+        host.op = Operation::presence(turn, true).as_str().into();
+        host
+    }
+
+    fn quic_answer(base: u16) -> String {
+        quic::answer_data("192.0.2.1:45000".parse().unwrap(), base).unwrap()
+    }
+
+    #[test]
+    fn quic_requires_signed_presence_and_keeps_the_original_envelopes() {
+        let mut d = Directory::default();
+        let now = Instant::now();
+        let offer = msg("offer", 101, quic::OFFER);
+        d.exchange(poll(100), now, 100).unwrap();
+        assert_eq!(
+            d.exchange(offer.clone(), now, 101),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            d.exchange(v2_poll(100, false), now, 101),
+            Err(StatusCode::CONFLICT)
+        );
+        d.exchange(v2_poll(101, false), now, 101).unwrap();
+        let locate = d
+            .exchange(msg("locate", 101, ""), now, 101)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&locate).unwrap(),
+            serde_json::json!({"base":47989, "pairedTransportV2":true})
+        );
+        let mut stranger = offer.clone();
+        stranger.client = "c".repeat(64);
+        assert_eq!(d.exchange(stranger, now, 101), Err(StatusCode::NOT_FOUND));
+        for malformed in [
+            format!("{} relay", quic::OFFER),
+            format!("{SDP}{}\r\n", quic::OFFER),
+        ] {
+            assert_eq!(
+                d.exchange(msg("offer", 101, &malformed), now, 101),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+        assert_eq!(d.exchange(offer.clone(), now, 101), Ok(None));
+        assert_eq!(
+            d.exchange(msg("offer", 102, quic::OFFER), now, 102),
+            Ok(None)
+        );
+        assert_eq!(
+            d.exchange(msg("offer", 102, SDP), now, 102),
+            Err(StatusCode::CONFLICT)
+        );
+        let delivered = d.exchange(v2_poll(102, true), now, 102).unwrap().unwrap();
+        assert_eq!(delivered.as_ref(), serde_json::to_vec(&offer).unwrap());
+        let bad_base = quic_answer(47990);
+        for invalid in [SDP, &bad_base, quic::OFFER] {
+            assert_eq!(
+                d.exchange(msg("answer", 102, invalid), now, 102),
+                Err(StatusCode::BAD_REQUEST)
+            );
+        }
+        let answer = msg("answer", 103, &quic_answer(47989));
+        assert_eq!(d.exchange(answer.clone(), now, 103), Ok(None));
+        assert_eq!(
+            d.exchange(msg("answer", 104, &answer.data), now, 104),
+            Ok(None)
+        );
+        let read = d.exchange(msg("read", 104, ""), now, 104).unwrap().unwrap();
+        assert_eq!(read.as_ref(), serde_json::to_vec(&answer).unwrap());
+    }
+
+    #[test]
+    fn withdrawing_v2_revokes_pending_and_answered_rooms_but_keeps_legacy_sdp() {
+        let mut d = Directory::default();
+        let now = Instant::now();
+        d.exchange(v2_poll(100, true), now, 100).unwrap();
+        d.exchange(msg("offer", 101, quic::OFFER), now, 101)
+            .unwrap();
+        d.exchange(msg("answer", 101, &quic_answer(47989)), now, 101)
+            .unwrap();
+        let mut pending = msg("offer", 101, quic::OFFER);
+        pending.session = "2".repeat(32);
+        d.exchange(pending.clone(), now, 101).unwrap();
+        let mut legacy = msg("offer", 101, SDP);
+        legacy.session = "3".repeat(32);
+        d.exchange(legacy.clone(), now, 101).unwrap();
+        let delivered = d.exchange(poll(102), now, 102).unwrap().unwrap();
+        assert_eq!(delivered.as_ref(), serde_json::to_vec(&legacy).unwrap());
+        assert_eq!(d.snapshot(now).active_sessions, 1);
+        let mut invalid = msg("answer", 102, &quic_answer(47989));
+        invalid.session = legacy.session.clone();
+        assert_eq!(d.exchange(invalid, now, 102), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            d.exchange(v2_poll(101, true), now, 102),
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(d.exchange(v2_poll(103, true), now, 103), Ok(None));
+        assert_eq!(d.exchange(pending, now, 103), Err(StatusCode::NOT_FOUND));
+        assert_eq!(
+            d.exchange(msg("read", 103, ""), now, 103),
+            Err(StatusCode::NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn new_registration_cannot_revive_an_answer_that_outlived_its_host_history() {
+        let mut d = Directory::default();
+        let start = Instant::now();
+        d.exchange(v2_poll(100, false), start, 100).unwrap();
+        let later = start + std::time::Duration::from_secs(40);
+        d.exchange(msg("offer", 140, quic::OFFER), later, 140)
+            .unwrap();
+        d.exchange(msg("answer", 140, &quic_answer(47989)), later, 140)
+            .unwrap();
+        let expired = start + d.limits.history_ttl;
+        d.exchange(poll(285), expired, 285).unwrap();
+        assert_eq!(
+            d.exchange(msg("read", 285, ""), expired, 285),
+            Err(StatusCode::NOT_FOUND)
+        );
     }
 
     #[test]

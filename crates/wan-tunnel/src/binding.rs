@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Phase 2B lab protocol. Existing SDP offers never enter this path.
-use crate::{parse_fingerprint, validate_base_port};
-use flashlink_wan_signaling::{fingerprint, unix_time, Envelope, CLOCK_SKEW_SECS};
+use crate::parse_fingerprint;
+use flashlink_wan_signaling::{quic, unix_time, Envelope, CLOCK_SKEW_SECS};
 use quinn::Connection;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -78,8 +78,8 @@ pub struct PairedSession {
 }
 
 impl PairedSession {
-    /// Lab-only WAN/2 data. Deliberately distinct from production SDP and pair-*.
-    pub const OFFER: &'static str = "FlashLink-QUIC/1 offer quic-v2 direct";
+    /// Experimental WAN/2 data. Deliberately distinct from SDP and pair-*.
+    pub const OFFER: &'static str = quic::OFFER;
 
     fn check_offer(offer: &Envelope) -> Result<(), TunnelError> {
         if offer.op != "offer" || offer.data != Self::OFFER {
@@ -95,27 +95,7 @@ impl PairedSession {
         base_port: u16,
     ) -> Result<String, TunnelError> {
         Self::check_offer(offer)?;
-        Self::format_answer(offer, endpoint, base_port)
-    }
-
-    fn format_answer(
-        offer: &Envelope,
-        endpoint: SocketAddr,
-        base_port: u16,
-    ) -> Result<String, TunnelError> {
-        validate_base_port(base_port).map_err(|_| TunnelError::Protocol)?;
-        if endpoint.port() == 0
-            || endpoint.ip().is_unspecified()
-            || endpoint.ip().is_multicast()
-            || matches!(endpoint, SocketAddr::V4(addr) if addr.ip().is_broadcast())
-            || matches!(endpoint, SocketAddr::V6(addr) if addr.scope_id() != 0 || addr.flowinfo() != 0)
-        {
-            return Err(TunnelError::Protocol);
-        }
-        Ok(format!(
-            "FlashLink-QUIC/1 answer quic-v2 direct {} {endpoint} {base_port}",
-            fingerprint(offer.data.as_bytes())
-        ))
+        quic::answer_data(endpoint, base_port).map_err(|_| TunnelError::Protocol)
     }
 
     /// Verify both WAN/2 messages, including their signatures and clocks. Re-signing
@@ -139,18 +119,8 @@ impl PairedSession {
         {
             return Err(TunnelError::Binding);
         }
-        let mut fields = answer.data.rsplit(' ');
-        let base = fields
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or(TunnelError::Protocol)?;
-        let endpoint = fields
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or(TunnelError::Protocol)?;
-        if answer.data != Self::format_answer(offer, endpoint, base)? {
-            return Err(TunnelError::Protocol);
-        }
+        let (endpoint, base) =
+            quic::parse_answer(&answer.data).map_err(|_| TunnelError::Protocol)?;
         // Fixed-width decoded pins, 32 ASCII nonce bytes and two full payload hashes.
         // Both payloads include the purpose, protocol version and direct-only policy.
         let mut digest = Sha256::new();

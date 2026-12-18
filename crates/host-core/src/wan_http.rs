@@ -1,5 +1,5 @@
 //! Short, bounded signaling requests. Media and peer traffic never enter this connection.
-use flashlink_wan_signaling::{fingerprint, Envelope};
+use flashlink_wan_signaling::{fingerprint, quic, Envelope, Operation, PROTOCOL_VERSION};
 use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
@@ -284,26 +284,39 @@ impl Coordinator {
         selected(dir).map(|(_, coordinator)| coordinator)
     }
 
-    #[cfg(test)]
-    fn parse(bytes: &[u8]) -> io::Result<Self> {
+    /// Validate a pinned profile without persisting it or changing the active service.
+    pub fn from_profile(bytes: &[u8]) -> io::Result<Self> {
         Config::validated(bytes).map(|(_, coordinator)| coordinator)
     }
 
+    /// A capability only permits a new wire format. The caller must already
+    /// have an enabled endpoint and key before requesting direct registration.
+    /// The normal bridge path performs no extra probe or parallel registration.
+    pub fn paired_presence(&self, client_turn: bool, direct_ready: bool) -> io::Result<Operation> {
+        let v2 = direct_ready && self.supports_paired_transport_v2()?;
+        Ok(Operation::presence(client_turn, v2))
+    }
+
+    pub fn supports_paired_transport_v2(&self) -> io::Result<bool> {
+        transport_v2_capability(self.request(None))
+    }
+
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
-        match self.exchange_bytes(request)? {
+        match self.request(Some(request))? {
             None => Ok(None),
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         }
     }
 
     pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
-        match self.exchange_bytes(request)? {
+        match self.request(Some(request))? {
             None => Ok(None),
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         }
     }
 
-    fn exchange_bytes(&self, request: &Envelope) -> io::Result<Option<Vec<u8>>> {
+    // Both operations have fixed paths on the same pinned HTTPS origin.
+    fn request(&self, request: Option<&Envelope>) -> io::Result<Option<Vec<u8>>> {
         let time = Duration::from_secs(5);
         let address = (self.host.as_str(), self.port).to_socket_addrs()?;
         let socket = address
@@ -333,12 +346,57 @@ impl Coordinator {
         } else {
             self.host.clone()
         };
-        let body = serde_json::to_vec(request)?;
-        write!(conn, "POST /v2/exchange HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.port, body.len())?;
-        conn.write_all(&body)?;
+        if let Some(request) = request {
+            let body = serde_json::to_vec(request)?;
+            write!(conn, "POST /v2/exchange HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.port, body.len())?;
+            conn.write_all(&body)?;
+        } else {
+            write!(
+                conn,
+                "GET /v2/capabilities HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
+                self.port
+            )?;
+        }
         conn.flush()?;
         read_response_bytes(conn)
     }
+}
+
+fn transport_v2_capability(response: io::Result<Option<Vec<u8>>>) -> io::Result<bool> {
+    #[derive(Deserialize)]
+    struct Capabilities {
+        protocol: u8,
+        capabilities: Vec<String>,
+    }
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid coordinator capabilities",
+        )
+    };
+    let body = match response {
+        // Only the fixed capabilities URL on a pinned pre-v1.3 service may be missing.
+        Err(e) if http_status(&e) == Some(404) => return Ok(false),
+        other => other?.ok_or_else(invalid)?,
+    };
+    if body.len() > 8192 {
+        return Err(invalid());
+    }
+    let caps: Capabilities = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    if caps.protocol != PROTOCOL_VERSION
+        || caps.capabilities.len() > 64
+        || caps.capabilities.iter().enumerate().any(|(i, value)| {
+            value.is_empty()
+                || value.len() > 64
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                || caps.capabilities[..i].contains(value)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(caps.capabilities.iter().any(|v| v == quic::CAPABILITY))
 }
 
 fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
@@ -366,9 +424,14 @@ fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
         return Err(io::Error::other("oversized signaling headers"));
     }
     let mut lines = text.lines();
-    let status = lines
-        .next()
-        .and_then(|line| line.split_ascii_whitespace().nth(1));
+    let mut status_line = lines.next().unwrap_or_default().split_ascii_whitespace();
+    if !matches!(status_line.next(), Some("HTTP/1.1" | "HTTP/1.0")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid signaling response",
+        ));
+    }
+    let status = status_line.next().filter(|s| s.len() == 3);
     match status {
         Some("204") => Ok(None),
         Some("200") => {
@@ -476,6 +539,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_authenticated_legacy_capabilities_allow_an_old_poll() {
+        let status = |n| transport_v2_capability(Err(io::Error::other(HttpStatus(n))));
+        assert!(!status(404).unwrap());
+        for n in [400, 401, 403, 409, 429, 500] {
+            assert_eq!(http_status(&status(n).unwrap_err()), Some(n));
+        }
+        let check = |v: &str| transport_v2_capability(Ok(Some(v.as_bytes().to_vec())));
+        assert!(!check(r#"{"protocol":2,"capabilities":["paired-transport-v1"]}"#).unwrap());
+        assert!(
+            check(r#"{"protocol":2,"capabilities":["future-1","paired-transport-v2"]}"#).unwrap()
+        );
+        for bad in [
+            r#"{"protocol":1,"capabilities":["paired-transport-v2"]}"#,
+            r#"{"protocol":2,"capabilities":["a","a"]}"#,
+            r#"{"protocol":2,"capabilities":[true]}"#,
+            r#"{"protocol":2,"capabilities":[],"capabilities":["paired-transport-v2"]}"#,
+            "{}",
+        ] {
+            assert!(check(bad).is_err());
+        }
+        assert!(transport_v2_capability(Ok(None)).is_err());
+        assert!(transport_v2_capability(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        for line in ["invalid 404", "HTTP/1.1 0404", "HTTP/1.1 +404"] {
+            let response = format!("{line}\r\n\r\n");
+            assert!(transport_v2_capability(read_response_bytes(response.as_bytes())).is_err());
+        }
+    }
+
+    #[test]
     fn interrupted_signaling_replies_are_transport_losses_not_bad_responses() {
         for reply in [
             "",
@@ -487,8 +579,8 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
             assert_eq!(failure_category(&error), "connection_lost");
         }
-        let rejected = read_response_bytes(b"HTTP/1.1 401 Unauthorized\r\n\r\n".as_slice())
-            .unwrap_err();
+        let rejected =
+            read_response_bytes(b"HTTP/1.1 401 Unauthorized\r\n\r\n".as_slice()).unwrap_err();
         assert_eq!(http_status(&rejected), Some(401));
     }
 
@@ -603,7 +695,7 @@ mod tests {
     #[test]
     fn alternate_stun_is_optional_and_must_be_a_distinct_stun_endpoint() {
         let default = include_bytes!("../../../release/wan-service.json");
-        assert!(Coordinator::parse(default)
+        assert!(Coordinator::from_profile(default)
             .unwrap()
             .stun_alternate
             .is_none());
@@ -619,13 +711,14 @@ mod tests {
         ] {
             config["stunAlternate"] = alt.into();
             assert!(
-                Coordinator::parse(&serde_json::to_vec(&config).unwrap()).is_err(),
+                Coordinator::from_profile(&serde_json::to_vec(&config).unwrap()).is_err(),
                 "{alt}"
             );
         }
         for alt in ["stun:other.example:3478", "stun:[2001:db8::1]:3479"] {
             config["stunAlternate"] = alt.into();
-            let coordinator = Coordinator::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+            let coordinator =
+                Coordinator::from_profile(&serde_json::to_vec(&config).unwrap()).unwrap();
             assert_eq!(coordinator.stun_alternate.as_deref(), Some(alt));
         }
     }

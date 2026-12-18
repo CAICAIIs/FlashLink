@@ -1,8 +1,8 @@
-# 已配对的 QUIC 会话实验 · Phase 2B-1
+# 已配对的 QUIC 会话实验 · Phase 2B
 
-本阶段验证两个问题。配对身份能否完成 TLS 1.3 客户端签名？同一对设备并发连接时，隧道能否只接收本次签名会话的业务？
+2B-1 验证平台签名与隧道绑定。2B-2 让已配对端点通过兼容的协调端交换签名描述。正式应用仍使用原生直连或 `bridge-v1`。Windows 主机的现有桥接进程不注册实验能力，Android 播放入口不调用实验协商。JNI 串接和真机媒体在 2B-3 验收。
 
-**范围**　Rust 回环与 Android 签名探针可以独立运行。应用尚未把它们通过 JNI 接起来。正式版的原生直连、签名 SDP、首次配对、强制个人中继和 `bridge-v1` 保持原样。不要向现有协调端投递实验描述，也不要在正式能力或实际传输日志中宣告 QUIC。
+**官方服务边界**　官方提供 HTTPS 信令与 STUN 发现。协调端按名册短期保存并转交签名消息，仅读取描述进行格式和一致性校验。它不会向描述中的地址发送探测包，不分配中继端口，不转发 QUIC、画面、音频或控制输入。个人 TURN 由用户自行提供，强制个人中继跳过本次直连实验。无需变更官方服务器的端口、防火墙或 STUN 配置。
 
 ## 建议的跨平台边界
 
@@ -45,6 +45,22 @@ flowchart TB
 
 以 Android 为例，[应用适配器](../apps/android/src/main/java/com/limelight/FlashLinkQuicSigner.java)接收签名请求，配对身份由[原生播放器的 PlatformBinding](../engines/android-player/app/src/main/java/com/limelight/binding/PlatformBinding.java)提供。[公共 C 核心](../engines/client-core)处理串流协议。迁移其他平台时保留这条分工，平台只需提供自己的密钥、播放器和系统能力适配器。
 
+## 三方能力检查
+
+1. 只有准备好实验身份和直连 UDP 端点的主机才需要通过已固定证书的 HTTPS 查询 `GET /v2/capabilities`。响应要求 `protocol=2`，`capabilities` 中包含 `paired-transport-v2` 表示服务可以校验新描述。已有正式路径不增加探测。
+2. 主机每轮只签一种注册。沿用原名册、时间窗、在线期限、限流和重放记录。只向当前名册中的已配对客户端返回 `locate` 提示。
+
+| 签名注册 | 支持个人 TURN | 可接收实验描述 |
+| --- | --- | --- |
+| `poll` | 否 | 否 |
+| `poll-turn` | 是 | 否 |
+| `poll-transport-v2` | 否 | 是 |
+| `poll-turn-transport-v2` | 是 | 是 |
+
+3. Android 的 `negotiateQuic` 检查实验开关、签名能力、直连策略与本地可信端点。服务能力与授权定位中的 `pairedTransportV2=true` 同时满足，才可发送新提议。仍须独立验证主机签名、双方身份、本次会话和预先配置的 UDP 目标。协调端提示不能授权设备或指定访问目标。
+4. 旧版 v1.2.0 的能力接口返回 404，v1.3.0 缺少新能力。此时或对端未注册时，继续原 SDP 流程。只有能力查询的 404 代表该接口缺失。证书或验签失败、401/403、非法响应和撤销均终止。已提交的实验提议不能改写成 SDP，也不能在同一会话中改换路径。
+5. 同一会话下重复提交相同内容保留首次签名消息，冲突内容拒绝。撤回实验能力后待处理和已应答的实验房间都失效，旧进程不能领取它们。恢复注册不复活旧会话。首次配对与恢复授权的 `pair-*` 始终使用普通 SDP。
+
 ## 实验协议
 
 1. 调用方先确认已配对、允许直连，并独立保存本次随机会话号、双方证书指纹和允许访问的端点。主机预绑定一个具体 UDP 地址，签名和接收复用同一 socket。实验要求该地址在主机本机可绑定，暂不处理 NAT 映射。
@@ -73,11 +89,18 @@ READY = exporter("EXPORTER-FlashLink-paired-host-v1",   context, 32)
 
 ## 复现与后续验收
 
+从仓库根目录运行本地测试。Python 测试需要 OpenSSL，可在最后追加 v1.2.0 和 v1.3.0 的协调端二进制路径。Windows 上为可执行文件加 `.exe`。
+
 ```sh
 cargo test --locked -p flashlink-wan-tunnel --test paired
+cargo build --locked --manifest-path tools/wan-probe/server/Cargo.toml
+cargo test --locked -p flashlink-wan-tunnel --test paired signed_https_then_quic_without_coordinator -- --ignored
+python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/target/debug/wan-coordinator
 ```
 
-该测试生成临时配对证书，使用真实 QUIC 回环和 Rust 委托签名回调。检查同证书错房间、错误端点、非法选择、旧 ALPN、签名失败、取消与撤销，并通过回环收发 TCP 和视频、音频、控制三类 UDP 测试数据。
+常规回环测试生成临时配对证书，检查同证书错房间、错误端点、非法选择、旧 ALPN、签名失败、取消与撤销。独立 HTTPS 用例要先构建协调端。它在签名应答读回后停止临时服务，随后才进行 QUIC 握手、收发 TCP 控制与 UDP 模拟视频数据，并检查撤销。这样可以验证已交换的描述足以让两端直连。
+
+Python 脚本对每个服务版本运行旧版、2A 和实验版三种端点的九组签名交换，并监听测试端点检查协调端没有向它发 UDP 包。三版共 27 组，只有新协调端和双实验端组合使用 QUIC 描述。这里验证的是协议组合，不代替真实设备的首帧、音频与输入验收。
 
 在干净的 x86_64 Android 模拟器上，从仓库根目录运行以下命令。环境要求见[测试脚本](../apps/android/test_quic_signer.py)。替换为自己的模拟器序列号。脚本检测到已有测试包会停止，执行后卸载本次安装的调试包和测试包。
 
@@ -90,6 +113,5 @@ python apps/android/test_quic_signer.py emulator-5554 build/wan
 
 | 后续阶段 | 进入下一阶段前的证据 |
 | --- | --- |
-| 2B-2 | 新描述由服务、主机、客户端三方能力共同控制。验证旧版、2A、实验端点与自建服务的兼容、幂等和重放拒绝。 |
 | 2B-3 | Windows 进程内接入、Android JNI 和默认关闭的实验入口。真实设备同一尝试有收发统计、实际呈现的首帧、连续音频和输入，再测重连、撤销与正常退出。 |
 | 2C | 复用 ICE 提名的数据报路径，验证个人 TURN 的续租、释放、强制中继无直连探测和 MTU 回落。 |

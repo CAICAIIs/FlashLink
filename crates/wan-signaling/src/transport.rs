@@ -15,8 +15,8 @@ fn attribute(sdp: &str) -> Result<Option<&str>, &'static str> {
     let mut found = None;
     let mut media = false;
     for line in sdp.lines() {
-        if line.contains('\r') {
-            return Err("invalid SDP line ending");
+        if line.contains('\r') || line.to_ascii_lowercase().contains("flashlink-quic/") {
+            return Err("invalid SDP line");
         }
         media |= line
             .trim_start()

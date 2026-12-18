@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Run with cargo test -p flashlink-wan-tunnel --test paired.
-//! Signed lab descriptors go directly between the paired endpoints, never to a coordinator.
+//! The opt-in rendezvous test additionally requires the local debug coordinator.
 
 #[path = "common/identity.rs"]
 mod identity;
 #[path = "common/platform_signer.rs"]
 mod platform_signer;
+#[path = "common/rendezvous.rs"]
+mod rendezvous;
 
 use flashlink_wan_signaling::Envelope;
 use flashlink_wan_tunnel::{

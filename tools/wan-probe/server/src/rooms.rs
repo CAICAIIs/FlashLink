@@ -162,18 +162,20 @@ impl Coordinator {
             Operation::PairLocate | Operation::PairOffer => 15,
             Operation::PairClose => 2,
             Operation::PairOpen => {
-                if self
-                    .paired
-                    .lock()
-                    .unwrap()
-                    .knows_active_pairing(&message.host, &message.data, now)
-                {
+                if self.paired.lock().unwrap().knows_active_pairing(
+                    &message.host,
+                    &message.data,
+                    now,
+                ) {
                     0
                 } else {
                     6
                 }
             }
-            Operation::Poll | Operation::PollTurn => {
+            Operation::Poll
+            | Operation::PollTurn
+            | Operation::PollTransportV2
+            | Operation::PollTurnTransportV2 => {
                 if self.paired.lock().unwrap().knows_host(&message.host) {
                     0
                 } else {
@@ -333,6 +335,39 @@ mod tests {
         assert!(!service.admit(ip, now, 1));
         assert!(service.admit(other, now, 1));
         assert!(service.admit(ip, now + Duration::from_secs(60), 1));
+    }
+
+    #[test]
+    fn all_presence_variants_share_the_host_registration_budget() {
+        let now = Instant::now();
+        let service = Coordinator::new(None);
+        let mut presence = Envelope {
+            op: "poll-turn-transport-v2".into(),
+            host: "a".repeat(64),
+            client: String::new(),
+            session: String::new(),
+            time: 100,
+            data: "47989".into(),
+            cert: String::new(),
+            sig: String::new(),
+        };
+        for expected in [15, 0] {
+            for op in [
+                "poll",
+                "poll-turn",
+                "poll-transport-v2",
+                "poll-turn-transport-v2",
+            ] {
+                presence.op = op.into();
+                assert_eq!(service.operation_cost(&presence, now), expected);
+            }
+            service
+                .paired
+                .lock()
+                .unwrap()
+                .exchange(presence.clone(), now, 100)
+                .unwrap();
+        }
     }
 
     #[test]

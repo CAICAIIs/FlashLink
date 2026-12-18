@@ -938,13 +938,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 data.push_str(peer);
             }
             polled_with_turn = now >= try_turn_after;
-            let op = if polled_with_turn {
-                "poll-turn"
-            } else {
-                "poll"
-            };
+            // This supervisor owns only the SDP bridge. It has no direct QUIC
+            // listener to advertise and must keep the existing poll semantics.
+            let op = server.paired_presence(polled_with_turn, false)?;
             let poll = id
-                .sign(op, id.id(), "", "", &data)
+                .sign(op.as_str(), id.id(), "", "", &data)
                 .map_err(io::Error::other)?;
             exchange(&server, &send, poll, None)?;
             poll_had_clients = !allowed.is_empty();
