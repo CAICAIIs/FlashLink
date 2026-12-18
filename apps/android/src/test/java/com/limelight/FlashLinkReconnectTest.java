@@ -61,7 +61,52 @@ public final class FlashLinkReconnectTest {
         assert !recovery.retryLocate("locate", 404, 15000, false);
     }
 
+    private static FlashLinkStreamMetrics.VideoWindow sample(long duration, int received, int rendered,
+                                                             int lost, int decodeMs) {
+        return new FlashLinkStreamMetrics.VideoWindow(duration, received, rendered, lost, decodeMs, 100_000);
+    }
+
+    private static void personalRelay() {
+        FlashLinkReconnect r = new FlashLinkReconnect();
+        r.requestRelay("direct_lost");
+        assert r.relayReason() == null;
+        r.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        for (String value : new String[]{"", "timeout", "revoked", "identity", "cancelled", null}) {
+            r.requestRelay(value);
+            assert r.relayReason() == null;
+        }
+        for (String value : new String[]{"direct_lost", "direct_degraded", "relay_reconnect", "ice_no_response"}) {
+            r.requestRelay(value);
+            assert value.equals(r.relayReason());
+            assert r.deadline == FlashLinkReconnect.WAN_WINDOW_MS && r.attempts == 0;
+        }
+        r.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        assert r.relayReason() == null;
+
+        FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
+        FlashLinkStreamMetrics.VideoWindow poor = sample(1000, 48, 47, 12, 100);
+        for (int second = 1; second <= 7; second++)
+            assert !health.degraded(second * 1000L, poor, 60, true, true);
+        assert health.degraded(8000, poor, 60, true, true);
+        for (FlashLinkStreamMetrics.VideoWindow ignored : new FlashLinkStreamMetrics.VideoWindow[]{
+                sample(1000, 49, 48, 11, 100), sample(1000, 4, 4, 2, 25), sample(1000, 48, 8, 12, 100),
+                sample(1000, 48, 47, 12, 1100), sample(3500, 48, 47, 12, 100), sample(800, 48, 47, 12, 100)}) {
+            for (int i = 0; i < 10; i++) assert !health.degraded(9000L + i * 1000, ignored, 60, true, true);
+        }
+        long now = 20000;
+        for (int i = 0; i < 7; i++) assert !health.degraded(now += 1000, poor, 60, true, true);
+        assert !health.degraded(now += 1000, poor, 60, false, true);
+        for (int i = 0; i < 7; i++) assert !health.degraded(now += 1000, poor, 60, true, true);
+        assert !health.degraded(now += 1000, poor, 60, true, false);
+        for (int i = 0; i < 7; i++) assert !health.degraded(now += 1000, poor, 60, true, true);
+        assert !health.degraded(now += 3000, poor, 60, true, true);
+        health.reset();
+        for (int i = 0; i < 7; i++) assert !health.degraded(now += 1000, poor, 60, true, true);
+        assert health.degraded(now + 1000, poor, 60, true, true);
+    }
+
     public static void main(String[] args) throws Exception {
+        personalRelay();
         registration();
         FlashLinkReconnect.PlaybackLoss wan = new FlashLinkReconnect.PlaybackLoss();
         wan.record(5000, 1000, 0, true);
@@ -102,20 +147,17 @@ public final class FlashLinkReconnectTest {
         for (int code : new int[]{0, -101, -102, -103, -104, 401, 403, 0x80030023}) {
             assert !FlashLinkReconnect.transportLost(code);
         }
-        assert FlashLinkReconnect.retryPublicHandshake(false, true, 110); // ENet timeout
-        assert FlashLinkReconnect.retryPublicHandshake(true, false, 111); // RTSP connection refused
-        assert FlashLinkReconnect.retryPublicHandshake(true, false, 104); // Truncated encrypted RTSP reply
-        assert !FlashLinkReconnect.retryPublicHandshake(true, false, -1); // Authentication or protocol error
-        assert !FlashLinkReconnect.retryPublicHandshake(false, true, -1);
-        assert !FlashLinkReconnect.retryPublicHandshake(false, false, 110);
+        assert FlashLinkReconnect.retryHandshake(false, true, 110); // ENet timeout
+        assert FlashLinkReconnect.retryHandshake(true, false, 111); // RTSP connection refused
+        assert FlashLinkReconnect.retryHandshake(true, false, 104); // Truncated encrypted RTSP reply
+        assert !FlashLinkReconnect.retryHandshake(true, false, -1); // Authentication or protocol error
+        assert !FlashLinkReconnect.retryHandshake(false, true, -1);
+        assert !FlashLinkReconnect.retryHandshake(false, false, 110);
         for (int code : new int[]{0, 401, 403, 500, -101}) {
-            assert !FlashLinkReconnect.retryPublicHandshake(true, false, code);
-        }
-        assert FlashLinkReconnect.retryRecoveryHandshake(104);
-        assert FlashLinkReconnect.retryRecoveryHandshake(110);
-        assert FlashLinkReconnect.retryRecoveryHandshake(0);
-        for (int code : new int[]{-1, -101, 401, 403, 500}) {
-            assert !FlashLinkReconnect.retryRecoveryHandshake(code);
+            assert !FlashLinkReconnect.retryHandshake(true, false, code);
+            assert !FlashLinkReconnect.retryHandshake(false, true, code);
+            // Application HTTPS failures include TLS and XML errors with code zero.
+            assert !FlashLinkReconnect.retryHandshake(false, false, code);
         }
         // With only the public video port blocked, audio starts normally. ENet (-1) or
         // the loss-stats sender (EAGAIN) can beat the video thread's timeout (-100).

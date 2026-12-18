@@ -7,7 +7,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, RwLock};
@@ -92,6 +93,10 @@ impl Ord for ScheduledPacket {
 #[path = "../../src/timer.rs"]
 pub(crate) mod timer;
 
+/// Optional one-off rate change, armed only when the benchmark starts sending
+/// media. Both directions share a clock but keep independent FIFO backlogs.
+pub type BandwidthDip = Arc<OnceLock<(Range<Instant>, u64)>>;
+
 /// Bidirectional UDP proxy sitting between the endpoints.
 pub struct UdpImpairmentProxy {
     client_facing_addr: SocketAddr,
@@ -104,6 +109,14 @@ pub struct UdpImpairmentProxy {
 
 impl UdpImpairmentProxy {
     pub async fn start(server_addr: SocketAddr, profile: NetworkProfile) -> io::Result<Self> {
+        Self::start_with_dip(server_addr, profile, BandwidthDip::default()).await
+    }
+
+    pub async fn start_with_dip(
+        server_addr: SocketAddr,
+        profile: NetworkProfile,
+        dip: BandwidthDip,
+    ) -> io::Result<Self> {
         let client_sock = Arc::new(
             UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).await?,
         );
@@ -127,6 +140,7 @@ impl UdpImpairmentProxy {
         let mut tasks = Vec::new();
         // Client -> Server receiver
         {
+            let dip = dip.clone();
             let cs = client_sock.clone();
             let lc = last_client.clone();
             let mut sd = shutdown_rx.clone();
@@ -147,7 +161,7 @@ impl UdpImpairmentProxy {
                             if profile.loss_rate > 0.0 && rng.next_f64() < profile.loss_rate {
                                 continue;
                             }
-                            let Some(deliver_at) = schedule_time(&profile, n, &mut rng, &mut next_free) else {
+                            let Some(deliver_at) = schedule_time(&profile, &dip, n, &mut rng, &mut next_free, Instant::now()) else {
                                 continue;
                             };
                             seq += 1;
@@ -181,7 +195,7 @@ impl UdpImpairmentProxy {
                             if profile.loss_rate > 0.0 && rng.next_f64() < profile.loss_rate {
                                 continue;
                             }
-                            let Some(deliver_at) = schedule_time(&profile, n, &mut rng, &mut next_free) else {
+                            let Some(deliver_at) = schedule_time(&profile, &dip, n, &mut rng, &mut next_free, Instant::now()) else {
                                 continue;
                             };
                             seq += 1;
@@ -229,17 +243,24 @@ impl UdpImpairmentProxy {
 
 fn schedule_time(
     profile: &NetworkProfile,
+    dip: &BandwidthDip,
     len: usize,
     rng: &mut Rng,
     next_free: &mut Instant,
+    now: Instant,
 ) -> Option<Instant> {
-    let now = Instant::now();
     let serial_done = if let Some(kbps) = profile.bandwidth_kbps.filter(|&k| k > 0) {
         let max_queue = Duration::from_millis(80);
         let start = (*next_free).max(now);
         if start.saturating_duration_since(now) > max_queue {
             return None; // Realistic bottleneck router tail-drop.
         }
+        // Charge the packet at the rate when its transmission starts. A
+        // transition never flushes the queue or resets the per-link RNG.
+        let kbps = match dip.get() {
+            Some((range, rate)) if range.contains(&start) => *rate,
+            _ => kbps,
+        };
         let tx_ns = (len as u128).saturating_mul(8_000_000) / (kbps as u128);
         let finish = start + Duration::from_nanos(tx_ns as u64);
         *next_free = finish;
@@ -296,6 +317,24 @@ fn spawn_deliverer(
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[test]
+    fn bandwidth_changes_apply_at_transmit_time_without_flushing_queued_packets() {
+        let profile = NetworkProfile {
+            bandwidth_kbps: Some(8_000),
+            ..NetworkProfile::default()
+        };
+        let mut rng = Rng::new(42);
+        let dip = BandwidthDip::default();
+        let start = Instant::now();
+        let ms = Duration::from_millis(1);
+        dip.set((start + ms..start + 3 * ms, 4_000)).unwrap();
+        let mut next = start;
+        for expected in [1, 3, 4] {
+            let time = schedule_time(&profile, &dip, 1000, &mut rng, &mut next, start);
+            assert_eq!(time, Some(start + ms * expected));
+        }
+    }
 
     #[tokio::test]
     async fn routes_both_directions_through_the_advertised_sockets() -> io::Result<()> {

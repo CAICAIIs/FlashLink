@@ -49,6 +49,9 @@ pub enum TunnelError {
     /// Auto mode only: an Initial was sent to the pinned endpoint but no
     /// bytes arrived from it. Never used for TLS, BIND/READY or idle timeouts.
     NoResponse,
+    /// A signed client-side direct ICE checklist sent probes but only
+    /// received validated STUN observer responses before the deadline.
+    IceNoResponse,
     Network,
     Local,
     Cancelled,

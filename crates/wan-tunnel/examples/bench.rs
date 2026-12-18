@@ -6,6 +6,7 @@
 //! external legacy `wan_bridge` binary, optionally through a deterministic UDP impairment proxy.
 //! `--burst-factor N` multiplies the first frame each second at constant total bytes.
 //! `--frame-deadline-ms` measures complete frame delivery from source generation.
+//! `--dip-kbps N` lowers the rate during the middle third of a wan-tunnel run.
 
 #[cfg(flashlink_ice_lab)]
 mod ice_lab;
@@ -15,6 +16,8 @@ mod identity;
 mod impairment;
 #[path = "bench/legacy.rs"]
 mod legacy;
+#[path = "bench/recovery.rs"]
+mod recovery;
 #[path = "bench/video.rs"]
 mod video;
 
@@ -76,6 +79,8 @@ struct BenchReport {
     quic_lost_packets: Option<u64>,
     host_video: Option<RouteSnapshot>,
     client_video_received_packets: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<recovery::Report>,
     #[cfg(flashlink_ice_lab)]
     #[serde(flatten)]
     ice: Option<ice_lab::Measurements>,
@@ -95,6 +100,8 @@ struct Args {
     jitter_ms: u64,
     loss_pct: f64,
     bandwidth_kbps: Option<u64>,
+    dip_kbps: Option<u64>,
+    dip: impairment::BandwidthDip,
 }
 
 impl Args {
@@ -133,6 +140,8 @@ fn parse_args() -> Args {
         jitter_ms: 0,
         loss_pct: 0.0,
         bandwidth_kbps: None,
+        dip_kbps: None,
+        dip: Default::default(),
     };
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -158,6 +167,7 @@ fn parse_args() -> Args {
             "--jitter-ms" => args.jitter_ms = val().parse().unwrap(),
             "--loss-pct" => args.loss_pct = val().parse().unwrap(),
             "--bandwidth-kbps" => args.bandwidth_kbps = Some(val().parse().unwrap()),
+            "--dip-kbps" => args.dip_kbps = Some(val().parse().unwrap()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -191,6 +201,15 @@ fn parse_args() -> Args {
         args.bandwidth_kbps != Some(0),
         "--bandwidth-kbps must be positive"
     );
+    if let Some(rate) = args.dip_kbps {
+        assert!(
+            args.target == "wan-tunnel"
+                && args.seconds.is_multiple_of(3)
+                && rate > 0
+                && args.bandwidth_kbps.is_some_and(|normal| normal > rate),
+            "--dip-kbps requires wan-tunnel, --seconds divisible by 3, and 0 < dip < bandwidth"
+        );
+    }
     assert!(
         args.target != "paired-quic" || args.network_profile().is_none(),
         "paired-quic pins the UDP address; use wan-tunnel for proxy tests"
@@ -358,7 +377,7 @@ async fn probes<const SIZE: usize>(
     count: u32,
     started: Instant,
     deadline: Instant,
-) -> io::Result<Vec<f64>> {
+) -> io::Result<Vec<Option<f64>>> {
     let send = async {
         let mut packet = [0u8; SIZE];
         for seq in 0..count {
@@ -369,11 +388,12 @@ async fn probes<const SIZE: usize>(
         }
         Ok(())
     };
-    let mut rtts = Vec::with_capacity(count as usize);
+    let mut rtts = vec![None; count as usize];
     let recv = receive_unique(&socket, SIZE, count, deadline, |packet, now| {
+        let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
         let nanos = u64::from_be_bytes(packet[4..12].try_into().unwrap());
         let rtt = (now - started).saturating_sub(Duration::from_nanos(nanos));
-        rtts.push(rtt.as_secs_f64() * 1000.0);
+        rtts[seq as usize] = Some(rtt.as_secs_f64() * 1000.0);
     });
     tokio::try_join!(send, recv)?;
     Ok(rtts)
@@ -414,6 +434,12 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     let audio_echo = tokio::spawn(echo(host_audio));
     let started = Instant::now();
     let duration = Duration::from_secs(args.seconds);
+    if let Some(rate) = args.dip_kbps {
+        let third = duration / 3;
+        args.dip
+            .set((started + third..started + third * 2, rate))
+            .unwrap();
+    }
     let deadline = started + duration + Duration::from_secs(2);
     let video_tx = tokio::spawn(async move {
         let mut sent = 0;
@@ -465,9 +491,14 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         return Err(io::Error::other("video source sent no packets"));
     }
     let ((received, arrivals), video_duration, max_gap) = rx??;
-    let mut rtts = ctrl??;
+    let control = ctrl??;
+    let audio = audio??;
+    let recovery = args
+        .dip_kbps
+        .map(|rate| recovery::measure(args, rate, &generated, &arrivals, &control, &audio));
+    let mut rtts: Vec<_> = control.into_iter().flatten().collect();
     rtts.sort_by(f64::total_cmp);
-    let mut audio = audio??;
+    let mut audio: Vec<_> = audio.into_iter().flatten().collect();
     audio.sort_by(f64::total_cmp);
     let audio_rx = audio.len() as u32;
     let elapsed = video_duration.max(duration).as_secs_f64();
@@ -516,6 +547,7 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         quic_lost_packets: None,
         host_video: None,
         client_video_received_packets: None,
+        recovery,
         #[cfg(flashlink_ice_lab)]
         ice: None,
     })
@@ -569,7 +601,14 @@ async fn main() -> io::Result<()> {
             .unwrap();
 
             let proxy = if let Some(profile) = profile {
-                Some(UdpImpairmentProxy::start(host.local_addr(), profile).await?)
+                Some(
+                    UdpImpairmentProxy::start_with_dip(
+                        host.local_addr(),
+                        profile,
+                        args.dip.clone(),
+                    )
+                    .await?,
+                )
             } else {
                 None
             };

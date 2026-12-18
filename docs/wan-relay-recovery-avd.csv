@@ -1,0 +1,16 @@
+round,mode,transport,path,mapping,offers,offers_by_wait,requests,allocations,direct_attempt_ms,initial_ready_ms,handoff_ms,ready_ms,total_ms,after_answer_ms,tcp_p50_us,tcp_p95_us,control_p50_us,control_p95_us,ice_nomination_ms,revoke_ms,cleanup_ms
+1,direct,quic-v2,ice_direct,same,1,1,0,0,,,,1358,1358,90,618,888,630,953,65,103,51
+1,legacy,bridge-v1,ice_direct,same,1,1,6,1,,,,1506,1506,102,7413,9378,7945,9378,,,
+1,ice_no_response,quic-v2,personal_turn,changed,2,2,437,1,4270,,,1522,5792,316,786,1100,921,1219,305,405,53
+1,direct_lost,quic-v2,personal_turn,changed,2,1,439,1,,1349,19077,1522,20599,314,684,969,635,875,306,101,53
+1,direct_degraded,quic-v2,personal_turn,same,2,2,439,1,,1330,0,1594,1594,324,531,844,604,890,304,507,51
+2,legacy,bridge-v1,ice_direct,same,1,1,6,1,,,,1500,1500,103,7918,9566,7970,9798,,,
+2,direct,quic-v2,ice_direct,same,1,1,0,0,,,,1343,1343,86,400,519,439,619,68,304,52
+2,ice_no_response,quic-v2,personal_turn,changed,2,2,440,1,4260,,,1518,5778,318,705,1202,759,1033,303,405,103
+2,direct_lost,quic-v2,personal_turn,changed,2,1,439,1,,1358,19073,1528,20601,325,668,1040,646,953,307,103,52
+2,direct_degraded,quic-v2,personal_turn,same,2,2,438,1,,1332,0,1583,1583,313,705,1048,669,928,305,509,52
+3,direct,quic-v2,ice_direct,same,1,1,0,0,,,,1334,1334,80,356,489,490,657,62,305,52
+3,legacy,bridge-v1,ice_direct,same,1,1,6,1,,,,1506,1506,101,7114,9314,6066,8984,,,
+3,ice_no_response,quic-v2,personal_turn,changed,2,2,439,1,4260,,,1514,5774,314,558,918,651,861,305,406,104
+3,direct_lost,quic-v2,personal_turn,changed,2,1,441,1,,1346,19070,1523,20593,320,727,1031,662,945,305,203,1
+3,direct_degraded,quic-v2,personal_turn,same,2,2,438,1,,1335,0,1599,1599,322,711,1088,737,987,305,405,52

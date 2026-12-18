@@ -779,7 +779,14 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
         let direct = direct::Endpoint::configured(dir, base, &cert, &key);
         #[cfg(feature = "native-ice")]
         {
-            ice = ice::Endpoint::configured(dir, base, &cert, &key, &server.stun);
+            ice = ice::Endpoint::configured(
+                dir,
+                base,
+                &cert,
+                &key,
+                &server.stun,
+                server.stun_alternate.as_deref(),
+            );
         }
         (id, direct)
     };

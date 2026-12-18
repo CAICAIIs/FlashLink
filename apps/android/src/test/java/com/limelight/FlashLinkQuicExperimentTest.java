@@ -26,25 +26,46 @@ public final class FlashLinkQuicExperimentTest {
             boolean relay = turn != null && turn.relayOnly;
             assert policy.automatic && policy.ice && policy.endpoint == null;
             assert policy.wire == (relay ? FlashLinkQuicDescription.Wire.TURN : FlashLinkQuicDescription.Wire.ICE);
-            assert policy.mayUseBridgeBeforeOffer(turn) == (turn == null);
+            assert policy.mayUseBridgeBeforeOffer(turn) == (turn == null || turn == optional);
+            assert policy.mixed(turn) == (turn == optional);
+            assert policy.mayRelay("ice_no_response", turn, false, 100, 101) == (turn == optional);
+            assert !policy.mayRelay("ice_no_response", turn, true, 100, 101);
+            assert !policy.mayRelay("ice_no_response", turn, false, 101, 101);
+            if (turn == optional) {
+                FlashLinkQuicExperiment retry = policy.personalRelay(turn);
+                assert retry.wire == FlashLinkQuicDescription.Wire.TURN;
+                assert !retry.mayRelay("ice_no_response", turn, false, 100, 101);
+                assert !retry.mayUseBridgeBeforeOffer(turn);
+                assert !retry.maySwitch("no_response", false, 100, 101);
+            } else {
+                try {
+                    policy.personalRelay(turn);
+                    throw new AssertionError("Unexpected optional TURN");
+                } catch (IllegalArgumentException expected) { }
+            }
             assert !Arrays.equals(scope(policy), scope(null));
             for (boolean nativeIce : new boolean[]{false, true}) {
                 for (int channels : new int[]{2, 6, 8}) {
                     String reason = policy.bridgeReason(turn, nativeIce, channels);
-                    if (turn == optional) assert "quic_optional_turn".equals(reason);
-                    else if (turn == ipv6) assert "quic_turn_ipv6_unavailable".equals(reason);
+                    if (turn == ipv6) assert "quic_turn_ipv6_unavailable".equals(reason);
                     else if (channels == 8) assert "quic_audio_limit".equals(reason);
                     else if (!nativeIce) assert "quic_ice_unavailable".equals(reason);
                     else assert reason == null;
                 }
             }
             for (String status : new String[]{"no_response", "identity", "binding", "revoked", "network",
-                    "timeout", "protocol", "cancelled", "closed", null})
+                    "timeout", "protocol", "cancelled", "closed", null}) {
                 assert !policy.maySwitch(status, false, 100, 101);
+                assert !policy.mayRelay(status, turn, false, 100, 101);
+            }
         }
     }
 
     private static void metrics() {
+        for (String value : new String[]{"same", "changed", "primary_only", "alternate_only"})
+            assert FlashLinkQuicExperiment.safeMapping(value).equals(value);
+        for (String value : new String[]{"same peer=203.0.113.1", "unstable", "changed\n", "", null})
+            assert FlashLinkQuicExperiment.safeMapping(value).equals("unknown");
         String raw = "family=ipv4 mtu=1200 datagram=1162 rtt_us=3942 lost=0 control_drop=0 audio_drop=1";
         for (String valid : new String[]{raw, raw.replace("ipv4", "ipv6"),
                 raw.replace("3942", "18446744073709551615")})

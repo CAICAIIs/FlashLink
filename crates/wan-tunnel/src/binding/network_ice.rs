@@ -166,10 +166,21 @@ impl<'a> NetworkIce<'a> {
         {
             return Err(TunnelError::Binding);
         }
-        let path: std::sync::Arc<dyn crate::NominatedIce> = agent
-            .nominate(remote)
-            .await
-            .map_err(|_| TunnelError::Network)?;
+        let path: std::sync::Arc<dyn crate::NominatedIce> = match agent.nominate(remote).await {
+            Ok(path) => path,
+            Err(err)
+                if !is_host
+                    && self.relay.is_none()
+                    && crate::ice_agent::checks_unanswered(&err) =>
+            {
+                // An expired transcript cannot authorize recovery either.
+                let now = unix_time();
+                self.offer.verify(now).map_err(|_| TunnelError::Identity)?;
+                self.answer.verify(now).map_err(|_| TunnelError::Identity)?;
+                return Err(TunnelError::IceNoResponse);
+            }
+            Err(_) => return Err(TunnelError::Network),
+        };
         let mapped = path.advertised_addr().map_err(|_| TunnelError::Network)?;
         let peer = path.peer_addr().map_err(|_| TunnelError::Network)?;
         let session = if is_host {

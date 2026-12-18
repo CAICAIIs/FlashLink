@@ -251,6 +251,12 @@ async fn tcp_routes_preserve_half_close_and_reject_unknown_routes() {
     t2.abort();
 }
 
+// Run one timed load at a time on a single Tokio scheduler. Otherwise
+// independent video bursts and oversubscribed worker pools can starve
+// the test's probe clock on small runners. Within each case both peers,
+// media, control and any impairment proxy still run concurrently.
+static VIDEO_MEASUREMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The source and receiver share a wall clock. Confirm the unreliable trigger
 /// arrived before starting the video clock or scheduling any control probes.
 struct VideoBurst {
@@ -409,8 +415,9 @@ fn idle_and_timed_out_replies_cannot_mask_a_control_outage() {
     assert!(timely_rtts(&sent, &arrivals, end).is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn udp_routes_preserve_boundaries_and_prioritize_control_under_video_burst() {
+    let _measurement = VIDEO_MEASUREMENT.lock().await;
     let host_id = generate_identity("host.udp");
     let client_id = generate_identity("client.udp");
 
@@ -480,8 +487,9 @@ async fn udp_routes_preserve_boundaries_and_prioritize_control_under_video_burst
     t_sidecar.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn weak_network_bbr_preserves_control_rtt_and_video_delivery() {
+    let _measurement = VIDEO_MEASUREMENT.lock().await;
     let host_id = generate_identity("host.weak");
     let client_id = generate_identity("client.weak");
 
@@ -624,8 +632,9 @@ async fn host_bridge_signals_session_end_and_clears_active_connection() {
     t_sidecar.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn congested_link_sheds_video_and_preserves_control_priority() {
+    let _measurement = VIDEO_MEASUREMENT.lock().await;
     let host_id = generate_identity("host.cong");
     let client_id = generate_identity("client.cong");
 

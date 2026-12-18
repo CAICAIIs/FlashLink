@@ -10,7 +10,7 @@ use socket::Pending;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Agent {
     pending: Pending,
@@ -32,7 +32,34 @@ fn stun_server(url: &str) -> io::Result<Option<SocketAddr>> {
     resolve(url, "stun:")
 }
 
+pub(crate) fn checks_unanswered(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|e| e.is::<socket::Unanswered>())
+}
+
 fn resolve(url: &str, scheme: &str) -> io::Result<Option<SocketAddr>> {
+    Ok(lookup(url, scheme)?.until(Instant::now() + Duration::from_millis(700)))
+}
+
+enum Lookup {
+    Literal(SocketAddr),
+    Dns(mpsc::Receiver<Option<SocketAddr>>),
+}
+
+impl Lookup {
+    fn until(self, deadline: Instant) -> Option<SocketAddr> {
+        match self {
+            Self::Literal(addr) => Some(addr),
+            Self::Dns(rx) => rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+                .flatten(),
+        }
+    }
+}
+
+fn lookup(url: &str, scheme: &str) -> io::Result<Lookup> {
     let invalid = || io::Error::other("invalid ICE service endpoint");
     let authority = url.strip_prefix(scheme).ok_or_else(invalid)?;
     let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
@@ -55,7 +82,7 @@ fn resolve(url: &str, scheme: &str) -> io::Result<Option<SocketAddr>> {
         return Err(invalid());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(Some(SocketAddr::new(ip, port)));
+        return Ok(Lookup::Literal(SocketAddr::new(ip, port)));
     }
 
     let host = host.to_owned();
@@ -67,7 +94,7 @@ fn resolve(url: &str, scheme: &str) -> io::Result<Option<SocketAddr>> {
             .and_then(|addresses| addresses.min_by_key(SocketAddr::is_ipv6));
         let _ = tx.send(server);
     })?;
-    Ok(rx.recv_timeout(Duration::from_millis(700)).ok().flatten())
+    Ok(Lookup::Dns(rx))
 }
 
 // Complete the signed snapshot even if STUN times out. A late mapping is
@@ -130,10 +157,50 @@ impl Agent {
         Self::start(None, stun_server(stun)?)
     }
 
+    pub fn offer_observed(stun: &str, alternate: &str) -> io::Result<Self> {
+        Self::observed(None, stun, alternate)
+    }
+
+    /// Only the initiating direct client may request a silent-check result.
+    /// This flag never enables TURN or changes the signed description.
+    pub fn with_silent_relay(mut self) -> Self {
+        self.pending.allow_silent_relay = !self.is_turn();
+        self
+    }
+
     /// Apply the verified offer before gathering to select the controlled role.
     pub fn answer(verified: &str, stun: &str) -> io::Result<Self> {
         candidates(verified).map_err(io::Error::other)?;
         Self::start(Some(verified), stun_server(stun)?)
+    }
+
+    pub fn answer_observed(verified: &str, stun: &str, alternate: &str) -> io::Result<Self> {
+        candidates(verified).map_err(io::Error::other)?;
+        Self::observed(Some(verified), stun, alternate)
+    }
+
+    /// IPv4 mapping comparison on the actual ICE socket. These observations
+    /// never select a route or disclose an address in diagnostics.
+    pub fn mapping(&self) -> &'static str {
+        self.pending.mapping()
+    }
+
+    fn observed(offer: Option<&str>, stun: &str, alternate: &str) -> io::Result<Self> {
+        // Resolve both in parallel. Give an optional observer at most the
+        // first 100 ms, or use its completed lookup after a slower primary.
+        let start = Instant::now();
+        let primary = lookup(stun, "stun:")?;
+        let other = if alternate == stun {
+            None
+        } else {
+            lookup(alternate, "stun:").ok()
+        };
+        let primary = primary.until(start + Duration::from_millis(700));
+        let other = other
+            .and_then(|query| query.until(start + Duration::from_millis(100)))
+            .filter(|a| a.is_ipv4() && Some(*a) != primary);
+        let pending = Pending::start_observed(offer, false, primary, other)?;
+        Self::from_host_candidates(pending, Route::Direct)
     }
 
     /// Only the client holds its personal TURN credentials. No direct

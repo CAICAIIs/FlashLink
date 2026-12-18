@@ -44,6 +44,7 @@ pub(super) struct Endpoint {
     identity: Arc<Identity>,
     base: u16,
     stun: String,
+    alternate: String,
     packet_override: bool,
 }
 
@@ -60,6 +61,7 @@ impl Endpoint {
         cert: &[u8],
         key: &[u8],
         stun: &str,
+        alternate: Option<&str>,
     ) -> Option<Self> {
         // A configured fixed endpoint takes precedence even if it is invalid.
         // A capable host may accept an opted-in paired client's signed offer.
@@ -75,6 +77,7 @@ impl Endpoint {
             identity: Arc::new(Identity::from_pem(cert, key).ok()?),
             base,
             stun: stun.to_owned(),
+            alternate: alternate.unwrap_or_default().to_owned(),
             packet_override: direct::packet_override(dir),
         })
     }
@@ -116,13 +119,14 @@ impl Endpoint {
         let (gathered, agent) = oneshot::channel();
         let remote = remote.to_owned();
         let stun = self.stun.clone();
+        let alternate = self.alternate.clone();
         // A separate bounded gather holds no signing key, listener or permit.
         // Dropping a pending session discards its result, even after re-pairing.
         std::thread::Builder::new()
             .name("FlashLink ICE gather".into())
             .spawn(move || {
                 let _ = gathered.send(match mode {
-                    Mode::Direct => Agent::answer(&remote, &stun),
+                    Mode::Direct => Agent::answer_observed(&remote, &stun, &alternate),
                     Mode::PersonalTurn => Agent::answer_turn(&remote, &stun),
                 });
             })
@@ -132,6 +136,7 @@ impl Endpoint {
         let client = offer.client.clone();
         let offer = offer.clone();
         let started = Instant::now();
+        let diagnostics = trace.clone();
         let task = runtime.spawn(async move {
             tokio::time::timeout(SETUP, async {
                 let agent = agent
@@ -139,6 +144,9 @@ impl Endpoint {
                     .map_err(|_| TunnelError::Cancelled)?
                     .map_err(|_| TunnelError::Network)?;
                 let local = agent.description().map_err(|_| TunnelError::Local)?;
+                if mode == Mode::Direct {
+                    diagnostics.record(&format!("ice_mapping={}", agent.mapping()));
+                }
                 let payload = match mode {
                     Mode::Direct => ice::answer_data(&offer.data, &local, base),
                     Mode::PersonalTurn => ice::turn_answer_data(&offer.data, &local, base),

@@ -79,6 +79,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private volatile long quicHandle;
     private int quicBase;
     private volatile String quicPath;
+    private boolean optionalRelay;
+    private String iceMapping;
     private Process child;
     private Thread bridgeOutput;
     private volatile HttpsURLConnection activeHttp;
@@ -146,8 +148,28 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return FlashLinkQuicExperiment.safeVideoPacketSize(bytes);
     }
 
-    static synchronized boolean playbackRejected(String id) {
-        return ownsPlayback(id) && playing.quicTerminal();
+    enum Recovery {
+        STOP(null), RETRY(null), PERSONAL("direct_lost"), KEEP_PERSONAL("relay_reconnect");
+
+        final String reason;
+        Recovery(String reason) { this.reason = reason; }
+    }
+
+    // Take one native status snapshot. A terminal state must never be
+    // mistaken for an ordinary interruption with no relay preference.
+    static synchronized Recovery playbackRecovery(String id) {
+        // LAN has no room. A fresh Android process also has no live
+        // tunnel, so a restored player must renegotiate from scratch.
+        if (id == null || playing == null) return Recovery.RETRY;
+        if (!ownsPlayback(id) || playing.closed || playing.quicTerminal()) return Recovery.STOP;
+        if (!playing.optionalRelay) return Recovery.RETRY;
+        return FlashLinkQuicDescription.Wire.ICE.path.equals(playing.quicPath)
+                ? Recovery.PERSONAL : Recovery.KEEP_PERSONAL;
+    }
+
+    static synchronized boolean maySwitchLive(String id) {
+        return ownsPlayback(id) && playing.optionalRelay && !playing.closed
+                && FlashLinkQuicDescription.Wire.ICE.path.equals(playing.quicPath);
     }
 
     static synchronized void endPlayback(String id) {
@@ -212,6 +234,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
     Opened openPreferred(FlashLinkQuicExperiment policy, FlashLinkTurn turn,
                          FlashLinkSignalProfile config, Consumer<String> progress,
                          NewRoom fresh) throws Exception {
+        String recovering = recovery.relayReason();
+        if (recovering != null && (policy == null || !policy.mixed(turn)))
+            throw new Rejected("个人中继或配对设置已变更，请重新连接。", null);
         // Automatic discovery and forced ICE both omit a numeric endpoint.
         if (policy == null || (!policy.ice && !FlashLinkQuicDescription.eligible(true, true, turn, policy.endpoint))) {
             return new Opened(this, openBridge(turn, config, progress, null, null));
@@ -235,9 +260,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     PreferenceConfiguration.readPreferences(app).audioConfiguration.channelCount);
             if (reason != null) {
                 diagnostic.mark(reason);
+                if (recovering != null) throw new Rejected("无法继续本次个人中继连接，请重新连接。", null);
                 return new Opened(this, openBridge(turn, config, progress, null, reason));
             }
         }
+        if (recovering != null) return openPersonal(policy, turn, config, progress, recovering);
         String key = policy.key(host, networkHandle());
         if (policy.automatic && FlashLinkQuicExperiment.cooldown.active(key, now)) {
             diagnostic.mark("quic_cooldown");
@@ -246,7 +273,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         configure(config, true);
         progress.accept("正在查找电脑…");
         JSONObject location = exchange("locate", "");
-        String unsupported = availability(location, policy.wire);
+        String unsupported = availability(location, policy.wire, policy.mixed(turn));
         if (unsupported != null) {
             diagnostic.mark(unsupported);
             if (policy.automatic) {
@@ -260,7 +287,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Rejected("当前信令服务或电脑不支持所选的 QUIC 测试。", null);
         }
         recovery.located();
-        ComputerDetails.AddressTuple address = openQuic(policy, location, config, turn, progress);
+        ComputerDetails.AddressTuple address = openQuic(policy, location, config, turn, progress, "none");
         if (address != null) return new Opened(this, address);
 
         checkOpen();
@@ -268,10 +295,37 @@ final class FlashLinkWanRoute implements AutoCloseable {
         progress.accept("直连没有响应，正在尝试其他跨网线路…");
         FlashLinkWanRoute next = fresh.create();
         next.setupDeadline = setupDeadline;
-        next.diagnostic.mark("transport_fallback=quic_no_response");
         next.checkOpen();
+        if (policy.mixed(turn)) {
+            if (iceMapping != null) next.diagnostic.mark("previous_ice_mapping=" + iceMapping);
+            // If this is already a playback recovery, subsequent registration
+            // retries must stay on the selected personal relay too.
+            recovery.requestRelay("ice_no_response");
+            return next.openPersonal(policy, turn, config, progress, "ice_no_response");
+        }
+        next.diagnostic.mark("transport_fallback=quic_no_response");
         FlashLinkQuicExperiment.cooldown.missed(key, SystemClock.elapsedRealtime());
         return new Opened(next, next.openBridge(turn, config, progress, null, "quic_no_response"));
+    }
+
+    // Always locate and verify again. A recovery is pinned to personal TURN
+    // for its lifetime and cannot recurse into automatic path selection.
+    private Opened openPersonal(FlashLinkQuicExperiment direct, FlashLinkTurn turn,
+                                FlashLinkSignalProfile config, Consumer<String> progress,
+                                String reason) throws Exception {
+        FlashLinkQuicExperiment relay = direct.personalRelay(turn);
+        diagnostic.mark("path_fallback=" + reason);
+        checkOpen();
+        configure(config, true);
+        progress.accept("正在通过个人 TURN 重新连接…");
+        JSONObject location = exchange("locate", "");
+        String unsupported = availability(location, relay.wire, false);
+        if (unsupported != null) {
+            diagnostic.mark(unsupported);
+            throw new Rejected("电脑或信令服务已不支持本次个人中继连接。", null);
+        }
+        recovery.located();
+        return new Opened(this, openQuic(relay, location, config, turn, progress, reason));
     }
 
     private long networkHandle() {
@@ -280,15 +334,19 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return network == null ? 0 : network.getNetworkHandle();
     }
 
-    private String availability(JSONObject location, FlashLinkQuicDescription.Wire wire) throws Exception {
+    private String availability(JSONObject location, FlashLinkQuicDescription.Wire wire, boolean mixed)
+            throws Exception {
         try {
             boolean host = FlashLinkQuicDescription.hostSupports(location.opt(wire.flag), location.opt("base"));
-            boolean relay = wire != FlashLinkQuicDescription.Wire.TURN || FlashLinkQuicDescription.hostRelay(
+            FlashLinkQuicDescription.Wire turn = FlashLinkQuicDescription.Wire.TURN;
+            boolean turnHost = !mixed || FlashLinkQuicDescription.hostSupports(location.opt(turn.flag), location.opt("base"));
+            boolean relay = (!mixed && wire != turn) || FlashLinkQuicDescription.hostRelay(
                     location.opt("clientTurnSupported"), location.opt("relaySupported"));
-            if (!host || !relay)
+            if (!host || !turnHost || !relay)
                 return "quic_description_host_unavailable";
             JSONObject service = request("capabilities", null);
             return service == null || !supportsQuicDescriptions(service, wire)
+                    || (mixed && !supportsQuicDescriptions(service, turn))
                     ? "quic_description_service_unavailable" : null;
         } catch (IllegalArgumentException | org.json.JSONException invalid) {
             throw new Rejected("跨网服务或电脑返回了无效的传输能力。", invalid);
@@ -320,10 +378,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
     }
 
-    // A null result is reserved for a sent Initial with no incoming datagram.
+    // A null result requires native proof of silence in the expected phase.
     private ComputerDetails.AddressTuple openQuic(FlashLinkQuicExperiment policy, JSONObject location,
                                                   FlashLinkSignalProfile config, FlashLinkTurn turn,
-                                                  Consumer<String> onProgress) throws Exception {
+                                                  Consumer<String> onProgress, String fallback) throws Exception {
         try {
             String trusted = policy.ice ? null : FlashLinkQuicDescription.endpoint(policy.endpoint);
             X509Certificate cert = identity.getClientCertificate();
@@ -343,8 +401,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 description = FlashLinkQuicTunnel.turnOffer(quicHandle, "turn:" + turn.address(),
                         turn.username, turn.password);
             } else {
-                description = policy.ice ? FlashLinkQuicTunnel.iceOffer(quicHandle, config.stun)
+                description = policy.ice ? FlashLinkQuicTunnel.iceOfferObserved(quicHandle, config.stun,
+                        config.alternate, policy.mixed(turn))
                         : FlashLinkQuicDescription.OFFER;
+                if (policy.ice) {
+                    iceMapping = FlashLinkQuicExperiment.safeMapping(FlashLinkQuicTunnel.iceMapping(quicHandle));
+                    diagnostic.mark("ice_mapping=" + iceMapping);
+                }
             }
             checkOpen();
             if (description == null) {
@@ -361,7 +424,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                         FlashLinkQuicTunnel.close(quicHandle);
                         quicHandle = 0;
                     }
-                    return openBridge(null, config, onProgress, location, "quic_ice_gather_failed");
+                    return openBridge(turn, config, onProgress, location, "quic_ice_gather_failed");
                 }
                 throw new Rejected("无法收集 QUIC 直连地址，请检查调试组件和网络设置。", null);
             }
@@ -376,7 +439,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
             String status = error == null ? quicStats() : FlashLinkQuicExperiment.safeStats("state=" + error);
             if (error != null || !status.startsWith("state=ready")) {
                 diagnostic.mark("quic_connect_failed " + status);
-                if (policy.maySwitch(error, closed, SystemClock.elapsedRealtime(), setupDeadline)) return null;
+                long now = SystemClock.elapsedRealtime();
+                if (policy.maySwitch(error, closed, now, setupDeadline)
+                        || policy.mayRelay(error, turn, closed, now, setupDeadline)) return null;
+                if ("ice_no_response".equals(error))
+                    throw new Rejected("跨网直连无响应，请检查网络或配置个人 TURN。", null);
                 if (FlashLinkQuicExperiment.terminal(status))
                     throw new Rejected("QUIC 连接已拒绝。请核对配对身份、端点和电脑端授权。", null);
                 if (policy.automatic || policy.ice)
@@ -390,9 +457,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     if (elapsed >= 0) diagnostic.mark("ice_nomination_ms=" + elapsed);
                 }
                 quicBase = pair.base;
+                optionalRelay = policy.mixed(turn) || (relay && turn != null && !turn.relayOnly);
                 quicPath = policy.wire.path;
                 selectedRoute = relay ? "QUIC 个人中继" : "QUIC 直连";
-                diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=none");
+                diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=" + fallback);
                 return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);
             }
         } catch (LinkageError missing) {

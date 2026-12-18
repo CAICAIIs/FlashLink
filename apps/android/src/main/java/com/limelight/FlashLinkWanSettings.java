@@ -106,7 +106,8 @@ final class FlashLinkWanSettings {
                     if (saved.equals(FlashLinkQuicExperiment.DISCOVER)) {
                         if (!FlashLinkQuicExperiment.supportsIce()) mode = "此版本使用兼容通道";
                         else if (turn == null) mode = "自动发现";
-                        else mode = turn.relayOnly ? "仅用个人 TURN" : "混合线路使用兼容通道";
+                        else if (turn.host.contains(":")) mode = "此中继使用兼容通道";
+                        else mode = turn.relayOnly ? "仅用个人 TURN" : "直连优先 · 个人 TURN 备用";
                     } else mode = turn != null && turn.relayOnly ? "强制中继期间暂停" : "指定 UDP 地址";
                 } catch (Exception unreadable) {
                     mode = "请检查中继设置";
@@ -180,7 +181,8 @@ final class FlashLinkWanSettings {
         AlertDialog dialog = builder.setTitle("QUIC 传输（实验）")
                 .setMessage(available
                         ? "仅用于已配对电脑的跨网连接。自动发现优先使用 QUIC，旧版电脑用兼容通道。"
-                            + "始终中继时只走你的个人 TURN。允许直连和中继混用时保留兼容通道。"
+                            + "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会通过该中继重新连接，画面会短暂中断。"
+                            + "选择始终中继时只走你的个人 TURN。"
                         : "仅在电脑已开启 QUIC 时填写它的 UDP 地址。已知地址直连仍优先。"
                             + "网络无响应时改用原跨网连接。始终使用自建中继时不尝试指定地址。")
                 .setView(scroll).setNegativeButton("取消", null)

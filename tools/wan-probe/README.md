@@ -122,6 +122,8 @@ build/wan/test_router_mapping.exe
 
 Windows 和 Android 打包脚本都接受 `--wan-config FILE`。如需验证双 STUN，可复制 `release/wan-service.json`，保留现有协调服务和证书配置，添加 `"stunAlternate": "stun:stun2.example.org:3478"`，将示例域名替换为部署者选定的第二个 STUN 服务。使用不同的公网 IPv4 地址，才能观察更换目的 IP 后映射是否改变。两个脚本均应指定单独的 `--output` 位置。仓库默认配置只使用项目原有的 STUN 服务。
 
+Windows 主机和 Android 客户端的 QUIC 自动发现也会读取所选配置中的备用观测地址。两端各自在本次直连的 ICE 套接字上比较映射。诊断中的 `ice_mapping=changed` 只能说明观测到的映射有变化，不能单独判定打洞失败。详见[个人 TURN 切换与本地复测](../../docs/wan-relay-recovery.md)。
+
 每端使用本次 ICE 会话的 UDP 套接字获取映射。两个观察结果不同，双方就能通过原有签名协商交换额外的实测候选；只有一个服务应答时，仍保留这条观察。手机可在失败页复制诊断，按会话编号与 Windows 的 `wan-diagnostics.log` 对照。两个 STUN 看到相同映射也无法证明对端可达，实际路径以 ICE 选中的候选对和首帧为准。
 
 下列回归只使用本机回环地址，覆盖两个映射相同、映射不同以及任一服务无响应，并验证只有第二个映射可达时的双向数据传输。单 STUN 场景模拟一端向不同目的地址发包时使用不同的外部端口，检查对端能否从 ICE 检查中学习实际端口并双向通信。

@@ -57,22 +57,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [folder, port, endpoint, base, bridge @ ..] = args.as_slice() else {
         return Err(
-            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy | --ice stun_port]"
+            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy | --ice stun_port [alternate_port]]"
                 .into(),
         );
     };
     // Keep the legacy fixture incapable of ICE even in a native-ice build.
     env::set_var("FLASHLINK_QUIC_ICE", "0");
-    let (bridge, stun, direct) = match bridge {
-        [] => (None, 3478, true),
-        [mode, stun] if mode == "--ice" && cfg!(feature = "native-ice") => {
+    let (bridge, stun, direct, alternate) = match bridge {
+        [] => (None, 3478, true, None),
+        [mode, stun, extra @ ..]
+            if mode == "--ice" && cfg!(feature = "native-ice") && extra.len() <= 1 =>
+        {
             env::remove_var("FLASHLINK_QUIC_ICE");
-            (None, stun.parse::<u16>()?, false)
+            (
+                None,
+                stun.parse::<u16>()?,
+                false,
+                extra.first().map(|s| s.parse::<u16>()).transpose()?,
+            )
         }
         [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy") => (
             Some(fs::canonicalize(path)?),
             stun.parse::<u16>()?,
             mode == "fallback",
+            None,
         ),
         _ => return Err("unexpected arguments".into()),
     };
@@ -98,14 +106,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = fs::read_to_string(folder.join("server.pem"))?;
     let pin = fingerprint(CertificateDer::from_pem_slice(server.as_bytes())?.as_ref());
     let profile = dir.join("local.json");
-    fs::write(
-        &profile,
-        json!({
-            "url": format!("https://127.0.0.1:{port}"),
-            "stun": format!("stun:127.0.0.1:{stun}"), "certSha256": pin, "caPem": server
-        })
-        .to_string(),
-    )?;
+    let mut config = json!({
+        "url": format!("https://127.0.0.1:{port}"),
+        "stun": format!("stun:127.0.0.1:{stun}"), "certSha256": pin, "caPem": server
+    });
+    if let Some(extra) = alternate {
+        config["stunAlternate"] = format!("stun:127.0.0.1:{extra}").into();
+    }
+    fs::write(&profile, config.to_string())?;
     env::set_var("FLASHLINK_WAN_CONFIG", profile);
     env::remove_var("FLASHLINK_QUIC_LISTEN");
     if direct {

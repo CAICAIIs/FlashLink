@@ -26,16 +26,24 @@ static juice_agent_t *start(juice_config_t config, juice_cb_recv_t receive,
     return agent;
 }
 
-juice_agent_t *ice_lab_start(juice_cb_recv_t receive, void *context, const char *offer,
-                             int loopback, const char *stun, uint16_t port) {
+juice_agent_t *ice_lab_start_observed(juice_cb_recv_t receive, void *context, const char *offer,
+                                      int loopback, const char *stun, uint16_t port,
+                                      const char *alternate, uint16_t alternate_port) {
     juice_config_t config = {0};
     if (loopback) {
         config.bind_address = "127.0.0.1";
     } else {
         config.stun_server_host = stun;
         config.stun_server_port = port;
+        config.alternate_stun_host = alternate;
+        config.alternate_stun_port = alternate_port;
     }
     return start(config, receive, context, offer);
+}
+
+juice_agent_t *ice_lab_start(juice_cb_recv_t receive, void *context, const char *offer,
+                             int loopback, const char *stun, uint16_t port) {
+    return ice_lab_start_observed(receive, context, offer, loopback, stun, port, NULL, 0);
 }
 
 // The client owns the allocation. juice_create copies all strings. No STUN

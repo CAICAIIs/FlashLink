@@ -21,13 +21,15 @@ type Receive = unsafe extern "C" fn(*mut c_void, *const c_char, usize, *mut c_vo
 
 #[cfg_attr(not(feature = "native-ice"), link(name = "ice_lab", kind = "static"))]
 unsafe extern "C" {
-    fn ice_lab_start(
+    fn ice_lab_start_observed(
         receive: Receive,
         context: *mut c_void,
         offer: *const c_char,
         loopback: c_int,
         stun: *const c_char,
         port: u16,
+        alternate: *const c_char,
+        alternate_port: u16,
     ) -> *mut c_void;
     #[cfg(feature = "native-ice")]
     fn ice_lab_turn_start(
@@ -62,7 +64,26 @@ unsafe extern "C" {
     fn juice_get_local_description(agent: *mut c_void, sdp: *mut c_char, capacity: usize) -> c_int;
     fn juice_set_remote_description(agent: *mut c_void, sdp: *const c_char) -> c_int;
     fn juice_destroy(agent: *mut c_void);
+    #[cfg(feature = "native-ice")]
+    fn juice_mapping_observation(agent: *mut c_void) -> c_int;
+    #[cfg(feature = "native-ice")]
+    fn juice_checks_unanswered(agent: *mut c_void) -> bool;
 }
+
+// A generic I/O error or timeout cannot carry this evidence.
+#[derive(Debug)]
+#[cfg(feature = "native-ice")]
+pub(super) struct Unanswered;
+
+#[cfg(feature = "native-ice")]
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ICE peer checks unanswered")
+    }
+}
+
+#[cfg(feature = "native-ice")]
+impl std::error::Error for Unanswered {}
 
 struct Ingress {
     send: mpsc::Sender<Box<[u8]>>,
@@ -105,6 +126,8 @@ impl Drop for RawAgent {
 pub(super) struct Pending {
     raw: RawAgent,
     offer: Option<CString>,
+    #[cfg(feature = "native-ice")]
+    pub(super) allow_silent_relay: bool,
     recv: mpsc::Receiver<Box<[u8]>>,
 }
 
@@ -150,18 +173,44 @@ impl Pending {
         loopback: bool,
         stun: Option<SocketAddr>,
     ) -> io::Result<Self> {
+        Self::start_observed(offer, loopback, stun, None)
+    }
+
+    pub(super) fn start_observed(
+        offer: Option<&str>,
+        loopback: bool,
+        stun: Option<SocketAddr>,
+        alternate: Option<SocketAddr>,
+    ) -> io::Result<Self> {
         let host = stun.map(|a| CString::new(a.ip().to_string())).transpose()?;
+        let other = alternate
+            .map(|a| CString::new(a.ip().to_string()))
+            .transpose()?;
         // SAFETY: libjuice copies the host and parses the description synchronously.
         Self::create(offer, |context, remote| unsafe {
-            ice_lab_start(
+            ice_lab_start_observed(
                 receive,
                 context,
                 remote,
                 loopback.into(),
                 host.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 stun.map_or(0, |a| a.port()),
+                other.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                alternate.map_or(0, |a| a.port()),
             )
         })
+    }
+
+    #[cfg(feature = "native-ice")]
+    pub(super) fn mapping(&self) -> &'static str {
+        // SAFETY: the agent is alive, and the getter holds its connection lock.
+        match unsafe { juice_mapping_observation(self.raw.ptr) } {
+            1 => "primary_only",
+            2 => "alternate_only",
+            3 => "same",
+            4 => "changed",
+            _ => "unknown",
+        }
     }
 
     #[cfg(feature = "native-ice")]
@@ -220,12 +269,16 @@ impl Pending {
                 _ingress: ingress,
             },
             offer,
+            #[cfg(feature = "native-ice")]
+            allow_silent_relay: false,
             recv,
         })
     }
 
     pub(super) fn gather(&self, budget: Duration) -> io::Result<String> {
         let start = Instant::now();
+        #[cfg(feature = "native-ice")]
+        let mut primary_at = None;
         let mut bytes = [0u8; 4096];
         loop {
             // SAFETY: the native call copies a snapshot under its connection lock.
@@ -242,6 +295,15 @@ impl Pending {
             if sdp.contains("a=end-of-candidates\r\n") || start.elapsed() >= budget {
                 return Ok(sdp.to_owned());
             }
+            // Give the second observation a short grace period within the
+            // original budget. Never cut a pending primary lookup short.
+            #[cfg(feature = "native-ice")]
+            if self.mapping() == "primary_only"
+                && primary_at.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_millis(120)
+            {
+                return Ok(sdp.to_owned());
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -251,7 +313,7 @@ impl Pending {
         remote: &str,
         bind: impl FnOnce(SocketAddr, SocketAddr) -> io::Result<SocketAddr>,
     ) -> io::Result<Arc<Nominated>> {
-        if let Some(offer) = self.offer {
+        if let Some(offer) = &self.offer {
             // libjuice itself ignores repeated descriptions with identical
             // credentials. Also pin all candidate bytes to the original offer.
             if offer.as_bytes() != remote.as_bytes() {
@@ -265,10 +327,24 @@ impl Pending {
                 return Err(io::Error::other("ICE rejected description"));
             }
         }
+        // Only the mixed direct + personal TURN client opts into this
+        // early exit. Never shorten an active or ambiguous checklist.
+        #[cfg(feature = "native-ice")]
+        let mut silence_check = (self.allow_silent_relay && self.offer.is_none())
+            .then(|| Instant::now() + Duration::from_secs(3));
         let (advertised, peer) = timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(pair) = self.raw.selected()? {
                     break Ok::<_, io::Error>(pair);
+                }
+                #[cfg(feature = "native-ice")]
+                if silence_check.is_some_and(|at| Instant::now() >= at) {
+                    silence_check = None;
+                    // SAFETY: we own the agent. Its connection lock protects
+                    // send evidence and the sticky receive/authentication veto.
+                    if unsafe { juice_checks_unanswered(self.raw.ptr) } {
+                        break Err(io::Error::other(Unanswered));
+                    }
                 }
                 sleep(Duration::from_millis(2)).await;
             }

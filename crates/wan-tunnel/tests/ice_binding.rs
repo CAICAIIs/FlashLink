@@ -3,6 +3,9 @@
 #[path = "common/identity.rs"]
 mod identity;
 #[cfg(feature = "native-ice")]
+#[path = "ice_binding/observed.rs"]
+mod observed;
+#[cfg(feature = "native-ice")]
 #[path = "ice_binding/turn.rs"]
 mod turn;
 #[path = "common/video.rs"]

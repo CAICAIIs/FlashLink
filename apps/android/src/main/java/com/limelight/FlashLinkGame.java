@@ -38,6 +38,7 @@ import java.util.function.Consumer;
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
 public final class FlashLinkGame extends Game {
     static final String DEADLINE = "dev.flashlink.recoveryDeadline";
+    static final String RELAY_REASON = "dev.flashlink.relayReason";
     static final String WAN_BRIDGE = "dev.flashlink.wanBridge";
     static final String PUBLIC_DIRECT = "dev.flashlink.publicDirect";
     static final int NETWORK_LOST = RESULT_FIRST_USER + 1;
@@ -54,6 +55,8 @@ public final class FlashLinkGame extends Game {
     private final Runnable expire = () -> endWith(EXPIRED, 0);
     private long recoveryDeadline;
     private final FlashLinkReconnect.PlaybackLoss playbackLoss = new FlashLinkReconnect.PlaybackLoss();
+    private final FlashLinkReconnect.RelayHealth relayHealth = new FlashLinkReconnect.RelayHealth();
+    private boolean degradedDirect;
     private long startedAt;
     private boolean switchingToIce;
     private boolean foreground;
@@ -751,6 +754,15 @@ public final class FlashLinkGame extends Game {
                     + " auto=" + adaptiveBitrate.enabled() + " ceiling=" + adaptiveBitrate.ceiling()
                     + " confirmed=" + adaptiveBitrate.confirmed() + " recommended=" + recommended
                     + " pending=" + adaptiveBitrate.pending());
+            String room = getIntent().getStringExtra(WAN_BRIDGE);
+            boolean eligible = !busy && !isInPictureInPictureMode() && hasWindowFocus()
+                    && keyRecording == null && privacy.state() == FlashLinkPrivacyControl.State.OFF
+                    && privacy.notice() == FlashLinkPrivacyControl.Notice.NONE
+                    && adaptiveBitrate.pending() == 0 && startedAt > 0
+                    && SystemClock.elapsedRealtime() - startedAt >= FlashLinkReconnect.WINDOW_MS
+                    && FlashLinkWanRoute.maySwitchLive(room);
+            if (relayHealth.degraded(sampledAt, window, activeQuality.fps, poorConnection, eligible))
+                switchToPersonalRelay(room);
         });
     }
 
@@ -933,7 +945,10 @@ public final class FlashLinkGame extends Game {
                 switchToIce();
                 return;
             }
-            if (!FlashLinkReconnect.transportLost(code) || (startedAt == 0 && recoveryDeadline == 0)) {
+            boolean lostBeforeStart = startedAt == 0 && recoveryDeadline == 0;
+            boolean canRelay = lostBeforeStart && (code > 0 || code == -100)
+                    && FlashLinkWanRoute.maySwitchLive(getIntent().getStringExtra(WAN_BRIDGE));
+            if (!FlashLinkReconnect.transportLost(code) || (lostBeforeStart && !canRelay)) {
                 timer.removeCallbacks(expire);
                 // Upstream collects connectivity diagnostics before displaying its error screen.
                 new Thread(() -> super.connectionTerminated(code), "FlashLink stream error").start();
@@ -948,9 +963,11 @@ public final class FlashLinkGame extends Game {
         runOnUiThread(() -> { if (startedAt == 0) closeLease(false); });
         boolean rtsp = (ports & MoonBridge.ML_PORT_FLAG_TCP_48010) != 0;
         boolean control = (ports & MoonBridge.ML_PORT_FLAG_UDP_47999) != 0;
-        if (canRetryPublicRoute() && FlashLinkReconnect.retryPublicHandshake(rtsp, control, error)) {
+        boolean networkError = FlashLinkReconnect.retryHandshake(rtsp, control, error);
+        if (networkError && canRetryPublicRoute()) {
             runOnUiThread(this::switchToIce);
-        } else if (recoveryDeadline > 0 && ports != 0 && FlashLinkReconnect.retryRecoveryHandshake(error)) {
+        } else if (networkError && (recoveryDeadline > 0
+                || FlashLinkWanRoute.maySwitchLive(getIntent().getStringExtra(WAN_BRIDGE)))) {
             runOnUiThread(this::transportInterrupted);
         } else {
             timer.removeCallbacks(expire);
@@ -969,8 +986,19 @@ public final class FlashLinkGame extends Game {
         stopConnectionForQuality(() -> endWith(RETRY_WITH_ICE, 0));
     }
 
+    private void switchToPersonalRelay(String room) {
+        if (FlashLinkWanRoute.playbackRecovery(room) != FlashLinkWanRoute.Recovery.PERSONAL) return;
+        FlashLinkWanRoute.playbackEvent(room, "direct_sustained_loss");
+        switchingToIce = true;
+        degradedDirect = true;
+        releaseControls();
+        closeLiveSettings();
+        closeLease(false);
+        stopConnectionForQuality(this::transportInterrupted);
+    }
+
     private void transportInterrupted() {
-        if (isFinishing() || isDestroyed()) return;
+        if (isFinishing() || isDestroyed() || privacy.leaving()) return;
         timer.removeCallbacks(expire);
         playbackLoss.record(SystemClock.elapsedRealtime(), startedAt, recoveryDeadline,
                 getIntent().hasExtra(WAN_BRIDGE));
@@ -981,10 +1009,6 @@ public final class FlashLinkGame extends Game {
     private boolean returnInterruptedPlayback() {
         long deadline = playbackLoss.takeDeadline(foreground);
         if (deadline == 0) return false;
-        if (FlashLinkWanRoute.playbackRejected(getIntent().getStringExtra(WAN_BRIDGE))) {
-            showConnectionFailure("QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。");
-            return true;
-        }
         endWith(SystemClock.elapsedRealtime() >= deadline ? EXPIRED : NETWORK_LOST, deadline);
         return true;
     }
@@ -992,7 +1016,18 @@ public final class FlashLinkGame extends Game {
     private void endWith(int result, long deadline) {
         if (isFinishing() || isDestroyed()) return;
         releaseControls();
-        setResult(result, new Intent().putExtra(DEADLINE, deadline));
+        Intent outcome = new Intent().putExtra(DEADLINE, deadline);
+        if (result == NETWORK_LOST) {
+            FlashLinkWanRoute.Recovery action = FlashLinkWanRoute.playbackRecovery(
+                    getIntent().getStringExtra(WAN_BRIDGE));
+            if (action == FlashLinkWanRoute.Recovery.STOP) {
+                showConnectionFailure("QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。");
+                return;
+            }
+            if (action.reason != null)
+                outcome.putExtra(RELAY_REASON, degradedDirect ? "direct_degraded" : action.reason);
+        }
+        setResult(result, outcome);
         finish();
     }
 
@@ -1342,6 +1377,7 @@ public final class FlashLinkGame extends Game {
     }
     @Override protected void onPause() {
         foreground = false;
+        relayHealth.reset();
         adaptiveBitrate.resetWindows();
         privacy.foreground(false);
         controlMenuChanged();

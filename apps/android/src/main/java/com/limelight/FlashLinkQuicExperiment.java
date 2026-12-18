@@ -108,11 +108,24 @@ final class FlashLinkQuicExperiment {
         return (automatic ? "auto " : "quic-v2 ") + FlashLinkQuicDescription.endpoint(endpoint);
     }
 
-    // Before any offer, the existing bridge can preserve mixed direct + TURN
-    // candidate selection and audio formats that exceed the ICE packet limit.
+    // Only automatic discovery can opt into a second, separately signed
+    // TURN room. Debug overrides and fixed endpoints keep their own policy.
+    boolean mixed(FlashLinkTurn turn) {
+        return automatic && wire == FlashLinkQuicDescription.Wire.ICE
+                && turn != null && !turn.relayOnly && !turn.host.contains(":");
+    }
+
+    FlashLinkQuicExperiment personalRelay(FlashLinkTurn turn) {
+        if (!mixed(turn)) throw new IllegalArgumentException("No optional personal TURN");
+        return new FlashLinkQuicExperiment(Mode.TURN, null, true);
+    }
+
+    boolean mayRelay(String error, FlashLinkTurn turn, boolean closed, long now, long deadline) {
+        return mixed(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
+    }
+
     String bridgeReason(FlashLinkTurn turn, boolean nativeIce, int channels) {
         if (!automatic || !ice) return null;
-        if (turn != null && !turn.relayOnly) return "quic_optional_turn";
         // Native QUIC allocations require an IPv4 TURN endpoint.
         if (turn != null && turn.host.contains(":")) return "quic_turn_ipv6_unavailable";
         if (channels > 6) return "quic_audio_limit";
@@ -122,7 +135,7 @@ final class FlashLinkQuicExperiment {
     // TURN gathering can fail due to authentication. Never retry it on
     // another transport, even when no offer has left the device yet.
     boolean mayUseBridgeBeforeOffer(FlashLinkTurn turn) {
-        return automatic && wire == FlashLinkQuicDescription.Wire.ICE && turn == null;
+        return automatic && wire == FlashLinkQuicDescription.Wire.ICE && (turn == null || mixed(turn));
     }
 
     // Only the native initial-flight observer can authorize a second signed
@@ -165,7 +178,7 @@ final class FlashLinkQuicExperiment {
     }
 
     static String safeStats(String raw) {
-        return raw != null && raw.matches("state=(ready|connecting|closed|revoked|cancelled|identity|binding|no_response|"
+        return raw != null && raw.matches("state=(ready|connecting|closed|revoked|cancelled|identity|binding|no_response|ice_no_response|"
                 + "protocol|timeout|network|unknown|local)( video_rx=[0-9]{1,20} audio_rx=[0-9]{1,20}"
                 + " control_tx=[0-9]{1,20} control_rx=[0-9]{1,20} video_bytes=[0-9]{1,20})?")
                 ? raw : "state=unknown";
@@ -175,6 +188,11 @@ final class FlashLinkQuicExperiment {
         return raw != null && raw.matches("family=ipv[46] mtu=[0-9]{1,20} datagram=[0-9]{1,20}"
                 + " rtt_us=[0-9]{1,20} lost=[0-9]{1,20} control_drop=[0-9]{1,20} audio_drop=[0-9]{1,20}")
                 ? raw : "";
+    }
+
+    static String safeMapping(String value) {
+        return "same".equals(value) || "changed".equals(value) || "primary_only".equals(value)
+                || "alternate_only".equals(value) ? value : "unknown";
     }
 
     // Retry only ordinary network interruptions, always within the same pinned scope.

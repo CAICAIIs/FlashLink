@@ -14,10 +14,14 @@ Use --auto-route with --ice, --legacy-bridge, --compare-ice or --compare-turn
 to exercise the paired user's automatic setting instead of a forced QUIC route.
 For --live-heartbeats use an API 29+ emulator and a pre-ALPN QUIC host.
 Compare the same 21 paired TLS heartbeat requests over a fixed QUIC route.
+For --compare-mixed give the same three arguments as --compare-turn. Compare
+direct routes with an optional TURN, then drop ICE checks and interrupt a
+live tunnel. The quality trigger is injected separately at the recovery API.
 """
 import argparse
 import base64
 from contextlib import contextmanager, ExitStack
+import hashlib
 import importlib.util
 from pathlib import Path
 import queue
@@ -77,7 +81,7 @@ def local_ports():
 
 
 @contextmanager
-def local_stun():
+def local_stun(mapped=None):
     # Avoid two full STUN timeouts when measuring the real ICE bridges.
     sys.path.insert(0, str(Path("tools/wan-probe").resolve()))
     try:
@@ -88,7 +92,7 @@ def local_stun():
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             request, sock = self.request
-            reply = binding_response(request, self.client_address)
+            reply = binding_response(request, mapped or self.client_address)
             if reply:
                 sock.sendto(reply, self.client_address)
 
@@ -101,7 +105,7 @@ def local_stun():
 
 
 @contextmanager
-def personal_turn(fixture, ip):
+def personal_turn(fixture, ip, observe=None):
     # Only a disposable local TURN server. The executable checks the binding
     # address. Give the emulator the one-use password on a loopback socket,
     # keeping it out of both process arguments and test output.
@@ -128,7 +132,10 @@ def personal_turn(fixture, ip):
                 pass
 
         threading.Thread(target=serve, daemon=True).start()
-        yield ["-e", "turn", f"{ip}:{port}", "-e", "secretPort", str(secret.getsockname()[1])]
+        with ExitStack() as stack:
+            if observe is not None:
+                port = stack.enter_context(count_turn(ip, port, observe))
+            yield ["-e", "turn", f"{ip}:{port}", "-e", "secretPort", str(secret.getsockname()[1])]
         if not delivered.is_set():
             raise AssertionError("emulator did not load local TURN settings")
         server.stdin.write("stop\n")
@@ -137,12 +144,58 @@ def personal_turn(fixture, ip):
             raise RuntimeError("TURN fixture did not exit cleanly")
 
 
+@contextmanager
+def count_turn(ip, port, counts):
+    # Only forward the disposable emulator's traffic to the local fixture.
+    # Count successful Allocate replies without retaining credentials or data.
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            packet, sock = self.request
+            if self.client_address == (ip, port):
+                if not self.server.peer:
+                    return
+                if packet.startswith(b"\x01\x03"):
+                    counts["allocations"] += 1
+                sock.sendto(packet, self.server.peer)
+            elif self.client_address[0] == ip:
+                self.server.peer = self.client_address
+                counts["requests"] += 1
+                sock.sendto(packet, (ip, port))
+
+    with socketserver.UDPServer((ip, 0), Handler) as proxy:
+        proxy.peer = None
+        threading.Thread(target=proxy.serve_forever, args=(0.05,), daemon=True).start()
+        try:
+            yield proxy.server_address[1]
+        finally:
+            proxy.shutdown()
+
+
+def silent_answer(fixture, service, sink, base):
+    # The normal coordinator verifies both signatures. This host signs a
+    # single reachable socket that deliberately never answers an ICE check.
+    offer = service.post(service.signed("wait-offer", str(service.now)), 200)
+    if offer["client"] != service.client[0] or not offer["data"].startswith("FlashLink-QUIC/1 offer quic-v2 ice-udp\r\n"):
+        raise AssertionError("expected a signed direct ICE offer")
+    ip, port = sink.getsockname()
+    answer = (f"FlashLink-QUIC/1 answer quic-v2 ice-udp {fixture.digest(offer['data'])} {base}\r\n"
+              f"a=ice-ufrag:{secrets.token_hex(2)}\r\na=ice-pwd:{secrets.token_hex(11)}\r\n"
+              f"a=candidate:1 1 UDP 2130706431 {ip} {port} typ host\r\n"
+              "a=end-of-candidates\r\na=ice-options:ice2\r\n")
+    service.post(service.signed("answer", answer, offer["session"]), 204)
+    sink.settimeout(8)
+    if not sink.recv(4096).startswith(b"\x00\x01"):
+        raise AssertionError("no direct ICE binding request")
+    return offer["session"][:12]
+
+
 def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
     spec = importlib.util.spec_from_file_location("wire", "tools/wan-probe/server/test_paired_transport.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
     server = fixture.identity(folder, "server")[1]
-    host = fixture.identity(folder, "host")[1]
+    silent = fixture.Exchange(folder, 0) if args.mixed == "ice_no_response" else None
+    host = silent.host[1] if silent else fixture.identity(folder, "host")[1]
     base, quic = local_ports()
     runner = [*adb, "shell", "am", "instrument", "-w", "-e", "mode"]
     component = f"{PACKAGE}/{RUNNER}"
@@ -150,14 +203,23 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
     der = re.search(r"temporary_der=([A-Za-z0-9+/=]+)", result)
     if not der:
         raise RuntimeError("Could not initialize temporary emulator identity")
-    (folder / "client.pem").write_text(ssl.DER_cert_to_PEM_cert(base64.b64decode(der[1], validate=True)))
+    client_der = base64.b64decode(der[1], validate=True)
+    (folder / "client.pem").write_text(ssl.DER_cert_to_PEM_cert(client_der))
     command = [args.coordinator.resolve(), "--https", "127.0.0.1:0", "--cert", folder / "server.pem",
                "--key", folder / "server.key"]
-    with process(command, subprocess.STDOUT) as (_, logs), local_stun() as stun, ExitStack() as stack:
+    with process(command, subprocess.STDOUT) as (_, logs), ExitStack() as stack:
+        # Simulated NAT observations use loopback values, always filtered
+        # from the production signed candidate list. Real ICE remains intact.
+        observed = ("127.0.0.1", 45001) if args.mixed else None
+        stun = stack.enter_context(local_stun(observed))
+        if args.mixed:
+            other = observed if args.mapping == "same" else ("127.0.0.1", 45002)
+            alternate = stack.enter_context(local_stun(other))
         turn_args = []
+        counts = {"requests": 0, "allocations": 0}
         if args.turn:
             fixture_path, ip = args.turn
-            turn_args = stack.enter_context(personal_turn(Path(fixture_path), ip))
+            turn_args = stack.enter_context(personal_turn(Path(fixture_path), ip, counts if args.mixed else None))
             # A separate endpoint from the host STUN fixture. The forced
             # relay client must never contact this address, even on failure.
             forbidden = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -173,16 +235,37 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                 command.extend([bridge.resolve(strict=True), str(stun), "fallback" if args.fallback_bridge else "legacy"])
             elif args.ice:
                 command.extend(["--ice", str(stun)])
-            with process(command) as (windows, events):
+                if args.mixed:
+                    command.append(str(alternate))
+            host_cmd = command
+
+            def start_host():
+                child, events = rooms.enter_context(process(host_cmd))
                 if "registered" not in events:
                     raise RuntimeError("Host did not register")
+                return child
+
+            with ExitStack() as rooms:
+                previous_ids = set()
+                previous_trace = ""
+                if silent:
+                    sink = rooms.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                    sink.bind((ip, 0))
+                    silent.port, silent.now = port, int(time.time()) - 3
+                    silent.client = (hashlib.sha256(client_der).hexdigest(), der[1], None)
+                    silent.roster = f"{base}\n{silent.client[0]}"
+                    silent.poll(fixture.POLL_RELAY)
+                else:
+                    windows = start_host()
                 if offset:
                     time.sleep(offset)
                 modes = [("badpin", "rejected")]
-                if turn_args:
+                if turn_args and not args.mixed:
                     modes.append(("unsupported" if bridge else "badturn", "rejected"))
                 if bridge:
                     modes.append(("blackhole" if args.fallback_bridge else "legacy", "bridge"))
+                elif args.mixed:
+                    modes.append(("mixed", "revoked"))
                 else:
                     modes.append(("turn" if turn_args else "ice" if args.ice else "direct", "revoked"))
                 if args.legacy_bridge and not turn_args:
@@ -193,7 +276,10 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                     command = [*runner, mode, "-e", "port", device, "-e", "quic", str(quic), "-e", "base",
                                str(base), "-e", "host", host, "-e", "server", host if mode == "badpin" else server,
                                "-e", "ice", "1" if args.ice or mode == "unsupported" else "0",
-                               "-e", "stun", str(forbidden.getsockname()[1] if turn_args else stun), *turn_args]
+                               "-e", "stun", str(forbidden.getsockname()[1] if turn_args and not args.mixed else stun), *turn_args]
+                    if args.mixed:
+                        command.extend(["-e", "mixed", args.mixed, "-e", "alternate", str(alternate),
+                                        "-e", "mapping", args.mapping])
                     if packet_size:
                         command.extend(["-e", "packetSize", str(packet_size)])
                     # Keep a separate forced-mode negative test on old hosts.
@@ -203,9 +289,26 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                         command.extend(["-e", "live", live])
                     command.append(component)
                     with process(command) as (probe, lines):
+                        if silent and mode == "mixed":
+                            previous_ids.add(silent_answer(fixture, silent, sink, base))
+                            if counts["requests"]:
+                                raise AssertionError("TURN contacted before direct ICE checks")
+                            windows = start_host()
                         seen = []
                         for line in lines:
                             seen.append(line)
+                            if line == "INSTRUMENTATION_STATUS: cut=direct":
+                                if args.mixed != "direct_lost" or previous_ids or counts["requests"]:
+                                    raise AssertionError("unexpected interruption or early allocation")
+                                # Terminate only the local, short-lived probe. No
+                                # graceful CLOSE or roster change reaches Android.
+                                windows.terminate()
+                                windows.wait(timeout=5)
+                                previous_trace = (folder / f"probe-{windows.pid}" / "wan-diagnostics.log").read_text("utf-8")
+                                if "bridge_ready path=ice_direct transport=quic-v2" not in previous_trace:
+                                    raise AssertionError("host never admitted direct path")
+                                previous_ids.update(re.findall(r"id=([0-9a-f]+) event=offer_verified", previous_trace))
+                                windows = start_host()
                             if line.startswith("INSTRUMENTATION_STATUS: echo="):
                                 print(line, flush=True)
                                 windows.stdin.write("revoke\n")
@@ -215,18 +318,31 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                                 "INSTRUMENTATION_CODE: -1" not in seen or probe.wait(timeout=5):
                             raise AssertionError((mode, seen))
                         print(mode, result, flush=True)
+                        if mode == "badpin" and counts["requests"]:
+                            raise AssertionError("rejected coordinator contacted TURN")
                 windows.stdin.write("quit\n")
                 windows.stdin.flush()
                 if windows.wait(timeout=10):
                     raise RuntimeError("Host did not exit cleanly")
                 trace = (folder / f"probe-{windows.pid}" / "wan-diagnostics.log").read_text(encoding="utf-8")
                 ids = {line.split(" id=")[1].split()[0] for line in trace.splitlines() if "offer_verified" in line}
-                if len(ids) != (2 if args.fallback_bridge else 1):
+                switched = args.mixed in ("ice_no_response", "direct_degraded", "direct_lost")
+                if ids & previous_ids or len(ids | previous_ids) != (2 if args.fallback_bridge or switched else 1):
                     raise AssertionError("unexpected signed room count")
-                waits = trace.count("event=offer_received_by_wait")
-                print(f"host offers={len(ids)} offers_by_wait={waits}", flush=True)
+                waits = (previous_trace + trace).count("event=offer_received_by_wait") + int(bool(silent))
+                print(f"host offers={len(ids | previous_ids)} offers_by_wait={waits}", flush=True)
                 path = "ice_direct" if args.ice or bridge else "direct_udp"
-                if turn_args:
+                if args.mixed:
+                    print(f"turn requests={counts['requests']} allocations={counts['allocations']}", flush=True)
+                    if args.mixed == "direct" and counts["requests"]:
+                        raise AssertionError("direct QUIC contacted TURN")
+                    if switched:
+                        path = "personal_turn"
+                        if not counts["allocations"]:
+                            raise AssertionError("missing TURN allocation")
+                    if not bridge and not silent and f"ice_mapping={args.mapping}" not in previous_trace + trace:
+                        raise AssertionError("unexpected host ICE mapping")
+                elif turn_args:
                     if select.select([forbidden], [], [], 0)[0]:
                         raise AssertionError("forced relay client contacted STUN")
                     path = "personal_turn"
@@ -243,6 +359,10 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                 streams = 3 + {None: 0, "persistent": 1, "legacy": 21}[live]
                 expected = (f"tcp_streams={streams} video_tx={video} video_rx={video} audio_tx=100 audio_rx=100 "
                             "control_tx=100 control_rx=100")
+                if args.mixed == "direct_degraded":
+                    if "bridge_ready path=ice_direct transport=quic-v2" not in trace or len(stats) != 2:
+                        raise AssertionError("missing original direct session")
+                    stats.remove(expected.replace("tcp_streams=3", "tcp_streams=2"))
                 if (f"path={path} transport=quic-v2 fallback=none" not in trace or stats != [expected]
                         or "transport=bridge-v1" in trace):
                     raise AssertionError("Host did not report the expected QUIC path and counters exclusively")
@@ -269,6 +389,25 @@ def compare_heartbeats(adb, args):
             print(f"round={number} live={live}", flush=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exercise(adb, trial, Path(tmp), live=live)
+
+
+def compare_mixed(adb, args):
+    fixture, ip, baseline = args.compare_mixed
+    for number in range(1, args.rounds + 1):
+        direct = ["direct", "legacy"]
+        if number % 2 == 0:
+            direct.reverse()
+        for mode in [*direct, "ice_no_response", "direct_lost", "direct_degraded"]:
+            trial = argparse.Namespace(**vars(args))
+            trial.mixed = mode
+            trial.mapping = "changed" if mode in ("ice_no_response", "direct_lost") else "same"
+            trial.ice = mode != "legacy"
+            trial.auto_route = True
+            trial.turn = (fixture, ip)
+            trial.legacy_bridge = None if trial.ice else Path(baseline)
+            print(f"round={number} mode={mode} mapping={trial.mapping}", flush=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                exercise(adb, trial, Path(tmp))
 
 
 def compare_packets(adb, args):
@@ -330,6 +469,8 @@ def main():
     bridge.add_argument("--compare-ice", type=Path, help="alternate --ice and --legacy-bridge with this wan_bridge")
     bridge.add_argument("--compare-turn", nargs=3, metavar=("TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4", "WAN_BRIDGE"),
                         help="compare QUIC and the bridge on forced private TURN using a local test fixture")
+    bridge.add_argument("--compare-mixed", nargs=3, metavar=("TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4", "WAN_BRIDGE"),
+                        help="compare optional TURN direct paths, then test silent ICE, loss and quality handoff")
     bridge.add_argument("--compare-packets", nargs=3, metavar=("OLD_HOST", "TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4"),
                         help="compare QUIC video packet sizes on fixed UDP, ICE and forced private TURN")
     bridge.add_argument("--compare-wait", nargs=2, type=Path, metavar=("OLD_COORDINATOR", "OLD_HOST"),
@@ -339,15 +480,19 @@ def main():
     timing.add_argument("--wait-offsets", type=float, nargs="+", metavar="SECONDS",
                         help="run one --compare-wait pair per extra delay after registration, skip mixed versions")
     args = parser.parse_args()
-    if args.auto_route and not (args.ice or args.legacy_bridge or args.compare_ice or args.compare_turn):
-        parser.error("--auto-route requires --ice, --legacy-bridge, --compare-ice or --compare-turn")
+    args.mixed = None
+    if args.auto_route and not (args.ice or args.legacy_bridge or args.compare_ice or args.compare_turn or args.compare_mixed):
+        parser.error("--auto-route requires --ice, --legacy-bridge, --compare-ice, --compare-turn or --compare-mixed")
     if args.wait_offsets and (not args.compare_wait or not all(0 <= t <= 9 for t in args.wait_offsets)):
         parser.error("--wait-offsets requires --compare-wait and delays between 0 and 9 seconds")
-    comparison = args.compare_ice or args.compare_wait or args.compare_turn or args.compare_packets or args.live_heartbeats
+    comparison = (args.compare_ice or args.compare_wait or args.compare_turn or args.compare_mixed
+                  or args.compare_packets or args.live_heartbeats)
     if args.rounds < 1 or (args.rounds != 1 and not comparison):
         parser.error("--rounds must be positive and requires a comparison")
     args.turn = args.compare_turn and args.compare_turn[:2]
     with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
+        if args.compare_mixed:
+            return compare_mixed(adb, args)
         if args.live_heartbeats:
             return compare_heartbeats(adb, args)
         if args.compare_packets:
