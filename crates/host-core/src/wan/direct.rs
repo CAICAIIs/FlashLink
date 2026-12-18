@@ -152,7 +152,7 @@ impl Endpoint {
             listener,
             backend: Backend::Quic(Box::new(Bridge {
                 state: State::Listening(host),
-                path: "direct_udp",
+                path: QuicPath::Fixed,
                 permit,
                 runtime: reserved.runtime,
                 reported: false,
@@ -198,9 +198,32 @@ enum State {
     Ended,
 }
 
+#[derive(Clone, Copy)]
+enum QuicPath {
+    Fixed,
+    #[cfg(feature = "native-ice")]
+    Ice(super::ice::Mode),
+}
+
+impl QuicPath {
+    fn details(self) -> (&'static str, bool) {
+        match self {
+            Self::Fixed => ("direct_udp", false),
+            #[cfg(feature = "native-ice")]
+            Self::Ice(super::ice::Mode::Direct) => ("ice_direct", false),
+            #[cfg(feature = "native-ice")]
+            Self::Ice(super::ice::Mode::PersonalTurn) => ("personal_turn", true),
+        }
+    }
+
+    fn add_status(self, status: &mut super::Status, ready: bool) {
+        status.add_session(ready, self.details().1, Some("unneeded"));
+    }
+}
+
 pub(super) struct Bridge {
     state: State,
-    path: &'static str,
+    path: QuicPath,
     permit: watch::Sender<bool>,
     runtime: Runtime,
     reported: bool,
@@ -212,12 +235,13 @@ impl Bridge {
         runtime: Runtime,
         permit: watch::Sender<bool>,
         pending: super::ice::Pending,
+        mode: super::ice::Mode,
     ) -> Self {
         Self {
             runtime,
             permit,
             state: State::Gathering(pending),
-            path: "ice_direct",
+            path: QuicPath::Ice(mode),
             reported: false,
         }
     }
@@ -251,12 +275,24 @@ impl Bridge {
         self.host().is_some_and(HostBridge::is_ready)
     }
 
+    pub(super) fn add_status(&self, status: &mut super::Status, ready: bool) {
+        self.path.add_status(status, ready);
+    }
+
     fn report_ready(&mut self, trace: &Trace) {
         if !self.reported {
             trace.record(&format!(
                 "bridge_ready path={} transport=quic-v2 fallback=none",
-                self.path
+                self.path.details().0
             ));
+            if let Some(q) = self.host().and_then(|host| host.telemetry().quic) {
+                trace.record(&format!(
+                    "quic_limits mtu={} max_datagram={} max_udp_payload={}",
+                    q.current_mtu,
+                    q.max_datagram_size,
+                    q.max_datagram_size.saturating_sub(1)
+                ));
+            }
             self.reported = true;
         }
     }
@@ -353,6 +389,24 @@ fn stats(s: &TelemetrySnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native-ice")]
+    #[test]
+    fn only_ready_turn_sessions_are_counted_as_relayed() {
+        use super::super::{ice::Mode, Registration, Status};
+        let mut status = Status::new(Registration::Registered);
+        let relay = QuicPath::Ice(Mode::PersonalTurn);
+        assert_eq!(relay.details().0, "personal_turn");
+        relay.add_status(&mut status, false);
+        QuicPath::Fixed.add_status(&mut status, true);
+        QuicPath::Ice(Mode::Direct).add_status(&mut status, true);
+        assert_eq!(
+            (status.connecting, status.connected, status.relayed),
+            (1, 2, 0)
+        );
+        relay.add_status(&mut status, true);
+        assert_eq!((status.connected, status.relayed), (3, 1));
+    }
 
     #[test]
     fn only_concrete_signable_udp_addresses_can_enable_presence() {

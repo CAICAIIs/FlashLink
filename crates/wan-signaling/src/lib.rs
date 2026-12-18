@@ -24,6 +24,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "paired-transport-v1",
     quic::CAPABILITY,
     ice::CAPABILITY,
+    ice::TURN_CAPABILITY,
 ];
 pub const PAIR_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const PAIR_CODE_LEN: usize = 8;
@@ -41,6 +42,7 @@ pub enum Operation {
     PollTurnTransportV2,
     PollQuicIce,
     PollTurnQuicIce,
+    PollTurnQuicRelay,
     WaitOffer,
     Locate,
     Offer,
@@ -63,6 +65,7 @@ impl Operation {
             "poll-turn-transport-v2" => Some(Self::PollTurnTransportV2),
             "poll-quic-ice" => Some(Self::PollQuicIce),
             "poll-turn-quic-ice" => Some(Self::PollTurnQuicIce),
+            "poll-turn-quic-relay" => Some(Self::PollTurnQuicRelay),
             "wait-offer" => Some(Self::WaitOffer),
             "locate" => Some(Self::Locate),
             "offer" => Some(Self::Offer),
@@ -86,6 +89,7 @@ impl Operation {
             Self::PollTurnTransportV2 => "poll-turn-transport-v2",
             Self::PollQuicIce => "poll-quic-ice",
             Self::PollTurnQuicIce => "poll-turn-quic-ice",
+            Self::PollTurnQuicRelay => "poll-turn-quic-relay",
             Self::WaitOffer => "wait-offer",
             Self::Locate => "locate",
             Self::Offer => "offer",
@@ -132,14 +136,26 @@ impl Operation {
     }
 
     pub fn supports_quic_ice(self) -> bool {
-        matches!(self, Self::PollQuicIce | Self::PollTurnQuicIce)
+        matches!(
+            self,
+            Self::PollQuicIce | Self::PollTurnQuicIce | Self::PollTurnQuicRelay
+        )
+    }
+
+    /// The older poll-turn-quic-ice supports direct ICE plus personal TURN
+    /// for bridge SDP. It cannot consume a relay-only QUIC offer.
+    pub fn supports_quic_relay(self) -> bool {
+        self == Self::PollTurnQuicRelay
     }
 
     /// The client supplies its own TURN service. The coordinator only signals.
     pub fn supports_client_turn(self) -> bool {
         matches!(
             self,
-            Self::PollTurn | Self::PollTurnTransportV2 | Self::PollTurnQuicIce
+            Self::PollTurn
+                | Self::PollTurnTransportV2
+                | Self::PollTurnQuicIce
+                | Self::PollTurnQuicRelay
         )
     }
 
@@ -475,6 +491,7 @@ mod tests {
             Operation::PollTurnTransportV2,
             Operation::PollQuicIce,
             Operation::PollTurnQuicIce,
+            Operation::PollTurnQuicRelay,
             Operation::WaitOffer,
             Operation::Locate,
             Operation::Offer,
@@ -488,7 +505,11 @@ mod tests {
             Operation::PairRead,
         ] {
             assert_eq!(Operation::parse(op.as_str()), Some(op));
+            assert_eq!(op.supports_quic_relay(), op == Operation::PollTurnQuicRelay);
         }
+        let relay = Operation::PollTurnQuicRelay;
+        assert!(relay.is_presence() && relay.supports_quic_ice() && relay.supports_client_turn());
+        assert!(!relay.is_pairing() && !relay.supports_transport_v2());
         assert_eq!(Operation::parse("unknown-op"), None);
         assert!(Operation::PollTurn.is_presence());
         for turn in [true, false] {

@@ -5,7 +5,7 @@ mod socket;
 pub use socket::Nominated;
 
 use crate::NominatedIce;
-use flashlink_wan_signaling::ice::{candidates, valid_candidate, MAX_CANDIDATES};
+use flashlink_wan_signaling::ice::{candidates, relay_candidate, valid_candidate, MAX_CANDIDATES};
 use socket::Pending;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -16,13 +16,25 @@ pub struct Agent {
     pending: Pending,
     sdp: String,
     hosts: Vec<SocketAddr>,
+    route: Route,
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Direct,
+    LocalRelay(SocketAddr),
+    RemoteRelay(SocketAddr),
 }
 
 // Never let libjuice join an unbounded resolver thread during cancellation.
-// Only the locally configured STUN server may need DNS, never a candidate.
+// Only locally configured services may need DNS, never a candidate.
 fn stun_server(url: &str) -> io::Result<Option<SocketAddr>> {
-    let invalid = || io::Error::other("invalid STUN endpoint");
-    let authority = url.strip_prefix("stun:").ok_or_else(invalid)?;
+    resolve(url, "stun:")
+}
+
+fn resolve(url: &str, scheme: &str) -> io::Result<Option<SocketAddr>> {
+    let invalid = || io::Error::other("invalid ICE service endpoint");
+    let authority = url.strip_prefix(scheme).ok_or_else(invalid)?;
     let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
         let (ip, tail) = ipv6.split_once(']').ok_or_else(invalid)?;
         ip.parse::<Ipv6Addr>().map_err(|_| invalid())?;
@@ -62,6 +74,12 @@ fn stun_server(url: &str) -> io::Result<Option<SocketAddr>> {
 // never trickled. libjuice can still verify peer-reflexive checks with the
 // signed credentials. Keep only addresses that the signaling parser accepts.
 fn snapshot(raw: &str) -> io::Result<(String, Vec<SocketAddr>)> {
+    gather_description(raw, false)
+}
+
+// Filter before applying the candidate count limit. Even if a native library
+// includes private addresses or related addresses, none leave the TURN client.
+fn gather_description(raw: &str, relay_only: bool) -> io::Result<(String, Vec<SocketAddr>)> {
     let mut sdp = String::new();
     let mut hosts = Vec::new();
     let mut seen = Vec::new();
@@ -86,12 +104,13 @@ fn snapshot(raw: &str) -> io::Result<(String, Vec<SocketAddr>)> {
         if !valid_candidate(addr) || seen.contains(&addr) {
             continue;
         }
-        let suffix = match *kind {
-            "host" => {
+        let suffix = match (*kind, relay_only) {
+            ("host", false) => {
                 hosts.push(addr);
                 "host"
             }
-            "srflx" => "srflx raddr 0.0.0.0 rport 0",
+            ("srflx", false) => "srflx raddr 0.0.0.0 rport 0",
+            ("relay", true) => "relay raddr 0.0.0.0 rport 0",
             _ => continue,
         };
         seen.push(addr);
@@ -100,7 +119,9 @@ fn snapshot(raw: &str) -> io::Result<(String, Vec<SocketAddr>)> {
         ));
     }
     sdp.push_str("a=end-of-candidates\r\na=ice-options:ice2\r\n");
-    candidates(&sdp).map_err(io::Error::other)?;
+    if !relay_only {
+        candidates(&sdp).map_err(io::Error::other)?;
+    }
     Ok((sdp, hosts))
 }
 
@@ -115,13 +136,60 @@ impl Agent {
         Self::start(Some(verified), stun_server(stun)?)
     }
 
+    /// Only the client holds its personal TURN credentials. No direct
+    /// candidate pair, alternate STUN server or unsigned fallback is allowed.
+    pub fn offer_turn(url: &str, username: &str, password: &str) -> io::Result<Self> {
+        if [username, password]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 255 || s.chars().any(char::is_control))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let server = resolve(url, "turn:")?
+            .filter(|s| {
+                s.is_ipv4()
+                    && !s.ip().is_unspecified()
+                    && !s.ip().is_multicast()
+                    && s.ip() != std::net::Ipv4Addr::BROADCAST
+            })
+            .ok_or_else(|| io::Error::other("TURN/UDP IPv4 endpoint unavailable"))?;
+        let pending = Pending::turn(server, username, password)?;
+        let raw = pending.gather(Duration::from_secs(4))?;
+        let (sdp, hosts) = gather_description(&raw, true)?;
+        let relay =
+            relay_candidate(&sdp).map_err(|_| io::Error::other("TURN allocation unavailable"))?;
+        Ok(Self {
+            pending,
+            sdp,
+            hosts,
+            route: Route::LocalRelay(relay),
+        })
+    }
+
+    /// Gather the host side for this signed, single allocation. STUN may
+    /// discover a mapped host address for the client's TURN permission.
+    pub fn answer_turn(verified: &str, stun: &str) -> io::Result<Self> {
+        let relay = relay_candidate(verified).map_err(io::Error::other)?;
+        let pending = Pending::relay_answer(verified, stun_server(stun)?)?;
+        Self::from_host_candidates(pending, Route::RemoteRelay(relay))
+    }
+
+    pub fn is_turn(&self) -> bool {
+        !matches!(self.route, Route::Direct)
+    }
+
     fn start(offer: Option<&str>, stun: Option<SocketAddr>) -> io::Result<Self> {
         let pending = Pending::start(offer, false, stun)?;
+        Self::from_host_candidates(pending, Route::Direct)
+    }
+
+    fn from_host_candidates(pending: Pending, route: Route) -> io::Result<Self> {
         let (sdp, hosts) = snapshot(&pending.gather(Duration::from_millis(1200))?)?;
         Ok(Self {
             pending,
             sdp,
             hosts,
+            route,
         })
     }
 
@@ -130,7 +198,14 @@ impl Agent {
     }
 
     pub async fn nominate(self, verified_remote: &str) -> io::Result<Arc<Nominated>> {
-        candidates(verified_remote).map_err(io::Error::other)?;
+        match self.route {
+            Route::RemoteRelay(_) => {
+                relay_candidate(verified_remote).map_err(io::Error::other)?;
+            }
+            _ => {
+                candidates(verified_remote).map_err(io::Error::other)?;
+            }
+        }
         self.pending
             .nominate(verified_remote, |advertised, peer| {
                 // A NAT can map a new port specifically for this peer. libjuice
@@ -139,6 +214,8 @@ impl Agent {
                     || !valid_candidate(peer)
                     || advertised == peer
                     || advertised.is_ipv4() != peer.is_ipv4()
+                    || matches!(self.route, Route::LocalRelay(r) if r != advertised)
+                    || matches!(self.route, Route::RemoteRelay(r) if r != peer)
                 {
                     return Err(io::Error::other("invalid nominated ICE addresses"));
                 }
@@ -182,6 +259,48 @@ mod tests {
             assert!(stun_server(invalid).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn turn_rejects_invalid_local_settings_without_contacting_a_service() {
+        for url in [
+            "stun:127.0.0.1:3478",
+            "turn:127.0.0.1:0",
+            "turn:user@127.0.0.1",
+            "turn:[::1]:3478",
+            "turn:0.0.0.0",
+            "turn:224.0.0.1",
+            "turn:255.255.255.255",
+            "turn:127.0.0.1?transport=tcp",
+        ] {
+            assert!(Agent::offer_turn(url, "test", "secret").is_err());
+        }
+        for invalid in ["", "abc\0", "\r\n", &"z".repeat(256)] {
+            assert!(Agent::offer_turn("turn:127.0.0.1", invalid, "ok").is_err());
+            assert!(Agent::offer_turn("turn:127.0.0.1", "ok", invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn turn_snapshot_removes_local_and_related_addresses_and_never_substitutes_direct() {
+        let raw = concat!(
+            "a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuv\r\n",
+            "a=candidate:1 1 UDP 123 10.0.0.2 45000 typ host\r\n",
+            "a=candidate:2 1 UDP 123 192.0.2.2 45001 typ srflx raddr 0.0.0.0 rport 0\r\n",
+        );
+        let (none, _) = gather_description(raw, true).unwrap();
+        assert!(relay_candidate(&none).is_err());
+        let mixed = format!(
+            "{raw}a=candidate:3 1 UDP 9 192.0.2.3 45002 typ relay raddr 10.0.0.2 rport 45000\r\n"
+        );
+        let (sdp, hosts) = gather_description(&mixed, true).unwrap();
+        assert!(hosts.is_empty());
+        assert!(!sdp.contains("10.0.0.2") && !sdp.contains("192.0.2.2"));
+        assert_eq!(
+            relay_candidate(&sdp).unwrap(),
+            "192.0.2.3:45002".parse().unwrap()
+        );
+        assert!(!snapshot(&mixed).unwrap().0.contains("typ relay"));
     }
 
     #[test]

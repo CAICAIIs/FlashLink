@@ -7,7 +7,7 @@ mod ice;
 pub use diagnostics::native_event;
 
 use crate::lan::{SessionControls, SessionListener};
-use crate::wan_http::{Coordinator, OfferResponse, WaitSocket};
+use crate::wan_http::{Coordinator, OfferResponse, PairedCapabilities, WaitSocket};
 use diagnostics::Trace;
 use flashlink_wan_signaling::transport::{is_plain, Negotiation};
 use flashlink_wan_signaling::{
@@ -418,7 +418,7 @@ impl Session {
                         .is_ok_and(|route| route.trim() == "relay");
                 status.add_session(ready, relayed, mapping.as_deref());
             }
-            Backend::Quic(_) => status.add_session(ready, false, Some("unneeded")),
+            Backend::Quic(bridge) => bridge.add_status(status, ready),
         }
     }
 }
@@ -502,7 +502,7 @@ impl NativeBridge {
 }
 
 enum Event {
-    Discovered(bool),
+    Discovered(PairedCapabilities),
     Reply(Reply),
 }
 
@@ -512,12 +512,17 @@ fn presence(
     turn: bool,
     direct_ready: bool,
     ice: bool,
-    discovered: Option<bool>,
+    discovered: Option<PairedCapabilities>,
 ) -> Option<Operation> {
-    if ice && discovered? {
+    if ice && discovered?.ice {
+        // The relay registration also advertises direct ICE and client TURN.
+        // It needs all three capabilities and the local ICE endpoint.
+        if turn && discovered?.relay {
+            return Some(Operation::PollTurnQuicRelay);
+        }
         return Some(Operation::ice_presence(turn));
     }
-    let supported = direct_ready && discovered?;
+    let supported = direct_ready && discovered?.direct;
     Some(Operation::presence(turn, supported))
 }
 
@@ -731,17 +736,12 @@ fn exchange(
 
 // The GET cannot stall revocation or sign a stale roster after host shutdown.
 // Only the supervisor holds the identity and decides which poll to submit.
-fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>, ice: bool) -> io::Result<()> {
+fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>) -> io::Result<()> {
     let (server, output) = (server.clone(), output.clone());
     thread::Builder::new()
         .name("FlashLink WAN capabilities".into())
         .spawn(move || {
-            let result = if ice {
-                server.supports_quic_ice()
-            } else {
-                server.supports_paired_transport_v2()
-            };
-            let event = match result {
+            let event = match server.paired_capabilities() {
                 Ok(supported) => Event::Discovered(supported),
                 Err(error) => Event::Reply(Reply {
                     source: Source::Exchange,
@@ -1173,12 +1173,12 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             }
             #[cfg(feature = "native-ice")]
-            if flashlink_wan_signaling::ice::parse_offer(&offer.data).is_ok() {
+            if let Some(mode) = ice::Mode::parse(&offer.data) {
                 if let Some(endpoint) = ice
                     .as_ref()
-                    .filter(|_| ice_enabled && event.op.is_some_and(Operation::supports_quic_ice))
+                    .filter(|_| ice_enabled && event.op.is_some_and(|op| mode.supported_by(op)))
                 {
-                    match endpoint.start(offer, &controls, trace.clone()) {
+                    match endpoint.start(offer, mode, &controls, trace.clone()) {
                         Ok(session) => {
                             sessions.insert(offer.session.clone(), session);
                         }
@@ -1280,7 +1280,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     next_poll = now + POLL;
                 }
             } else {
-                discover(&server, &send, use_ice)?;
+                discover(&server, &send)?;
             }
             polling = true;
         }
@@ -1433,22 +1433,47 @@ mod tests {
 
     #[test]
     fn a_single_presence_preserves_turn_and_requires_both_direct_capabilities() {
+        let legacy_service = Some(PairedCapabilities::default());
+        let direct_service = Some(PairedCapabilities {
+            direct: true,
+            ice: true,
+            relay: false,
+        });
+        let new_service = Some(PairedCapabilities {
+            direct: true,
+            ice: true,
+            relay: true,
+        });
+        let relay_alone = Some(PairedCapabilities {
+            relay: true,
+            ..Default::default()
+        });
         for (turn, legacy, direct) in [
             (true, Operation::PollTurn, Operation::PollTurnTransportV2),
             (false, Operation::Poll, Operation::PollTransportV2),
         ] {
             assert_eq!(presence(turn, false, false, None), Some(legacy));
             assert_eq!(presence(turn, true, false, None), None);
-            assert_eq!(presence(turn, true, false, Some(false)), Some(legacy));
-            assert_eq!(presence(turn, true, false, Some(true)), Some(direct));
+            assert_eq!(presence(turn, true, false, legacy_service), Some(legacy));
+            assert_eq!(presence(turn, true, false, direct_service), Some(direct));
             assert_eq!(presence(turn, false, true, None), None);
-            assert_eq!(presence(turn, false, true, Some(false)), Some(legacy));
+            assert_eq!(presence(turn, false, true, legacy_service), Some(legacy));
             assert_eq!(
-                presence(turn, false, true, Some(true)),
+                presence(turn, false, true, direct_service),
                 Some(Operation::ice_presence(turn))
             );
+            assert_eq!(presence(turn, false, true, relay_alone), Some(legacy));
+            assert_eq!(presence(turn, true, false, new_service), Some(direct));
+            assert_eq!(
+                presence(turn, false, true, new_service),
+                Some(if turn {
+                    Operation::PollTurnQuicRelay
+                } else {
+                    Operation::PollQuicIce
+                })
+            );
             // A positive probe that completes after losing the endpoint cannot enable QUIC.
-            assert_eq!(presence(turn, false, false, Some(true)), Some(legacy));
+            assert_eq!(presence(turn, false, false, direct_service), Some(legacy));
         }
     }
 

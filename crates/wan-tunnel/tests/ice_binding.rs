@@ -2,6 +2,9 @@
 //! Exercise the nominated-socket contract without a native libjuice dependency.
 #[path = "common/identity.rs"]
 mod identity;
+#[cfg(feature = "native-ice")]
+#[path = "ice_binding/turn.rs"]
+mod turn;
 
 use flashlink_wan_signaling::{valid_sdp, Envelope};
 use flashlink_wan_tunnel::{

@@ -12,6 +12,7 @@ pub struct NetworkIce<'a> {
     base: u16,
     client: &'a str,
     host: &'a str,
+    relay: Option<SocketAddr>,
 }
 
 impl<'a> NetworkIce<'a> {
@@ -22,6 +23,26 @@ impl<'a> NetworkIce<'a> {
         host: &str,
         client: &str,
     ) -> Result<&'a str, TunnelError> {
+        Self::check_sender(offer, nonce, host, client)?;
+        ice::parse_offer(&offer.data).map_err(|_| TunnelError::Protocol)
+    }
+
+    pub fn verify_turn_offer(
+        offer: &'a Envelope,
+        nonce: &str,
+        host: &str,
+        client: &str,
+    ) -> Result<&'a str, TunnelError> {
+        Self::check_sender(offer, nonce, host, client)?;
+        ice::parse_turn_offer(&offer.data).map_err(|_| TunnelError::Protocol)
+    }
+
+    fn check_sender(
+        offer: &Envelope,
+        nonce: &str,
+        host: &str,
+        client: &str,
+    ) -> Result<(), TunnelError> {
         if offer.op != "offer" {
             return Err(TunnelError::Protocol);
         }
@@ -35,10 +56,7 @@ impl<'a> NetworkIce<'a> {
         if offer.session != nonce {
             return Err(TunnelError::Binding);
         }
-        offer
-            .verify(unix_time())
-            .map_err(|_| TunnelError::Identity)?;
-        ice::parse_offer(&offer.data).map_err(|_| TunnelError::Protocol)
+        offer.verify(unix_time()).map_err(|_| TunnelError::Identity)
     }
 
     pub fn verify(
@@ -50,15 +68,7 @@ impl<'a> NetworkIce<'a> {
         base: u16,
     ) -> Result<Self, TunnelError> {
         let client_desc = Self::verify_offer(offer, nonce, host, client)?;
-        if answer.op != "answer" {
-            return Err(TunnelError::Protocol);
-        }
-        answer
-            .verify(unix_time())
-            .map_err(|_| TunnelError::Identity)?;
-        if answer.host != host || answer.client != client || answer.session != nonce {
-            return Err(TunnelError::Binding);
-        }
+        Self::check_answer(offer, answer)?;
         let host_desc =
             ice::parse_answer(&offer.data, &answer.data, base).map_err(|_| TunnelError::Binding)?;
         Ok(Self {
@@ -67,7 +77,47 @@ impl<'a> NetworkIce<'a> {
             base,
             client: client_desc,
             host: host_desc,
+            relay: None,
         })
+    }
+
+    pub fn verify_turn(
+        offer: &'a Envelope,
+        answer: &'a Envelope,
+        nonce: &str,
+        host: &str,
+        client: &str,
+        base: u16,
+    ) -> Result<Self, TunnelError> {
+        let client_desc = Self::verify_turn_offer(offer, nonce, host, client)?;
+        Self::check_answer(offer, answer)?;
+        let host_desc = ice::parse_turn_answer(&offer.data, &answer.data, base)
+            .map_err(|_| TunnelError::Binding)?;
+        let relay = ice::relay_candidate(client_desc).map_err(|_| TunnelError::Protocol)?;
+        Ok(Self {
+            offer,
+            answer,
+            base,
+            client: client_desc,
+            host: host_desc,
+            relay: Some(relay),
+        })
+    }
+
+    fn check_answer(offer: &Envelope, answer: &Envelope) -> Result<(), TunnelError> {
+        if answer.op != "answer" {
+            return Err(TunnelError::Protocol);
+        }
+        answer
+            .verify(unix_time())
+            .map_err(|_| TunnelError::Identity)?;
+        if answer.host != offer.host
+            || answer.client != offer.client
+            || answer.session != offer.session
+        {
+            return Err(TunnelError::Binding);
+        }
+        Ok(())
     }
 
     // A peer-reflexive NAT mapping need not have appeared in the initial
@@ -75,11 +125,17 @@ impl<'a> NetworkIce<'a> {
     // destination. The adapter pins the actual pair after ICE authentication.
     fn bind(self, host: SocketAddr, client: SocketAddr) -> Result<PairedSession, TunnelError> {
         let contains = |desc, addr| ice::candidates(desc).is_ok_and(|a| a.contains(&addr));
+        // A host NAT may learn a peer-reflexive port. The TURN allocation
+        // itself must always match the signed client offer on BOTH peers.
+        let bound = match self.relay {
+            Some(relay) => relay == client,
+            None => contains(self.host, host) || contains(self.client, client),
+        };
         if host == client
             || host.is_ipv4() != client.is_ipv4()
             || !ice::valid_candidate(host)
             || !ice::valid_candidate(client)
-            || !(contains(self.host, host) || contains(self.client, client))
+            || !bound
         {
             return Err(TunnelError::Binding);
         }
@@ -105,7 +161,9 @@ impl<'a> NetworkIce<'a> {
         } else {
             return Err(TunnelError::Identity);
         };
-        if agent.description().map_err(|_| TunnelError::Local)? != expected {
+        if agent.is_turn() != self.relay.is_some()
+            || agent.description().map_err(|_| TunnelError::Local)? != expected
+        {
             return Err(TunnelError::Binding);
         }
         let path: std::sync::Arc<dyn crate::NominatedIce> = agent

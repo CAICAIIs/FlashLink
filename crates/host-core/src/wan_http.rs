@@ -334,8 +334,8 @@ impl Coordinator {
         transport_v2_capability(self.request(None))
     }
 
-    pub(crate) fn supports_quic_ice(&self) -> io::Result<bool> {
-        capability(self.request(None), flashlink_wan_signaling::ice::CAPABILITY)
+    pub(crate) fn paired_capabilities(&self) -> io::Result<PairedCapabilities> {
+        paired_capabilities(self.request(None))
     }
 
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
@@ -429,10 +429,18 @@ impl Coordinator {
 }
 
 fn transport_v2_capability(response: io::Result<Option<Vec<u8>>>) -> io::Result<bool> {
-    capability(response, quic::CAPABILITY)
+    Ok(paired_capabilities(response)?.direct)
 }
 
-fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<bool> {
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PairedCapabilities {
+    pub direct: bool,
+    pub ice: bool,
+    pub relay: bool,
+}
+
+fn paired_capabilities(response: io::Result<Option<Vec<u8>>>) -> io::Result<PairedCapabilities> {
+    use flashlink_wan_signaling::ice;
     #[derive(Deserialize)]
     struct Capabilities {
         protocol: u8,
@@ -446,7 +454,7 @@ fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<b
     };
     let body = match response {
         // Only the fixed capabilities URL on a pinned pre-v1.3 service may be missing.
-        Err(e) if http_status(&e) == Some(404) => return Ok(false),
+        Err(e) if http_status(&e) == Some(404) => return Ok(PairedCapabilities::default()),
         other => other?.ok_or_else(invalid)?,
     };
     if body.len() > 8192 {
@@ -466,7 +474,12 @@ fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<b
     {
         return Err(invalid());
     }
-    Ok(caps.capabilities.iter().any(|v| v == name))
+    let has = |name| caps.capabilities.iter().any(|v| v == name);
+    Ok(PairedCapabilities {
+        direct: has(quic::CAPABILITY),
+        ice: has(ice::CAPABILITY),
+        relay: has(ice::TURN_CAPABILITY),
+    })
 }
 
 struct SignalResponse {
@@ -676,22 +689,20 @@ mod tests {
     }
 
     #[test]
-    fn new_ice_capability_never_enables_a_fixed_udp_poll_or_vice_versa() {
+    fn service_capabilities_are_independent_and_read_in_one_response() {
         use flashlink_wan_signaling::ice;
-        for (name, other) in [
-            (quic::CAPABILITY, ice::CAPABILITY),
-            (ice::CAPABILITY, quic::CAPABILITY),
+        for (name, direct, ice, relay) in [
+            (quic::CAPABILITY, true, false, false),
+            (ice::CAPABILITY, false, true, false),
+            (ice::TURN_CAPABILITY, false, false, true),
         ] {
-            let response = || {
-                Ok(Some(
-                    format!(r#"{{"protocol":2,"capabilities":["{name}"]}}"#).into_bytes(),
-                ))
-            };
-            assert!(capability(response(), name).unwrap());
-            assert!(!capability(response(), other).unwrap());
+            let payload = format!(r#"{{"protocol":2,"capabilities":["{name}"]}}"#);
+            assert_eq!(
+                paired_capabilities(Ok(Some(payload.into_bytes()))).unwrap(),
+                PairedCapabilities { direct, ice, relay }
+            );
         }
     }
-
     #[test]
     fn only_authenticated_legacy_capabilities_allow_an_old_poll() {
         let status = |n| transport_v2_capability(Err(io::Error::other(HttpStatus(n))));

@@ -262,6 +262,31 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOffer(
 }
 
 #[cfg(feature = "native-ice")]
+fn gather(
+    id: jlong,
+    start: impl FnOnce() -> Option<flashlink_wan_tunnel::ice_agent::Agent>,
+) -> Option<String> {
+    let attempt = lookup(id)?;
+    let mut phase = attempt.phase.lock().ok()?;
+    if !matches!(*phase, Phase::Reserved) || *attempt.stop.borrow() {
+        return None;
+    }
+    let agent = start()?;
+    let description = agent.description().ok()?;
+    let data = if agent.is_turn() {
+        flashlink_wan_tunnel::ice_signaling::turn_offer_data(&description)
+    } else {
+        flashlink_wan_tunnel::ice_signaling::offer_data(&description)
+    }
+    .ok()?;
+    if *attempt.stop.borrow() {
+        return None;
+    }
+    *phase = Phase::Gathered(agent);
+    Some(data)
+}
+
+#[cfg(feature = "native-ice")]
 #[no_mangle]
 pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOffer(
     mut env: JNIEnv,
@@ -269,23 +294,46 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOffer(
     id: jlong,
     stun: JString,
 ) -> jstring {
-    let mut prepare = || {
-        let attempt = lookup(id)?;
-        let mut phase = attempt.phase.lock().ok()?;
-        if !matches!(*phase, Phase::Reserved) || *attempt.stop.borrow() {
-            return None;
-        }
+    let offer = gather(id, || {
         let stun: String = env.get_string(&stun).ok()?.into();
-        let agent = flashlink_wan_tunnel::ice_agent::Agent::offer(&stun).ok()?;
-        let data =
-            flashlink_wan_tunnel::ice_signaling::offer_data(&agent.description().ok()?).ok()?;
-        if *attempt.stop.borrow() {
-            return None;
-        }
-        *phase = Phase::Gathered(agent);
-        Some(data)
-    };
-    match prepare() {
+        flashlink_wan_tunnel::ice_agent::Agent::offer(&stun).ok()
+    });
+    match offer {
+        Some(data) => java_string(&mut env, &data),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(not(feature = "native-ice"))]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_turnOffer(
+    _: JNIEnv,
+    _: JClass,
+    _: jlong,
+    _: JString,
+    _: JString,
+    _: JString,
+) -> jstring {
+    std::ptr::null_mut()
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_turnOffer(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    url: JString,
+    username: JString,
+    password: JString,
+) -> jstring {
+    let offer = gather(id, || {
+        let url: String = env.get_string(&url).ok()?.into();
+        let username: String = env.get_string(&username).ok()?.into();
+        let password: String = env.get_string(&password).ok()?.into();
+        flashlink_wan_tunnel::ice_agent::Agent::offer_turn(&url, &username, &password).ok()
+    });
+    match offer {
         Some(data) => java_string(&mut env, &data),
         None => std::ptr::null_mut(),
     }
@@ -318,19 +366,18 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
         let host = read(&host_pin)?;
         let base = u16::try_from(base).map_err(|_| TunnelError::Local)?;
         let identity = identity(&mut env, cert, signer)?;
-        let pair = flashlink_wan_tunnel::NetworkIce::verify(
-            &offer,
-            &answer,
-            &nonce,
-            &host,
-            identity.fingerprint(),
-            base,
-        )?;
         let nomination_ms = &attempt.nomination_ms;
         attempt.run(|phase| async move {
             let Phase::Gathered(agent) = phase else {
                 return Err(TunnelError::Closed);
             };
+            // The local gather policy fixes the permitted signed dialect.
+            let verify = if agent.is_turn() {
+                flashlink_wan_tunnel::NetworkIce::verify_turn
+            } else {
+                flashlink_wan_tunnel::NetworkIce::verify
+            };
+            let pair = verify(&offer, &answer, &nonce, &host, identity.fingerprint(), base)?;
             let started = std::time::Instant::now();
             let (session, path) = pair.nominate(agent, &identity).await?;
             nomination_ms.store(

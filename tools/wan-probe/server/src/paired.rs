@@ -43,10 +43,14 @@ enum Description {
     },
     DirectQuic,
     IceQuic,
+    RelayQuic,
 }
 
 impl Description {
     fn from_offer(data: &str, registration: Operation) -> Result<Self, StatusCode> {
+        if registration.supports_quic_relay() && ice::parse_turn_offer(data).is_ok() {
+            return Ok(Self::RelayQuic);
+        }
         if registration.supports_quic_ice() && ice::parse_offer(data).is_ok() {
             return Ok(Self::IceQuic);
         }
@@ -74,6 +78,7 @@ impl Description {
             Self::Bridge { client_turn, .. } => !client_turn || registration.supports_client_turn(),
             Self::DirectQuic => registration.supports_transport_v2(),
             Self::IceQuic => registration.supports_quic_ice(),
+            Self::RelayQuic => registration.supports_quic_relay(),
         }
     }
 
@@ -84,6 +89,7 @@ impl Description {
             }
             Self::DirectQuic => quic::parse_answer(data).is_ok_and(|(_, port)| port == base),
             Self::IceQuic => ice::parse_answer(offer, data, base).is_ok(),
+            Self::RelayQuic => ice::parse_turn_answer(offer, data, base).is_ok(),
         };
         valid.then_some(()).ok_or(StatusCode::BAD_REQUEST)
     }
@@ -241,6 +247,9 @@ impl Directory {
             }
             if host.registration.supports_quic_ice() {
                 response["pairedQuicIceV1"] = true.into();
+            }
+            if host.registration.supports_quic_relay() {
+                response["pairedQuicIceTurnV1"] = true.into();
             }
             if host.registration.supports_client_turn() {
                 response["relaySupported"] = true.into();
@@ -699,6 +708,44 @@ mod tests {
         d.exchange(fresh.clone(), now, 102).unwrap();
         assert_eq!(d.finish_wait(&request, now, 102), Ok(None));
         assert_eq!(d.exchange(poll(103), now, 103), json(&fresh));
+    }
+
+    #[test]
+    fn withdrawing_quic_relay_retires_its_rooms_but_preserves_direct_ice() {
+        let now = Instant::now();
+        let mut d = Directory::default();
+        let registration = |time, op: Operation| Envelope {
+            op: op.as_str().into(),
+            ..poll(time)
+        };
+        let ice = Operation::PollTurnQuicIce;
+        let relay = Operation::PollTurnQuicRelay;
+        let desc = "a=ice-ufrag:Abcd\r\na=ice-pwd:0123456789abcdefghij+/\r\n\
+            a=candidate:1 1 UDP 1 192.0.2.1 45000 typ relay raddr 0.0.0.0 rport 0\r\n\
+            a=end-of-candidates\r\na=ice-options:ice2\r\n";
+        let offer = msg("offer", 101, &ice::turn_offer_data(desc).unwrap());
+        d.exchange(registration(100, ice), now, 100).unwrap();
+        assert_eq!(
+            d.exchange(offer.clone(), now, 101),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        d.exchange(registration(101, relay), now, 101).unwrap();
+        let OfferWait::Pending(mut rx) = d.begin_wait(&wait(101), now, 101).unwrap() else {
+            panic!()
+        };
+        d.exchange(offer.clone(), now, 101).unwrap();
+        assert_eq!(rx.try_recv(), Ok(()));
+        let direct_desc = desc.replace("relay raddr 0.0.0.0 rport 0", "host");
+        let direct = Envelope {
+            session: "2".repeat(32),
+            ..msg("offer", 101, &ice::offer_data(&direct_desc).unwrap())
+        };
+        d.exchange(direct.clone(), now, 101).unwrap();
+        assert_eq!(d.exchange(registration(102, ice), now, 102), json(&direct));
+        assert_eq!(d.finish_wait(&wait(101), now, 102), Ok(None));
+        assert_eq!(d.exchange(registration(103, relay), now, 103), Ok(None));
+        assert_eq!(d.exchange(offer, now, 103), Err(StatusCode::NOT_FOUND));
+        assert_eq!(d.exchange(direct, now, 103), Ok(None));
     }
 
     #[test]

@@ -428,7 +428,7 @@ public final class FlashLinkGame extends Game {
     static int maxStreamPacketSizeForPath(String quicPath) {
         // ICE caps QUIC UDP payloads at 1200. Leave space for QUIC, the
         // tunnel route byte and RTP even when Android sees loopback as LAN.
-        return "ice_direct".equals(quicPath) ? 1024 : DEFAULT_STREAM_PACKET_SIZE;
+        return "ice_direct".equals(quicPath) || "personal_turn".equals(quicPath) ? 1024 : DEFAULT_STREAM_PACKET_SIZE;
     }
 
     @Override protected int maxStreamPacketSize() {

@@ -11,31 +11,32 @@ import java.util.LinkedHashMap;
 
 /** Per-pair local policy. Only debug builds accept a forced comparison. */
 final class FlashLinkQuicExperiment {
-    private enum Mode { AUTO, DIRECT, BRIDGE, ICE }
+    private enum Mode { AUTO, DIRECT, BRIDGE, ICE, TURN }
 
     final InetSocketAddress endpoint; // only direct UDP uses a preconfigured destination
     final boolean automatic;
     final boolean ice;
+    final FlashLinkQuicDescription.Wire wire;
 
     private FlashLinkQuicExperiment(Mode mode, InetSocketAddress endpoint) {
         this.endpoint = endpoint;
         automatic = mode == Mode.AUTO;
-        ice = mode == Mode.ICE;
+        wire = mode == Mode.TURN ? FlashLinkQuicDescription.Wire.TURN
+                : mode == Mode.ICE ? FlashLinkQuicDescription.Wire.ICE : FlashLinkQuicDescription.Wire.DIRECT;
+        ice = wire != FlashLinkQuicDescription.Wire.DIRECT;
     }
 
     static FlashLinkQuicExperiment choose(File files, boolean debug, String pairedPin,
                                           FlashLinkTurn turn, String saved) throws IOException {
-        if (pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")
-                || !FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
+        if (pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")) return null;
         FlashLinkQuicExperiment forced = load(files, debug, pairedPin, turn);
-        if (forced != null || saved.isEmpty()) return forced;
+        if (forced != null || saved.isEmpty() || !FlashLinkWanProbe.allowsRoute("direct", turn)) return forced;
         return new FlashLinkQuicExperiment(Mode.AUTO, parse(saved, debug));
     }
 
     static FlashLinkQuicExperiment load(File files, boolean debug, String pairedPin, FlashLinkTurn turn)
             throws IOException {
-        if (!debug || pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")
-                || !FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
+        if (!debug || pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")) return null;
         File file = new File(files, "wan-test-" + pairedPin + ".txt");
         if (!file.exists()) return null;
         byte[] bytes = new byte[128];
@@ -44,10 +45,18 @@ final class FlashLinkQuicExperiment {
             int n;
             while ((n = input.read(bytes, size, bytes.length - size)) > 0) {
                 size += n;
-                if (size == bytes.length) throw new IOException("Oversized WAN test configuration");
+                if (size == bytes.length) {
+                    if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
+                    throw new IOException("Oversized WAN test configuration");
+                }
             }
         }
         String line = new String(bytes, 0, size, StandardCharsets.US_ASCII).replaceFirst("\\r?\\n\\z", "");
+        if (line.equals("quic-ice-turn-v1")) {
+            if (turn == null || !turn.relayOnly) throw new IOException("QUIC TURN test requires relay-only mode");
+            return new FlashLinkQuicExperiment(Mode.TURN, null);
+        }
+        if (!FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
         if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(Mode.BRIDGE, null);
         if (line.equals("quic-ice-v1")) {
             if (turn != null) throw new IOException("QUIC ICE test requires no personal TURN");
@@ -75,6 +84,7 @@ final class FlashLinkQuicExperiment {
     }
 
     String selection() {
+        if (wire == FlashLinkQuicDescription.Wire.TURN) return "quic-ice-turn-v1";
         if (ice) return "quic-ice-v1";
         if (endpoint == null) return "bridge-v1";
         return (automatic ? "auto " : "quic-v2 ") + FlashLinkQuicDescription.endpoint(endpoint);

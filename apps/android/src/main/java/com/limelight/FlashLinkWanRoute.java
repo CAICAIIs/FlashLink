@@ -197,8 +197,12 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         if (!policy.automatic && !BuildConfig.DEBUG)
             throw new Rejected("此版本不支持强制 QUIC 测试。", null);
-        if (policy.ice && turn != null)
-            throw new Rejected("QUIC ICE 测试不能启用自建中继。", null);
+        if (policy.wire == FlashLinkQuicDescription.Wire.TURN) {
+            if (turn == null || !turn.relayOnly)
+                throw new Rejected("QUIC 中继测试需要配置个人 TURN 并启用始终使用中继。", null);
+        } else if (policy.ice && turn != null) {
+            throw new Rejected("QUIC ICE 直连测试不能启用自建中继。", null);
+        }
 
         long now = SystemClock.elapsedRealtime();
         // One overall setup budget across both transports. Recovery may be shorter.
@@ -212,7 +216,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         configure(config, true);
         progress.accept("正在查找电脑…");
         JSONObject location = exchange("locate", "");
-        String unsupported = availability(location, policy.ice);
+        String unsupported = availability(location, policy.wire);
         if (unsupported != null) {
             diagnostic.mark(unsupported);
             if (policy.automatic) {
@@ -223,10 +227,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
             if (!policy.ice && "quic_description_host_unavailable".equals(unsupported)
                     && recovery.retryRegistration(SystemClock.elapsedRealtime(), closed))
                 throw new Failure("等待电脑重新注册 QUIC 直连端点。", null);
-            throw new Rejected("当前信令服务或电脑不支持 QUIC 直连测试。", null);
+            throw new Rejected("当前信令服务或电脑不支持所选的 QUIC 测试。", null);
         }
         recovery.located();
-        ComputerDetails.AddressTuple address = openQuic(policy, location, config.stun, progress);
+        ComputerDetails.AddressTuple address = openQuic(policy, location, config.stun, turn, progress);
         if (address != null) return new Opened(this, address);
 
         checkOpen();
@@ -246,20 +250,23 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return network == null ? 0 : network.getNetworkHandle();
     }
 
-    private String availability(JSONObject location, boolean ice) throws Exception {
+    private String availability(JSONObject location, FlashLinkQuicDescription.Wire wire) throws Exception {
         try {
-            String flag = ice ? "pairedQuicIceV1" : "pairedTransportV2";
-            if (!FlashLinkQuicDescription.hostSupports(location.opt(flag), location.opt("base")))
+            if (!FlashLinkQuicDescription.hostSupports(location.opt(wire.flag), location.opt("base")))
+                return "quic_description_host_unavailable";
+            if (wire == FlashLinkQuicDescription.Wire.TURN && (!Boolean.TRUE.equals(location.opt("clientTurnSupported"))
+                    || !Boolean.TRUE.equals(location.opt("relaySupported"))))
                 return "quic_description_host_unavailable";
             JSONObject service = request("capabilities", null);
-            return service == null || !supportsQuicDescriptions(service, ice)
+            return service == null || !supportsQuicDescriptions(service, wire)
                     ? "quic_description_service_unavailable" : null;
         } catch (IllegalArgumentException | org.json.JSONException invalid) {
             throw new Rejected("跨网服务或电脑返回了无效的传输能力。", invalid);
         }
     }
 
-    private QuicTranscript negotiateQuic(JSONObject location, String trusted, String description) throws Exception {
+    private QuicTranscript negotiateQuic(JSONObject location, String trusted, String description,
+                                          FlashLinkQuicDescription.Wire wire) throws Exception {
         try {
             JSONObject offer = signedRequest("offer", description);
             request("offer", offer);
@@ -273,7 +280,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             String reply = verifiedAnswer(answer);
             String hash = dataHash(description);
             int base = location.getInt("base");
-            if (trusted == null) FlashLinkQuicDescription.checkIceAnswer(reply, hash, base);
+            if (trusted == null) FlashLinkQuicDescription.checkIceAnswer(reply, hash, base, wire);
             else FlashLinkQuicDescription.checkAnswer(reply, hash, trusted, base);
             checkOpen();
             diagnostic.mark("quic_description_verified");
@@ -285,7 +292,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     // A null result is reserved for a sent Initial with no incoming datagram.
     private ComputerDetails.AddressTuple openQuic(FlashLinkQuicExperiment policy, JSONObject location, String stun,
-                                                  Consumer<String> onProgress) throws Exception {
+                                                  FlashLinkTurn turn, Consumer<String> onProgress) throws Exception {
         try {
             String trusted = policy.ice ? null : FlashLinkQuicDescription.endpoint(policy.endpoint);
             X509Certificate cert = identity.getClientCertificate();
@@ -298,14 +305,27 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 if (quicHandle <= 0) throw new Rejected("已有 QUIC 连接正在运行。", null);
             }
             onProgress.accept("正在验证已配对电脑的 QUIC 连接信息…");
-            String description = policy.ice ? FlashLinkQuicTunnel.iceOffer(quicHandle, stun)
-                    : FlashLinkQuicDescription.OFFER;
+            boolean relay = policy.wire == FlashLinkQuicDescription.Wire.TURN;
+            String description;
+            if (relay) {
+                diagnostic.mark("relay_required");
+                description = FlashLinkQuicTunnel.turnOffer(quicHandle, "turn:" + turn.address(),
+                        turn.username, turn.password);
+            } else {
+                description = policy.ice ? FlashLinkQuicTunnel.iceOffer(quicHandle, stun)
+                        : FlashLinkQuicDescription.OFFER;
+            }
+            checkOpen();
             if (description == null) {
+                if (relay) {
+                    diagnostic.mark("quic_turn_gather_failed");
+                    throw new Rejected("无法获取个人 TURN 中继地址，请检查测试组件、账号和网络设置。", null);
+                }
                 diagnostic.mark("quic_ice_gather_failed");
                 throw new Rejected("无法收集 QUIC 直连地址，请检查调试组件和网络设置。", null);
             }
-            QuicTranscript pair = negotiateQuic(location, trusted, description);
-            onProgress.accept("正在建立 QUIC 直连…");
+            QuicTranscript pair = negotiateQuic(location, trusted, description, policy.wire);
+            onProgress.accept(relay ? "正在通过个人中继建立 QUIC 连接…" : "正在建立 QUIC 直连…");
             String error = policy.ice
                     ? FlashLinkQuicTunnel.connectIce(quicHandle, pair.offer, pair.answer, pair.session, host,
                             pair.base, cert.getEncoded(), signer)
@@ -328,8 +348,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     int elapsed = FlashLinkQuicTunnel.iceNominationMillis(quicHandle);
                     if (elapsed >= 0) diagnostic.mark("ice_nomination_ms=" + elapsed);
                 }
-                quicPath = policy.ice ? "ice_direct" : "direct_udp";
-                selectedRoute = "QUIC 直连";
+                quicPath = policy.wire.path;
+                selectedRoute = relay ? "QUIC 个人中继" : "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=none");
                 return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);
             }
@@ -355,11 +375,12 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return !closed && (!usingQuic() || quicStats().startsWith("state=ready"));
     }
 
-    private static boolean supportsQuicDescriptions(JSONObject service, boolean ice) throws org.json.JSONException {
+    private static boolean supportsQuicDescriptions(JSONObject service, FlashLinkQuicDescription.Wire wire)
+            throws org.json.JSONException {
         JSONArray list = service.getJSONArray("capabilities");
         Object[] names = new Object[list.length()];
         for (int i = 0; i < names.length; i++) names[i] = list.get(i);
-        return FlashLinkQuicDescription.supports(service.opt("protocol"), names, ice);
+        return FlashLinkQuicDescription.supports(service.opt("protocol"), names, wire);
     }
 
     // Android JSONObject accepts duplicate keys and trailing input by default.

@@ -185,6 +185,7 @@ impl Coordinator {
             | Operation::PollTurnTransportV2
             | Operation::PollQuicIce
             | Operation::PollTurnQuicIce
+            | Operation::PollTurnQuicRelay
             | Operation::WaitOffer => {
                 if self.paired.lock().unwrap().knows_host(&message.host) {
                     0
@@ -476,6 +477,7 @@ mod tests {
                 "poll-turn-transport-v2",
                 "poll-quic-ice",
                 "poll-turn-quic-ice",
+                "poll-turn-quic-relay",
             ] {
                 presence.op = op.into();
                 assert_eq!(service.operation_cost(&presence, now), expected);

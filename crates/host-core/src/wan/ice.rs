@@ -2,7 +2,7 @@
 //! Paired ICE/QUIC only. Gathering cannot stall the roster supervisor and
 //! the signing identity never leaves that supervisor.
 use super::{direct, Backend, BridgePurpose, Session, SessionControls, Trace};
-use flashlink_wan_signaling::{fingerprint, ice, Envelope};
+use flashlink_wan_signaling::{fingerprint, ice, Envelope, Operation};
 use flashlink_wan_tunnel::{
     ice_agent::Agent, parse_fingerprint, HostBridge, HostBridgeConfig, Identity, NetworkIce,
     TransportTuning, TunnelError,
@@ -14,6 +14,31 @@ use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 const SETUP: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Direct,
+    PersonalTurn,
+}
+
+impl Mode {
+    pub(super) fn parse(data: &str) -> Option<Self> {
+        if ice::parse_offer(data).is_ok() {
+            Some(Self::Direct)
+        } else if ice::parse_turn_offer(data).is_ok() {
+            Some(Self::PersonalTurn)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn supported_by(self, op: Operation) -> bool {
+        match self {
+            Self::Direct => op.supports_quic_ice(),
+            Self::PersonalTurn => op.supports_quic_relay(),
+        }
+    }
+}
 
 pub(super) struct Endpoint {
     identity: Arc<Identity>,
@@ -53,12 +78,16 @@ impl Endpoint {
     pub(super) fn start(
         &self,
         offer: &Envelope,
+        mode: Mode,
         controls: &SessionControls,
         trace: Trace,
     ) -> Result<Session, TunnelError> {
         let identity = self.identity.clone();
-        let remote =
-            NetworkIce::verify_offer(offer, &offer.session, identity.fingerprint(), &offer.client)?;
+        let verify_offer = match mode {
+            Mode::Direct => NetworkIce::verify_offer,
+            Mode::PersonalTurn => NetworkIce::verify_turn_offer,
+        };
+        let remote = verify_offer(offer, &offer.session, identity.fingerprint(), &offer.client)?;
         if !controls.paired_clients().enabled().is_ok_and(|clients| {
             clients
                 .iter()
@@ -86,7 +115,10 @@ impl Endpoint {
         std::thread::Builder::new()
             .name("FlashLink ICE gather".into())
             .spawn(move || {
-                let _ = gathered.send(Agent::answer(&remote, &stun));
+                let _ = gathered.send(match mode {
+                    Mode::Direct => Agent::answer(&remote, &stun),
+                    Mode::PersonalTurn => Agent::answer_turn(&remote, &stun),
+                });
             })
             .map_err(|_| TunnelError::Local)?;
         let base = self.base;
@@ -100,13 +132,20 @@ impl Endpoint {
                     .map_err(|_| TunnelError::Cancelled)?
                     .map_err(|_| TunnelError::Network)?;
                 let local = agent.description().map_err(|_| TunnelError::Local)?;
-                let payload = ice::answer_data(&offer.data, &local, base)
-                    .map_err(|_| TunnelError::Protocol)?;
+                let payload = match mode {
+                    Mode::Direct => ice::answer_data(&offer.data, &local, base),
+                    Mode::PersonalTurn => ice::turn_answer_data(&offer.data, &local, base),
+                }
+                .map_err(|_| TunnelError::Protocol)?;
                 generated
                     .send(payload)
                     .map_err(|_| TunnelError::Cancelled)?;
                 let answer = answer.await.map_err(|_| TunnelError::Cancelled)?;
-                let pair = NetworkIce::verify(
+                let verify = match mode {
+                    Mode::Direct => NetworkIce::verify,
+                    Mode::PersonalTurn => NetworkIce::verify_turn,
+                };
+                let pair = verify(
                     &offer,
                     &answer,
                     &offer.session,
@@ -150,12 +189,32 @@ impl Endpoint {
             drain_until: None,
             listener,
             backend: Backend::Quic(Box::new(direct::Bridge::gathering(
-                runtime, permit, pending,
+                runtime, permit, pending, mode,
             ))),
             answered: false,
             posting: false,
             next_post: started,
             answer: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_or_bridge_only_turn_presence_cannot_admit_quic_relay() {
+        for op in [
+            Operation::Poll,
+            Operation::PollTurn,
+            Operation::PollTurnTransportV2,
+            Operation::PollTurnQuicIce,
+        ] {
+            assert!(!Mode::PersonalTurn.supported_by(op));
+        }
+        assert!(Mode::Direct.supported_by(Operation::PollTurnQuicIce));
+        assert!(Mode::Direct.supported_by(Operation::PollTurnQuicRelay));
+        assert!(Mode::PersonalTurn.supported_by(Operation::PollTurnQuicRelay));
     }
 }

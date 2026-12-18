@@ -6,17 +6,10 @@
 #error "The direct ICE transport requires consent freshness"
 #endif
 
-juice_agent_t *ice_lab_start(juice_cb_recv_t receive, void *context, const char *offer,
-                             int loopback, const char *stun, uint16_t port) {
+static juice_agent_t *start(juice_config_t config, juice_cb_recv_t receive,
+                            void *context, const char *offer) {
     // Native diagnostics can contain SDP credentials.
     juice_set_log_level(JUICE_LOG_LEVEL_NONE);
-    juice_config_t config = {0};
-    if (loopback) {
-        config.bind_address = "127.0.0.1";
-    } else {
-        config.stun_server_host = stun;
-        config.stun_server_port = port;
-    }
     config.pin_nominated_pair = true;
     config.concurrency_mode = JUICE_CONCURRENCY_MODE_THREAD;
     config.cb_recv = receive;
@@ -31,6 +24,44 @@ juice_agent_t *ice_lab_start(juice_cb_recv_t receive, void *context, const char 
         return NULL;
     }
     return agent;
+}
+
+juice_agent_t *ice_lab_start(juice_cb_recv_t receive, void *context, const char *offer,
+                             int loopback, const char *stun, uint16_t port) {
+    juice_config_t config = {0};
+    if (loopback) {
+        config.bind_address = "127.0.0.1";
+    } else {
+        config.stun_server_host = stun;
+        config.stun_server_port = port;
+    }
+    return start(config, receive, context, offer);
+}
+
+// The client owns the allocation. juice_create copies all strings. No STUN
+// discovery server is configured and direct pairs are excluded in libjuice.
+juice_agent_t *ice_lab_turn_start(juice_cb_recv_t receive, void *context, const char *turn_ip,
+                                  uint16_t port, const char *username, const char *password) {
+    if (!turn_ip || !*turn_ip || !port || !username || !*username || !password || !*password)
+        return NULL;
+    juice_turn_server_t server = {turn_ip, username, password, port};
+    juice_config_t config = {0};
+    config.relay_only = true;
+    config.turn_servers = &server;
+    config.turn_servers_count = 1;
+    return start(config, receive, context, NULL);
+}
+
+// The host needs only its own candidates and the signed relay address.
+juice_agent_t *ice_lab_relay_answer(juice_cb_recv_t receive, void *context, const char *offer,
+                                   const char *stun, uint16_t port) {
+    if (!offer)
+        return NULL;
+    juice_config_t config = {0};
+    config.require_remote_relay = true;
+    config.stun_server_host = stun;
+    config.stun_server_port = port;
+    return start(config, receive, context, offer);
 }
 
 int ice_lab_status(juice_agent_t *agent, char *local, char *peer, size_t capacity) {

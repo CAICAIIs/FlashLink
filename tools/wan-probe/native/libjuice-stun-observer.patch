@@ -31,19 +31,20 @@
  }
 --- a/include/juice/juice.h
 +++ b/include/juice/juice.h
-@@ -115,6 +115,12 @@
- 	juice_cb_recv_t cb_recv;
+@@ -116,6 +116,13 @@ typedef struct juice_config {
  
  	void *user_ptr;
-+
+ 
 +	// Optional second IPv4 Binding destination, pre-resolved by the caller.
 +	const char *alternate_stun_host;
 +	uint16_t alternate_stun_port;
 +	bool relay_only;
-+	bool pin_nominated_pair; // opt-in for the direct datagram socket
- 
++	bool pin_nominated_pair; // opt-in for the single-peer datagram socket
++	bool require_remote_relay; // only the peer's advertised allocation can be contacted
++
  } juice_config_t;
  
+ JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);
 --- a/src/agent.h
 +++ b/src/agent.h
 @@ -57,8 +57,7 @@
@@ -65,15 +66,17 @@
  #define MAX_HOST_CANDIDATES_COUNT ((ICE_MAX_CANDIDATES_COUNT - MAX_STUN_SERVER_RECORDS_COUNT) / 2)
  #define MAX_PEER_REFLEXIVE_CANDIDATES_COUNT MAX_HOST_CANDIDATES_COUNT
  #define MAX_CANDIDATE_PAIRS_COUNT (ICE_MAX_CANDIDATES_COUNT * (1 + MAX_RELAY_ENTRIES_COUNT))
-@@ -99,6 +98,7 @@
+@@ -99,6 +98,9 @@ typedef enum agent_stun_entry_state {
  } agent_stun_entry_state_t;
  
  typedef struct agent_turn_state {
 +	timediff_t refresh_period; // half the lifetime granted by the server, in ms
++	timestamp_t expires;
++	unsigned int refresh_attempts;
  	turn_map_t map;
  	stun_credentials_t credentials;
  	const char *password;
-@@ -149,6 +149,10 @@
+@@ -149,6 +151,10 @@ struct juice_agent {
  	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
  	timestamp_t nomination_timestamp;
  	bool gathering_done;
@@ -84,7 +87,7 @@
  
  	conn_registry_t *registry;
  	int conn_index;
-@@ -205,7 +209,7 @@
+@@ -205,7 +211,7 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
  int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
                                  agent_stun_entry_t *entry);
  int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entry_t *entry,
@@ -105,7 +108,7 @@
  } ice_candidate_pair_t;
 --- a/src/agent.c
 +++ b/src/agent.c
-@@ -100,6 +100,10 @@
+@@ -100,6 +100,11 @@ juice_agent_t *agent_create(const juice_config_t *config) {
  	agent->config.concurrency_mode = config->concurrency_mode;
  	agent->config.stun_server_host = alloc_string_copy(config->stun_server_host, &alloc_failed);
  	agent->config.stun_server_port = config->stun_server_port;
@@ -113,10 +116,11 @@
 +	agent->config.alternate_stun_port = config->alternate_stun_port;
 +	agent->config.relay_only = config->relay_only;
 +	agent->config.pin_nominated_pair = config->pin_nominated_pair;
++	agent->config.require_remote_relay = config->require_remote_relay;
  	agent->config.bind_address = alloc_string_copy(config->bind_address, &alloc_failed);
  	agent->config.local_port_range_begin = config->local_port_range_begin;
  	agent->config.local_port_range_end = config->local_port_range_end;
-@@ -166,6 +170,17 @@
+@@ -166,6 +171,17 @@ void agent_destroy(juice_agent_t *agent) {
  	}
  
  	if (agent->conn_impl) {
@@ -134,7 +138,7 @@
  		conn_destroy(agent);
  	}
  
-@@ -180,6 +195,7 @@
+@@ -180,6 +196,7 @@ void agent_destroy(juice_agent_t *agent) {
  
  	// Free strings in config
  	free((void *)agent->config.stun_server_host);
@@ -142,12 +146,21 @@
  	for (int i = 0; i < agent->config.turn_servers_count; ++i) {
  		juice_turn_server_t *turn_server = agent->config.turn_servers + i;
  		free((void *)turn_server->host);
-@@ -340,6 +356,24 @@
+@@ -242,7 +259,9 @@ int agent_gather_candidates(juice_agent_t *agent) {
  	}
  
+ 	addr_record_t records[ICE_MAX_CANDIDATES_COUNT - 1];
+-	int records_count = conn_get_addrs(agent, records, ICE_MAX_CANDIDATES_COUNT - 1);
++	// The pinned TURN client never publishes a host or mapped address.
++	int records_count = agent->config.pin_nominated_pair && agent->config.relay_only
++	                        ? 0 : conn_get_addrs(agent, records, ICE_MAX_CANDIDATES_COUNT - 1);
+ 	if (records_count < 0) {
+ 		JLOG_ERROR("Failed to gather local host candidates");
+ 		records_count = 0;
+@@ -342,6 +361,24 @@ int agent_gather_candidates(juice_agent_t *agent) {
  	return 0;
-+}
-+
+ }
+ 
 +static agent_stun_entry_t *register_stun_server(juice_agent_t *agent, const addr_record_t *record,
 +                                                timediff_t delay) {
 +	if (agent->entries_count >= MAX_STUN_ENTRIES_COUNT)
@@ -164,10 +177,12 @@
 +	juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
 +	agent_arm_transmission(agent, entry, delay);
 +	return entry;
- }
- 
++}
++
  int agent_resolve_servers(juice_agent_t *agent) {
-@@ -469,24 +503,22 @@
+ 	conn_lock(agent);
+ 
+@@ -469,26 +506,24 @@ int agent_resolve_servers(juice_agent_t *agent) {
  
  			JLOG_INFO("Using STUN server %s:%s", agent->config.stun_server_host, service);
  
@@ -191,8 +206,8 @@
  		} else {
  			JLOG_ERROR("STUN server address resolution failed");
  		}
-+	}
-+
+ 	}
+ 
 +	if (agent->config.alternate_stun_host) {
 +		addr_record_t record = {0};
 +		struct sockaddr_in *dest = (struct sockaddr_in *)&record.addr;
@@ -202,26 +217,88 @@
 +		record.socktype = SOCK_DGRAM;
 +		if (inet_pton(AF_INET, agent->config.alternate_stun_host, &dest->sin_addr) == 1)
 +			agent->alternate_stun_entry = register_stun_server(agent, &record, STUN_PACING_TIME);
++	}
++
+ 	agent_update_gathering_done(agent);
+ 	conn_unlock(agent);
+ 	conn_interrupt(agent);
+@@ -535,6 +570,12 @@ int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
+ 		return JUICE_ERR_INVALID;
  	}
  
- 	agent_update_gathering_done(agent);
-@@ -852,5 +884,13 @@
++	if (agent->config.require_remote_relay &&
++	    (remote.candidates_count != 1 || remote.candidates[0].type != ICE_CANDIDATE_TYPE_RELAYED)) {
++		conn_unlock(agent);
++		return JUICE_ERR_INVALID;
++	}
++
+ 	if (*agent->remote.ice_ufrag) {
+ 		// There is already a remote description
+ 		if (strcmp(agent->remote.ice_ufrag, remote.ice_ufrag) == 0 &&
+@@ -689,6 +730,8 @@ int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds) {
+ 		return ret;
+ 	}
+ 
++	if (agent->config.pin_nominated_pair && agent->config.relay_only)
++		return -1;
+ 	return agent_direct_send(agent, &selected_entry->record, data, size, ds);
+ }
+ 
+@@ -769,7 +812,9 @@ int agent_get_selected_candidate_pair(juice_agent_t *agent, ice_candidate_t *loc
+                                       ice_candidate_t *remote) {
+ 	conn_lock(agent);
+ 	ice_candidate_pair_t *pair = agent->selected_pair;
+-	if (!pair) {
++	if (!pair || (agent->config.pin_nominated_pair && agent->config.relay_only &&
++	              (!pair->local || pair->local->type != ICE_CANDIDATE_TYPE_RELAYED)) ||
++	    (agent->config.require_remote_relay && pair->remote->type != ICE_CANDIDATE_TYPE_RELAYED)) {
+ 		conn_unlock(agent);
+ 		return -1;
+ 	}
+@@ -798,6 +843,17 @@ int agent_conn_fail(juice_agent_t *agent) {
+ 	return 0;
+ }
+ 
++// Both the remote endpoint and the ingress path must match. In particular,
++// a direct packet from the same peer cannot refresh consent for a relay pair.
++static bool matches_path(const agent_stun_entry_t *entry, const addr_record_t *src,
++                         const addr_record_t *relayed) {
++	if (!addr_record_is_equal(src, &entry->record, true))
++		return false;
++	if (!entry->relay_entry)
++		return !relayed;
++	return relayed && addr_record_is_equal(relayed, &entry->relay_entry->relayed, true);
++}
++
+ int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
+                 const addr_record_t *relayed) {
+ 	JLOG_VERBOSE("Received datagram, size=%d", len);
+@@ -850,6 +906,14 @@ int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t
+ 		break;
+ 
  	case AGENT_STUN_ENTRY_TYPE_CHECK:
 +		// Normal ICE also delivers data from other checked candidates. The
 +		// single-peer QUIC adapter must never label those as the selected peer.
 +		if (agent->config.pin_nominated_pair &&
-+		    (relayed || agent->state != JUICE_STATE_COMPLETED || !entry->pair ||
++		    (agent->state != JUICE_STATE_COMPLETED || !entry->pair ||
 +		     entry != atomic_load(&agent->selected_entry) || !entry->pair->nominated ||
 +		     entry->pair->consent_expiry <= current_timestamp() ||
-+		     !addr_record_is_equal(src, &entry->record, true)))
++		     !matches_path(entry, src, relayed)))
 +			return 0;
  		JLOG_DEBUG("Received application datagram");
  		if (agent->config.cb_recv)
  			agent->config.cb_recv(agent, buf, len, agent->config.user_ptr);
- 		return 0;
-@@ -924,6 +964,16 @@
+@@ -923,7 +987,24 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 	for (int i = 0; i < agent->entries_count; ++i) {
  		agent_stun_entry_t *entry = agent->entries + i;
  
++		const bool pinned_turn = agent->config.pin_nominated_pair && agent->config.relay_only && entry->turn;
++		if (pinned_turn && entry->turn->expires) {
++			if (entry->turn->expires <= now || entry->state == AGENT_STUN_ENTRY_STATE_FAILED)
++				return agent_conn_fail(agent);
++			if (*next_timestamp > entry->turn->expires)
++				*next_timestamp = entry->turn->expires;
++		}
  		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
 +			if (entry->type == AGENT_STUN_ENTRY_TYPE_SERVER && agent->stun_sample_deadline) {
 +				if (now >= agent->stun_sample_deadline) {
@@ -236,7 +313,7 @@
  			if (entry->next_transmission > now)
  				continue;
  
-@@ -962,7 +1012,7 @@
+@@ -962,7 +1043,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
  				int ret;
  				switch (entry->type) {
  				case AGENT_STUN_ENTRY_TYPE_RELAY:
@@ -245,7 +322,17 @@
  					break;
  
  				default:
-@@ -1035,7 +1085,7 @@
+@@ -1026,7 +1107,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 
+ 			JLOG_DEBUG("STUN entry %d: Sending keepalive", i);
+ 
+-			juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++			if (!pinned_turn || !entry->turn->refresh_attempts)
++				juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+ 			entry->transaction_id_expired = false;
+ 
+ 			int ret;
+@@ -1035,7 +1117,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
  				// RFC 8445 5.1.1.4. Keeping Candidates Alive:
  				// Refreshes for allocations are done using the Refresh transaction, as described in
  				// [RFC5766]
@@ -254,7 +341,33 @@
  				break;
  			case AGENT_STUN_ENTRY_TYPE_SERVER:
  				// RFC 8445 5.1.1.4. Keeping Candidates Alive:
-@@ -1135,6 +1185,12 @@
+@@ -1062,6 +1144,22 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 				break;
+ 			}
+ 
++			if (pinned_turn) {
++				// A lost Refresh must not cost the allocation. Retry the same
++				// transaction twice before expiry, even for short grants.
++				// Only an authenticated response can advance the deadline.
++				unsigned int sent = ++entry->turn->refresh_attempts;
++				if (sent < 3) {
++					timediff_t delay = entry->turn->refresh_period / 4;
++					if (delay > MIN_STUN_RETRANSMISSION_TIMEOUT)
++						delay = MIN_STUN_RETRANSMISSION_TIMEOUT;
++					agent_arm_transmission(agent, entry, delay * sent);
++				} else {
++					entry->next_transmission = entry->turn->expires;
++				}
++				continue;
++			}
++
+ 			if (ret < 0) {
+ 				JLOG_WARN("Sending keepalive failed");
+ 				agent_arm_transmission(agent, entry, STUN_KEEPALIVE_PERIOD);
+@@ -1132,6 +1230,12 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 		}
+ 	}
+ 
 +	// Never publish another send target or resume after losing consent.
 +	if (agent->config.pin_nominated_pair &&
 +	    (agent->state == JUICE_STATE_FAILED ||
@@ -264,62 +377,87 @@
  	if (nominated_pair && nominated_pair->state == ICE_CANDIDATE_PAIR_STATE_FAILED) {
  		JLOG_WARN("Lost connectivity");
  		agent_change_state(agent, JUICE_STATE_FAILED);
- 		atomic_store(&agent->selected_entry, NULL); // disallow sending
- 		return 0;
- 	}
-@@ -1207,6 +1263,14 @@
+@@ -1206,8 +1310,26 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 			agent_change_state(agent, JUICE_STATE_CONNECTED);
+ 
  			if (agent->mode == AGENT_MODE_CONTROLLING && !selected_pair->nomination_requested) {
 -				if (pending_count == 0 ||
+-				    (agent->nomination_timestamp && now >= agent->nomination_timestamp)) {
 +				// A newly learned peer-reflexive pair still needs a reverse check.
 +				// Nominating immediately can race that check and lose the QUIC Initial.
 +				// Wait at most two pacing intervals from selection. Consent is still required.
-+				const timestamp_t reverse_deadline =
-+				    agent->nomination_timestamp - NOMINATION_TIMEOUT + 2 * STUN_PACING_TIME;
++				const timestamp_t selected_at = agent->nomination_timestamp - NOMINATION_TIMEOUT;
++				const timestamp_t reverse_deadline = selected_at + 2 * STUN_PACING_TIME;
++				// A forced TURN client has only one allocation. Once this pair
++				// has passed checks in both directions via that allocation, give
++				// higher priority candidates three more pacing slots. The
++				// nomination transaction and consent checks remain mandatory.
++				const bool verified_relay =
++				    agent->config.pin_nominated_pair && agent->config.relay_only &&
++				    selected_pair->local && selected_pair->local->type == ICE_CANDIDATE_TYPE_RELAYED &&
++				    selected_pair->reverse_check_seen;
++				const timestamp_t deadline = verified_relay ? selected_at + 3 * STUN_PACING_TIME
++				                                            : agent->nomination_timestamp;
 +				if (agent->config.pin_nominated_pair && !selected_pair->reverse_check_seen &&
 +				    now < reverse_deadline) {
 +					if (*next_timestamp > reverse_deadline) *next_timestamp = reverse_deadline;
 +				} else if (pending_count == 0 ||
- 				    (agent->nomination_timestamp && now >= agent->nomination_timestamp)) {
++				    (deadline && now >= deadline)) {
  					// Nominate selected
  					JLOG_DEBUG("Requesting pair nomination (controlling)");
  					selected_pair->nomination_requested = true;
-@@ -1367,8 +1431,11 @@
+@@ -1221,9 +1343,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
+ 							break;
+ 						}
+ 					}
+-				} else if (agent->nomination_timestamp &&
+-				           *next_timestamp > agent->nomination_timestamp) {
+-					*next_timestamp = agent->nomination_timestamp;
++				} else if (deadline && *next_timestamp > deadline) {
++					*next_timestamp = deadline;
+ 				}
+ 			}
+ 		}
+@@ -1367,7 +1488,16 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
  			JLOG_WARN("STUN message verification failed");
  			return -1;
  		}
 -		if (agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
--		                                         msg->priority, src)) {
++		// A pinned TURN client will only learn addresses via its own
++		// allocation. Its peer cannot replace the signed relay with a
++		// peer-reflexive address, even with a valid ICE request.
++		if (agent->config.pin_nominated_pair && agent->config.relay_only && !relayed)
++			return -1;
 +		// Only authenticated requests can introduce a new direct peer.
 +		// Indications and error responses bypass the integrity check above.
-+		if ((!agent->config.pin_nominated_pair || msg->msg_class == STUN_CLASS_REQUEST) &&
++		if (!agent->config.require_remote_relay &&
++		    (!agent->config.pin_nominated_pair || msg->msg_class == STUN_CLASS_REQUEST) &&
 +		    agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
-+		                                         msg->priority, src)) {
+ 		                                         msg->priority, src)) {
  			JLOG_WARN("Failed to add remote peer reflexive candidate from STUN message");
  		}
- 	}
-@@ -1381,6 +1448,10 @@
+@@ -1381,6 +1511,9 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
  			JLOG_DEBUG("No STUN entry matching transaction ID, ignoring");
  			return -1;
  		}
 +		// Check the source of every response, including consent renewals.
-+		if (agent->config.pin_nominated_pair &&
-+		    (relayed || !addr_record_is_equal(src, &entry->record, true)))
++		if (agent->config.pin_nominated_pair && !matches_path(entry, src, relayed))
 +			return -1;
  	} else {
  		JLOG_VERBOSE("STUN message is a request or indication, looking for remote address");
  		entry = agent_find_entry_from_record(agent, src, relayed);
-@@ -1518,6 +1589,10 @@
+@@ -1519,6 +1652,10 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
  			JLOG_ERROR("Failed to send STUN Binding response");
  			return -1;
  		}
 +		// This request passed the ICE username and integrity checks.
 +		if (agent->config.pin_nominated_pair && msg->has_ice_controlled &&
-+		    !relayed && addr_record_is_equal(src, &entry->record, true))
++		    matches_path(entry, src, relayed))
 +			pair->reverse_check_seen = true;
  		// Triggered check
  		// RFC 8445: If the state of that pair is Succeeded, nothing further is done. If the state
  		// of that pair is In-Progress, [...] the agent MUST [...] trigger a new connectivity check
-@@ -1536,8 +1611,29 @@
+@@ -1536,8 +1673,29 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
  		JLOG_DEBUG("Received STUN Binding success response from %s",
  		           entry->type == AGENT_STUN_ENTRY_TYPE_CHECK ? "peer" : "server");
  
@@ -350,8 +488,13 @@
  
  		if (entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE) {
  			entry->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
-@@ -1799,6 +1895,10 @@
+@@ -1797,8 +1955,15 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
+ 		return 0;
+ 	}
  
++	if (agent->config.pin_nominated_pair && agent->config.relay_only &&
++	    entry->type == AGENT_STUN_ENTRY_TYPE_CHECK)
++		return -1;
  	// Direct send
  	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
 +	if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && msg_class == STUN_CLASS_REQUEST &&
@@ -361,13 +504,23 @@
  	if (ret < 0) {
  		if (ret == -SENETUNREACH)
  			JLOG_INFO("STUN binding failed: Network unreachable");
-@@ -1830,9 +1930,14 @@
+@@ -1830,9 +1995,24 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
  		JLOG_DEBUG("Received TURN %s success response",
  		           msg->msg_method == STUN_METHOD_ALLOCATE ? "Allocate" : "Refresh");
  
++		if (agent->config.pin_nominated_pair && agent->config.relay_only) {
++			if (!msg->lifetime_set || !msg->lifetime ||
++			    (entry->turn->expires && current_timestamp() >= entry->turn->expires))
++				return agent_conn_fail(agent);
++			// Retire the successful transaction so duplicate replies cannot renew twice.
++			juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++			entry->turn->refresh_attempts = 0;
++		}
 +		if (msg->lifetime_set && msg->lifetime > 0) {
 +			uint32_t granted = msg->lifetime < TURN_LIFETIME / 1000 ? msg->lifetime : TURN_LIFETIME / 1000;
 +			entry->turn->refresh_period = (timediff_t)granted * 500;
++			if (agent->config.pin_nominated_pair && agent->config.relay_only)
++				entry->turn->expires = current_timestamp() + (timediff_t)granted * 1000;
 +		}
  		if (msg->msg_method == STUN_METHOD_REFRESH) {
  			JLOG_DEBUG("TURN refresh successful");
@@ -377,7 +530,40 @@
  			break;
  		}
  
-@@ -1994,7 +2099,7 @@
+@@ -1855,7 +2035,7 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
+ 			agent_arm_keepalive(agent, entry);
+ 		}
+ 
+-		if (msg->mapped.len) {
++		if (msg->mapped.len && !(agent->config.pin_nominated_pair && agent->config.relay_only)) {
+ 			JLOG_VERBOSE("Response has mapped address");
+ 
+ 			if (JLOG_INFO_ENABLED) {
+@@ -1886,6 +2066,13 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
+ 		break;
+ 	}
+ 	case STUN_CLASS_RESP_ERROR: {
++		if (agent->config.pin_nominated_pair && agent->config.relay_only &&
++		    msg->msg_method == STUN_METHOD_REFRESH) {
++			if (msg->error_code != 438 || entry->turn->refresh_attempts >= 3)
++				return agent_conn_fail(agent);
++			// A stale nonce changes the request. Use a fresh transaction ID.
++			juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
++		}
+ 		if (msg->error_code == 401) { // Unauthorized
+ 			JLOG_DEBUG("Got TURN %s Unauthorized response",
+ 			           msg->msg_method == STUN_METHOD_ALLOCATE ? "Allocate" : "Refresh");
+@@ -1944,7 +2131,8 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
+ 			// found, then the client considers the current transaction as failed and reattempts the
+ 			// request with the server specified in the attribute, using the same transport protocol
+ 			// used for the previous request.
+-			if (!msg->alternate_server.len ||
++			// A signed relay-only route is confined to the configured TURN endpoint.
++			if (agent->config.pin_nominated_pair || !msg->alternate_server.len ||
+ 			    addr_record_is_equal(&msg->alternate_server, &entry->record, true)) {
+ 				JLOG_ERROR("Expected alternate server in TURN Allocate 300 Try Alternate response");
+ 				entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+@@ -1994,7 +2182,7 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
  }
  
  int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entry_t *entry,
@@ -386,7 +572,7 @@
  	if (method != STUN_METHOD_ALLOCATE && method != STUN_METHOD_REFRESH)
  		return -1;
  
-@@ -2016,7 +2121,8 @@
+@@ -2016,7 +2204,8 @@ int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entr
  	msg.msg_method = method;
  	memcpy(msg.transaction_id, entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
  
@@ -396,7 +582,7 @@
  
  	// Include allocation attributes in Allocate request only
  	if (method == STUN_METHOD_ALLOCATE) {
-@@ -2525,7 +2631,9 @@
+@@ -2525,7 +2714,9 @@ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // lo
  int agent_add_candidate_pairs_for_remote(juice_agent_t *agent, ice_candidate_t *remote) {
  	// Here is the trick: local non-relayed candidates are undifferentiated for sending.
  	// Therefore, we don't need to match remote candidates with local ones.
@@ -407,7 +593,7 @@
  		return -1;
  
  	// However, we need still to differenciate local relayed candidates
-@@ -2568,7 +2676,9 @@
+@@ -2568,7 +2759,9 @@ void agent_arm_keepalive(juice_agent_t *agent, agent_stun_entry_t *entry) {
  	timediff_t period;
  	switch (entry->type) {
  	case AGENT_STUN_ENTRY_TYPE_RELAY:

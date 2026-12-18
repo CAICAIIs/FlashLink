@@ -152,7 +152,7 @@ impl PairedSession {
         path: Path,
     ) -> Result<Self, TunnelError> {
         // Fixed-width decoded pins, 32 ASCII nonce bytes and two full payload hashes.
-        // Both payloads include the purpose, protocol version and direct-only policy.
+        // Both payloads include the purpose, protocol version and path policy.
         let mut digest = Sha256::new();
         match path {
             Path::Direct(_) => digest.update(b"FlashLink-WAN/2 paired-quic binding 1\0"),

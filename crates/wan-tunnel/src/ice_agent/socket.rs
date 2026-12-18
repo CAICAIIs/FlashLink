@@ -29,6 +29,23 @@ unsafe extern "C" {
         stun: *const c_char,
         port: u16,
     ) -> *mut c_void;
+    #[cfg(feature = "native-ice")]
+    fn ice_lab_turn_start(
+        receive: Receive,
+        context: *mut c_void,
+        server: *const c_char,
+        port: u16,
+        username: *const c_char,
+        password: *const c_char,
+    ) -> *mut c_void;
+    #[cfg(feature = "native-ice")]
+    fn ice_lab_relay_answer(
+        receive: Receive,
+        context: *mut c_void,
+        offer: *const c_char,
+        stun: *const c_char,
+        port: u16,
+    ) -> *mut c_void;
     fn ice_lab_status(
         agent: *mut c_void,
         local: *mut c_char,
@@ -133,22 +150,67 @@ impl Pending {
         loopback: bool,
         stun: Option<SocketAddr>,
     ) -> io::Result<Self> {
-        let offer = offer.map(CString::new).transpose()?;
         let host = stun.map(|a| CString::new(a.ip().to_string())).transpose()?;
-        let (send, recv) = mpsc::channel(512);
-        let ingress = Arc::new(Ingress { send });
-        // SAFETY: libjuice copies the host and parses the description during
-        // this call. The Arc allocation remains stable until juice_destroy.
-        let ptr = unsafe {
+        // SAFETY: libjuice copies the host and parses the description synchronously.
+        Self::create(offer, |context, remote| unsafe {
             ice_lab_start(
                 receive,
-                Arc::as_ptr(&ingress).cast_mut().cast(),
-                offer.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                context,
+                remote,
                 loopback.into(),
                 host.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 stun.map_or(0, |a| a.port()),
             )
-        };
+        })
+    }
+
+    #[cfg(feature = "native-ice")]
+    pub(super) fn turn(server: SocketAddr, username: &str, password: &str) -> io::Result<Self> {
+        let host = CString::new(server.ip().to_string())?;
+        // Do not wrap a NulError containing a credential in a reportable error.
+        let credential = |s: &str| CString::new(s).map_err(|_| io::ErrorKind::InvalidInput);
+        let username = credential(username)?;
+        let password = credential(password)?;
+        // SAFETY: the agent copies the strings before the shim returns.
+        Self::create(None, |context, _| unsafe {
+            ice_lab_turn_start(
+                receive,
+                context,
+                host.as_ptr(),
+                server.port(),
+                username.as_ptr(),
+                password.as_ptr(),
+            )
+        })
+    }
+
+    #[cfg(feature = "native-ice")]
+    pub(super) fn relay_answer(offer: &str, stun: Option<SocketAddr>) -> io::Result<Self> {
+        let host = stun.map(|a| CString::new(a.ip().to_string())).transpose()?;
+        // SAFETY: the agent copies the server and parses the offer during setup.
+        Self::create(Some(offer), |context, remote| unsafe {
+            ice_lab_relay_answer(
+                receive,
+                context,
+                remote,
+                host.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                stun.map_or(0, |a| a.port()),
+            )
+        })
+    }
+
+    fn create(
+        offer: Option<&str>,
+        start: impl FnOnce(*mut c_void, *const c_char) -> *mut c_void,
+    ) -> io::Result<Self> {
+        let offer = offer.map(CString::new).transpose()?;
+        let (send, recv) = mpsc::channel(512);
+        // The Arc allocation remains stable until juice_destroy joins the receiver.
+        let ingress = Arc::new(Ingress { send });
+        let ptr = start(
+            Arc::as_ptr(&ingress).cast_mut().cast(),
+            offer.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        );
         if ptr.is_null() {
             return Err(io::Error::other("ICE gather failed"));
         }
