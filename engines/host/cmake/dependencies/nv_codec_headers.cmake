@@ -1,0 +1,5 @@
+if(WIN32)
+    foreach(version IN ITEMS 11 12 13 13_1)
+        set(NV_CODEC_HEADERS_${version}_INCLUDE_DIR "${HOST_DEPS}/nv_codec_headers_${version}/include")
+    endforeach()
+endif()

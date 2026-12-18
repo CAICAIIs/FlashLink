@@ -11,3 +11,7 @@ engines/android-player/**/*.a binary
 engines/android-player/**/*.jar binary
 # Preserve the original CRLF blob for upstream comparisons.
 engines/android-player/app/src/main/res/values/styles.xml -text
+engines/host/** text=auto eol=lf
+engines/host/**/*.png binary
+# Keep upstream shader sources byte-identical, including mixed line endings.
+engines/host/**/*.hlsl -text

@@ -1,0 +1,109 @@
+name: Host engine baseline
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/host-engine.yml'
+      - 'engines/host/**'
+      - 'engines/client-core/**'
+      - 'apps/flashlink_host/windows/runner/resources/app_icon.ico'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wire:
+    name: Host and client wire compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            engines/host
+            engines/client-core
+      - run: |
+          cmake -S engines/host/tests/flashlink -B target/host-wire -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/host-wire --parallel 4
+          ctest --test-dir target/host-wire --output-on-failure
+
+  windows:
+    name: Build Windows host and service
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            engines/host
+            apps/flashlink_host/windows/runner/resources
+      - name: Install UCRT64 build dependencies
+        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            git mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-cppwinrt
+            mingw-w64-ucrt-x86_64-nlohmann-json mingw-w64-ucrt-x86_64-onevpl
+            mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-MinHook mingw-w64-ucrt-x86_64-pkgconf
+      - name: Build both executables from local sources
+        shell: msys2 {0}
+        run: bash engines/host/build.sh target/host-baseline
+      - name: Check the managed credential format
+        run: python engines/host/tests/flashlink/credentials.py target/host-baseline/sunshine.exe
+      - name: Rebuild after a host source edit
+        shell: msys2 {0}
+        run: |
+          touch engines/host/src/rtsp.cpp
+          cmake --build target/host-baseline --target sunshine --parallel 4
+          test target/host-baseline/sunshine.exe -nt engines/host/src/rtsp.cpp
+      - name: Measure host executable bytes after stripping
+        shell: msys2 {0}
+        run: |
+          cd target/host-baseline
+          strip -o host.stripped sunshine.exe
+          wc -c host.stripped
+          strip -o service.stripped tools/sunshinesvc.exe
+          wc -c service.stripped
+      - name: Check source tree
+        shell: bash
+        run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"
+
+  macos:
+    name: Build macOS host
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          sparse-checkout: engines/host
+      - name: Install native build dependencies
+        run: brew install cmake ninja pkgconf openssl@3 opus nlohmann-json
+      - name: Build the command-line host
+        run: bash engines/host/build.sh target/host-baseline
+      - name: Check the managed credential format
+        run: python3 engines/host/tests/flashlink/credentials.py target/host-baseline/sunshine
+      - name: Rebuild after a host source edit
+        run: |
+          touch engines/host/src/rtsp.cpp
+          cmake --build target/host-baseline --target sunshine --parallel 4
+          test target/host-baseline/sunshine -nt engines/host/src/rtsp.cpp
+      - name: Measure host executable bytes after stripping
+        run: |
+          cd target/host-baseline
+          strip -S -x -o host.stripped sunshine
+          wc -c host.stripped
+      - name: Check source tree
+        run: test -z "$(git status --porcelain --untracked-files=all -- engines/host)"

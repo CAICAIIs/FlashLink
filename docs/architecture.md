@@ -147,6 +147,8 @@ ViGEmBus 是已归档的第三方项目，仓库不内置其二进制。主机�
 
 ## 构建
 
+[仓内主机引擎](../engines/host/README.md) 提供 Windows 和 macOS 的独立构建入口。两端共享 C++ 会话与媒体实现，平台目录负责采集和输入适配。CI 同时编译主机和客户端的协议实现，检查报文布局、RTSP 解析和纠错互通。此构建用于迁移验证，尚未接入以下发布流程。
+
 Windows 构建脚本从 Sunshine `v2026.914.233613` 的固定提交编译定制引擎。引擎嵌入 UTF-8 清单，通过 Windows 宽字符命令行读取路径，文件操作保留 Unicode。主机在普通引擎就绪前持续读取标准输出和标准错误，提前退出时提取本次启动的错误摘要。打包工具校验官方资源包和引擎构建记录，将引擎及归档的 SHA-256 编入 Rust 主程序，再生成单文件 EXE 和便携 ZIP。两种发行格式都内置同一套 Flutter 控制面板。[Sunshine 构建](../crates/host-windows/build-sunshine.sh) · [引擎补丁](../integrations/sunshine/live-settings.patch) · [启动日志](../crates/host-windows/src/engine_log.rs) · [Windows 打包](../crates/host-windows/bundle.py)
 
 Android 与 Windows 播放器直接编译 [FlashLink 客户端公共核心](../engines/client-core/README.md)。两个平台共用建流、加密控制消息、端口偏移、音视频收包和纠错实现。Android 通过 [NDK 构建](../engines/client-core/Android.mk) 将静态库链接进 JNI，Windows 通过 [CMake](../tools/win-player/CMakeLists.txt) 将其链接进播放器。平台各自负责解码、渲染和输入适配。
