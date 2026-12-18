@@ -6,6 +6,7 @@ Build the debug app first with python apps/android/build.py --abi x86_64 --outpu
 Then run python apps/android/test_quic_signer.py emulator-5554 build/wan
 """
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -18,11 +19,8 @@ PACKAGE = "dev.flashlink.test.quicidentity"
 RUNNER = "com.limelight.FlashLinkQuicIdentityTest"
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("emulator")
-    parser.add_argument("output", type=Path, help="debug build.py output directory")
-    args = parser.parse_args()
+@contextmanager
+def installed_probe(parser, args, package, runner):
     if not re.fullmatch(r"emulator-[0-9]+", args.emulator):
         parser.error("Choose a disposable emulator.")
     sdk = Path(os.environ["ANDROID_HOME"])
@@ -49,18 +47,18 @@ def main():
         subprocess.run(cmd, check=True)
 
     installed = subprocess.check_output([*adb, "shell", "pm", "list", "packages"], text=True).splitlines()
-    if any(f"package:{name}" in installed for name in (TARGET, PACKAGE)):
+    if any(f"package:{name}" in installed for name in (TARGET, package)):
         parser.error("Test app or runner already installed. Choose a fresh emulator.")
 
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         manifest = tmp / "AndroidManifest.xml"
-        manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{PACKAGE}">
+        manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{package}">
             <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
-            <instrumentation android:name="{RUNNER}" android:targetPackage="{TARGET}"/>
-            <application android:label="FlashLink QUIC identity probe"/>
+            <instrumentation android:name="{runner}" android:targetPackage="{TARGET}"/>
+            <application android:label="FlashLink QUIC probe"/>
             </manifest>''', encoding="utf-8")
-        source = Path(__file__).parent / "src/androidTest/java/com/limelight/FlashLinkQuicIdentityTest.java"
+        source = Path(__file__).parent / "src/androidTest/java" / (runner.replace(".", "/") + ".java")
         output = tmp / "classes"
         output.mkdir()
         run("javac", "--release", "11", "-encoding", "UTF-8", "-cp", f"{jar}{os.pathsep}{classes}",
@@ -76,15 +74,24 @@ def main():
         try:
             run(*adb, "install", apk)
             try:
-                reply = subprocess.check_output([*adb, "shell", "am", "instrument", "-w",
-                                                 f"{PACKAGE}/{RUNNER}"], text=True, timeout=90)
-                print(reply, flush=True)
-                if "INSTRUMENTATION_RESULT: quic_identity=passed" not in reply or "INSTRUMENTATION_CODE: -1" not in reply:
-                    raise SystemExit("QUIC identity probe failed")
+                yield adb
             finally:
-                run(*adb, "uninstall", PACKAGE)
+                run(*adb, "uninstall", package)
         finally:
             run(*adb, "uninstall", TARGET)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("emulator")
+    parser.add_argument("output", type=Path, help="debug build.py output directory")
+    args = parser.parse_args()
+    with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
+        reply = subprocess.check_output([*adb, "shell", "am", "instrument", "-w",
+                                         f"{PACKAGE}/{RUNNER}"], text=True, timeout=90)
+        print(reply, flush=True)
+        if "INSTRUMENTATION_RESULT: quic_identity=passed" not in reply or "INSTRUMENTATION_CODE: -1" not in reply:
+            raise SystemExit("QUIC identity probe failed")
 
 
 if __name__ == "__main__":

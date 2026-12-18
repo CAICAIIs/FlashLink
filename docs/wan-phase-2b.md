@@ -1,8 +1,22 @@
 # 已配对的 QUIC 会话实验 · Phase 2B
 
-2B-1 验证平台签名与隧道绑定。2B-2 让已配对端点通过兼容的协调端交换签名描述。正式应用仍使用原生直连或 `bridge-v1`。Windows 主机的现有桥接进程不注册实验能力，Android 播放入口不调用实验协商。JNI 串接和真机媒体在 2B-3 验收。
+2B-1 验证平台签名与隧道绑定。2B-2 让已配对端点通过兼容的协调端交换签名描述。2B-3 接通 Windows 主机会话与 Android 调试包的进程内 QUIC 直连。实验默认关闭，常规连接继续使用原生直连或 `bridge-v1`。已有[同机传输对照数据与原始记录](wan-phase-2b-performance.md)，真机媒体仍待验收。
 
 **官方服务边界**　官方提供 HTTPS 信令与 STUN 发现。协调端按名册短期保存并转交签名消息，仅读取描述进行格式和一致性校验。它不会向描述中的地址发送探测包，不分配中继端口，不转发 QUIC、画面、音频或控制输入。个人 TURN 由用户自行提供，强制个人中继跳过本次直连实验。无需变更官方服务器的端口、防火墙或 STUN 配置。
+
+## 在已配对设备上对照测试
+
+1. 先用正常流程完成配对。两端使用同一个支持描述的协调端。测试需要双方预先知道、主机能够绑定、客户端可以直接到达的一个 UDP 地址。本阶段不处理端口映射或 ICE 打洞。
+2. 在启动 Windows 主机进程前给该进程设置 `FLASHLINK_QUIC_LISTEN`，例如 `192.0.2.1:44330`。示例为文档保留地址，请替换为实际测试地址。仅接受具体数字地址和非零端口。主机读取授权名册，先预留套接字并核对服务能力，再签名注册。一个端点同时只服务一个实验房间。移除环境变量并重启主机可关闭实验。
+3. Android 调试应用的内部目录下使用 `files/wan-test-<已配对主机证书 SHA256 小写十六进制>.txt`。文件只写一行 `quic-v2 192.0.2.1:44330`，地址与主机一致，IPv6 使用方括号。对照组写 `bridge-v1`，两组都跳过已知地址的原生直连。删除文件即可恢复正常选路。正式包、未配对设备、强制个人 TURN 均忽略该文件。
+4. 该调试文件用于指定单一承载，指定 QUIC 时若缺少任一方能力会提示不可用，避免把旧桥测量算入 QUIC。普通新旧端之间继续使用兼容的 SDP 流程。证书、签名、会话绑定或授权失败均终止，网络中断恢复也必须匹配原配对、配置和实验端点。
+
+### 怎样确认实际承载
+
+- 主机的 `wan-diagnostics.log` 和 Android 连接诊断按会话关联。完成身份校验和 BIND/READY 后才记录 `path=direct_udp transport=quic-v2 fallback=none`。拿到签名应答不代表已经建立隧道。
+- Android 通过 [JNI](../crates/client/src/quic.rs) 调用平台的限定签名接口，独立核验两份信封、配对证书和端点。私钥留在 Android。播放器继续访问环回地址。会话管理、HTTPS、RTSP 和三路 UDP 分别按[既有路由表](wan-tunnel-spec.md)转发。[NvConnection](../engines/android-player/app/src/main/java/com/limelight/nvstream/NvConnection.java) 已将 `127.0.0.1` 识别为远程连接，复用其现有 1024 字节分包设置。
+- 对照 `stream_started`、`first_frame_presented` 和 `quic_stats`。Android 记录视频与音频接收包数、视频字节数、控制收发包数，主机结束时记录 TCP 流数及每路 UDP 收发。包数反映隧道流量，首帧、音频播放、输入响应须分别验证。
+- 主机名册移除授权时停止转发并通知对端。关闭时先取消建连或停止当前桥，再等待本地端口释放。每次尝试有独立句柄，迟到的关闭操作不能停止新会话。
 
 ## 建议的跨平台边界
 
@@ -58,7 +72,7 @@ flowchart TB
 | `poll-turn-transport-v2` | 是 | 是 |
 
 3. Android 的 `negotiateQuic` 检查实验开关、签名能力、直连策略与本地可信端点。服务能力与授权定位中的 `pairedTransportV2=true` 同时满足，才可发送新提议。仍须独立验证主机签名、双方身份、本次会话和预先配置的 UDP 目标。协调端提示不能授权设备或指定访问目标。
-4. 旧版 v1.2.0 的能力接口返回 404，v1.3.0 缺少新能力。此时或对端未注册时，继续原 SDP 流程。只有能力查询的 404 代表该接口缺失。证书或验签失败、401/403、非法响应和撤销均终止。已提交的实验提议不能改写成 SDP，也不能在同一会话中改换路径。
+4. 旧版 v1.2.0 的能力接口返回 404，v1.3.0 缺少新能力。此时或对端未注册时，普通连接继续原 SDP 流程，强制实验仅报告不支持。只有能力查询的 404 代表该接口缺失。证书或验签失败、401/403、非法响应和撤销均终止。已提交的实验提议不能改写成 SDP，也不能在同一会话中改换路径。
 5. 同一会话下重复提交相同内容保留首次签名消息，冲突内容拒绝。撤回实验能力后待处理和已应答的实验房间都失效，旧进程不能领取它们。恢复注册不复活旧会话。首次配对与恢复授权的 `pair-*` 始终使用普通 SDP。
 
 ## 实验协议
@@ -107,11 +121,15 @@ Python 脚本对每个服务版本运行旧版、2A 和实验版三种端点的�
 ```sh
 python apps/android/build.py --abi x86_64 --output build/wan
 python apps/android/test_quic_signer.py emulator-5554 build/wan
+cargo build --locked -p flashlink-host-core --example quic_probe
+python apps/android/test_quic_tunnel.py emulator-5554 build/wan tools/wan-probe/server/target/debug/wan-coordinator.exe target/debug/examples/quic_probe.exe
 ```
 
 探针分别使用调试应用的配对身份和临时 AndroidKeyStore 密钥，后者用于验证不可导出密钥与不允许 PSS 的情况。脚本读取 `build/wan/player/x86_64/debug/app` 下的 APK 和编译产物。成功标记为 `quic_identity=passed`。
 
+第二个探针通过回环 HTTPS 临时协调端、Windows 主机会话管理、Android 调试 APK、JNI 和真实双向 TLS 会话控制接口进行联调。模拟器与电脑有独立网络命名空间，测试代码在模拟器内部转发已加密的 UDP 包到宿主机回环地址。签名和端点固定检查保持开启。测试用 TCP/UDP 回显代替 Sunshine 的媒体输出，不会采集桌面、注入输入或访问官方服务。
+
 | 后续阶段 | 进入下一阶段前的证据 |
 | --- | --- |
-| 2B-3 | Windows 进程内接入、Android JNI 和默认关闭的实验入口。真实设备同一尝试有收发统计、实际呈现的首帧、连续音频和输入，再测重连、撤销与正常退出。 |
+| 2B 真机验收 | 使用相同网络、编码和内容交替测试两种承载，记录建连到首帧、连续音频、输入响应、重连、撤销和退出。保留同一会话的两端统计与实际呈现记录。 |
 | 2C | 复用 ICE 提名的数据报路径，验证个人 TURN 的续租、释放、强制中继无直连探测和 MTU 回落。 |

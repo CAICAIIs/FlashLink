@@ -75,6 +75,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private URL endpoint;
     private SSLSocketFactory tls;
     private boolean quicDescription;
+    private volatile long quicHandle;
+    private volatile boolean quicReady;
     private Process child;
     private Thread bridgeOutput;
     private volatile HttpsURLConnection activeHttp;
@@ -113,7 +115,17 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     static synchronized void playbackEvent(String id, String event) {
-        if (ownsPlayback(id)) playing.diagnostic.mark(event);
+        if (!ownsPlayback(id)) return;
+        playing.diagnostic.mark(event);
+        if (playing.quicReady) playing.diagnostic.mark("quic_stats " + playing.quicStats());
+    }
+
+    static synchronized boolean quicPlayback(String id) {
+        return ownsPlayback(id) && playing.quicReady;
+    }
+
+    static synchronized boolean playbackRejected(String id) {
+        return ownsPlayback(id) && playing.quicTerminal();
     }
 
     static synchronized void endPlayback(String id) {
@@ -149,11 +161,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
     // The native tunnel will independently verify both envelopes and the local nonce.
     static final class QuicTranscript {
         final String offer, answer, session;
+        final int base;
 
-        QuicTranscript(JSONObject offer, JSONObject answer, String session) {
+        QuicTranscript(JSONObject offer, JSONObject answer, String session, int base) {
             this.offer = offer.toString();
             this.answer = answer.toString();
             this.session = session;
+            this.base = base;
         }
     }
 
@@ -173,6 +187,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
             JSONObject location = exchange("locate", "");
             if (!FlashLinkQuicDescription.hostSupports(location.opt("pairedTransportV2"), location.opt("base"))) {
                 diagnostic.mark("quic_description_host_unavailable");
+                // A single-slot host withdraws the flag during playback. A
+                // reconnect can beat its next signed registration. Only a
+                // valid locate response is eligible, never a rejected offer.
+                if (recovery.retryRegistration(SystemClock.elapsedRealtime(), closed))
+                    throw new Failure("等待电脑重新注册 QUIC 直连端点。", null);
                 return null;
             }
             recovery.located();
@@ -189,10 +208,66 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     trusted, location.getInt("base"));
             checkOpen();
             diagnostic.mark("quic_description_verified");
-            return new QuicTranscript(offer, answer, session);
+            return new QuicTranscript(offer, answer, session, location.getInt("base"));
         } catch (java.security.GeneralSecurityException | IllegalArgumentException | org.json.JSONException invalid) {
             throw new Rejected("无法验证本次 QUIC 连接的签名、授权或端点。", invalid);
         }
+    }
+
+    // Worker only. This override is a forced comparison, never an automatic protocol retry.
+    ComputerDetails.AddressTuple openQuic(FlashLinkTurn turn, FlashLinkSignalProfile config,
+                                          InetSocketAddress known, Consumer<String> onProgress) throws Exception {
+        if (!BuildConfig.DEBUG || !FlashLinkWanProbe.allowsRoute("direct", turn) || known == null)
+            throw new Rejected("未启用 QUIC 直连测试。", null);
+        try {
+            String trusted = FlashLinkQuicDescription.endpoint(known);
+            X509Certificate cert = identity.getClientCertificate();
+            FlashLinkQuicSigner signer = new FlashLinkQuicSigner(identity.getClientPrivateKey(), cert.getPublicKey());
+            Future<?> previous = pendingShutdown;
+            if (previous != null) previous.get();
+            synchronized (this) {
+                checkOpen();
+                quicHandle = FlashLinkQuicTunnel.create();
+                if (quicHandle <= 0) throw new Rejected("已有 QUIC 测试连接正在运行。", null);
+            }
+            onProgress.accept("正在验证已配对电脑的 QUIC 连接信息…");
+            QuicTranscript pair = negotiateQuic(true, true, turn, config, known);
+            if (pair == null) throw new Rejected("当前信令服务或电脑不支持 QUIC 直连测试。", null);
+            onProgress.accept("正在建立 QUIC 直连…");
+            String error = FlashLinkQuicTunnel.connect(quicHandle, pair.offer, pair.answer, pair.session, host,
+                    trusted, pair.base, cert.getEncoded(), signer);
+            checkOpen();
+            String status = error == null ? quicStats() : FlashLinkQuicExperiment.safeStats("state=" + error);
+            if (error != null || !status.startsWith("state=ready")) {
+                diagnostic.mark("quic_connect_failed " + status);
+                if (!FlashLinkQuicExperiment.terminal(status))
+                    throw new Failure("无法建立 QUIC 直连，请检查两端 UDP 网络。", null);
+                throw new Rejected("QUIC 连接已拒绝。请核对配对身份、端点和电脑端授权。", null);
+            }
+            synchronized (this) {
+                checkOpen();
+                quicReady = true;
+                selectedRoute = "QUIC 直连";
+                diagnostic.mark("quic_ready path=direct_udp transport=quic-v2 fallback=none");
+                return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);
+            }
+        } catch (LinkageError missing) {
+            throw new Rejected("此调试版本未包含 QUIC 传输组件。", missing);
+        } finally {
+            if (!quicReady) close();
+        }
+    }
+
+    String quicStats() {
+        return FlashLinkQuicExperiment.safeStats(FlashLinkQuicTunnel.stats(quicHandle));
+    }
+
+    boolean quicTerminal() {
+        return quicReady && FlashLinkQuicExperiment.terminal(quicStats());
+    }
+
+    boolean canStartPlayback() {
+        return !closed && (!quicReady || quicStats().startsWith("state=ready"));
     }
 
     private static boolean supportsQuicDescriptions(JSONObject service) throws org.json.JSONException {
@@ -570,7 +645,17 @@ final class FlashLinkWanRoute implements AutoCloseable {
         activeHttp = null;
         if (http != null) http.disconnect();
         Process process = child;
-        pendingShutdown = shutdown.submit(() -> stopBridge(process, directory));
+        pendingShutdown = shutdown.submit(() -> {
+            if (quicHandle > 0) {
+                try {
+                    if (quicReady) diagnostic.mark("quic_final " + quicStats());
+                } finally {
+                    FlashLinkQuicTunnel.close(quicHandle);
+                }
+            } else {
+                stopBridge(process, directory);
+            }
+        });
     }
 
     private static void stopBridge(Process process, File directory) {

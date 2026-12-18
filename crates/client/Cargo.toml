@@ -7,3 +7,9 @@ publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+flashlink-wan-tunnel = { path = "../wan-tunnel" }
+jni = { version = "0.21.1", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

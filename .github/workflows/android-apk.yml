@@ -11,6 +11,8 @@ on:
       - 'engines/android-player/**'
       - 'engines/client-core/**'
       - 'crates/client/**'
+      - 'crates/wan-signaling/**'
+      - 'crates/wan-tunnel/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'tools/wan-probe/native/**'

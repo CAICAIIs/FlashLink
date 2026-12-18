@@ -56,6 +56,8 @@ pub struct TransportTuning {
     pub max_tcp_flows: usize,
     /// Preferred host loopback source IP for peer isolation (`127.0.0.2` where supported).
     pub host_loopback_source: Ipv4Addr,
+    /// A host using the source as an authorization boundary must fail closed.
+    pub require_host_loopback_source: bool,
 }
 
 impl Default for TransportTuning {
@@ -76,6 +78,7 @@ impl Default for TransportTuning {
             loopback_udp_buf_size: 2 * 1024 * 1024,
             max_tcp_flows: MAX_TCP_FLOWS,
             host_loopback_source: Ipv4Addr::new(127, 0, 0, 2),
+            require_host_loopback_source: false,
         }
     }
 }

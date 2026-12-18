@@ -186,6 +186,30 @@ async fn connect(
 }
 
 #[tokio::test]
+async fn paired_host_cannot_substitute_a_local_pairing_source() {
+    let unavailable = Ipv4Addr::new(192, 0, 2, 1);
+    if StdUdpSocket::bind((unavailable, 0)).is_ok() {
+        return; // This OS allows nonlocal binds.
+    }
+    let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
+    let socket = StdUdpSocket::bind((IP, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut config = host_config(addr, 47989, &sidecar);
+    config.tuning.host_loopback_source = unavailable;
+    config.tuning.require_host_loopback_source = true;
+    let (_permit, authorized) = watch::channel(true);
+    let result = HostBridge::start_bound(
+        &host().tunnel(),
+        config,
+        socket,
+        transcript(A, addr, 47989),
+        authorized,
+    )
+    .await;
+    assert!(matches!(result, Err(TunnelError::Local)));
+}
+
+#[tokio::test]
 async fn bound_client_rejects_unbound_tls_even_with_the_right_pins() {
     let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
     let server = HostBridge::start(
@@ -329,6 +353,7 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
     let host_base = free_base(23000);
     let client_base = free_base(24500);
     let (server, permit) = listen(A, host_base, &sidecar).await;
+    assert!(!server.is_ready());
     // A TLS signing failure is terminal for that attempt and cannot consume the host's slot.
     let locked = Identity::from_platform_client(client().cert_der.clone().into(), |_| {
         Err(std::io::ErrorKind::PermissionDenied.into())
@@ -337,6 +362,7 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
         connect(&locked, A, &server, host_base, client_base).await,
         Err(TunnelError::Identity)
     ));
+    assert!(!server.is_ready());
     let viewer = connect(
         &platform_signer::delegated_client(),
         A,
@@ -356,6 +382,7 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
         assert_eq!(remote.read_u8().await.unwrap(), 42);
         remote.write_u8(99).await.unwrap();
         assert_eq!(local.read_u8().await.unwrap(), 99);
+        assert!(server.is_ready());
 
         for route in UdpRoute::ALL {
             let host = UdpSocket::bind((IP, route.port(host_base))).await.unwrap();
@@ -376,6 +403,7 @@ async fn bound_tunnel_forwards_tcp_and_all_datagram_routes_until_revoked() {
         permit.send(false).unwrap();
         server.wait_closed().await;
         viewer.wait_closed().await;
+        assert!(!server.is_ready());
         assert_eq!(server.failure(), Some(TunnelError::Revoked));
         assert_eq!(viewer.close_reason(), Some(TunnelError::Revoked));
         assert_eq!(server.telemetry().tcp_streams_active, 0);

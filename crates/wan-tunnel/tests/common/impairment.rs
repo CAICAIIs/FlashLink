@@ -90,7 +90,7 @@ impl Ord for ScheduledPacket {
 
 #[cfg(windows)]
 #[path = "../../src/timer.rs"]
-mod timer;
+pub(crate) mod timer;
 
 /// Bidirectional UDP proxy sitting between the endpoints.
 pub struct UdpImpairmentProxy {

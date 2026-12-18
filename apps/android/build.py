@@ -266,6 +266,10 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     compiler, version = android_ndk(rust_target)
     rust_env = os.environ.copy()
     rust_env[f"CARGO_TARGET_{rust_target.upper().replace('-', '_')}_LINKER"] = str(compiler)
+    # ring compiles native code for the same ABI and minimum API as the JNI library.
+    cc_target = rust_target.replace("-", "_")
+    rust_env[f"CC_{cc_target}"] = str(compiler)
+    rust_env[f"AR_{cc_target}"] = str(compiler.with_name("llvm-ar.exe" if os.name == "nt" else "llvm-ar"))
     target = output / "cargo"
     run(["cargo", "build", "--locked", "--release", "--target", rust_target,
          "--target-dir", target, "-p", "flashlink-client"], ROOT, rust_env)

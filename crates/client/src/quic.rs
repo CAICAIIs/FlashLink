@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! One generation-scoped Android tunnel. No Java pointer is used as a handle.
+//! Only the worker calling connect/close may wait for setup or port teardown.
+use flashlink_wan_tunnel::{
+    ClientBridge, ClientBridgeConfig, Identity, PairedSession, TunnelError,
+};
+use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+use jni::sys::{jint, jlong, jstring};
+use jni::JNIEnv;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use tokio::{runtime::Runtime, sync::watch};
+
+struct Attempt {
+    runtime: Runtime,
+    stop: watch::Sender<bool>,
+    phase: Mutex<Phase>,
+}
+
+enum Phase {
+    Reserved,
+    Ready(Box<ClientBridge>),
+    Ended,
+}
+
+struct Seat {
+    generation: jlong,
+    attempt: Option<Arc<Attempt>>,
+}
+
+static SEAT: Mutex<Seat> = Mutex::new(Seat {
+    generation: 0,
+    attempt: None,
+});
+
+fn lookup(id: jlong) -> Option<Arc<Attempt>> {
+    let seat = SEAT.lock().ok()?;
+    if seat.generation != id {
+        return None;
+    }
+    seat.attempt.clone()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_create(
+    _: JNIEnv,
+    _: JClass,
+) -> jlong {
+    let Ok(mut seat) = SEAT.lock() else { return 0 };
+    if seat.attempt.is_some() {
+        return 0;
+    }
+    let Some(id) = seat.generation.checked_add(1) else {
+        return 0;
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    else {
+        return 0;
+    };
+    seat.generation = id;
+    seat.attempt = Some(Arc::new(Attempt {
+        runtime,
+        stop: watch::channel(false).0,
+        phase: Mutex::new(Phase::Reserved),
+    }));
+    id
+}
+
+fn category(error: TunnelError) -> &'static str {
+    match error {
+        TunnelError::Identity => "identity",
+        TunnelError::Binding => "binding",
+        TunnelError::Revoked => "revoked",
+        TunnelError::Protocol => "protocol",
+        TunnelError::Timeout => "timeout",
+        TunnelError::Network => "network",
+        TunnelError::Local => "local",
+        TunnelError::Cancelled => "cancelled",
+        TunnelError::Closed => "closed",
+        TunnelError::Unknown => "unknown",
+    }
+}
+
+fn identity(env: &mut JNIEnv, cert: JByteArray, signer: JObject) -> Result<Identity, TunnelError> {
+    let der = env
+        .convert_byte_array(cert)
+        .map_err(|_| TunnelError::Identity)?;
+    let vm = env.get_java_vm().map_err(|_| TunnelError::Local)?;
+    let signer = env.new_global_ref(signer).map_err(|_| TunnelError::Local)?;
+    // Quinn may invoke rustls on any runtime worker. Keep a global reference
+    // to the restricted signer, never a thread-local JNIEnv or private key.
+    Ok(Identity::from_platform_client(der.into(), move |input| {
+        let mut env = vm.attach_current_thread().map_err(io::Error::other)?;
+        let result: jni::errors::Result<Vec<u8>> = env.with_local_frame(4, |env| {
+            let bytes = env.byte_array_from_slice(input)?;
+            let signature = env
+                .call_method(signer.as_obj(), "sign", "([B)[B", &[JValue::Object(&bytes)])?
+                .l()?;
+            env.convert_byte_array(JByteArray::from(signature))
+        });
+        result.map_err(|_| {
+            // Convert a platform signing exception to a terminal TLS failure.
+            // Never leave a pending exception on a reused JNI worker.
+            let _ = env.exception_clear();
+            io::Error::other("platform signer unavailable")
+        })
+    }))
+}
+
+impl Attempt {
+    fn connect(
+        &self,
+        identity: Identity,
+        config: ClientBridgeConfig,
+        session: PairedSession,
+    ) -> Result<(), TunnelError> {
+        let mut phase = self.phase.lock().map_err(|_| TunnelError::Local)?;
+        if !matches!(*phase, Phase::Reserved) {
+            return Err(TunnelError::Closed);
+        }
+        *phase = Phase::Ended;
+        let mut stop = self.stop.subscribe();
+        let bridge = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|cancel| *cancel) => Err(TunnelError::Cancelled),
+                result = ClientBridge::connect_bound(&identity, config, session) => result,
+            }
+        })?;
+        if *self.stop.borrow() {
+            self.runtime.block_on(bridge.shutdown());
+            return Err(TunnelError::Cancelled);
+        }
+        if let Some(error) = bridge.close_reason() {
+            self.runtime.block_on(bridge.shutdown());
+            return Err(error);
+        }
+        *phase = Phase::Ready(Box::new(bridge));
+        Ok(())
+    }
+
+    fn stats(&self) -> String {
+        let Ok(phase) = self.phase.try_lock() else {
+            return "state=connecting".into();
+        };
+        let bridge = match &*phase {
+            Phase::Reserved => return "state=connecting".into(),
+            Phase::Ended => return "state=closed".into(),
+            Phase::Ready(bridge) => bridge,
+        };
+        let state = bridge.close_reason().map_or("ready", category);
+        let t = bridge.telemetry();
+        format!(
+            "state={state} video_rx={} audio_rx={} control_tx={} control_rx={} video_bytes={}",
+            t.video.recv_packets,
+            t.audio.recv_packets,
+            t.control.sent_packets,
+            t.control.recv_packets,
+            t.video.recv_bytes
+        )
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connect(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    offer: JString,
+    answer: JString,
+    nonce: JString,
+    host_pin: JString,
+    endpoint: JString,
+    base: jint,
+    cert: JByteArray,
+    signer: JObject,
+) -> jstring {
+    let result = (|| {
+        let attempt = lookup(id).ok_or(TunnelError::Cancelled)?;
+        let mut read = |s: &JString| -> Result<String, TunnelError> {
+            env.get_string(s)
+                .map(Into::into)
+                .map_err(|_| TunnelError::Protocol)
+        };
+        let session = PairedSession::verify(
+            &serde_json::from_str(&read(&offer)?).map_err(|_| TunnelError::Protocol)?,
+            &serde_json::from_str(&read(&answer)?).map_err(|_| TunnelError::Protocol)?,
+            &read(&nonce)?,
+        )?;
+        // The pinned host and authorized numeric destination come from the
+        // local pairing and experiment settings, independently of the answer.
+        let remote_addr: SocketAddr = read(&endpoint)?.parse().map_err(|_| TunnelError::Binding)?;
+        let config = ClientBridgeConfig {
+            base_port: base.try_into().map_err(|_| TunnelError::Local)?,
+            bind_addr: if remote_addr.is_ipv4() {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            },
+            remote_addr,
+            expected_host_fingerprint: read(&host_pin)?,
+            tuning: Default::default(),
+        };
+        attempt.connect(identity(&mut env, cert, signer)?, config, session)
+    })();
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => java_string(&mut env, category(error)),
+    }
+}
+
+fn java_string(env: &mut JNIEnv, value: &str) -> jstring {
+    if env.exception_check().unwrap_or(true) {
+        return std::ptr::null_mut();
+    }
+    match env.new_string(value) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", "QUIC result unavailable");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_stats(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jstring {
+    let stats = lookup(id).map_or_else(|| "state=closed".to_owned(), |attempt| attempt.stats());
+    java_string(&mut env, &stats)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_close(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) {
+    let Some(attempt) = lookup(id) else { return };
+    // Interrupt before waiting on connect's lock. Hold the seat until the
+    // listeners have actually stopped so the next owner can reuse its ports.
+    attempt.stop.send_replace(true);
+    let Ok(mut phase) = attempt.phase.lock() else {
+        return;
+    };
+    if let Phase::Ready(bridge) = std::mem::replace(&mut *phase, Phase::Ended) {
+        attempt.runtime.block_on(bridge.shutdown());
+    }
+    if let Ok(mut seat) = SEAT.lock() {
+        if seat.generation == id {
+            seat.attempt = None;
+        }
+    }
+}

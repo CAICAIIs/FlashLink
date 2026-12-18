@@ -46,7 +46,7 @@
 - 单流收到 reset、stop 或复制出错时，取消反向等待并释放该流的并发名额。其他流继续工作。
 - 客户端丢弃句柄时主动关闭连接。任一端断开后，客户端停止监听、回收子流和 UDP 任务。等待 `ClientBridge::wait_closed()` 完成或 `is_closed()` 返回 true 后可复用本地基准端口。需要立即查询 QUIC 断开原因时使用 `connection().close_reason()`。
 - 主机侧在双向证书校验通过并完成所有本地转发器初始化后，向客户端开启 1 条单向流发送 1 字节 `[WIRE_VERSION]` 就绪确认，使客户端在 `connect()` 返回前即确认对端已接纳本次会话并可接收首包（撤销或未配对客户端将在建连阶段立即失败）。
-- 主机侧发往本地 Sunshine/Sidecar 的回环连接优先绑定 `127.0.0.2:0` 以区分本地来源（在未配置 `127.0.0.2` 别名的 macOS 环境下自动回退 `127.0.0.1:0`）。
+- 接入 Sunshine 的已配对 QUIC 实验要求主机 TCP、UDP 回环来源均为 `127.0.0.2`，以便引擎拒绝来自该通道的配对请求。绑定失败时停止实验。独立隧道测试允许在缺少该别名的环境下统一选用 `127.0.0.1`。
 
 ### 3.2 UDP 转发（QUIC Unreliable Datagram）
 
@@ -98,7 +98,7 @@ foreach ($impl in 'legacy-bridge','wan-tunnel') {
 
 ## 6. 已配对会话的传输协商（v1.3.0 · Phase 2A）
 
-Windows 主机通过 `host-core` 处理已配对的 Android 串流请求。本阶段两端接通的跨网承载只有 `bridge-v1`（`wan_bridge` 的 WebRTC DataChannel）。前文的 QUIC 实现仍用于独立隧道与基准。双端均不发布或选择 `quic-v2`。
+Windows 主机通过 `host-core` 处理已配对的 Android 串流请求。v1.3.0 和默认 SDP 路径使用 `bridge-v1`（`wan_bridge` 的 WebRTC DataChannel）。第 7 节的实验采用独立的签名描述，不在旧 SDP 中宣告 `quic-v2`。
 
 ### 6.1 签名与选择
 
@@ -138,10 +138,10 @@ cargo build --locked --manifest-path tools/wan-probe/server/Cargo.toml
 python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/target/debug/wan-coordinator.exe
 ```
 
-## 7. QUIC 实际承载的后续工作
+## 7. QUIC 直连实验与后续工作
 
-[Phase 2B 会话绑定与签名描述实验](wan-phase-2b.md)沿用 WAN/2 信封，通过三方能力检查后才允许实验描述。旧 SDP 的选择规则仍按第 6 节执行。官方服务只处理信令和 STUN 发现，实验 QUIC 数据直接在两端之间传输。
+[Phase 2B 已配对直连实验](wan-phase-2b.md)沿用 WAN/2 信封，通过三方能力检查后才允许实验描述。Windows 与 Android 调试包可显式启用进程内隧道，使用双向证书固定和会话绑定。旧 SDP 的选择规则仍按第 6 节执行。官方服务只处理信令和 STUN 发现，实验 QUIC 数据直接在两端之间传输。见[传输对照数据](wan-phase-2b-performance.md)。
 
-1. 在实验开关下接通 Windows 与 Android 的 QUIC 生命周期、可达 UDP 端点、双向证书固定和按会话取消。真实设备验证首帧、音频、输入、重连、撤销与退出后再声明能力。
+1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。
 2. 让 QUIC 复用打洞后的双向数据报路径、原 socket 和收包分发。个人 TURN 需保留分配、续租与转发封装。复制 ICE 地址无法保证保留 NAT 映射。
 3. 将实际 DATAGRAM 负载上限传给分包器，验证加密、纠错、中继开销及 MTU 回落。后续独立验证持久控制流、长轮询和自适应。

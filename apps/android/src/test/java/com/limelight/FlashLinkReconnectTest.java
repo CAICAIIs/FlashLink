@@ -20,6 +20,14 @@ public final class FlashLinkReconnectTest {
         assert !recovery.samePlayback(FlashLinkReconnect.scope("host", "uuid", "client", "uid", null, automatic, "pc.test"));
 
         assert !recovery.retryLocate("locate", 404, 0, false); // First connection
+        assert !recovery.retryRegistration(0, false);
+        recovery.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        assert !recovery.retryRegistration(750, true);
+        assert !recovery.retryRegistration(FlashLinkReconnect.WAN_WINDOW_MS, false);
+        assert recovery.retryRegistration(750, false);
+        assert recovery.waitingForRegistration();
+        for (int i = 1; i < 8; i++) assert recovery.retryLocate("locate", 404, i * 4000L, false);
+        assert !recovery.retryRegistration(33000, false);
         recovery.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
         assert !recovery.retryLocate("locate", 404, 750, true); // Cancelled
         assert !recovery.retryLocate("offer", 404, 750, false);

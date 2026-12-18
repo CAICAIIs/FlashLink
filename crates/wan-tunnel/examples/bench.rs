@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Reproducible GameStream WAN transport benchmark harness (Phase 0 / Phase 1 of RFC #120).
+//! Reproducible GameStream WAN transport benchmark harness (RFC #120).
 //!
 //! Runs an identical multi-route workload (bursty 60fps video + 50Hz control RTT probes +
 //! 50Hz audio packets) over either `crates/wan-tunnel` (BBR / Cubic / NewReno) or an
 //! external legacy `wan_bridge` binary, optionally through a deterministic UDP impairment proxy.
 
+#[path = "../tests/common/identity.rs"]
+mod identity;
 #[path = "../tests/common/impairment.rs"]
 mod impairment;
 #[path = "bench/legacy.rs"]
@@ -12,9 +14,10 @@ mod legacy;
 
 use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, CongestionControl, HostBridge, HostBridgeConfig, Identity,
-    RouteSnapshot, TcpRoute, TransportTuning, UdpRoute, MAX_UDP_DATAGRAM,
+    PairedSession, RouteSnapshot, TcpRoute, TransportTuning, UdpRoute, MAX_UDP_DATAGRAM,
 };
 use impairment::{NetworkProfile, UdpImpairmentProxy};
+use rsa::rand_core::{OsRng, RngCore};
 use serde::Serialize;
 use std::env;
 use std::io;
@@ -22,6 +25,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
 use tokio::time::{sleep_until, timeout, timeout_at};
 
 const FPS: u32 = 60;
@@ -153,6 +157,10 @@ fn parse_args() -> Args {
         args.bandwidth_kbps != Some(0),
         "--bandwidth-kbps must be positive"
     );
+    assert!(
+        args.target != "paired-quic" || args.network_profile().is_none(),
+        "paired-quic pins the UDP address; use wan-tunnel for proxy tests"
+    );
     args
 }
 
@@ -180,6 +188,66 @@ fn generate_identity(cn: &str) -> Identity {
         cert.key_pair.serialize_pem().as_bytes(),
     )
     .unwrap()
+}
+
+// The proxy changes the signed remote endpoint. Exercise the real paired
+// entry points on direct loopback only, without relaxing either pin check.
+async fn paired(
+    base_port: u16,
+    client_base: u16,
+    sidecar_port: u16,
+    tuning: TransportTuning,
+) -> io::Result<(HostBridge, ClientBridge, watch::Sender<bool>)> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let bind_addr = socket.local_addr()?;
+    let host = &identity::host().signing;
+    let viewer = &identity::client().signing;
+    let session = format!("{:016x}{:016x}", OsRng.next_u64(), OsRng.next_u64());
+    let offer = viewer
+        .sign(
+            "offer",
+            host.id(),
+            viewer.id(),
+            &session,
+            PairedSession::OFFER,
+        )
+        .map_err(io::Error::other)?;
+    let data =
+        PairedSession::answer_data(&offer, bind_addr, base_port).map_err(io::Error::other)?;
+    let answer = host
+        .sign("answer", host.id(), viewer.id(), &session, &data)
+        .map_err(io::Error::other)?;
+    let verify = || PairedSession::verify(&offer, &answer, &session).map_err(io::Error::other);
+    let (permit, authorized) = watch::channel(true);
+    let server = HostBridge::start_bound(
+        &identity::host().tunnel(),
+        HostBridgeConfig {
+            base_port,
+            sidecar_port,
+            bind_addr,
+            expected_client_fingerprint: viewer.id().into(),
+            tuning: tuning.clone(),
+        },
+        socket,
+        verify()?,
+        authorized,
+    )
+    .await
+    .map_err(io::Error::other)?;
+    let client = ClientBridge::connect_bound(
+        &identity::client().tunnel(),
+        ClientBridgeConfig {
+            base_port: client_base,
+            bind_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            remote_addr: bind_addr,
+            expected_host_fingerprint: host.id().into(),
+            tuning,
+        },
+        verify()?,
+    )
+    .await
+    .map_err(io::Error::other)?;
+    Ok((server, client, permit))
 }
 
 fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
@@ -285,6 +353,10 @@ async fn client_socket(base: u16, route: UdpRoute) -> io::Result<UdpSocket> {
 }
 
 async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Result<BenchReport> {
+    // Keep the load generator's clock resolution independent of whether
+    // the bridge requests its Windows timer in this process or a child.
+    #[cfg(windows)]
+    let _timer = impairment::timer::TimerPeriod::request();
     let total_frames = FPS * args.seconds as u32;
     let pkts_per_frame = args.packets_per_frame();
     let expected_video = total_frames * pkts_per_frame;
@@ -406,50 +478,57 @@ async fn main() -> io::Result<()> {
     let sidecar = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let sidecar_port = sidecar.local_addr().unwrap().port();
 
-    let report = if args.target == "wan-tunnel" {
-        let host_id = generate_identity("bench.host");
-        let client_id = generate_identity("bench.client");
+    let report = if matches!(args.target.as_str(), "paired-quic" | "wan-tunnel") {
         let tuning = TransportTuning {
             congestion_control: args.cc,
             ..Default::default()
         };
-
-        let host = HostBridge::start(
-            &host_id,
-            HostBridgeConfig {
-                base_port: host_base,
-                sidecar_port,
-                bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
-                expected_client_fingerprint: client_id.fingerprint().to_string(),
-                tuning: tuning.clone(),
-            },
-        )
-        .await
-        .unwrap();
-
-        let proxy = if let Some(profile) = profile {
-            Some(UdpImpairmentProxy::start(host.local_addr(), profile).await?)
+        let (host, client, proxy, _permit) = if args.target == "paired-quic" {
+            let (server, client, permit) =
+                paired(host_base, client_base, sidecar_port, tuning).await?;
+            (server, client, None, Some(permit))
         } else {
-            None
+            let host_id = generate_identity("bench.host");
+            let client_id = generate_identity("bench.client");
+
+            let host = HostBridge::start(
+                &host_id,
+                HostBridgeConfig {
+                    base_port: host_base,
+                    sidecar_port,
+                    bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                    expected_client_fingerprint: client_id.fingerprint().to_string(),
+                    tuning: tuning.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let proxy = if let Some(profile) = profile {
+                Some(UdpImpairmentProxy::start(host.local_addr(), profile).await?)
+            } else {
+                None
+            };
+
+            let remote_addr = proxy
+                .as_ref()
+                .map(|p| p.client_facing_addr())
+                .unwrap_or_else(|| host.local_addr());
+            let client = ClientBridge::connect(
+                &client_id,
+                ClientBridgeConfig {
+                    base_port: client_base,
+                    bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                    remote_addr,
+                    expected_host_fingerprint: host_id.fingerprint().to_string(),
+                    tuning,
+                },
+            )
+            .await
+            .unwrap();
+
+            (host, client, proxy, None)
         };
-
-        let remote_addr = proxy
-            .as_ref()
-            .map(|p| p.client_facing_addr())
-            .unwrap_or_else(|| host.local_addr());
-        let client = ClientBridge::connect(
-            &client_id,
-            ClientBridgeConfig {
-                base_port: client_base,
-                bind_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
-                remote_addr,
-                expected_host_fingerprint: host_id.fingerprint().to_string(),
-                tuning,
-            },
-        )
-        .await
-        .unwrap();
-
         let mut report = run_workload(host_base, client_base, &args).await;
         if let Ok(report) = &mut report {
             let tel = host.telemetry();

@@ -136,13 +136,9 @@ fn bind_client_tcp_listeners(base_port: u16) -> io::Result<[TcpListener; 3]> {
 async fn connect_host_tcp(preferred_src: Ipv4Addr, target_port: u16) -> io::Result<TcpStream> {
     let target = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, target_port));
     let sock = TcpSocket::new_v4()?;
-    if let Err(e) = sock.bind(SocketAddr::V4(SocketAddrV4::new(preferred_src, 0))) {
-        if e.kind() == io::ErrorKind::AddrNotAvailable && preferred_src != Ipv4Addr::LOCALHOST {
-            sock.bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
-        } else {
-            return Err(e);
-        }
-    }
+    // The host already selected the source for this room. Changing it
+    // independently here could expose a pairing-only Sunshine endpoint.
+    sock.bind(SocketAddr::V4(SocketAddrV4::new(preferred_src, 0)))?;
     let stream = sock.connect(target).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
@@ -427,6 +423,11 @@ impl HostBridge {
             config.tuning.loopback_udp_buf_size,
         )
         .await?;
+        if config.tuning.require_host_loopback_source
+            && loopback_source != config.tuning.host_loopback_source
+        {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
 
         let telemetry = Arc::new(Telemetry::default());
         let active_conn = Arc::new(RwLock::new(None));
@@ -442,7 +443,16 @@ impl HostBridge {
             admission,
         };
         let task = tokio::spawn(async move {
+            let drain = worker.admission.is_some().then(|| worker.endpoint.clone());
             let result = run_host_loop(worker, shutdown_rx).await;
+            if let Some(endpoint) = drain {
+                // The paired supervisor owns a runtime per room. Let Quinn
+                // transmit the close reason (especially revocation) before
+                // wait_closed allows that runtime to be dropped. Forwarding
+                // and local listeners have already stopped at this point.
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
+            }
             let _ = ended_tx.send(Some(result));
         });
 
@@ -467,6 +477,16 @@ impl HostBridge {
 
     pub fn is_closed(&self) -> bool {
         self.ended_rx.borrow().is_some()
+    }
+
+    /// True only while an admitted peer has an open connection. A bound UDP
+    /// socket or a completed TLS handshake alone does not make a session ready.
+    pub fn is_ready(&self) -> bool {
+        self.active_conn
+            .read()
+            .expect("conn lock poisoned")
+            .as_ref()
+            .is_some_and(|conn| conn.close_reason().is_none())
     }
 
     /// Admission failure or revocation, if the host has stopped for that reason.

@@ -570,6 +570,7 @@ public final class FlashLinkSessionActivity extends Activity {
     private void connect() {
         closeWan();
         ComputerDatabaseManager database = null;
+        FlashLinkWanRoute attempt = null;
         String stage = "打开本机证书库";
         try {
             String digest = getIntent().getStringExtra(FlashLinkActivity.ID);
@@ -610,10 +611,17 @@ public final class FlashLinkSessionActivity extends Activity {
                     break;
                 }
             }
+            FlashLinkQuicExperiment experiment;
+            try {
+                experiment = FlashLinkQuicExperiment.load(getFilesDir(), BuildConfig.DEBUG,
+                        saved == null ? null : digest, turn);
+            } catch (IOException | IllegalArgumentException invalid) {
+                throw new UserVisibleError("跨网测试配置无效。请检查或移除此电脑的调试文件。");
+            }
             if (recovery.deadline > 0) {
                 if (saved == null) throw new UserVisibleError(REVOKED);
                 if (!recovery.samePlayback(FlashLinkReconnect.scope(digest, saved.uuid, clientId, uid,
-                        signal, turn, configuredAddress))) {
+                        signal, turn, configuredAddress, experiment))) {
                     throw new UserVisibleError("配对身份或连接设置已变更，请从设备列表重新连接。");
                 }
             }
@@ -622,7 +630,7 @@ public final class FlashLinkSessionActivity extends Activity {
             }
             // A locate miss only retries that lookup, without repeating discovery or trying
             // another route. Reload the pairing and settings even on those retries.
-            boolean tryKnownAddresses = !recovery.waitingForRegistration()
+            boolean tryKnownAddresses = experiment == null && !recovery.waitingForRegistration()
                     && FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
             if (recovery.attempts > 1 && tryKnownAddresses) {
                 try {
@@ -707,9 +715,12 @@ public final class FlashLinkSessionActivity extends Activity {
                 if (details == null && !revoked) {
                     stage = "协商跨网连接";
                     setProgressDetail("正在查找电脑…");
-                    FlashLinkWanRoute attempt = newWanRoute(trusted, identity);
-                    attempt.diagnostic.mark(FlashLinkWanProbe.pathFallback(useIce, turn));
-                    address = attempt.open(turn, signal, this::setProgressDetail);
+                    attempt = newWanRoute(trusted, identity);
+                    attempt.diagnostic.mark(experiment == null ? FlashLinkWanProbe.pathFallback(useIce, turn)
+                            : "path_fallback=none");
+                    address = experiment != null && experiment.endpoint != null
+                            ? attempt.openQuic(turn, signal, experiment.endpoint, this::setProgressDetail)
+                            : attempt.open(turn, signal, this::setProgressDetail);
                     bridged = true;
                     activeRoute = null;
                     route = attempt.selectedRoute();
@@ -727,7 +738,8 @@ public final class FlashLinkSessionActivity extends Activity {
                     synchronized (this) {
                         if (wan != null) wan.diagnostic.mark("host_tls_verified");
                     }
-                    Log.i(FlashLinkGame.LOG, "WAN_BRIDGE_VERIFIED");
+                    Log.i(FlashLinkGame.LOG, experiment != null && experiment.endpoint != null
+                            ? "WAN_QUIC_VERIFIED" : "WAN_BRIDGE_VERIFIED");
                 }
             }
             host = address.address;
@@ -793,7 +805,7 @@ public final class FlashLinkSessionActivity extends Activity {
             details.serverCert = trusted;
             if (recovery.deadline == 0) {
                 recovery.playbackScope = FlashLinkReconnect.scope(digest, details.uuid, clientId, uid,
-                        signal, turn, configuredAddress);
+                        signal, turn, configuredAddress, experiment);
             }
             details.activeAddress = address;
             details.manualAddress = address;
@@ -839,7 +851,8 @@ public final class FlashLinkSessionActivity extends Activity {
                         FlashLinkPrivacyLease.audioCapability(getApplicationContext(), host, port,
                                 trusted.getEncoded(), activeRoute);
             } catch (IOException unavailable) {
-                if (recovery.deadline > 0 || FlashLinkWanProbe.identityFailure(unavailable)) throw unavailable;
+                if (experiment != null || recovery.deadline > 0 || FlashLinkWanProbe.identityFailure(unavailable))
+                    throw unavailable;
                 boolean allowCompatibility = !FlashLinkAudio.knownManaged(this, digest);
                 runOnUiThread(() -> audioUnavailable(game, allowCompatibility));
                 return;
@@ -851,7 +864,7 @@ public final class FlashLinkSessionActivity extends Activity {
         } catch (Exception e) {
             if (stopped) return;
             boolean identityFailure = FlashLinkWanProbe.identityFailure(e);
-            if (recovery.deadline > 0 && e instanceof IOException
+            if (recovery.deadline > 0 && e instanceof IOException && (attempt == null || !attempt.quicTerminal())
                     && !identityFailure && !(e instanceof HostHttpResponseException)) {
                 runOnUiThread(this::scheduleRecovery);
                 return;
@@ -905,6 +918,14 @@ public final class FlashLinkSessionActivity extends Activity {
         long now = SystemClock.elapsedRealtime();
         if (recovery.deadline > 0 && now >= recovery.deadline) {
             expireRecovery();
+            return;
+        }
+        // The user may have left this screen between TLS verification and playback.
+        // Never hand a loopback endpoint to the player after its tunnel has closed.
+        if (wan != null && !wan.canStartPlayback()) {
+            ready = null;
+            if (recovery.deadline > 0 && !wan.quicTerminal()) scheduleRecovery();
+            else fail("串流通道已关闭，请检查网络和电脑端授权后重试。");
             return;
         }
         handler.removeCallbacks(recoveryTimeout);

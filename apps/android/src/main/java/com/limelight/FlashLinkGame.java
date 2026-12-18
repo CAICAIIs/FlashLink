@@ -700,7 +700,8 @@ public final class FlashLinkGame extends Game {
     private void startStreamSampling() {
         // The session owns the sampler even on a direct path with the badge
         // hidden. The owner-checked JNI call can block during native teardown.
-        Log.i(LOG, "STREAM_PATH " + (getIntent().hasExtra(WAN_BRIDGE) ? "bridge"
+        Log.i(LOG, "STREAM_PATH " + (FlashLinkWanRoute.quicPlayback(getIntent().getStringExtra(WAN_BRIDGE))
+                ? "direct_udp transport=quic-v2" : getIntent().hasExtra(WAN_BRIDGE) ? "bridge"
                 : getIntent().getBooleanExtra(PUBLIC_DIRECT, false) ? "public_direct" : "direct"));
         settingSender.scheduleWithFixedDelay(() -> {
             long packed = MoonBridge.getEstimatedRttInfo(this);
@@ -963,6 +964,10 @@ public final class FlashLinkGame extends Game {
     private boolean returnInterruptedPlayback() {
         long deadline = playbackLoss.takeDeadline(foreground);
         if (deadline == 0) return false;
+        if (FlashLinkWanRoute.playbackRejected(getIntent().getStringExtra(WAN_BRIDGE))) {
+            showConnectionFailure("QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。");
+            return true;
+        }
         endWith(SystemClock.elapsedRealtime() >= deadline ? EXPIRED : NETWORK_LOST, deadline);
         return true;
     }

@@ -52,6 +52,12 @@ final class FlashLinkReconnect {
     // Retain only a digest in saved instance state, never the TURN credentials.
     static byte[] scope(String host, String uuid, String client, String uid, FlashLinkSignalProfile signal,
                         FlashLinkTurn turn, String manual) throws IOException, NoSuchAlgorithmException {
+        return scope(host, uuid, client, uid, signal, turn, manual, null);
+    }
+
+    static byte[] scope(String host, String uuid, String client, String uid, FlashLinkSignalProfile signal,
+                        FlashLinkTurn turn, String manual, FlashLinkQuicExperiment experiment)
+            throws IOException, NoSuchAlgorithmException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {
             out.writeUTF(host);
@@ -73,6 +79,7 @@ final class FlashLinkReconnect {
                 out.writeUTF(turn.password);
                 out.writeBoolean(turn.relayOnly);
             }
+            if (experiment != null) out.writeUTF(experiment.selection());
         }
         return MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray());
     }
@@ -82,8 +89,14 @@ final class FlashLinkReconnect {
     }
 
     boolean retryLocate(String operation, int status, long now, boolean cancelled) {
-        if (cancelled || deadline == 0 || playbackScope == null || !"locate".equals(operation)
-                || status != 404 || locateRetries >= MAX_LOCATE_RETRIES || nextDelay(now) < 0) return false;
+        return "locate".equals(operation) && status == 404 && retryRegistration(now, cancelled);
+    }
+
+    // Share one bounded retry budget across a missing host and a temporarily
+    // occupied direct endpoint. The caller must verify the playback scope first.
+    boolean retryRegistration(long now, boolean cancelled) {
+        if (cancelled || deadline == 0 || playbackScope == null
+                || locateRetries >= MAX_LOCATE_RETRIES || nextDelay(now) < 0) return false;
         locateRetries++;
         waitingForRegistration = true;
         return true;
