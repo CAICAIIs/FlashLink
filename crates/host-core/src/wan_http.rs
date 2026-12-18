@@ -301,6 +301,10 @@ impl Coordinator {
         transport_v2_capability(self.request(None))
     }
 
+    pub(crate) fn supports_quic_ice(&self) -> io::Result<bool> {
+        capability(self.request(None), flashlink_wan_signaling::ice::CAPABILITY)
+    }
+
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
         match self.request(Some(request))? {
             None => Ok(None),
@@ -363,6 +367,10 @@ impl Coordinator {
 }
 
 fn transport_v2_capability(response: io::Result<Option<Vec<u8>>>) -> io::Result<bool> {
+    capability(response, quic::CAPABILITY)
+}
+
+fn capability(response: io::Result<Option<Vec<u8>>>, name: &str) -> io::Result<bool> {
     #[derive(Deserialize)]
     struct Capabilities {
         protocol: u8,
@@ -396,7 +404,7 @@ fn transport_v2_capability(response: io::Result<Option<Vec<u8>>>) -> io::Result<
     {
         return Err(invalid());
     }
-    Ok(caps.capabilities.iter().any(|v| v == quic::CAPABILITY))
+    Ok(caps.capabilities.iter().any(|v| v == name))
 }
 
 fn read_response_bytes(stream: impl Read) -> io::Result<Option<Vec<u8>>> {
@@ -537,6 +545,23 @@ pub fn redact_builtin_endpoints(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_ice_capability_never_enables_a_fixed_udp_poll_or_vice_versa() {
+        use flashlink_wan_signaling::ice;
+        for (name, other) in [
+            (quic::CAPABILITY, ice::CAPABILITY),
+            (ice::CAPABILITY, quic::CAPABILITY),
+        ] {
+            let response = || {
+                Ok(Some(
+                    format!(r#"{{"protocol":2,"capabilities":["{name}"]}}"#).into_bytes(),
+                ))
+            };
+            assert!(capability(response(), name).unwrap());
+            assert!(!capability(response(), other).unwrap());
+        }
+    }
 
     #[test]
     fn only_authenticated_legacy_capabilities_allow_an_old_poll() {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Opt-in, paired-only direct UDP endpoint. No ICE, address discovery or relay.
+//! Opt-in fixed UDP endpoint and shared lifetime of paired QUIC rooms.
 use super::{note, Backend, BridgePurpose, Session, SessionControls, Trace};
 use flashlink_wan_signaling::{fingerprint, quic, Envelope, Identity};
 use flashlink_wan_tunnel::{
@@ -15,8 +15,8 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
 // Sunshine uses this source address to reject /pair on paired WAN streams.
-const WAN_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-const LISTEN_FILE: &str = "quic-listen.txt";
+pub(super) const WAN_SOURCE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+pub(super) const LISTEN_FILE: &str = "quic-listen.txt";
 // A new SDP from the same client doesn't prove it supersedes this room.
 // Let the tunnel itself expire incomplete admissions, never a ready session.
 const ADMISSION_LIMIT: Duration = Duration::from_secs(20);
@@ -150,8 +150,9 @@ impl Endpoint {
             purpose: BridgePurpose::Paired,
             drain_until: None,
             listener,
-            backend: Backend::Direct(Box::new(Bridge {
-                host,
+            backend: Backend::Quic(Box::new(Bridge {
+                state: State::Listening(host),
+                path: "direct_udp",
                 permit,
                 runtime: reserved.runtime,
                 reported: false,
@@ -189,33 +190,104 @@ impl Reservation {
     }
 }
 
+enum State {
+    Listening(HostBridge),
+    #[cfg(feature = "native-ice")]
+    Gathering(super::ice::Pending),
+    #[cfg(feature = "native-ice")]
+    Ended,
+}
+
 pub(super) struct Bridge {
-    host: HostBridge,
+    state: State,
+    path: &'static str,
     permit: watch::Sender<bool>,
     runtime: Runtime,
     reported: bool,
 }
 
 impl Bridge {
+    #[cfg(feature = "native-ice")]
+    pub(super) fn gathering(
+        runtime: Runtime,
+        permit: watch::Sender<bool>,
+        pending: super::ice::Pending,
+    ) -> Self {
+        Self {
+            runtime,
+            permit,
+            state: State::Gathering(pending),
+            path: "ice_direct",
+            reported: false,
+        }
+    }
+
+    pub(super) fn take_answer(&mut self) -> Option<String> {
+        #[cfg(feature = "native-ice")]
+        if let State::Gathering(pending) = &mut self.state {
+            return pending.data.try_recv().ok();
+        }
+        None
+    }
+
+    pub(super) fn signed(&mut self, _answer: &Envelope) {
+        #[cfg(feature = "native-ice")]
+        if let State::Gathering(pending) = &mut self.state {
+            if let Some(sender) = pending.signed.take() {
+                let _ = sender.send(_answer.clone());
+            }
+        }
+    }
+
+    fn host(&self) -> Option<&HostBridge> {
+        match &self.state {
+            State::Listening(host) => Some(host),
+            #[cfg(feature = "native-ice")]
+            State::Gathering(_) | State::Ended => None,
+        }
+    }
+
     pub(super) fn ready(&self) -> bool {
-        self.host.is_ready()
+        self.host().is_some_and(HostBridge::is_ready)
     }
 
     fn report_ready(&mut self, trace: &Trace) {
         if !self.reported {
-            trace.record("bridge_ready path=direct_udp transport=quic-v2 fallback=none");
+            trace.record(&format!(
+                "bridge_ready path={} transport=quic-v2 fallback=none",
+                self.path
+            ));
             self.reported = true;
         }
     }
 
     pub(super) fn update(&mut self, trace: &Trace) -> Option<&'static str> {
+        #[cfg(feature = "native-ice")]
+        if let State::Gathering(pending) = &mut self.state {
+            if !pending.task.is_finished() {
+                return None;
+            }
+            match self
+                .runtime
+                .block_on(&mut pending.task)
+                .unwrap_or(Err(TunnelError::Local))
+            {
+                Ok(host) => self.state = State::Listening(host),
+                Err(error) => {
+                    self.state = State::Ended;
+                    trace.record(&format!("ice_start_failed reason={error:?}"));
+                    return Some("bridge_ended");
+                }
+            }
+        }
         if self.ready() {
             self.report_ready(trace);
         }
-        if !self.host.is_closed() {
+        let host = self.host()?;
+        if !host.is_closed() {
             return None;
         }
-        if let Some(reason) = self.host.failure() {
+        if let Some(reason) = host.failure() {
             trace.record(&format!("direct_failed reason={reason:?}"));
         }
         Some("bridge_ended")
@@ -228,17 +300,35 @@ impl Bridge {
     pub(super) fn cancel(&self) {
         // A roster change must reach the peer as revocation, not cancellation.
         if *self.permit.borrow() {
-            self.host.cancel();
+            match &self.state {
+                State::Listening(host) => host.cancel(),
+                #[cfg(feature = "native-ice")]
+                State::Gathering(pending) => pending.task.abort(),
+                #[cfg(feature = "native-ice")]
+                State::Ended => (),
+            }
         }
     }
 
     pub(super) fn stop(&mut self, trace: &Trace) {
+        // The roster can be revoked between the task returning a live host
+        // and the next supervisor tick. Drain that host's close packet too.
+        #[cfg(feature = "native-ice")]
+        if let State::Gathering(pending) = &mut self.state {
+            pending.task.abort();
+            let Ok(Ok(host)) = self.runtime.block_on(&mut pending.task) else {
+                self.state = State::Ended;
+                return;
+            };
+            self.state = State::Listening(host);
+        }
         if self.ready() {
             self.report_ready(trace);
         }
         self.cancel();
-        self.runtime.block_on(self.host.wait_closed());
-        let snapshot = self.host.telemetry();
+        let Some(host) = self.host() else { return };
+        self.runtime.block_on(host.wait_closed());
+        let snapshot = host.telemetry();
         // An admitted short request may finish between two supervisor ticks.
         if self.reported
             || snapshot.tcp_streams_opened > 0

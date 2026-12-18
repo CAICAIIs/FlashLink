@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! One agent owns the UDP socket from gathering through QUIC teardown.
+//! Call setup on a blocking worker. Only pass authenticated, authorized SDP.
+mod socket;
+pub use socket::Nominated;
+
+use crate::NominatedIce;
+use flashlink_wan_signaling::ice::{candidates, valid_candidate, MAX_CANDIDATES};
+use socket::Pending;
+use std::io;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+pub struct Agent {
+    pending: Pending,
+    sdp: String,
+    hosts: Vec<SocketAddr>,
+}
+
+// Never let libjuice join an unbounded resolver thread during cancellation.
+// Only the locally configured STUN server may need DNS, never a candidate.
+fn stun_server(url: &str) -> io::Result<Option<SocketAddr>> {
+    let invalid = || io::Error::other("invalid STUN endpoint");
+    let authority = url.strip_prefix("stun:").ok_or_else(invalid)?;
+    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
+        let (ip, tail) = ipv6.split_once(']').ok_or_else(invalid)?;
+        ip.parse::<Ipv6Addr>().map_err(|_| invalid())?;
+        (
+            ip,
+            if tail.is_empty() {
+                "3478"
+            } else {
+                tail.strip_prefix(':').ok_or_else(invalid)?
+            },
+        )
+    } else {
+        authority.split_once(':').unwrap_or((authority, "3478"))
+    };
+    rustls::pki_types::ServerName::try_from(host).map_err(|_| invalid())?;
+    let port = port.parse::<u16>().map_err(|_| invalid())?;
+    if port == 0 {
+        return Err(invalid());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(Some(SocketAddr::new(ip, port)));
+    }
+
+    let host = host.to_owned();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let server = (host.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|addresses| addresses.min_by_key(SocketAddr::is_ipv6));
+        let _ = tx.send(server);
+    })?;
+    Ok(rx.recv_timeout(Duration::from_millis(700)).ok().flatten())
+}
+
+// Complete the signed snapshot even if STUN times out. A late mapping is
+// never trickled. libjuice can still verify peer-reflexive checks with the
+// signed credentials. Keep only addresses that the signaling parser accepts.
+fn snapshot(raw: &str) -> io::Result<(String, Vec<SocketAddr>)> {
+    let mut sdp = String::new();
+    let mut hosts = Vec::new();
+    let mut seen = Vec::new();
+    for line in raw.lines() {
+        if line.starts_with("a=ice-ufrag:") || line.starts_with("a=ice-pwd:") {
+            sdp.push_str(line);
+            sdp.push_str("\r\n");
+            continue;
+        }
+        if !line.starts_with("a=candidate:") || seen.len() == MAX_CANDIDATES {
+            continue;
+        }
+        let fields: Vec<_> = line.split(' ').collect();
+        let [foundation, "1", "UDP", priority, ip, port, "typ", kind, ..] = fields.as_slice()
+        else {
+            continue;
+        };
+        let (Ok(ip), Ok(port)) = (ip.parse::<IpAddr>(), port.parse::<u16>()) else {
+            continue;
+        };
+        let addr = SocketAddr::new(ip, port);
+        if !valid_candidate(addr) || seen.contains(&addr) {
+            continue;
+        }
+        let suffix = match *kind {
+            "host" => {
+                hosts.push(addr);
+                "host"
+            }
+            "srflx" => "srflx raddr 0.0.0.0 rport 0",
+            _ => continue,
+        };
+        seen.push(addr);
+        sdp.push_str(&format!(
+            "{foundation} 1 UDP {priority} {ip} {port} typ {suffix}\r\n"
+        ));
+    }
+    sdp.push_str("a=end-of-candidates\r\na=ice-options:ice2\r\n");
+    candidates(&sdp).map_err(io::Error::other)?;
+    Ok((sdp, hosts))
+}
+
+impl Agent {
+    pub fn offer(stun: &str) -> io::Result<Self> {
+        Self::start(None, stun_server(stun)?)
+    }
+
+    /// Apply the verified offer before gathering to select the controlled role.
+    pub fn answer(verified: &str, stun: &str) -> io::Result<Self> {
+        candidates(verified).map_err(io::Error::other)?;
+        Self::start(Some(verified), stun_server(stun)?)
+    }
+
+    fn start(offer: Option<&str>, stun: Option<SocketAddr>) -> io::Result<Self> {
+        let pending = Pending::start(offer, false, stun)?;
+        let (sdp, hosts) = snapshot(&pending.gather(Duration::from_millis(1200))?)?;
+        Ok(Self {
+            pending,
+            sdp,
+            hosts,
+        })
+    }
+
+    pub fn description(&self) -> io::Result<String> {
+        Ok(self.sdp.clone())
+    }
+
+    pub async fn nominate(self, verified_remote: &str) -> io::Result<Arc<Nominated>> {
+        candidates(verified_remote).map_err(io::Error::other)?;
+        self.pending
+            .nominate(verified_remote, |advertised, peer| {
+                // A NAT can map a new port specifically for this peer. libjuice
+                // authenticates it with ICE checks, then pins the selected pair.
+                if !valid_candidate(advertised)
+                    || !valid_candidate(peer)
+                    || advertised == peer
+                    || advertised.is_ipv4() != peer.is_ipv4()
+                {
+                    return Err(io::Error::other("invalid nominated ICE addresses"));
+                }
+                Ok(self
+                    .hosts
+                    .into_iter()
+                    .filter(|a| a.is_ipv4() == peer.is_ipv4())
+                    .min_by_key(|a| *a != advertised)
+                    .unwrap_or(advertised))
+            })
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn::udp::{RecvMeta, Transmit};
+    use quinn::AsyncUdpSocket;
+    use std::future::poll_fn;
+    use std::io::IoSliceMut;
+    use std::net::UdpSocket;
+    use tokio::time::timeout;
+
+    #[test]
+    fn stun_endpoints_do_not_enable_turn() -> io::Result<()> {
+        assert_eq!(
+            stun_server("stun:127.0.0.1")?,
+            Some(([127, 0, 0, 1], 3478).into())
+        );
+        assert_eq!(
+            stun_server("stun:[2001:db8::1]:3578")?,
+            Some("[2001:db8::1]:3578".parse().unwrap())
+        );
+        for invalid in [
+            "turn:127.0.0.1",
+            "stun:example.org:0",
+            "stun:user@host",
+            "stun:host/path",
+        ] {
+            assert!(stun_server(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_binding_response_adds_a_server_reflexive_candidate() -> io::Result<()> {
+        let socket = UdpSocket::bind(("127.0.0.1", 0))?;
+        let stun = format!("stun:{}", socket.local_addr()?);
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let mut request = [0; 1024];
+            let (size, src) = socket.recv_from(&mut request)?;
+            assert!(size >= 20 && request[..2] == [0, 1]);
+            // Binding success and XOR-MAPPED-ADDRESS for 203.0.113.5:50000.
+            let mut reply = vec![1, 1, 0, 12];
+            reply.extend_from_slice(&request[4..20]);
+            reply.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+            reply.extend_from_slice(&(50000u16 ^ 0x2112).to_be_bytes());
+            reply.extend_from_slice(&(0xcb007105u32 ^ 0x2112a442).to_be_bytes());
+            socket.send_to(&reply, src)?;
+            Ok(())
+        });
+        let offer = Agent::offer(&stun)?.description()?;
+        server.join().unwrap()?;
+        assert!(offer.contains("203.0.113.5 50000 typ srflx"));
+        assert!(!offer.contains("127.0.0.1"));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_is_complete_without_trickle_or_loopback() -> io::Result<()> {
+        let (sdp, hosts) = snapshot(concat!(
+            "a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuv\r\n",
+            "a=candidate:1 1 UDP 123 127.0.0.1 5000 typ host\r\n",
+            "a=candidate:2 1 UDP 123 10.0.0.1 5000 typ host\r\n",
+            "a=candidate:3 1 UDP 123 10.0.0.1 5000 typ host\r\n",
+            "a=candidate:4 1 UDP 123 2001:DB8::1 5000 typ host\r\n",
+            "a=candidate:5 1 UDP 123 203.0.113.1 6000 typ srflx raddr 0.0.0.0 rport 0\r\n",
+            "a=ice-options:ice2 trickle\r\n"
+        ))?;
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(candidates(&sdp).unwrap().len(), 3);
+        assert!(sdp.contains("typ srflx") && !sdp.contains("127.0.0.1"));
+        Ok(())
+    }
+
+    async fn first_initial(
+        client: &Nominated,
+        host: Agent,
+        offer: &str,
+    ) -> io::Result<Arc<Nominated>> {
+        // Send only once, as soon as the controlling side is nominated. The
+        // host supervisor may still be waiting for an answer acknowledgment.
+        client.try_send(&Transmit {
+            destination: client.peer_addr()?,
+            contents: &[0xc0; 1200],
+            segment_size: None,
+            ecn: None,
+            src_ip: None,
+        })?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let host = host.nominate(offer).await?;
+        let mut meta = [RecvMeta::default()];
+        let mut buf = [0; 1200];
+        timeout(
+            Duration::from_secs(1),
+            poll_fn(|cx| host.poll_recv(cx, &mut [IoSliceMut::new(&mut buf)], &mut meta)),
+        )
+        .await??;
+        assert_eq!(buf, [0xc0; 1200]);
+        assert_eq!(meta[0].addr, host.peer_addr()?);
+        Ok(host)
+    }
+
+    #[tokio::test]
+    async fn first_initial_survives_delayed_host_poll() -> io::Result<()> {
+        let client = Agent::start(None, None)?;
+        let offer = client.description()?;
+        let host = Agent::start(Some(&offer), None)?;
+        let client = client.nominate(&host.description()?).await?;
+        first_initial(&client, host, &offer).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_reflexive_pair_accepts_first_initial_but_rejects_old_port() -> io::Result<()> {
+        // Use this machine's own non-loopback address. No public discovery
+        // service or relay is contacted by this test.
+        let client = Agent::start(None, None)?;
+        let addr = client.hosts[0];
+        let other = UdpSocket::bind(SocketAddr::new(addr.ip(), 0))?;
+        // Simulate a NAT reporting a different external UDP port to the
+        // discovery server. The authenticated client checks from its real port.
+        let single = |agent: &Agent, target: SocketAddr| {
+            let (credentials, _) = agent.sdp.split_once("a=candidate:").unwrap();
+            format!("{credentials}a=candidate:1 1 UDP 123 {} {} typ host\r\na=end-of-candidates\r\na=ice-options:ice2\r\n", target.ip(), target.port())
+        };
+        let offer = single(&client, other.local_addr()?);
+        let host = Agent::start(Some(&offer), None)?;
+        let answer = single(&host, SocketAddr::new(addr.ip(), host.hosts[0].port()));
+        let client = client.nominate(&answer).await?;
+        let host = first_initial(&client, host, &offer).await?;
+        let destination = client.peer_addr()?;
+        assert_eq!(host.peer_addr()?, addr);
+        assert!(!candidates(&offer).unwrap().contains(&addr));
+        assert!(candidates(&offer).unwrap().contains(&other.local_addr()?));
+        let mut meta = [RecvMeta::default()];
+        let mut buf = [0; 3];
+        let mut bufs = [IoSliceMut::new(&mut buf)];
+        let mut recv = |cx: &mut std::task::Context<'_>| host.poll_recv(cx, &mut bufs, &mut meta);
+        other.send_to(b"bad", destination)?;
+        assert!(timeout(Duration::from_millis(150), poll_fn(&mut recv))
+            .await
+            .is_err());
+        client.try_send(&Transmit {
+            destination,
+            contents: b"yes",
+            segment_size: None,
+            ecn: None,
+            src_ip: None,
+        })?;
+        timeout(Duration::from_secs(2), poll_fn(&mut recv)).await??;
+        assert_eq!(&buf, b"yes");
+        assert_eq!(meta[0].addr, host.peer_addr()?);
+        Ok(())
+    }
+}

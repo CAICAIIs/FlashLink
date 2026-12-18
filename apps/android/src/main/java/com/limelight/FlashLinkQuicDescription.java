@@ -7,10 +7,11 @@ import java.net.InetSocketAddress;
 import java.util.HashSet;
 import java.util.Set;
 
-/** The direct-only signed description. Never resolve or dial a target supplied by signaling. */
+/** Direct UDP uses an explicitly saved address. ICE uses the authenticated native agent only. */
 final class FlashLinkQuicDescription {
     static final String OFFER = "FlashLink-QUIC/1 offer quic-v2 direct";
     private static final String CAPABILITY = "paired-transport-v2";
+    private static final String ICE_CAPABILITY = "paired-quic-ice-v1";
 
     private FlashLinkQuicDescription() {}
 
@@ -18,7 +19,7 @@ final class FlashLinkQuicDescription {
         return enabled && signerReady && known != null && FlashLinkWanProbe.allowsRoute("direct", turn);
     }
 
-    static boolean supports(Object protocol, Object[] capabilities) {
+    static boolean supports(Object protocol, Object[] capabilities, boolean ice) {
         if (!Integer.valueOf(2).equals(protocol) || capabilities.length > 64)
             throw new IllegalArgumentException("Invalid signaling protocol");
         Set<String> seen = new HashSet<>();
@@ -26,7 +27,7 @@ final class FlashLinkQuicDescription {
             if (!(name instanceof String) || !((String) name).matches("[a-z0-9-]{1,64}") || !seen.add((String) name))
                 throw new IllegalArgumentException("Invalid signaling capability");
         }
-        return seen.contains(CAPABILITY);
+        return seen.contains(ice ? ICE_CAPABILITY : CAPABILITY);
     }
 
     // A missing flag is an older host. JSON null and strings are invalid.
@@ -79,5 +80,13 @@ final class FlashLinkQuicDescription {
     static void checkAnswer(String answer, String offerHash, String endpoint, int base) {
         String expected = "FlashLink-QUIC/1 answer quic-v2 direct " + offerHash + " " + endpoint + " " + base;
         if (!expected.equals(answer)) throw new IllegalArgumentException("Mismatched signed QUIC answer");
+    }
+
+    // Check the signed transcript binding here. Native code parses the complete
+    // description and checks the nominated pair before starting QUIC.
+    static void checkIceAnswer(String answer, String offerHash, int base) {
+        String header = "FlashLink-QUIC/1 answer quic-v2 ice-udp " + offerHash + " " + base + "\r\n";
+        if (!answer.startsWith(header) || answer.length() == header.length())
+            throw new IllegalArgumentException("Mismatched signed QUIC ICE answer");
     }
 }

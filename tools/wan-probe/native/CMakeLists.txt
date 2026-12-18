@@ -42,8 +42,8 @@ target_link_libraries(wan_probe PRIVATE wan_direct)
 
 add_executable(wan_bridge bridge.cpp)
 target_link_libraries(wan_bridge PRIVATE wan_direct LibJuice::LibJuice)
-# Optional loopback benchmark. Compile against the same patched config layout
-# as the static ICE agent, without adding a dependency to either application.
+# Shared by the opt-in direct transport and the isolated loopback benchmark.
+# Both must use the same patched config layout as the static ICE agent.
 add_library(ice_lab STATIC EXCLUDE_FROM_ALL ice_lab.c)
 target_include_directories(ice_lab BEFORE PRIVATE "${juice_overlay}/include")
 target_link_libraries(ice_lab PRIVATE LibJuice::LibJuice)

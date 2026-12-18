@@ -23,6 +23,13 @@ BRIDGE = SDP.replace("m=", ATTR + "offer bridge-v1\r\nm=")
 QUIC = "FlashLink-QUIC/1 offer quic-v2 direct"
 POLL_V2 = "poll-transport-v2"
 POLL_TURN_V2 = "poll-turn-transport-v2"
+POLL_ICE = "poll-quic-ice"
+POLL_TURN_ICE = "poll-turn-quic-ice"
+ICE_DESC = ("a=ice-ufrag:Abcd\r\na=ice-pwd:0123456789abcdefghij+/\r\n"
+            "a=candidate:1 1 UDP 2130706431 192.168.1.3 45000 typ host\r\n"
+            "a=candidate:2 1 UDP 1694498815 192.0.2.1 45001 typ srflx raddr 0.0.0.0 rport 0\r\n"
+            "a=end-of-candidates\r\na=ice-options:ice2\r\n")
+ICE = "FlashLink-QUIC/1 offer quic-v2 ice-udp\r\n" + ICE_DESC
 
 
 def digest(text):
@@ -48,6 +55,11 @@ def bridge_answer(offer):
 
 def quic_answer(port):
     return f"FlashLink-QUIC/1 answer quic-v2 direct {digest(QUIC)} 127.0.0.1:{port} 47989"
+
+
+def ice_answer():
+    desc = ICE_DESC.replace("Abcd", "Wxyz").replace("ij+/", "xy+/").replace("4500", "4600")
+    return f"FlashLink-QUIC/1 answer quic-v2 ice-udp {digest(ICE)} 47989\r\n{desc}"
 
 
 class Exchange:
@@ -93,24 +105,29 @@ class Exchange:
         roster = "47989" if revoke else self.roster
         return self.post(self.signed(op, roster, offset=next(self.poll_times)), expected)
 
-    def supports_v2(self):
+    def capabilities(self):
         caps = self.request("GET", "/v2/capabilities", (200, 404))
         if caps is None:  # v1.2.0
-            return False
+            return []
         features = caps["capabilities"]
         if caps["protocol"] != 2 or not isinstance(features, list) or "paired-transport-v1" not in features:
             raise AssertionError("unexpected coordinator capabilities")
-        return "paired-transport-v2" in features
+        return features
 
 
-def exercise(service, require_v2):
-    supports_v2 = service.supports_v2()
-    if require_v2 and not supports_v2:
-        raise AssertionError("built coordinator lacks paired-transport-v2")
+def exercise(service, require_current):
+    features = service.capabilities()
+    supports_v2 = "paired-transport-v2" in features
+    supports_ice = "paired-quic-ice-v1" in features
+    if require_current and not (supports_v2 and supports_ice):
+        raise AssertionError("built coordinator lacks paired QUIC capabilities")
     signed, post = service.signed, service.post
-    for client, host in itertools.product(("legacy", "2A", "2B"), repeat=2):
+    # Simulate peers that choose a common format before signing any offer.
+    # Forced debug modes can instead stop here when their format is unavailable.
+    for client, host in itertools.product(("legacy", "2A", "2B", "ICE"), repeat=2):
         registered = host == "2B" and supports_v2
-        poll = POLL_TURN_V2 if registered else "poll-turn"
+        ice_host = host == "ICE" and supports_ice
+        poll = POLL_TURN_ICE if ice_host else POLL_TURN_V2 if registered else "poll-turn"
         service.poll(poll)
         session = secrets.token_hex(16)
         location = post(signed("locate", "", session), 200)
@@ -118,7 +135,11 @@ def exercise(service, require_v2):
             raise AssertionError("paired discovery or personal TURN support changed")
         if location.get("pairedTransportV2", False) is not registered:
             raise AssertionError("locate does not match signed host registration")
-        if client == "2B" and supports_v2 and location.get("pairedTransportV2"):
+        if location.get("pairedQuicIceV1", False) is not ice_host:
+            raise AssertionError("ICE presence does not match signed host registration")
+        if client == "ICE" and supports_ice and location.get("pairedQuicIceV1"):
+            offer, answer = ICE, ice_answer()
+        elif client == "2B" and supports_v2 and location.get("pairedTransportV2"):
             offer, answer = QUIC, quic_answer(45678)
         else:
             offer = BRIDGE if client != "legacy" else SDP
@@ -133,8 +154,8 @@ def exercise(service, require_v2):
             raise AssertionError("coordinator changed the signed offer")
         if answer != SDP:
             post(dict(reply, data=SDP), 401)
-            tampered = answer.replace("direct", "relay") if offer == QUIC else answer.replace(
-                "selected=bridge-v1", "selected=quic-v2")
+            tampered = answer.replace("direct", "relay").replace(
+                "selected=bridge-v1", "selected=quic-v2").replace("46001", "46002")
             post(dict(reply, data=tampered), 401)
             post(dict(reply, session=secrets.token_hex(16)), 401)
             post(dict(reply, cert=service.client[1]), 401)
@@ -142,7 +163,8 @@ def exercise(service, require_v2):
         read = signed("read", "", session)
         if post(read, 200) != reply:
             raise AssertionError("coordinator changed the signed answer")
-        print(f"client={client} host={host} signed {'QUIC descriptor' if offer == QUIC else 'SDP'} OK")
+        kind = "ICE" if offer == ICE else "QUIC descriptor" if offer == QUIC else "SDP"
+        print(f"client={client} host={host} signed {kind} OK")
     # The final room uses the most capable client and host on this server.
     service.poll(poll, revoke=True)
     post(signed("locate", "", session), 404)
@@ -152,13 +174,57 @@ def exercise(service, require_v2):
     post(request, 404)
     post(reply, 404)
     post(read, 404)
+    if supports_ice:
+        ice_boundaries(service)
+    else:
+        post(signed("offer", ICE, secrets.token_hex(16)), 400)
     if supports_v2:
-        quic_boundaries(service)
+        quic_boundaries(service, supports_ice)
     else:
         post(signed("offer", QUIC, secrets.token_hex(16)), 400)
 
 
-def quic_boundaries(service):
+def ice_boundaries(service):
+    signed, post = service.signed, service.post
+    post(dict(signed("poll-turn", service.roster), op=POLL_TURN_ICE), 401)
+    session = secrets.token_hex(16)
+    request = signed("offer", ICE, session)
+    read = signed("read", "", session)
+    service.poll(POLL_V2)
+    post(request, 400)
+    service.poll(POLL_ICE)
+    if post(signed("locate", "", session), 200) != {"base": 47989, "pairedQuicIceV1": True}:
+        raise AssertionError("ICE presence must not imply configured direct or TURN support")
+    for invalid in (QUIC, ICE.replace("ice-udp", "ice-direct"), ICE.replace("srflx", "relay"),
+                    ICE + SDP, SDP + ICE, ICE.replace("UDP", "TCP"), ICE + "a=x-flashlink-client-turn:1\r\n"):
+        post(signed("offer", invalid, session), 400)
+    post(dict(request, data=ICE.replace("45000", "45002")), 401)
+    post(request, 204)
+    post(signed("offer", ICE, session, offset=1), 204)
+    post(signed("offer", ICE.replace("45000", "45002"), session), 409)
+    if service.poll(POLL_TURN_ICE, 200) != request:
+        raise AssertionError("ICE offer retry replaced the original")
+    answer = ice_answer()
+    for invalid in (SDP, quic_answer(45000), answer.replace("47989", "47990"),
+                    answer.replace(digest(ICE), digest(ICE.replace("45000", "45002")))):
+        post(signed("answer", invalid, session), 400)
+    post(read, 204)
+    reply = signed("answer", answer, session)
+    post(reply, 204)
+    post(signed("answer", answer.replace("46001", "46002"), session), 409)
+    if post(read, 200) != reply:
+        raise AssertionError("ICE answer retry replaced the original")
+    pending = signed("offer", ICE, secrets.token_hex(16))
+    post(pending, 204)
+    service.poll(POLL_V2)
+    post(signed(POLL_TURN_ICE, service.roster), 409)
+    service.poll(POLL_ICE)
+    for message in (read, pending, reply):
+        post(message, 404)
+    print("Signed ICE registration, offer binding and withdrawal OK")
+
+
+def quic_boundaries(service, supports_ice):
     signed, post = service.signed, service.post
     post(dict(signed("poll-turn", service.roster), op=POLL_TURN_V2), 401)
     service.poll(POLL_V2)
@@ -211,29 +277,36 @@ def quic_boundaries(service):
     session = secrets.token_hex(16)
     offer = signed("offer", turn, session)
     post(offer, 400)
-    service.poll(POLL_TURN_V2)
-    post(offer, 204)
-    if service.poll(POLL_TURN_V2, 200) != offer:
-        raise AssertionError("personal TURN offer changed")
-    post(signed("answer", answer, session), 400)
-    reply = signed("answer", bridge_answer(turn), session)
-    post(reply, 204)
-    if post(signed("read", "", session), 200) != reply:
-        raise AssertionError("personal TURN bridge answer changed")
+    for poll in [POLL_TURN_V2] + ([POLL_TURN_ICE] if supports_ice else []):
+        service.poll(poll)
+        session = secrets.token_hex(16)
+        offer = signed("offer", turn, session)
+        post(offer, 204)
+        if service.poll(poll, 200) != offer:
+            raise AssertionError("personal TURN offer changed")
+        post(signed("answer", answer, session), 400)
+        post(signed("answer", ice_answer(), session), 400)
+        reply = signed("answer", bridge_answer(turn), session)
+        post(reply, 204)
+        if post(signed("read", "", session), 200) != reply:
+            raise AssertionError("personal TURN bridge answer changed")
 
     # First pairing is a separate, plain-SDP protocol.
     code = "ABCD2345"
     session = secrets.token_hex(16)
     post(signed("pair-open", f"47989\n{code}\nTest PC"), 204)
     post(signed("pair-offer", code + "\n" + QUIC, session), 400)
+    post(signed("pair-offer", code + "\n" + ICE, session), 400)
+    post(signed("pair-offer", code + "\n" + SDP + ICE, session), 400)
     post(signed("pair-offer", code + "\n" + SDP + QUIC + "\r\n", session), 400)
     post(signed("pair-offer", code + "\n" + SDP, session), 204)
     post(signed("pair-answer", answer, session), 400)
+    post(signed("pair-answer", ice_answer(), session), 400)
     post(signed("pair-answer", SDP, session), 204)
     print("QUIC boundaries, revocation, pairing and personal TURN OK")
 
 
-def run(binary, require_v2=False):
+def run(binary, require_current=False):
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
         identity(folder, "server")
@@ -243,7 +316,7 @@ def run(binary, require_v2=False):
                 port = int(server.stderr.readline().strip().rsplit(":", 1)[1])
                 # Drain the trace pipe throughout the matrix, including on Windows.
                 threading.Thread(target=server.stderr.read, daemon=True).start()
-                exercise(Exchange(folder, port), require_v2)
+                exercise(Exchange(folder, port), require_current)
             finally:
                 server.terminate()
 
@@ -255,12 +328,12 @@ class PairedTransportTest(unittest.TestCase):
         binary = Path(__file__).resolve().parent / "target" / "release" / name
         if not binary.is_file():
             self.skipTest("build the release coordinator or pass a binary to this script")
-        run(binary, require_v2=True)
+        run(binary, require_current=True)
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: test_paired_transport.py WAN_COORDINATOR [OLD_WAN_COORDINATOR ...]")
-    for executable in sys.argv[1:]:
+    for index, executable in enumerate(sys.argv[1:]):
         print(executable)
-        run(executable)
+        run(executable, require_current=index == 0)

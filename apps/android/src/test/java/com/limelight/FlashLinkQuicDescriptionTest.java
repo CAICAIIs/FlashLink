@@ -12,6 +12,7 @@ public final class FlashLinkQuicDescriptionTest {
     private static final String HASH = "b90a67ff34fdd85cbf2fd0530d1cb12c1b95765d7fb805ea5003118aee68067e";
     private static final String ANSWER = "FlashLink-QUIC/1 answer quic-v2 direct " + HASH;
     private static final String CAP = "paired-transport-v2";
+    private static final String ICE = "paired-quic-ice-v1";
 
     private static void rejects(Runnable action) {
         try {
@@ -29,12 +30,17 @@ public final class FlashLinkQuicDescriptionTest {
         assert !FlashLinkQuicDescription.eligible(true, true, null, null);
         assert !FlashLinkQuicDescription.eligible(true, true, forced, known);
 
-        assert FlashLinkQuicDescription.supports(2, new String[]{"unknown", CAP});
-        assert !FlashLinkQuicDescription.supports(2, new String[]{"paired-v2", "paired-transport-v1"});
-        rejects(() -> FlashLinkQuicDescription.supports("2", new String[]{CAP}));
-        rejects(() -> FlashLinkQuicDescription.supports(1, new String[]{CAP}));
-        for (Object[] bad : new Object[][]{{CAP, CAP}, {CAP, "bad value"}, {CAP, true}, new Object[65]})
-            rejects(() -> FlashLinkQuicDescription.supports(2, bad));
+        assert FlashLinkQuicDescription.supports(2, new String[]{"unknown", CAP}, false);
+        assert !FlashLinkQuicDescription.supports(2, new String[]{"paired-v2", "paired-transport-v1"}, false);
+        assert !FlashLinkQuicDescription.supports(2, new String[]{CAP}, true);
+        assert !FlashLinkQuicDescription.supports(2, new String[]{ICE}, false);
+        for (boolean ice : new boolean[]{false, true}) {
+            assert FlashLinkQuicDescription.supports(2, new String[]{CAP, ICE}, ice);
+            rejects(() -> FlashLinkQuicDescription.supports("2", new String[]{CAP, ICE}, ice));
+            rejects(() -> FlashLinkQuicDescription.supports(1, new String[]{CAP, ICE}, ice));
+            for (Object[] bad : new Object[][]{{CAP, CAP}, {ICE, ICE}, {ICE, "bad value"}, {CAP, true}, new Object[65]})
+                rejects(() -> FlashLinkQuicDescription.supports(2, bad, ice));
+        }
         assert FlashLinkQuicDescription.hostSupports(true, 1032);
         assert !FlashLinkQuicDescription.hostSupports(false, 65514);
         assert !FlashLinkQuicDescription.hostSupports(null, 47989);
@@ -53,6 +59,15 @@ public final class FlashLinkQuicDescriptionTest {
                 answer.replace("direct", "relay"), answer.replace("quic-v2", "bridge-v1"), answer.replace("47989", "47990"),
                 answer.replace(HASH, "0".repeat(64)), answer.replace(endpoint, "server.example:443"), "v=0\r\n"})
             rejects(() -> FlashLinkQuicDescription.checkAnswer(invalid, HASH, endpoint, 47989));
+
+        String header = "FlashLink-QUIC/1 answer quic-v2 ice-udp " + HASH + " 47989\r\n";
+        String reply = header + "a=ice-ufrag:abcd\r\n"; // JNI separately validates the complete body.
+        FlashLinkQuicDescription.checkIceAnswer(reply, HASH, 47989);
+        for (String bad : new String[]{header, answer, reply.replace(HASH, "a".repeat(64)),
+                reply.replace("47989", "47990"), reply.replace("ice-udp", "direct"),
+                reply.replace("answer", "offer"), reply.replace("\r\n", "\n")})
+            rejects(() -> FlashLinkQuicDescription.checkIceAnswer(bad, HASH, 47989));
+        rejects(() -> FlashLinkQuicDescription.checkAnswer(reply, HASH, endpoint, 47989));
 
         for (String ip : new String[]{"::1", "2001:db8::", "2001:db8::f:0:0:1", "2001:db8:0:1:2:3:4:5"}) {
             InetSocketAddress address = new InetSocketAddress(InetAddress.getByName(ip), 65535);

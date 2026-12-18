@@ -2,6 +2,8 @@
 //! pairing code) can start a WAN bridge.
 mod diagnostics;
 mod direct;
+#[cfg(feature = "native-ice")]
+mod ice;
 pub use diagnostics::native_event;
 
 use crate::lan::{SessionControls, SessionListener};
@@ -274,7 +276,7 @@ struct Session {
 
 enum Backend {
     Native(NativeBridge),
-    Direct(Box<direct::Bridge>),
+    Quic(Box<direct::Bridge>),
 }
 
 struct NativeBridge {
@@ -392,7 +394,7 @@ impl Session {
     fn ready(&self) -> bool {
         match &self.backend {
             Backend::Native(bridge) => bridge.signal.0.join("ready").is_file(),
-            Backend::Direct(bridge) => bridge.ready(),
+            Backend::Quic(bridge) => bridge.ready(),
         }
     }
 
@@ -402,7 +404,7 @@ impl Session {
                 bridge.report_path(&self.trace);
                 bridge.end_reason()
             }
-            Backend::Direct(bridge) => bridge.update(&self.trace),
+            Backend::Quic(bridge) => bridge.update(&self.trace),
         }
     }
 
@@ -416,7 +418,7 @@ impl Session {
                         .is_ok_and(|route| route.trim() == "relay");
                 status.add_session(ready, relayed, mapping.as_deref());
             }
-            Backend::Direct(_) => status.add_session(ready, false, Some("unneeded")),
+            Backend::Quic(_) => status.add_session(ready, false, Some("unneeded")),
         }
     }
 }
@@ -472,7 +474,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         match &mut self.backend {
             Backend::Native(bridge) => bridge.stop(),
-            Backend::Direct(bridge) => bridge.stop(&self.trace),
+            Backend::Quic(bridge) => bridge.stop(&self.trace),
         }
         self.trace.record("session_ended");
     }
@@ -506,7 +508,15 @@ enum Event {
 
 /// None requests one asynchronous capability check before signing anything.
 /// Reevaluate readiness after discovery, as the socket or roster can change.
-fn presence(turn: bool, direct_ready: bool, discovered: Option<bool>) -> Option<Operation> {
+fn presence(
+    turn: bool,
+    direct_ready: bool,
+    ice: bool,
+    discovered: Option<bool>,
+) -> Option<Operation> {
+    if ice && discovered? {
+        return Some(Operation::ice_presence(turn));
+    }
     let supported = direct_ready && discovered?;
     Some(Operation::presence(turn, supported))
 }
@@ -653,12 +663,17 @@ fn exchange(
 
 // The GET cannot stall revocation or sign a stale roster after host shutdown.
 // Only the supervisor holds the identity and decides which poll to submit.
-fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>) -> io::Result<()> {
+fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>, ice: bool) -> io::Result<()> {
     let (server, output) = (server.clone(), output.clone());
     thread::Builder::new()
         .name("FlashLink WAN capabilities".into())
         .spawn(move || {
-            let event = match server.supports_paired_transport_v2() {
+            let result = if ice {
+                server.supports_quic_ice()
+            } else {
+                server.supports_paired_transport_v2()
+            };
+            let event = match result {
                 Ok(supported) => Event::Discovered(supported),
                 Err(error) => Event::Reply(Reply {
                     op: None,
@@ -686,14 +701,24 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 ) -> io::Result<()> {
     let bridge = bridge?;
     let server = Arc::new(Coordinator::load(dir)?);
+    #[cfg(feature = "native-ice")]
+    let ice;
     let (id, direct) = {
         let cert = fs::read(dir.join("flashlink-cert.pem"))?;
         let key = fs::read(dir.join("flashlink-key.pem"))?;
         let id = Identity::from_pem(&cert, &key).map_err(io::Error::other)?;
         let direct = direct::Endpoint::configured(dir, base, &cert, &key);
+        #[cfg(feature = "native-ice")]
+        {
+            ice = ice::Endpoint::configured(dir, base, &cert, &key, &server.stun);
+        }
         (id, direct)
     };
     let mut reserved = None;
+    #[cfg(feature = "native-ice")]
+    let ice_enabled = ice.is_some() && direct.is_none();
+    #[cfg(not(feature = "native-ice"))]
+    let ice_enabled = false;
     let clients = controls.paired_clients();
     let (send, replies) = mpsc::channel::<Event>();
     let mut sessions: HashMap<String, Session> = HashMap::new();
@@ -738,7 +763,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 // Revoke before waiting for unrelated native children to exit.
                 for session in sessions.values() {
                     if !current.contains(&session.client) {
-                        if let Backend::Direct(bridge) = &session.backend {
+                        if let Backend::Quic(bridge) = &session.backend {
                             bridge.revoke();
                         }
                     }
@@ -804,7 +829,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 Some("pairing_revoked")
             };
             if let Some(reason) = reason {
-                if matches!(session.backend, Backend::Direct(_)) {
+                if direct.is_some() && matches!(session.backend, Backend::Quic(_)) {
                     // This room occupied the only configured UDP endpoint.
                     // Re-register as soon as its socket has been released.
                     next_poll = now;
@@ -848,7 +873,8 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                             session.answered = true;
                             session.trace.record("answer_post_acked");
                             if !failed
-                                && matches!(session.backend, Backend::Direct(_))
+                                && direct.is_some()
+                                && matches!(session.backend, Backend::Quic(_))
                                 && !session.ready()
                             {
                                 direct_recheck =
@@ -1047,6 +1073,21 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 }
                 continue;
             }
+            #[cfg(feature = "native-ice")]
+            if flashlink_wan_signaling::ice::parse_offer(&offer.data).is_ok() {
+                if let Some(endpoint) = ice
+                    .as_ref()
+                    .filter(|_| ice_enabled && event.op.is_some_and(Operation::supports_quic_ice))
+                {
+                    match endpoint.start(offer, &controls, trace.clone()) {
+                        Ok(session) => {
+                            sessions.insert(offer.session.clone(), session);
+                        }
+                        Err(error) => trace.record(&format!("ice_start_failed reason={error:?}")),
+                    }
+                }
+                continue;
+            }
             if !valid_sdp(offer.data.as_bytes(), uses_personal_turn(&offer.data)) {
                 trace.record("offer_candidates_rejected");
                 continue;
@@ -1103,9 +1144,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             // Withdrawing v2 also retires the room at the coordinator. Let any
             // in-flight answer POST finish first, including a retry that raced
             // READY after a lost HTTP acknowledgement.
-            let direct_ready = if let Some(active) = sessions
+            let direct_ready = if direct.is_none() {
+                false
+            } else if let Some(active) = sessions
                 .values()
-                .find(|s| matches!(s.backend, Backend::Direct(_)))
+                .find(|s| matches!(s.backend, Backend::Quic(_)))
             {
                 active.posting || !active.ready()
             } else {
@@ -1114,7 +1157,10 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 }
                 reserved.is_some()
             };
-            if let Some(op) = presence(now >= try_turn_after, direct_ready, discovered) {
+            let use_ice = ice_enabled && !allowed.is_empty();
+            let turn = now >= try_turn_after;
+            let operation = presence(turn, direct_ready, use_ice, discovered);
+            if let Some(op) = operation {
                 let mut data = base.to_string();
                 for peer in &allowed {
                     data.push('\n');
@@ -1134,7 +1180,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     next_poll = now + POLL;
                 }
             } else {
-                discover(&server, &send)?;
+                discover(&server, &send, use_ice)?;
             }
             polling = true;
         }
@@ -1146,10 +1192,11 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             }
             if session.answer.is_none() {
-                let Backend::Native(bridge) = &session.backend else {
-                    continue;
+                let data = match &mut session.backend {
+                    Backend::Native(bridge) => bridge.read_answer().ok(),
+                    Backend::Quic(bridge) => bridge.take_answer(),
                 };
-                let Ok(sdp) = bridge.read_answer() else {
+                let Some(sdp) = data else {
                     continue;
                 };
                 session.answer = Some(sdp);
@@ -1172,6 +1219,9 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 let answer = id
                     .sign(answer_op, id.id(), &session.client, token, data)
                     .map_err(io::Error::other)?;
+                if let Backend::Quic(bridge) = &mut session.backend {
+                    bridge.signed(&answer);
+                }
                 session.trace.record("answer_post_started");
                 exchange(&server, &send, answer, None)?;
                 session.posting = true;
@@ -1231,7 +1281,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             }
             Ok(WanCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 for session in sessions.values() {
-                    if let Backend::Direct(bridge) = &session.backend {
+                    if let Backend::Quic(bridge) = &session.backend {
                         bridge.cancel();
                     }
                 }
@@ -1274,12 +1324,18 @@ mod tests {
             (true, Operation::PollTurn, Operation::PollTurnTransportV2),
             (false, Operation::Poll, Operation::PollTransportV2),
         ] {
-            assert_eq!(presence(turn, false, None), Some(legacy));
-            assert_eq!(presence(turn, true, None), None);
-            assert_eq!(presence(turn, true, Some(false)), Some(legacy));
-            assert_eq!(presence(turn, true, Some(true)), Some(direct));
+            assert_eq!(presence(turn, false, false, None), Some(legacy));
+            assert_eq!(presence(turn, true, false, None), None);
+            assert_eq!(presence(turn, true, false, Some(false)), Some(legacy));
+            assert_eq!(presence(turn, true, false, Some(true)), Some(direct));
+            assert_eq!(presence(turn, false, true, None), None);
+            assert_eq!(presence(turn, false, true, Some(false)), Some(legacy));
+            assert_eq!(
+                presence(turn, false, true, Some(true)),
+                Some(Operation::ice_presence(turn))
+            );
             // A positive probe that completes after losing the endpoint cannot enable QUIC.
-            assert_eq!(presence(turn, false, Some(true)), Some(legacy));
+            assert_eq!(presence(turn, false, false, Some(true)), Some(legacy));
         }
     }
 

@@ -57,12 +57,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [folder, port, endpoint, base, bridge @ ..] = args.as_slice() else {
         return Err(
-            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy]"
+            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy | --ice stun_port]"
                 .into(),
         );
     };
+    env::remove_var("FLASHLINK_QUIC_ICE");
     let (bridge, stun, direct) = match bridge {
         [] => (None, 3478, true),
+        [mode, stun] if mode == "--ice" && cfg!(feature = "native-ice") => {
+            env::set_var("FLASHLINK_QUIC_ICE", "1");
+            (None, stun.parse::<u16>()?, false)
+        }
         [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy") => (
             Some(fs::canonicalize(path)?),
             stun.parse::<u16>()?,

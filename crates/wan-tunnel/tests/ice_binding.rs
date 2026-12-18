@@ -158,6 +158,51 @@ fn authenticate_before_ice_and_reject_mixed_transcripts() {
     ));
 }
 
+#[cfg(feature = "native-ice")]
+#[test]
+fn network_ice_requires_paired_pins_and_an_unmodified_offer_and_answer() {
+    use flashlink_wan_signaling::ice::{answer_data, offer_data};
+    use flashlink_wan_tunnel::NetworkIce;
+    let client_sdp = ice(31001, "aBCd").replace("127.0.0.1", "192.0.2.1");
+    let host_sdp = ice(31002, "xyz+")
+        .replace("127.0.0.1", "192.0.2.2")
+        .replace("0123456789", "9876543210");
+    let offer = sign("offer", &offer_data(&client_sdp).unwrap());
+    let answer = sign(
+        "answer",
+        &answer_data(&offer.data, &host_sdp, BASE).unwrap(),
+    );
+    let h = host().signing.id();
+    let c = client().signing.id();
+    let check = |o: &Envelope, a: &Envelope, base| {
+        NetworkIce::verify(o, a, SESSION, h, c, base).map(|_| ())
+    };
+    assert_eq!(check(&offer, &answer, BASE), Ok(()));
+    assert!(NetworkIce::verify_offer(&offer, SESSION, c, h).is_err());
+    assert!(NetworkIce::verify_offer(&offer, &"a".repeat(32), h, c).is_err());
+    assert!(verify(&offer, &answer, BASE).is_err());
+    assert!(PairedSession::verify(&offer, &answer, SESSION).is_err());
+    assert_eq!(check(&offer, &answer, BASE + 1), Err(TunnelError::Binding));
+    assert_eq!(
+        check(&sign("pair-offer", &offer.data), &answer, BASE),
+        Err(TunnelError::Protocol)
+    );
+    assert_eq!(
+        check(&offer, &sign("pair-answer", &answer.data), BASE),
+        Err(TunnelError::Protocol)
+    );
+    let mut altered = offer.clone();
+    altered.data = altered.data.replace("31001", "31003");
+    assert_eq!(check(&altered, &answer, BASE), Err(TunnelError::Identity));
+    assert_eq!(
+        check(&sign("offer", &altered.data), &answer, BASE),
+        Err(TunnelError::Binding)
+    );
+    let mut altered = answer.clone();
+    altered.data = altered.data.replace("31002", "31004");
+    assert_eq!(check(&offer, &altered, BASE), Err(TunnelError::Identity));
+}
+
 // Stand in for a completed ICE agent with a pair of already bound sockets.
 // The actual libjuice adapter is tested separately by the bench executable.
 #[derive(Debug)]

@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Paired ICE/QUIC only. Gathering cannot stall the roster supervisor and
+//! the signing identity never leaves that supervisor.
+use super::{direct, Backend, BridgePurpose, Session, SessionControls, Trace};
+use flashlink_wan_signaling::{fingerprint, ice, Envelope};
+use flashlink_wan_tunnel::{
+    ice_agent::Agent, parse_fingerprint, HostBridge, HostBridgeConfig, Identity, NetworkIce,
+    TransportTuning, TunnelError,
+};
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, watch};
+
+const SETUP: Duration = Duration::from_secs(30);
+
+pub(super) struct Endpoint {
+    identity: Arc<Identity>,
+    base: u16,
+    stun: String,
+}
+
+pub(super) struct Pending {
+    pub data: oneshot::Receiver<String>,
+    pub signed: Option<oneshot::Sender<Envelope>>,
+    pub task: tokio::task::JoinHandle<Result<HostBridge, TunnelError>>,
+}
+
+impl Endpoint {
+    pub(super) fn configured(
+        dir: &Path,
+        base: u16,
+        cert: &[u8],
+        key: &[u8],
+        stun: &str,
+    ) -> Option<Self> {
+        // A configured fixed endpoint takes precedence even if it is invalid.
+        if std::env::var_os("FLASHLINK_QUIC_ICE").as_deref() != Some("1".as_ref())
+            || std::env::var_os("FLASHLINK_QUIC_LISTEN").is_some()
+            || dir.join(direct::LISTEN_FILE).try_exists().unwrap_or(true)
+            || UdpSocket::bind((direct::WAN_SOURCE, 0)).is_err()
+        {
+            return None;
+        }
+        Some(Self {
+            identity: Arc::new(Identity::from_pem(cert, key).ok()?),
+            base,
+            stun: stun.to_owned(),
+        })
+    }
+
+    pub(super) fn start(
+        &self,
+        offer: &Envelope,
+        controls: &SessionControls,
+        trace: Trace,
+    ) -> Result<Session, TunnelError> {
+        let identity = self.identity.clone();
+        let remote =
+            NetworkIce::verify_offer(offer, &offer.session, identity.fingerprint(), &offer.client)?;
+        if !controls.paired_clients().enabled().is_ok_and(|clients| {
+            clients
+                .iter()
+                .any(|cert| fingerprint(cert.as_ref()) == offer.client)
+        }) {
+            return Err(TunnelError::Revoked);
+        }
+        let owner = parse_fingerprint(&offer.client).map_err(|_| TunnelError::Identity)?;
+        let listener = controls.listen(owner).map_err(|_| TunnelError::Local)?;
+        let sidecar_port = listener.port().map_err(|_| TunnelError::Local)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("FlashLink ICE")
+            .enable_all()
+            .build()
+            .map_err(|_| TunnelError::Local)?;
+        let (permit, authorized) = watch::channel(true);
+        let (generated, data) = oneshot::channel();
+        let (signed, answer) = oneshot::channel::<Envelope>();
+        let (gathered, agent) = oneshot::channel();
+        let remote = remote.to_owned();
+        let stun = self.stun.clone();
+        // A separate bounded gather holds no signing key, listener or permit.
+        // Dropping a pending session discards its result, even after re-pairing.
+        std::thread::Builder::new()
+            .name("FlashLink ICE gather".into())
+            .spawn(move || {
+                let _ = gathered.send(Agent::answer(&remote, &stun));
+            })
+            .map_err(|_| TunnelError::Local)?;
+        let base = self.base;
+        let client = offer.client.clone();
+        let offer = offer.clone();
+        let started = Instant::now();
+        let task = runtime.spawn(async move {
+            tokio::time::timeout(SETUP, async {
+                let agent = agent
+                    .await
+                    .map_err(|_| TunnelError::Cancelled)?
+                    .map_err(|_| TunnelError::Network)?;
+                let local = agent.description().map_err(|_| TunnelError::Local)?;
+                let payload = ice::answer_data(&offer.data, &local, base)
+                    .map_err(|_| TunnelError::Protocol)?;
+                generated
+                    .send(payload)
+                    .map_err(|_| TunnelError::Cancelled)?;
+                let answer = answer.await.map_err(|_| TunnelError::Cancelled)?;
+                let pair = NetworkIce::verify(
+                    &offer,
+                    &answer,
+                    &offer.session,
+                    identity.fingerprint(),
+                    &offer.client,
+                    base,
+                )?;
+                let (binding, path) = pair.nominate(agent, &identity).await?;
+                let config = HostBridgeConfig {
+                    base_port: base,
+                    sidecar_port,
+                    bind_addr: path.local_addr().map_err(|_| TunnelError::Local)?,
+                    expected_client_fingerprint: offer.client,
+                    tuning: TransportTuning {
+                        host_loopback_source: direct::WAN_SOURCE,
+                        require_host_loopback_source: true,
+                        ..Default::default()
+                    },
+                };
+                HostBridge::start_ice(
+                    &identity,
+                    config,
+                    path,
+                    binding.with_admission_deadline(started + SETUP),
+                    authorized,
+                )
+                .await
+            })
+            .await
+            .map_err(|_| TunnelError::Timeout)?
+        });
+        let pending = Pending {
+            data,
+            signed: Some(signed),
+            task,
+        };
+        Ok(Session {
+            trace,
+            client,
+            purpose: BridgePurpose::Paired,
+            drain_until: None,
+            listener,
+            backend: Backend::Quic(Box::new(direct::Bridge::gathering(
+                runtime, permit, pending,
+            ))),
+            answered: false,
+            posting: false,
+            next_post: started,
+            answer: None,
+        })
+    }
+}

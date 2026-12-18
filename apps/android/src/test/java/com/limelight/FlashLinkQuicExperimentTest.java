@@ -44,6 +44,20 @@ public final class FlashLinkQuicExperimentTest {
             assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip).endpoint == null;
             FlashLinkQuicExperiment auto = FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, ip);
             assert auto.automatic && auto.endpoint.equals(v4.endpoint);
+            Files.writeString(file, "quic-ice-v1\r\n");
+            FlashLinkQuicExperiment ice = FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip);
+            assert ice.ice && ice.endpoint == null && !ice.automatic && ice.selection().equals("quic-ice-v1");
+            assert !ice.maySwitch("no_response", false, 100, 101);
+            assert !Arrays.equals(scope(ice), scope(bridge)) && !Arrays.equals(scope(ice), scope(auto));
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, null, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, forced, ip) == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, "") == null;
+            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, ip).automatic;
+            try {
+                FlashLinkTurn optional = new FlashLinkTurn("turn.example", 3478, "u", "p", false);
+                FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, optional, ip);
+                throw new AssertionError("personal TURN accepted with experimental ICE");
+            } catch (IOException expected) { }
             assert !Arrays.equals(scope(auto), scope(v4));
             assert auto.maySwitch("no_response", false, 100, 101);
             assert !v4.maySwitch("no_response", false, 100, 101);
@@ -77,7 +91,8 @@ public final class FlashLinkQuicExperimentTest {
                     .equals("bridge_ready path=ice_direct transport=bridge-v1 fallback=quic_no_response");
             assert FlashLinkWanTransport.Selection.LEGACY.readyEvent("relay", "quic_cooldown")
                     .equals("bridge_ready path=personal_turn transport=bridge-v1 fallback=quic_cooldown");
-            for (String bad : new String[]{"", "bridge-v1\n\n", "x".repeat(128), "quic-v2 192.0.2.1:443\nbridge-v1",
+            for (String bad : new String[]{"", "bridge-v1\n\n", "quic-ice-v1 192.0.2.1:443", "quic-ice-v1\nbridge-v1",
+                    "x".repeat(128), "quic-v2 192.0.2.1:443\nbridge-v1",
                     "quic-v2 192.0.2.1", "quic-v2 192.0.2.1:0", "quic-v2 192.0.2.1:65536", "quic-v2 service.test:123",
                     "quic-v2 0.0.0.0:123", "quic-v2 224.0.0.1:123", "quic-v2 [::ffff:c000:201]:123",
                     "quic-v2 [fe80::1%3]:123", "quic-v2 [::]:123", "quic-v2 [bad]:123"}) {

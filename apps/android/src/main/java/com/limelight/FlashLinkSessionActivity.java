@@ -40,6 +40,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.GlPreferences;
+import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.ServerHelper;
 
 import java.io.IOException;
@@ -653,6 +654,12 @@ public final class FlashLinkSessionActivity extends Activity {
                 // A damaged optional setting must not break native LAN access.
                 invalidEndpoint = true;
                 experiment = null;
+            }
+            // High-quality 7.1 may exceed the direct ICE datagram budget
+            // even before RTP and encryption. Do not silently lose audio.
+            if (experiment != null && experiment.ice
+                    && PreferenceConfiguration.readPreferences(this).audioConfiguration.channelCount > 6) {
+                throw new UserVisibleError("QUIC ICE 测试暂不支持 7.1 声道。请选择立体声或 5.1 声道，或关闭该测试。");
             }
             if (recovery.deadline > 0) {
                 if (saved == null) throw new UserVisibleError(REVOKED);

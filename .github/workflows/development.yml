@@ -104,6 +104,7 @@ jobs:
             python3 -m unittest discover -s tools/wan-probe/server -p test_turn_config.py
             cargo test --locked --manifest-path tools/wan-probe/server/Cargo.toml
             cargo build --locked --manifest-path tools/wan-probe/server/Cargo.toml
+            python3 tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/target/debug/wan-coordinator
             cargo test --locked -p flashlink-wan-tunnel --test paired signed_https_then_quic_without_coordinator -- --ignored
           fi
 
@@ -167,3 +168,9 @@ jobs:
             brew install ninja
           fi
           bash crates/host-macos/build-wan-bridge.sh
+      - name: Check optional paired QUIC against the same native ICE build
+        run: |
+          export FLASHLINK_ICE_NATIVE_DIR="$PWD/target/wan-probe-macos/build"
+          cmake --build "$FLASHLINK_ICE_NATIVE_DIR" --target ice_lab
+          cargo test --locked -p flashlink-wan-tunnel --features native-ice --test ice_binding
+          cargo check --locked -p flashlink-host-core --features native-ice --example quic_probe

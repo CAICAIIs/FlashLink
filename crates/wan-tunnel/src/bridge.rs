@@ -53,7 +53,12 @@ fn ice_config(tuning: &mut TransportTuning) -> quinn::EndpointConfig {
 fn check_ice_path(path: &dyn NominatedIce, bind: SocketAddr) -> Result<SocketAddr, TunnelError> {
     let local = path.local_addr().map_err(|_| TunnelError::Local)?;
     let peer = path.peer_addr().map_err(|_| TunnelError::Network)?;
-    if local != bind || local.ip() != Ipv4Addr::LOCALHOST || local.port() == 0 || peer == local {
+    let valid_local = if peer.ip().is_loopback() {
+        local.ip() == Ipv4Addr::LOCALHOST && local.port() != 0
+    } else {
+        crate::ice_signaling::valid_candidate(local) && local.is_ipv4() == peer.is_ipv4()
+    };
+    if local != bind || !valid_local || peer == local {
         return Err(TunnelError::Binding);
     }
     Ok(peer)
@@ -430,7 +435,7 @@ impl HostBridge {
         .map_err(|_| TunnelError::Local)
     }
 
-    /// Lab-only ICE entry. No direct-UDP registration or fallback is available
+    /// Nominated ICE entry. No direct-UDP registration or fallback is available
     /// here. The signed description and nominated peer must agree.
     pub async fn start_ice(
         identity: &Identity,
@@ -999,7 +1004,7 @@ impl ClientBridge {
         Self::connect_paired(identity, config, session, true).await
     }
 
-    /// Lab-only, from an already authenticated and nominated ICE pair.
+    /// From an already authenticated and nominated ICE pair.
     /// No new UDP socket, address resolution or first-flight fallback.
     pub async fn connect_ice(
         identity: &Identity,

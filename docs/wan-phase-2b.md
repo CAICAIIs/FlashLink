@@ -143,4 +143,4 @@ python apps/android/test_quic_tunnel.py emulator-5554 build/wan tools/wan-probe/
 | 后续阶段 | 进入下一阶段前的证据 |
 | --- | --- |
 | 2B 真机验收 | 使用相同网络、编码和内容交替测试两种承载，记录建连到首帧、连续音频、输入响应、重连、撤销和退出。保留同一会话的两端统计与实际呈现记录。 |
-| 2C | [已验证单候选回环路径](wan-phase-2c.md)。还需验证公网打洞、个人 TURN 的续租与释放、强制中继无直连探测和 MTU 回落。 |
+| 2C | [单候选回环路径](wan-phase-2c.md)和 [Windows 与 Android 模拟器的多候选实验](wan-phase-2c-paired.md)已接通。还需验证公网打洞、个人 TURN 的续租与释放、强制中继无直连探测和 MTU 回落。 |

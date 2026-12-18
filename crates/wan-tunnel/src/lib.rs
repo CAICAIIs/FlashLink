@@ -12,6 +12,9 @@ mod binding;
 pub mod bridge;
 pub mod config;
 mod first_flight;
+#[cfg(feature = "native-ice")]
+pub mod ice_agent;
+pub use flashlink_wan_signaling::ice as ice_signaling;
 mod pacing;
 pub mod protocol;
 pub mod telemetry;
@@ -19,6 +22,8 @@ pub mod telemetry;
 mod timer;
 
 pub use auth::{build_client_config, build_server_config, parse_fingerprint, Identity};
+#[cfg(feature = "native-ice")]
+pub use binding::NetworkIce;
 pub use binding::{PairedSession, TunnelError};
 pub use bridge::{ClientBridge, HostBridge, NominatedIce};
 pub use config::{ClientBridgeConfig, CongestionControl, HostBridgeConfig, TransportTuning};

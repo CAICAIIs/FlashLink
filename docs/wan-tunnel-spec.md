@@ -144,6 +144,8 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 自动模式下，旧主机或旧服务缺少能力时在提议前沿用第 6 节的 SDP 流程。已发送签名 QUIC 提议后，仅在应答已验证、实际发出 Initial 且目标持续 1.5 秒无任何回包时允许另建一次独立的签名 SDP 会话。复核配对和设置，使用新的随机会话号，沿用原时间预算。任何身份、授权、签名、绑定或协议错误均不能降级。已就绪的会话不允许更换承载。
 
+[Phase 2C-2](wan-phase-2c-paired.md) 为已配对的 Windows 和 Android 增加单独启用的 ICE 直连实验。`paired-quic-ice-v1` 与固定 UDP 端点能力独立。仅在本地启用、协调端支持、主机已签名注册时发送 `ice-udp` 提议。使用 ICE 提名后的原套接字承载 QUIC，完成双向认证和 BIND/READY 后记录 `path=ice_direct transport=quic-v2`。强制对照测试不自动换路。
+
 ### 后续验证
 
 1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。

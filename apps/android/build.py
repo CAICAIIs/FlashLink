@@ -259,7 +259,8 @@ def sign_release(apk, config, destination, official):
         signed.replace(destination)
 
 
-def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG):
+def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG,
+          quic_ice=False):
     variant = "release" if signing_config else "debug"
     work = prepare(output, abi, variant, wan_config)
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
@@ -271,11 +272,10 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     rust_env[f"CC_{cc_target}"] = str(compiler)
     rust_env[f"AR_{cc_target}"] = str(compiler.with_name("llvm-ar.exe" if os.name == "nt" else "llvm-ar"))
     target = output / "cargo"
-    run(["cargo", "build", "--locked", "--release", "--target", rust_target,
-         "--target-dir", target, "-p", "flashlink-client"], ROOT, rust_env)
+    cargo = ["cargo", "build", "--locked", "--release", "--target", rust_target,
+             "--target-dir", target, "-p", "flashlink-client"]
     libs = work / "generated/jniLibs" / abi
     libs.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target / rust_target / "release/libflashlink_client.so", libs)
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"])
     toolchain = sdk / "ndk" / version / "build/cmake/android.toolchain.cmake"
     bridge = output / f"wan-android-{suffix_arch}"
@@ -287,6 +287,12 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
         for dep in ("mbedtls", "libdatachannel"):
             cmake.append(f"-DFETCHCONTENT_SOURCE_DIR_{dep.upper()}={(Path(deps) / dep).resolve()}")
     run(cmake, ROOT)
+    if quic_ice:
+        run(["cmake", "--build", bridge, "--target", "ice_lab", "--parallel", "4"], ROOT)
+        rust_env["FLASHLINK_ICE_NATIVE_DIR"] = str(bridge.resolve())
+        cargo.extend(["--features", "native-ice"])
+    run(cargo, ROOT, rust_env)
+    shutil.copy2(target / rust_target / "release/libflashlink_client.so", libs)
     run(["cmake", "--build", bridge, "--target", "wan_bridge", "--parallel", "4"], ROOT)
     shutil.copy2(bridge / "wan_bridge", libs / "libwan_bridge.so")
     notices = bridge / "wan-licenses"
@@ -349,7 +355,11 @@ def main():
                         help="Use a separate build directory and leave the APK in install/ unchanged.")
     parser.add_argument("--wan-config", type=Path, metavar="FILE",
                         help="Embed a separate coordinator and STUN configuration in an --output build.")
+    parser.add_argument("--quic-ice", action="store_true",
+                        help="Link the experimental paired ICE adapter in an isolated debug APK.")
     args = parser.parse_args()
+    if args.quic_ice and (args.release or args.sign_verification_apk or not args.output or args.prepare_only):
+        parser.error("--quic-ice requires an isolated debug build with --output.")
     if args.wan_config and not args.output:
         parser.error("--wan-config requires a separate --output directory.")
     wan_config = (args.wan_config or DEFAULT_WAN_CONFIG).resolve(strict=True)
@@ -380,7 +390,7 @@ def main():
         print(f"Prepared Android player inputs in {work}")
     else:
         official = args.release and args.output is None
-        apk = build(output, signing_config, official, args.abi, wan_config)
+        apk = build(output, signing_config, official, args.abi, wan_config, args.quic_ice)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 

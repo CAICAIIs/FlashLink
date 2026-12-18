@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod ice;
 pub mod quic;
 pub mod transport;
 
@@ -18,6 +19,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "pair-code-v1",
     "paired-transport-v1",
     quic::CAPABILITY,
+    ice::CAPABILITY,
 ];
 pub const PAIR_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 pub const PAIR_CODE_LEN: usize = 8;
@@ -33,6 +35,8 @@ pub enum Operation {
     PollTurn,
     PollTransportV2,
     PollTurnTransportV2,
+    PollQuicIce,
+    PollTurnQuicIce,
     Locate,
     Offer,
     Answer,
@@ -52,6 +56,8 @@ impl Operation {
             "poll-turn" => Some(Self::PollTurn),
             "poll-transport-v2" => Some(Self::PollTransportV2),
             "poll-turn-transport-v2" => Some(Self::PollTurnTransportV2),
+            "poll-quic-ice" => Some(Self::PollQuicIce),
+            "poll-turn-quic-ice" => Some(Self::PollTurnQuicIce),
             "locate" => Some(Self::Locate),
             "offer" => Some(Self::Offer),
             "answer" => Some(Self::Answer),
@@ -72,6 +78,8 @@ impl Operation {
             Self::PollTurn => "poll-turn",
             Self::PollTransportV2 => "poll-transport-v2",
             Self::PollTurnTransportV2 => "poll-turn-transport-v2",
+            Self::PollQuicIce => "poll-quic-ice",
+            Self::PollTurnQuicIce => "poll-turn-quic-ice",
             Self::Locate => "locate",
             Self::Offer => "offer",
             Self::Answer => "answer",
@@ -86,7 +94,9 @@ impl Operation {
     }
 
     pub fn is_presence(self) -> bool {
-        matches!(self, Self::Poll | Self::PollTurn) || self.supports_transport_v2()
+        matches!(self, Self::Poll | Self::PollTurn)
+            || self.supports_transport_v2()
+            || self.supports_quic_ice()
     }
 
     /// Exactly one signed presence operation per poll. A host that cannot
@@ -104,9 +114,26 @@ impl Operation {
         matches!(self, Self::PollTransportV2 | Self::PollTurnTransportV2)
     }
 
+    /// ICE discovery and the configured direct endpoint use distinct signed
+    /// registrations. Neither implies the other, or an established tunnel.
+    pub fn ice_presence(client_turn: bool) -> Self {
+        if client_turn {
+            Self::PollTurnQuicIce
+        } else {
+            Self::PollQuicIce
+        }
+    }
+
+    pub fn supports_quic_ice(self) -> bool {
+        matches!(self, Self::PollQuicIce | Self::PollTurnQuicIce)
+    }
+
     /// The client supplies its own TURN service. The coordinator only signals.
     pub fn supports_client_turn(self) -> bool {
-        matches!(self, Self::PollTurn | Self::PollTurnTransportV2)
+        matches!(
+            self,
+            Self::PollTurn | Self::PollTurnTransportV2 | Self::PollTurnQuicIce
+        )
     }
 
     pub fn is_pairing(self) -> bool {
@@ -233,14 +260,14 @@ impl Envelope {
         let client_ok = lower_hex(&self.client, 64);
         let session_ok = lower_hex(&self.session, 32);
         match self.operation() {
-            Some(
-                Operation::Poll
-                | Operation::PollTurn
-                | Operation::PollTransportV2
-                | Operation::PollTurnTransportV2
-                | Operation::PairOpen
-                | Operation::PairClose,
-            ) if self.client.is_empty() && self.session.is_empty() => Ok(&self.host),
+            Some(op)
+                if (op.is_presence()
+                    || matches!(op, Operation::PairOpen | Operation::PairClose))
+                    && self.client.is_empty()
+                    && self.session.is_empty() =>
+            {
+                Ok(&self.host)
+            }
             Some(Operation::Locate | Operation::Read | Operation::PairRead)
                 if client_ok && session_ok && self.data.is_empty() =>
             {
@@ -399,6 +426,8 @@ mod tests {
             Operation::PollTurn,
             Operation::PollTransportV2,
             Operation::PollTurnTransportV2,
+            Operation::PollQuicIce,
+            Operation::PollTurnQuicIce,
             Operation::Locate,
             Operation::Offer,
             Operation::Answer,
@@ -415,8 +444,15 @@ mod tests {
         assert_eq!(Operation::parse("unknown-op"), None);
         assert!(Operation::PollTurn.is_presence());
         for turn in [true, false] {
+            let ice = Operation::ice_presence(turn);
+            assert!(ice.is_presence());
+            assert!(!ice.is_pairing());
+            assert!(ice.supports_quic_ice());
+            assert!(!ice.supports_transport_v2());
+            assert_eq!(ice.supports_client_turn(), turn);
             for v2 in [true, false] {
                 let op = Operation::presence(turn, v2);
+                assert!(!op.supports_quic_ice());
                 assert!(op.is_presence());
                 assert!(!op.is_pairing());
                 assert_eq!(op.supports_client_turn(), turn);

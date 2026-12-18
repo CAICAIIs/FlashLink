@@ -494,7 +494,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 .setBitrate(prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(playAudioOnHost())
-                .setMaxPacketSize(1392)
+                .setMaxPacketSize(maxStreamPacketSize())
                 .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
                 .setSupportedVideoFormats(supportedVideoFormats)
                 .setAttachedGamepadMask(gamepadMask)
@@ -1189,6 +1189,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         finish();
+    }
+
+    protected static final int DEFAULT_STREAM_PACKET_SIZE = 1392;
+
+    // A loopback transport can have a smaller payload budget than the LAN.
+    protected int maxStreamPacketSize() {
+        return DEFAULT_STREAM_PACKET_SIZE;
     }
 
     // Weak-network hints and renderer statistics share this session's PreferenceConfiguration.

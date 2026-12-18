@@ -2,6 +2,10 @@
 //! Paired direct-UDP and experimental ICE transcripts. Existing SDP offers
 //! never enter either path.
 mod ice;
+#[cfg(feature = "native-ice")]
+mod network_ice;
+#[cfg(feature = "native-ice")]
+pub use network_ice::NetworkIce;
 
 use crate::parse_fingerprint;
 use flashlink_wan_signaling::{quic, unix_time, Envelope, CLOCK_SKEW_SECS};

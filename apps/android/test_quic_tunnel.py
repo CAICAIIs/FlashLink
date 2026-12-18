@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise a debug APK against the loopback-only Rust QUIC fixture on a disposable Android emulator.
+"""Exercise a debug APK against a local Rust QUIC fixture on a disposable Android emulator.
 
 Run from the repo root after building the debug app, coordinator and quic_probe example.
+For --ice use build.py --quic-ice and quic_probe with native-ice. The emulator must
+reach the host's ICE candidates. Signaling and STUN stay on local test endpoints.
 """
 import argparse
 import base64
@@ -112,13 +114,24 @@ def exercise(adb, args, folder):
             bridge = args.fallback_bridge or args.legacy_bridge
             if bridge:
                 command.extend([bridge.resolve(strict=True), str(stun), "fallback" if args.fallback_bridge else "legacy"])
+            elif args.ice:
+                command.extend(["--ice", str(stun)])
             with process(command) as (windows, events):
                 if "registered" not in events:
                     raise RuntimeError("Host did not register")
-                positive = ("blackhole" if args.fallback_bridge else "legacy", "bridge") if bridge else ("direct", "revoked")
-                for mode, expected in (("badpin", "rejected"), positive):
+                modes = [("badpin", "rejected")]
+                if bridge:
+                    modes.append(("blackhole" if args.fallback_bridge else "legacy", "bridge"))
+                else:
+                    modes.append(("ice" if args.ice else "direct", "revoked"))
+                if args.legacy_bridge:
+                    # Run this negative case after timing the connection. Forced ICE
+                    # must stop without creating a second room on an old host.
+                    modes.append(("unsupported", "rejected"))
+                for mode, expected in modes:
                     command = [*runner, mode, "-e", "port", device, "-e", "quic", str(quic), "-e", "base",
                                str(base), "-e", "host", host, "-e", "server", host if mode == "badpin" else server,
+                               "-e", "ice", "1" if args.ice or mode == "unsupported" else "0",
                                "-e", "stun", str(stun), component]
                     with process(command) as (probe, lines):
                         seen = []
@@ -138,17 +151,21 @@ def exercise(adb, args, folder):
                 if windows.wait(timeout=10):
                     raise RuntimeError("Host did not exit cleanly")
                 trace = (folder / f"probe-{windows.pid}" / "wan-diagnostics.log").read_text(encoding="utf-8")
+                ids = {line.split(" id=")[1].split()[0] for line in trace.splitlines() if "offer_verified" in line}
+                if len(ids) != (2 if args.fallback_bridge else 1):
+                    raise AssertionError("unexpected signed room count")
                 if bridge:
-                    ids = {line.split(" id=")[1].split()[0] for line in trace.splitlines() if "offer_verified" in line}
-                    if (len(ids) != (2 if args.fallback_bridge else 1) or "transport=bridge-v1" not in trace
-                            or "transport=quic-v2" in trace):
-                        raise AssertionError("unexpected signed room count or transport")
+                    if "path=ice_direct transport=bridge-v1" not in trace or "transport=quic-v2" in trace:
+                        raise AssertionError("unexpected bridge transport")
                     return
-                if ("path=direct_udp transport=quic-v2 fallback=none" not in trace or "quic_stats" not in trace
+                path = "ice_direct" if args.ice else "direct_udp"
+                stats = [line.split("quic_stats ", 1)[1] for line in trace.splitlines() if "quic_stats " in line]
+                expected = ("tcp_streams=3 video_tx=100 video_rx=100 audio_tx=100 audio_rx=100 "
+                            "control_tx=100 control_rx=100")
+                if (f"path={path} transport=quic-v2 fallback=none" not in trace or stats != [expected]
                         or "transport=bridge-v1" in trace):
                     raise AssertionError("Host did not report direct QUIC and its counters exclusively")
-                print("host", next(line.split("quic_stats ", 1)[1] for line in trace.splitlines()
-                                   if "quic_stats " in line), flush=True)
+                print("host", stats[0], flush=True)
         finally:
             subprocess.run([*adb, "reverse", "--remove", f"tcp:{device}"], check=True)
 
@@ -160,11 +177,25 @@ def main():
     parser.add_argument("coordinator", type=Path)
     parser.add_argument("host", type=Path)
     bridge = parser.add_mutually_exclusive_group()
+    bridge.add_argument("--ice", action="store_true", help="force signed ICE + QUIC without a configured UDP address")
     bridge.add_argument("--fallback-bridge", type=Path, help="drop QUIC packets and run this local wan_bridge")
     bridge.add_argument("--legacy-bridge", type=Path, help="use this local wan_bridge with no QUIC registration")
+    bridge.add_argument("--compare-ice", type=Path, help="alternate --ice and --legacy-bridge with this wan_bridge")
+    parser.add_argument("--rounds", type=int, default=1, help="number of independent paired trials for --compare-ice")
     args = parser.parse_args()
-    with installed_probe(parser, args, PACKAGE, RUNNER) as adb, tempfile.TemporaryDirectory() as tmp:
-        exercise(adb, args, Path(tmp))
+    if args.rounds < 1 or (args.rounds != 1 and not args.compare_ice):
+        parser.error("--rounds must be positive and requires --compare-ice")
+    with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
+        for number in range(1, args.rounds + 1):
+            order = (True, False) if number % 2 else (False, True)
+            for ice in (order if args.compare_ice else (args.ice,)):
+                trial = argparse.Namespace(**vars(args))
+                if args.compare_ice:
+                    trial.ice = ice
+                    trial.legacy_bridge = None if ice else args.compare_ice
+                    print(f"round={number} mode={'ice' if ice else 'legacy'}", flush=True)
+                with tempfile.TemporaryDirectory() as tmp:
+                    exercise(adb, trial, Path(tmp))
 
 
 if __name__ == "__main__":

@@ -16,10 +16,14 @@ struct Attempt {
     runtime: Runtime,
     stop: watch::Sender<bool>,
     phase: Mutex<Phase>,
+    #[cfg(feature = "native-ice")]
+    nomination_ms: std::sync::atomic::AtomicI32,
 }
 
 enum Phase {
     Reserved,
+    #[cfg(feature = "native-ice")]
+    Gathered(flashlink_wan_tunnel::ice_agent::Agent),
     Ready(Box<ClientBridge>),
     Ended,
 }
@@ -66,6 +70,8 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_create(
         runtime,
         stop: watch::channel(false).0,
         phase: Mutex::new(Phase::Reserved),
+        #[cfg(feature = "native-ice")]
+        nomination_ms: std::sync::atomic::AtomicI32::new(-1),
     }));
     id
 }
@@ -120,23 +126,33 @@ impl Attempt {
         session: PairedSession,
         automatic: bool,
     ) -> Result<(), TunnelError> {
+        self.run(|phase| async move {
+            if !matches!(phase, Phase::Reserved) {
+                return Err(TunnelError::Binding);
+            }
+            if automatic {
+                ClientBridge::connect_bound_auto(&identity, config, session).await
+            } else {
+                ClientBridge::connect_bound(&identity, config, session).await
+            }
+        })
+    }
+
+    fn run<F>(&self, connect: impl FnOnce(Phase) -> F) -> Result<(), TunnelError>
+    where
+        F: std::future::Future<Output = Result<ClientBridge, TunnelError>>,
+    {
         let mut phase = self.phase.lock().map_err(|_| TunnelError::Local)?;
-        if !matches!(*phase, Phase::Reserved) {
+        if matches!(*phase, Phase::Ready(_) | Phase::Ended) {
             return Err(TunnelError::Closed);
         }
-        *phase = Phase::Ended;
+        let initial = std::mem::replace(&mut *phase, Phase::Ended);
         let mut stop = self.stop.subscribe();
         let result = self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|cancel| *cancel) => Err(TunnelError::Cancelled),
-                result = async {
-                    if automatic {
-                        ClientBridge::connect_bound_auto(&identity, config, session).await
-                    } else {
-                        ClientBridge::connect_bound(&identity, config, session).await
-                    }
-                } => result,
+                result = connect(initial) => result,
             }
         });
         if *self.stop.borrow() {
@@ -160,6 +176,8 @@ impl Attempt {
         };
         let bridge = match &*phase {
             Phase::Reserved => return "state=connecting".into(),
+            #[cfg(feature = "native-ice")]
+            Phase::Gathered(_) => return "state=connecting".into(),
             Phase::Ended => return "state=closed".into(),
             Phase::Ready(bridge) => bridge,
         };
@@ -228,6 +246,125 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connect(
         Ok(()) => std::ptr::null_mut(),
         Err(error) => java_string(&mut env, category(error)),
     }
+}
+
+// No agent or service is started by default builds. The Java experiment
+// fails before it can sign an offer when the adapter isn't installed.
+#[cfg(not(feature = "native-ice"))]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOffer(
+    _: JNIEnv,
+    _: JClass,
+    _: jlong,
+    _: JString,
+) -> jstring {
+    std::ptr::null_mut()
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceOffer(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    stun: JString,
+) -> jstring {
+    let mut prepare = || {
+        let attempt = lookup(id)?;
+        let mut phase = attempt.phase.lock().ok()?;
+        if !matches!(*phase, Phase::Reserved) || *attempt.stop.borrow() {
+            return None;
+        }
+        let stun: String = env.get_string(&stun).ok()?.into();
+        let agent = flashlink_wan_tunnel::ice_agent::Agent::offer(&stun).ok()?;
+        let data =
+            flashlink_wan_tunnel::ice_signaling::offer_data(&agent.description().ok()?).ok()?;
+        if *attempt.stop.borrow() {
+            return None;
+        }
+        *phase = Phase::Gathered(agent);
+        Some(data)
+    };
+    match prepare() {
+        Some(data) => java_string(&mut env, &data),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
+    mut env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    offer: JString,
+    answer: JString,
+    nonce: JString,
+    host_pin: JString,
+    base: jint,
+    cert: JByteArray,
+    signer: JObject,
+) -> jstring {
+    let result = (|| {
+        let attempt = lookup(id).ok_or(TunnelError::Cancelled)?;
+        let mut read = |s: &JString| -> Result<String, TunnelError> {
+            env.get_string(s)
+                .map(Into::into)
+                .map_err(|_| TunnelError::Protocol)
+        };
+        let offer = serde_json::from_str(&read(&offer)?).map_err(|_| TunnelError::Protocol)?;
+        let answer = serde_json::from_str(&read(&answer)?).map_err(|_| TunnelError::Protocol)?;
+        let nonce = read(&nonce)?;
+        let host = read(&host_pin)?;
+        let base = u16::try_from(base).map_err(|_| TunnelError::Local)?;
+        let identity = identity(&mut env, cert, signer)?;
+        let pair = flashlink_wan_tunnel::NetworkIce::verify(
+            &offer,
+            &answer,
+            &nonce,
+            &host,
+            identity.fingerprint(),
+            base,
+        )?;
+        let nomination_ms = &attempt.nomination_ms;
+        attempt.run(|phase| async move {
+            let Phase::Gathered(agent) = phase else {
+                return Err(TunnelError::Closed);
+            };
+            let started = std::time::Instant::now();
+            let (session, path) = pair.nominate(agent, &identity).await?;
+            nomination_ms.store(
+                started.elapsed().as_millis().try_into().unwrap_or(i32::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let config = ClientBridgeConfig {
+                base_port: base,
+                bind_addr: path.local_addr().map_err(|_| TunnelError::Local)?,
+                remote_addr: path.peer_addr().map_err(|_| TunnelError::Network)?,
+                expected_host_fingerprint: host,
+                tuning: Default::default(),
+            };
+            ClientBridge::connect_ice(&identity, config, path, session).await
+        })
+    })();
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => java_string(&mut env, category(error)),
+    }
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceNominationMillis(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jint {
+    lookup(id).map_or(-1, |attempt| {
+        attempt
+            .nomination_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 fn java_string(env: &mut JNIEnv, value: &str) -> jstring {

@@ -11,6 +11,7 @@ import com.limelight.nvstream.http.LimelightCryptoProvider;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -22,6 +23,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Disposable emulator only. Exchange synthetic loopback probes through the real debug APK. */
 public final class FlashLinkQuicTunnelTest extends Instrumentation {
@@ -65,6 +68,9 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
 
     private String exercise(LimelightCryptoProvider identity) throws Exception {
         stage = "configuration";
+        check(FlashLinkGame.maxStreamPacketSizeForPath("ice_direct") == 1024);
+        check(FlashLinkGame.maxStreamPacketSizeForPath("direct_udp") == 1392);
+        check(FlashLinkGame.maxStreamPacketSizeForPath(null) == 1392);
         int port = Integer.parseInt(args.getString("quic"));
         int base = Integer.parseInt(args.getString("base"));
         X509Certificate host = certificate("host");
@@ -75,23 +81,33 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 "-----BEGIN CERTIFICATE-----\n" + args.getString("server") + "\n-----END CERTIFICATE-----");
         File files = getTargetContext().getFilesDir();
         String mode = args.getString("mode");
-        String saved = "127.0.0.1:" + port;
+        boolean ice = "1".equals(args.getString("ice"));
+        File override = new File(files, "wan-test-" + pin + ".txt");
+        String saved = ice ? "" : "127.0.0.1:" + port;
         android.content.SharedPreferences settings = getTargetContext()
                 .getSharedPreferences("flashlink-wan-routes", 0);
-        check(settings.edit().putString("quic-" + pin, saved).commit());
+        if (ice) check(override.createNewFile());
+        else check(settings.edit().putString("quic-" + pin, saved).commit());
         try {
+            if (ice) {
+                try (FileOutputStream stream = new FileOutputStream(override)) {
+                    stream.write("quic-ice-v1\n".getBytes(StandardCharsets.US_ASCII));
+                }
+            }
             FlashLinkTurn forced = new FlashLinkTurn("turn.invalid", 3478, "u", "p", true);
             check(FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, forced, saved) == null);
             FlashLinkQuicExperiment test = FlashLinkQuicExperiment.choose(files, BuildConfig.DEBUG, pin, null,
                     FlashLinkWanSettings.quicEndpoint(getTargetContext(), pin));
-            check(test != null && test.automatic);
-            try (DatagramSocket local = new DatagramSocket(test.endpoint);
-                 DatagramSocket remote = new DatagramSocket();
+            check(test != null && test.ice == ice && test.automatic != ice);
+            try (DatagramSocket local = ice ? null : new DatagramSocket(test.endpoint);
+                 DatagramSocket remote = ice ? null : new DatagramSocket();
                  FlashLinkWanRoute route = new FlashLinkWanRoute(getTargetContext(), host, identity,
                          new FlashLinkReconnect())) {
                 // 10.0.2.2 is the emulator alias of the host's 127.0.0.1.
-                remote.connect(InetAddress.getByName("10.0.2.2"), port);
-                if (mode.equals("direct")) new Forwarder(local, remote).start();
+                if (!ice && mode.equals("direct")) {
+                    remote.connect(InetAddress.getByName("10.0.2.2"), port);
+                    new Forwarder(local, remote).start();
+                }
                 stage = "reservation";
                 long stale = FlashLinkQuicTunnel.create();
                 check(stale > 0 && FlashLinkQuicTunnel.create() == 0);
@@ -107,39 +123,46 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     }).address;
                 } catch (Exception rejected) {
                     if (mode.equals("badpin") && FlashLinkWanProbe.identityFailure(rejected)) return "rejected";
-                    stage = "connect " + FlashLinkWanDiagnostics.latest(getTargetContext(), pin).replaceFirst(".*\\n", "");
+                    String report = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
+                    if (mode.equals("unsupported") && rejected instanceof FlashLinkWanRoute.Rejected
+                            && report.contains("quic_description_host_unavailable")
+                            && !report.contains("bridge_ready")) return "rejected";
+                    stage = "connect " + report.replaceFirst(".*\\n", "");
                     throw rejected;
                 }
-                check(!mode.equals("badpin") && address.port == base && address.address.equals("127.0.0.1"));
+                check(!mode.equals("badpin") && !mode.equals("unsupported")
+                        && address.port == base && address.address.equals("127.0.0.1"));
                 check(route.canStartPlayback());
                 long readyMs = SystemClock.elapsedRealtime() - started;
                 long revokeStart, revokeEnd;
                 String id = FlashLinkWanRoute.beginPlayback(route);
                 try {
                     FlashLinkQuicTunnel.close(stale);
-                    check(FlashLinkWanRoute.quicPlayback(id) && FlashLinkQuicTunnel.create() == 0);
+                    String path = ice ? "ice_direct" : "direct_udp";
+                    check(path.equals(FlashLinkWanRoute.quicPlaybackPath(id)) && FlashLinkQuicTunnel.create() == 0);
+                    check(FlashLinkWanRoute.quicPlaybackPath("stale") == null);
                     stage = "sidecar";
                     int capability = FlashLinkPrivacyLease.audioCapability(getTargetContext(), address.address,
                             base, host.getEncoded());
                     check(capability >= 1);
-                    for (int offset : new int[]{-5, 21}) {
-                        stage = "tcp" + offset;
-                        tcp(base + offset);
-                    }
-                    for (int offset : new int[]{9, 10, 11}) {
-                        stage = "udp" + offset;
-                        udp(base + offset, offset == 9 ? 1100 : 80);
-                    }
+                    String samples = traffic(base);
                     stage = "counters";
                     String stats = route.quicStats();
                     check(stats.equals("state=ready video_rx=100 audio_rx=100 control_tx=100 control_rx=100 video_bytes=110000"));
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
-                    check(diagnostic.contains("path=direct_udp transport=quic-v2 fallback=none")
+                    check(diagnostic.contains("path=" + path + " transport=quic-v2 fallback=none")
+                            && !diagnostic.contains("bridge_ready") && !diagnostic.contains("ice-pwd")
                             && diagnostic.contains(stats) && !diagnostic.contains("127.0.0.1"));
+                    if (ice) {
+                        Matcher nomination = Pattern.compile("(?m) ice_nomination_ms=([0-9]+)$").matcher(diagnostic);
+                        check(nomination.find());
+                        samples += " ice_nomination_ms=" + nomination.group(1);
+                    }
                     stage = "revoke";
                     Bundle ready = new Bundle();
-                    ready.putString("echo", stats + " sidecar=" + capability + " ready_ms=" + readyMs);
+                    ready.putString("echo", stats + " sidecar=" + capability + " ready_ms=" + readyMs
+                            + afterAnswer(diagnostic, true) + samples);
                     revokeStart = SystemClock.elapsedRealtime();
                     sendStatus(1, ready);
                     long end = revokeStart + 25000;
@@ -163,7 +186,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         + " cleanup_ms=" + (SystemClock.elapsedRealtime() - revokeEnd);
             }
         } finally {
-            check(settings.edit().remove("quic-" + pin).commit());
+            if (ice) check(override.delete());
+            else check(settings.edit().remove("quic-" + pin).commit());
         }
     }
 
@@ -206,27 +230,72 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         SystemClock.elapsedRealtime()));
             }
             check(FlashLinkPrivacyLease.audioCapability(getTargetContext(), "127.0.0.1", base, host.getEncoded()) >= 1);
-            tcp(base + 21);
-            udp(base + 10, 80);
-            return "bridge flight_ms=" + (switched[0] - flight[0]) + " ready_ms=" + (ready - start);
+            check(diagnostic.contains("path=ice_direct transport=bridge-v1"));
+            return "bridge flight_ms=" + (switched[0] - flight[0]) + " ready_ms=" + (ready - start)
+                    + afterAnswer(diagnostic, false) + traffic(base);
         } finally {
             if (second[0] != null) second[0].close();
         }
     }
 
-    private static void tcp(int port) throws Exception {
+    // Separate the host's periodic polling delay from transport setup.
+    private static long elapsed(String report, String event) {
+        Matcher entry = Pattern.compile("(?m)^\\+([0-9]+)ms " + event + "\\b").matcher(report);
+        check(entry.find());
+        return Long.parseLong(entry.group(1));
+    }
+
+    private static String afterAnswer(String report, boolean quic) {
+        long verified = elapsed(report, quic ? "quic_description_verified" : "answer_verified");
+        long ready = elapsed(report, quic ? "quic_ready" : "bridge_ready");
+        return " after_answer_ms=" + (ready - verified);
+    }
+
+    // Identical, stop-and-wait traffic for both transports. Measure 100 RTTs
+    // per channel on the emulator clock, excluding local socket creation.
+    private String traffic(int base) throws Exception {
+        stage = "tcp-5";
+        tcp(base - 5, 1);
+        stage = "tcp21";
+        String rtsp = percentiles("tcp", tcp(base + 21, 100));
+        stage = "udp9";
+        udp(base + 9, 1100);
+        stage = "udp10";
+        String control = percentiles("control", udp(base + 10, 80));
+        stage = "udp11";
+        udp(base + 11, 80);
+        return rtsp + control;
+    }
+
+    private static String percentiles(String name, long[] nanos) {
+        Arrays.sort(nanos);
+        return " " + name + "_p50_us=" + nanos[49] / 1000 + " " + name + "_p95_us=" + nanos[94] / 1000;
+    }
+
+    private static long[] tcp(int port, int count) throws Exception {
+        long[] nanos = new long[count];
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress("127.0.0.1", port), 3000);
             socket.setSoTimeout(5000);
+            socket.setTcpNoDelay(true);
             byte[] sent = ("rtsp-test-" + port).getBytes(StandardCharsets.US_ASCII);
-            socket.getOutputStream().write(sent);
             byte[] reply = new byte[sent.length];
-            new DataInputStream(socket.getInputStream()).readFully(reply);
-            check(Arrays.equals(reply, sent));
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            java.io.OutputStream output = socket.getOutputStream();
+            for (int sequence = 0; sequence < count; sequence++) {
+                sent[0] = (byte) sequence;
+                long start = SystemClock.elapsedRealtimeNanos();
+                output.write(sent);
+                input.readFully(reply);
+                nanos[sequence] = SystemClock.elapsedRealtimeNanos() - start;
+                check(Arrays.equals(reply, sent));
+            }
         }
+        return nanos;
     }
 
-    private static void udp(int port, int size) throws Exception {
+    private static long[] udp(int port, int size) throws Exception {
+        long[] nanos = new long[100];
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.connect(InetAddress.getByName("127.0.0.1"), port);
             socket.setSoTimeout(5000);
@@ -235,12 +304,16 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             DatagramPacket reply = new DatagramPacket(new byte[size + 1], size + 1);
             for (int sequence = 0; sequence < 100; sequence++) {
                 sent[0] = (byte) sequence;
-                socket.send(new DatagramPacket(sent, size));
+                DatagramPacket packet = new DatagramPacket(sent, size);
                 reply.setLength(size + 1);
+                long start = SystemClock.elapsedRealtimeNanos();
+                socket.send(packet);
                 socket.receive(reply);
+                nanos[sequence] = SystemClock.elapsedRealtimeNanos() - start;
                 check(reply.getLength() == size && Arrays.equals(Arrays.copyOf(reply.getData(), size), sent));
             }
         }
+        return nanos;
     }
 
     // The host and emulator are distinct network namespaces. Forward encrypted QUIC packets only.

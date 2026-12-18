@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! UDP ownership shared by the production adapter and the loopback-only lab.
+use super::NominatedIce;
+use quinn::udp::{RecvMeta, Transmit};
+use quinn::{AsyncUdpSocket, UdpPoller};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::future::Future;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{ready, Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout, Sleep};
+
+pub(super) const MTU: usize = 1200;
+
+type Receive = unsafe extern "C" fn(*mut c_void, *const c_char, usize, *mut c_void);
+
+#[cfg_attr(not(feature = "native-ice"), link(name = "ice_lab", kind = "static"))]
+unsafe extern "C" {
+    fn ice_lab_start(
+        receive: Receive,
+        context: *mut c_void,
+        offer: *const c_char,
+        loopback: c_int,
+        stun: *const c_char,
+        port: u16,
+    ) -> *mut c_void;
+    fn ice_lab_status(
+        agent: *mut c_void,
+        local: *mut c_char,
+        peer: *mut c_char,
+        capacity: usize,
+    ) -> c_int;
+    fn ice_lab_send(agent: *mut c_void, bytes: *const c_char, size: usize) -> c_int;
+}
+
+#[cfg_attr(not(feature = "native-ice"), link(name = "juice", kind = "static"))]
+#[cfg_attr(all(windows, not(feature = "native-ice")), link(name = "ws2_32"))]
+#[cfg_attr(all(windows, not(feature = "native-ice")), link(name = "bcrypt"))]
+unsafe extern "C" {
+    fn juice_get_local_description(agent: *mut c_void, sdp: *mut c_char, capacity: usize) -> c_int;
+    fn juice_set_remote_description(agent: *mut c_void, sdp: *const c_char) -> c_int;
+    fn juice_destroy(agent: *mut c_void);
+}
+
+struct Ingress {
+    send: mpsc::Sender<Box<[u8]>>,
+}
+
+unsafe extern "C" fn receive(_: *mut c_void, data: *const c_char, size: usize, ctx: *mut c_void) {
+    // SAFETY: RawAgent keeps the callback context alive until juice_destroy
+    // has joined the receive thread. The datagram is borrowed for this call.
+    let ingress = unsafe { &*ctx.cast::<Ingress>() };
+    // The pinned agent only delivers consented packets on its completed
+    // pair. Queue the first QUIC Initial even if Rust has not observed
+    // completion yet. Only the verified Nominated socket can drain the queue.
+    if (1..=MTU).contains(&size) {
+        // Do not block ICE's network thread or grow a queue without limit.
+        if let Ok(slot) = ingress.send.try_reserve() {
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
+            slot.send(bytes.into());
+        }
+    }
+}
+
+struct RawAgent {
+    ptr: *mut c_void,
+    _ingress: Arc<Ingress>,
+}
+
+// SAFETY: setup consumes the sole owner. Only libjuice's thread-safe send
+// and selected-pair queries are shared afterwards, never a mutable config.
+unsafe impl Send for RawAgent {}
+unsafe impl Sync for RawAgent {}
+
+impl Drop for RawAgent {
+    fn drop(&mut self) {
+        // SAFETY: the shim uses JUICE_CONCURRENCY_MODE_THREAD. Destruction
+        // stops and joins that thread before we release the callback context.
+        unsafe { juice_destroy(self.ptr) };
+    }
+}
+
+pub(super) struct Pending {
+    raw: RawAgent,
+    offer: Option<CString>,
+    recv: mpsc::Receiver<Box<[u8]>>,
+}
+
+// libjuice's addr_to_string appends a colon and decimal port even for raw IPv6.
+fn address(buf: &[u8]) -> io::Result<SocketAddr> {
+    let (ip, port) = CStr::from_bytes_until_nul(buf)
+        .map_err(io::Error::other)?
+        .to_str()
+        .map_err(io::Error::other)?
+        .rsplit_once(':')
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(SocketAddr::new(
+        ip.parse().map_err(io::Error::other)?,
+        port.parse().map_err(io::Error::other)?,
+    ))
+}
+
+impl RawAgent {
+    fn selected(&self) -> io::Result<Option<(SocketAddr, SocketAddr)>> {
+        let mut local = [0u8; 64];
+        let mut peer = [0u8; 64];
+        // SAFETY: both output buffers have the indicated size. The opt-in
+        // native pin makes completion terminal for this pair on any change.
+        let state = unsafe {
+            ice_lab_status(
+                self.ptr,
+                local.as_mut_ptr().cast(),
+                peer.as_mut_ptr().cast(),
+                local.len(),
+            )
+        };
+        match state {
+            1 => Ok(Some((address(&local)?, address(&peer)?))),
+            0 => Ok(None),
+            _ => Err(io::Error::other("ICE nomination failed")),
+        }
+    }
+}
+
+impl Pending {
+    pub(super) fn start(
+        offer: Option<&str>,
+        loopback: bool,
+        stun: Option<SocketAddr>,
+    ) -> io::Result<Self> {
+        let offer = offer.map(CString::new).transpose()?;
+        let host = stun.map(|a| CString::new(a.ip().to_string())).transpose()?;
+        let (send, recv) = mpsc::channel(512);
+        let ingress = Arc::new(Ingress { send });
+        // SAFETY: libjuice copies the host and parses the description during
+        // this call. The Arc allocation remains stable until juice_destroy.
+        let ptr = unsafe {
+            ice_lab_start(
+                receive,
+                Arc::as_ptr(&ingress).cast_mut().cast(),
+                offer.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                loopback.into(),
+                host.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                stun.map_or(0, |a| a.port()),
+            )
+        };
+        if ptr.is_null() {
+            return Err(io::Error::other("ICE gather failed"));
+        }
+        Ok(Self {
+            raw: RawAgent {
+                ptr,
+                _ingress: ingress,
+            },
+            offer,
+            recv,
+        })
+    }
+
+    pub(super) fn gather(&self, budget: Duration) -> io::Result<String> {
+        let start = Instant::now();
+        let mut bytes = [0u8; 4096];
+        loop {
+            // SAFETY: the native call copies a snapshot under its connection lock.
+            if unsafe {
+                juice_get_local_description(self.raw.ptr, bytes.as_mut_ptr().cast(), bytes.len())
+            } != 0
+            {
+                return Err(io::Error::other("ICE description unavailable"));
+            }
+            let sdp = CStr::from_bytes_until_nul(&bytes)
+                .map_err(io::Error::other)?
+                .to_str()
+                .map_err(io::Error::other)?;
+            if sdp.contains("a=end-of-candidates\r\n") || start.elapsed() >= budget {
+                return Ok(sdp.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(super) async fn nominate(
+        self,
+        remote: &str,
+        bind: impl FnOnce(SocketAddr, SocketAddr) -> io::Result<SocketAddr>,
+    ) -> io::Result<Arc<Nominated>> {
+        if let Some(offer) = self.offer {
+            // libjuice itself ignores repeated descriptions with identical
+            // credentials. Also pin all candidate bytes to the original offer.
+            if offer.as_bytes() != remote.as_bytes() {
+                return Err(io::Error::other("ICE offer changed after gathering"));
+            }
+        } else {
+            let remote = CString::new(remote)?;
+            // SAFETY: libjuice parses the NUL-terminated SDP synchronously and
+            // retains no pointer to it.
+            if unsafe { juice_set_remote_description(self.raw.ptr, remote.as_ptr()) } != 0 {
+                return Err(io::Error::other("ICE rejected description"));
+            }
+        }
+        let (advertised, peer) = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(pair) = self.raw.selected()? {
+                    break Ok::<_, io::Error>(pair);
+                }
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+        let local = bind(advertised, peer)?;
+        Ok(Arc::new(Nominated {
+            raw: self.raw,
+            recv: Mutex::new(self.recv),
+            local,
+            advertised,
+            peer,
+            blocked: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+        }))
+    }
+}
+
+pub struct Nominated {
+    raw: RawAgent,
+    recv: Mutex<mpsc::Receiver<Box<[u8]>>>,
+    local: SocketAddr,
+    advertised: SocketAddr,
+    peer: SocketAddr,
+    pub(super) blocked: AtomicBool,
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl std::fmt::Debug for Nominated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nominated").finish_non_exhaustive()
+    }
+}
+
+impl Nominated {
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+}
+
+impl NominatedIce for Nominated {
+    fn advertised_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.advertised)
+    }
+
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        if self.raw.selected()? == Some((self.advertised, self.peer)) {
+            Ok(self.peer)
+        } else {
+            Err(io::Error::other("ICE nomination lost"))
+        }
+    }
+}
+
+impl AsyncUdpSocket for Nominated {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(Writable {
+            socket: self,
+            retry: None,
+        })
+    }
+
+    fn try_send(&self, tx: &Transmit<'_>) -> io::Result<()> {
+        if tx.destination != self.peer || tx.contents.len() > MTU || tx.segment_size.is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // SAFETY: juice_send borrows the slice only until it returns. It uses
+        // the nominated entry, which libjuice clears on consent expiry.
+        let rc =
+            unsafe { ice_lab_send(self.raw.ptr, tx.contents.as_ptr().cast(), tx.contents.len()) };
+        match rc {
+            0 => {
+                self.sent.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            1 => {
+                self.blocked.store(true, Ordering::Release);
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            _ => Err(io::Error::other("ICE send failed")),
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut recv = self
+            .recv
+            .lock()
+            .map_err(|_| io::Error::other("ICE queue poisoned"))?;
+        let bytes = ready!(recv.poll_recv(cx)).ok_or(io::ErrorKind::BrokenPipe)?;
+        let dst = bufs
+            .first_mut()
+            .and_then(|b| b.get_mut(..bytes.len()))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        dst.copy_from_slice(&bytes);
+        *meta.first_mut().ok_or(io::ErrorKind::InvalidInput)? = RecvMeta {
+            addr: self.peer,
+            len: bytes.len(),
+            stride: bytes.len(),
+            ecn: None,
+            dst_ip: Some(self.local.ip()),
+        };
+        self.received.fetch_add(1, Ordering::Relaxed);
+        Poll::Ready(Ok(1))
+    }
+}
+
+// Quinn polls before each send, even without backpressure. libjuice hides
+// the socket, so use a retry timer only on an actual send-buffer stall.
+#[derive(Debug)]
+struct Writable {
+    socket: Arc<Nominated>,
+    retry: Option<Pin<Box<Sleep>>>,
+}
+
+impl UdpPoller for Writable {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.retry.is_none() && !self.socket.blocked.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(Ok(()));
+        }
+        let timer = self
+            .retry
+            .get_or_insert_with(|| Box::pin(sleep(Duration::from_millis(1))));
+        ready!(timer.as_mut().poll(cx));
+        self.retry = None;
+        Poll::Ready(Ok(()))
+    }
+}

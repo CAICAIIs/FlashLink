@@ -4,7 +4,7 @@ use crate::config::Limits;
 use crate::pairing::PairingDirectory;
 use crate::rooms::{lower_hex, valid_sdp};
 use bytes::Bytes;
-use flashlink_wan_signaling::{quic, transport::Negotiation, Envelope, Operation, MAX_DATA};
+use flashlink_wan_signaling::{ice, quic, transport::Negotiation, Envelope, Operation, MAX_DATA};
 use hyper::StatusCode;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -27,10 +27,14 @@ enum Description {
         client_turn: bool,
     },
     DirectQuic,
+    IceQuic,
 }
 
 impl Description {
     fn from_offer(data: &str, registration: Operation) -> Result<Self, StatusCode> {
+        if registration.supports_quic_ice() && ice::parse_offer(data).is_ok() {
+            return Ok(Self::IceQuic);
+        }
         if data == quic::OFFER {
             return registration
                 .supports_transport_v2()
@@ -54,15 +58,17 @@ impl Description {
         match self {
             Self::Bridge { client_turn, .. } => !client_turn || registration.supports_client_turn(),
             Self::DirectQuic => registration.supports_transport_v2(),
+            Self::IceQuic => registration.supports_quic_ice(),
         }
     }
 
-    fn check_answer(&self, data: &str, base: u16) -> Result<(), StatusCode> {
+    fn check_answer(&self, offer: &str, data: &str, base: u16) -> Result<(), StatusCode> {
         let valid = match self {
             Self::Bridge { negotiation, .. } => {
                 valid_sdp(data.as_bytes(), false) && negotiation.check_answer(data).is_ok()
             }
             Self::DirectQuic => quic::parse_answer(data).is_ok_and(|(_, port)| port == base),
+            Self::IceQuic => ice::parse_answer(offer, data, base).is_ok(),
         };
         valid.then_some(()).ok_or(StatusCode::BAD_REQUEST)
     }
@@ -201,6 +207,9 @@ impl Directory {
             if host.registration.supports_transport_v2() {
                 response["pairedTransportV2"] = true.into();
             }
+            if host.registration.supports_quic_ice() {
+                response["pairedQuicIceV1"] = true.into();
+            }
             if host.registration.supports_client_turn() {
                 response["relaySupported"] = true.into();
                 response["clientTurnSupported"] = true.into();
@@ -229,7 +238,11 @@ impl Directory {
                             return Err(StatusCode::CONFLICT);
                         }
                     } else {
-                        room.description.check_answer(&message.data, host.base)?;
+                        room.description.check_answer(
+                            &room.offer.data,
+                            &message.data,
+                            host.base,
+                        )?;
                         trace_session(&message.session, unix, "answer_accepted");
                         room.answer = Some(message);
                     }
@@ -382,6 +395,50 @@ mod tests {
 
     fn quic_answer(base: u16) -> String {
         quic::answer_data("192.0.2.1:45000".parse().unwrap(), base).unwrap()
+    }
+
+    #[test]
+    fn ice_rooms_require_current_authorization_and_cannot_be_revived() {
+        const CLIENT: &str = "a=ice-ufrag:Abcd\r\na=ice-pwd:0123456789abcdefghij+/\r\n\
+            a=candidate:1 1 UDP 2130706431 192.0.2.1 45000 typ host\r\n\
+            a=end-of-candidates\r\na=ice-options:ice2\r\n";
+        let host = CLIENT
+            .replace("Abcd", "efgh")
+            .replace("ij+/", "xy+/")
+            .replace("45000", "45001");
+        let offer = ice::offer_data(CLIENT).unwrap();
+        let answer = ice::answer_data(&offer, &host, 47989).unwrap();
+        let ice_poll = |time| Envelope {
+            op: Operation::ice_presence(false).as_str().into(),
+            ..poll(time)
+        };
+        let mut moved = ice_poll(102);
+        moved.data = moved.data.replace("47989", "47990");
+        let mut revoked = ice_poll(102);
+        revoked.data = "47989".into();
+        let now = Instant::now();
+        for withdrawal in [poll(102), v2_poll(102, false), moved, revoked] {
+            let mut d = Directory::default();
+            d.exchange(ice_poll(100), now, 100).unwrap();
+            let mut stranger = msg("offer", 101, &offer);
+            stranger.client = "c".repeat(64);
+            assert_eq!(d.exchange(stranger, now, 101), Err(StatusCode::NOT_FOUND));
+            let request = msg("offer", 101, &offer);
+            let response = msg("answer", 101, &answer);
+            d.exchange(request.clone(), now, 101).unwrap();
+            d.exchange(response.clone(), now, 101).unwrap();
+            let mut pending = request.clone();
+            pending.session = "2".repeat(32);
+            d.exchange(pending.clone(), now, 101).unwrap();
+            assert_eq!(d.exchange(withdrawal, now, 102), Ok(None));
+            assert_eq!(d.exchange(ice_poll(103), now, 103), Ok(None));
+            for replay in [request, pending, response, msg("read", 103, "")] {
+                assert_eq!(d.exchange(replay, now, 103), Err(StatusCode::NOT_FOUND));
+            }
+            let mut fresh = msg("offer", 103, &offer);
+            fresh.session = "3".repeat(32);
+            assert_eq!(d.exchange(fresh, now, 103), Ok(None));
+        }
     }
 
     #[test]

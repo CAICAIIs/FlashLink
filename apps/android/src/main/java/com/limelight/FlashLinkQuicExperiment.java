@@ -11,12 +11,16 @@ import java.util.LinkedHashMap;
 
 /** Per-pair local policy. Only debug builds accept a forced comparison. */
 final class FlashLinkQuicExperiment {
-    final InetSocketAddress endpoint; // null forces the existing ICE bridge for comparison
-    final boolean automatic;
+    private enum Mode { AUTO, DIRECT, BRIDGE, ICE }
 
-    private FlashLinkQuicExperiment(InetSocketAddress endpoint, boolean automatic) {
+    final InetSocketAddress endpoint; // only direct UDP uses a preconfigured destination
+    final boolean automatic;
+    final boolean ice;
+
+    private FlashLinkQuicExperiment(Mode mode, InetSocketAddress endpoint) {
         this.endpoint = endpoint;
-        this.automatic = automatic;
+        automatic = mode == Mode.AUTO;
+        ice = mode == Mode.ICE;
     }
 
     static FlashLinkQuicExperiment choose(File files, boolean debug, String pairedPin,
@@ -25,7 +29,7 @@ final class FlashLinkQuicExperiment {
                 || !FlashLinkWanProbe.allowsRoute("direct", turn)) return null;
         FlashLinkQuicExperiment forced = load(files, debug, pairedPin, turn);
         if (forced != null || saved.isEmpty()) return forced;
-        return new FlashLinkQuicExperiment(parse(saved, debug), true);
+        return new FlashLinkQuicExperiment(Mode.AUTO, parse(saved, debug));
     }
 
     static FlashLinkQuicExperiment load(File files, boolean debug, String pairedPin, FlashLinkTurn turn)
@@ -44,9 +48,13 @@ final class FlashLinkQuicExperiment {
             }
         }
         String line = new String(bytes, 0, size, StandardCharsets.US_ASCII).replaceFirst("\\r?\\n\\z", "");
-        if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(null, false);
+        if (line.equals("bridge-v1")) return new FlashLinkQuicExperiment(Mode.BRIDGE, null);
+        if (line.equals("quic-ice-v1")) {
+            if (turn != null) throw new IOException("QUIC ICE test requires no personal TURN");
+            return new FlashLinkQuicExperiment(Mode.ICE, null);
+        }
         if (!line.startsWith("quic-v2 ")) throw new IOException("Unsupported WAN test configuration");
-        return new FlashLinkQuicExperiment(parse(line.substring("quic-v2 ".length()), true), false);
+        return new FlashLinkQuicExperiment(Mode.DIRECT, parse(line.substring("quic-v2 ".length()), true));
     }
 
     static InetSocketAddress parse(String value, boolean allowLoopback) throws IOException {
@@ -67,6 +75,7 @@ final class FlashLinkQuicExperiment {
     }
 
     String selection() {
+        if (ice) return "quic-ice-v1";
         if (endpoint == null) return "bridge-v1";
         return (automatic ? "auto " : "quic-v2 ") + FlashLinkQuicDescription.endpoint(endpoint);
     }

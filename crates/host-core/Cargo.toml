@@ -6,6 +6,9 @@ rust-version = "1.89"
 license.workspace = true
 publish = false
 
+[features]
+native-ice = ["flashlink-wan-tunnel/native-ice"]
+
 [dependencies]
 base64 = "0.22.1"
 flashlink-wan-signaling = { path = "../wan-signaling" }

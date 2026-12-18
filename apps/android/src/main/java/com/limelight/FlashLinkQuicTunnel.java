@@ -11,6 +11,11 @@ final class FlashLinkQuicTunnel {
     static native String connect(long handle, String offer, String answer, String expectedSession,
                                  String hostFingerprint, String endpoint, int localBase,
                                  byte[] clientCertDer, FlashLinkQuicSigner signer, boolean automatic);
+    static native String iceOffer(long handle, String stun);
+    static native String connectIce(long handle, String offer, String answer, String expectedSession,
+                                    String hostFingerprint, int localBase,
+                                    byte[] clientCertDer, FlashLinkQuicSigner signer);
+    static native int iceNominationMillis(long handle);
     static native String stats(long handle);
     static native void close(long handle);
 }
