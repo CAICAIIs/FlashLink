@@ -2,6 +2,9 @@
 /target/
 /dist/
 build/
+.build/
+.swiftpm/
+/engines/apple-player/.prebuilt/
 .dart_tool/
 .flutter-plugins-dependencies
 /apps/flashlink/.android/

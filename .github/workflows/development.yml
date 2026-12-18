@@ -174,3 +174,45 @@ jobs:
           cmake --build "$FLASHLINK_ICE_NATIVE_DIR" --target ice_lab
           cargo test --locked -p flashlink-wan-tunnel --features native-ice --test ice_binding
           cargo check --locked -p flashlink-host-core --features native-ice --example quic_probe
+
+  apple-player:
+    name: Apple player
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            engines/client-core
+            engines/apple-player
+      - name: Build client-core slices, XCFramework and run C tests
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          engines/apple-player/scripts/build-client-core.sh \
+            --target macos-arm64 \
+            --target ios-arm64 \
+            --target ios-sim-arm64 \
+            --crypto mbedtls \
+            --xcframework \
+            --run-core-tests
+      - name: Run macOS Swift unit tests and offline H.264 self-test
+        working-directory: engines/apple-player
+        run: |
+          swift test
+          swift run FlashLinkApplePlayerDemo --self-test
+      - name: Build FlashLinkApplePlayer for iOS 16 device and simulator
+        working-directory: engines/apple-player
+        run: |
+          xcodebuild build \
+            -scheme FlashLinkApplePlayer \
+            -destination 'generic/platform=iOS' \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            CODE_SIGNING_ALLOWED=NO
+          xcodebuild build \
+            -scheme FlashLinkApplePlayer \
+            -destination 'generic/platform=iOS Simulator' \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            CODE_SIGNING_ALLOWED=NO

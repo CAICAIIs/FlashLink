@@ -1,0 +1,4 @@
+module CFlashLinkClientCore {
+    header "CFlashLinkClientCore.h"
+    export *
+}
