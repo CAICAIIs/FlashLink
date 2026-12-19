@@ -77,6 +77,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
     let backend: StreamingCoreBackend
     let decoder: AppleVideoDecoding
     let presenter: AppleVideoPresenting
+    let audioRenderer: AppleAudioRendering
+    let inputController: AppleInputController
     let clock: MonotonicClock
     let sessionGate: ProcessStreamingSessionGate
 
@@ -93,12 +95,16 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         backend: StreamingCoreBackend,
         decoder: AppleVideoDecoding,
         presenter: AppleVideoPresenting,
+        audioRenderer: AppleAudioRendering,
+        inputController: AppleInputController,
         clock: MonotonicClock,
         sessionGate: ProcessStreamingSessionGate
     ) {
         self.backend = backend
         self.decoder = decoder
         self.presenter = presenter
+        self.audioRenderer = audioRenderer
+        self.inputController = inputController
         self.clock = clock
         self.sessionGate = sessionGate
     }
@@ -162,6 +168,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         stateLock.unlock()
 
         presenter.beginSession(token: token)
+        inputController.coordinateMapper.updateVideoSize(CGSize(width: Int(params.width), height: Int(params.height)))
+        inputController.setInputEnabled(false)
 
         let callbacks = makeCoreCallbacks(for: session)
         startQueue.async {
@@ -216,6 +224,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
             } else if session.phase == .starting {
                 session.phase = .established
                 session.acceptingInput = true
+                inputController.setInputEnabled(true)
             }
         } else {
             // LiStartConnection failed or was interrupted; Limelight guarantees we must NOT
@@ -318,6 +327,8 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         stateLock.unlock()
 
         if let tokenToDetach {
+            // Stop accepting input and release all held keys/buttons/touches immediately on stop.
+            inputController.setInputEnabled(false)
             // Detach immediately so stale C callbacks are dropped during teardown.
             backend.detachCallbacks(token: tokenToDetach)
         }
@@ -348,16 +359,19 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
         reason: PlayerStopReason,
         callCoreStop: Bool
     ) {
+        inputController.setInputEnabled(false)
         backend.detachCallbacks(token: session.token)
         decoder.shutdown()
+        audioRenderer.cleanup()
         presenter.flushAndClear(sessionToken: session.token)
 
         if callCoreStop {
             backend.stopConnection()
         }
 
-        // Re-flush after core stop in case any frame raced right before detach.
+        // Re-flush after core stop in case any media frame raced right before detach.
         decoder.shutdown()
+        audioRenderer.cleanup()
         presenter.flushAndClear(sessionToken: session.token)
 
         var snapshot: PlayerTimelineSnapshot?
@@ -429,15 +443,21 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 guard let self else { return }
                 let now = self.clock.nowNanoseconds()
                 var elapsedMs: Double?
+                var enabledInput = false
                 self.stateLock.lock()
                 if let current = self.activeSession, current.token == cbToken, !current.stopRequested {
                     if current.phase == .starting {
                         current.phase = .established
                         current.acceptingInput = true
+                        enabledInput = true
                     }
                     elapsedMs = current.timeline.markConnectionEstablished(at: now)
                 }
                 self.stateLock.unlock()
+
+                if enabledInput {
+                    self.inputController.setInputEnabled(true)
+                }
 
                 if let elapsedMs {
                     self.emit(.connectionStarted(attemptId: attemptId, elapsedMs: elapsedMs, timestampNs: now))
@@ -497,6 +517,7 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                     },
                     onFormatChanged: { [weak self] sessionToken, generation, newWidth, newHeight in
                         guard let self, self.isTokenCurrentAndActive(token), sessionToken == token else { return }
+                        self.inputController.coordinateMapper.updateVideoSize(CGSize(width: newWidth, height: newHeight))
                         self.presenter.resetForFormatChange(sessionToken: sessionToken, generation: generation)
                         self.emit(.videoSizeChanged(
                             attemptId: attemptId,
@@ -553,6 +574,26 @@ private final class PlayerSessionCoordinator: @unchecked Sendable {
                 self.stateLock.unlock()
 
                 return self.decoder.submit(unit)
+            },
+            onAudioInit: { [weak self] cbToken, _, opusConfig in
+                guard let self, self.isTokenCurrentAndActive(cbToken) else { return -1 }
+                return self.audioRenderer.initialize(config: opusConfig) ? 0 : -1
+            },
+            onAudioStart: { [weak self] cbToken in
+                guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
+                self.audioRenderer.start()
+            },
+            onAudioStop: { [weak self] cbToken in
+                guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
+                self.audioRenderer.stop()
+            },
+            onAudioCleanup: { [weak self] cbToken in
+                guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
+                self.audioRenderer.cleanup()
+            },
+            onAudioDecodeAndPlay: { [weak self] cbToken, packet in
+                guard let self, self.isTokenCurrentAndActive(cbToken) else { return }
+                self.audioRenderer.decodeAndPlay(packet: packet)
             }
         )
     }
@@ -698,6 +739,8 @@ public final class AppleStreamPlayer: @unchecked Sendable {
         backend: StreamingCoreBackend = ClientCoreStreamingBackend(),
         decoder: AppleVideoDecoding = VideoToolboxDecoder(),
         presenter: AppleVideoPresenting = AVSampleBufferDisplayLayerPresenter(),
+        audioRenderer: AppleAudioRendering = AVAudioEngineAudioRenderer(),
+        inputController: AppleInputController = AppleInputController(),
         clock: MonotonicClock = SystemMonotonicClock(),
         sessionGate: ProcessStreamingSessionGate = .shared
     ) {
@@ -705,6 +748,8 @@ public final class AppleStreamPlayer: @unchecked Sendable {
             backend: backend,
             decoder: decoder,
             presenter: presenter,
+            audioRenderer: audioRenderer,
+            inputController: inputController,
             clock: clock,
             sessionGate: sessionGate
         )
@@ -713,6 +758,36 @@ public final class AppleStreamPlayer: @unchecked Sendable {
     deinit {
         coordinator.setEventHandler(nil)
         coordinator.stopAndWait()
+    }
+
+    public var inputController: AppleInputController {
+        coordinator.inputController
+    }
+
+    public func setAudioMuted(_ muted: Bool) {
+        coordinator.audioRenderer.setMuted(muted)
+    }
+
+    public var isAudioMuted: Bool {
+        coordinator.audioRenderer.isMuted
+    }
+
+    public func setAudioVolume(_ volume: Float) {
+        coordinator.audioRenderer.setVolume(volume)
+    }
+
+    public var audioVolume: Float {
+        coordinator.audioRenderer.volume
+    }
+
+    public var audioDiagnostics: AudioDiagnosticsSnapshot {
+        coordinator.audioRenderer.diagnostics
+    }
+
+    /// Releases any held keys, mouse buttons, touches, or non-neutral gamepad states when
+    /// the host view loses focus or the app transitions to background.
+    public func handleFocusLost() {
+        coordinator.inputController.releaseAllInputs(disableAfterRelease: false)
     }
 
     public func setEventHandler(_ handler: (@Sendable (PlayerEvent) -> Void)?) {

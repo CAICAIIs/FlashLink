@@ -495,8 +495,11 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
                 backing: .buffered,
                 defer: false
             )
-            window.title = "FlashLink Apple Player PR1 Demo — \(address)"
-            window.contentView = DisplayLayerHostNSView(displayLayer: presenter.displayLayer)
+            window.title = "FlashLink Apple Player Demo — \(address)"
+            window.contentView = DisplayLayerHostNSView(
+                displayLayer: presenter.displayLayer,
+                inputController: player.inputController
+            )
             window.center()
             window.makeKeyAndOrderFront(nil)
             app.activate(ignoringOtherApps: true)

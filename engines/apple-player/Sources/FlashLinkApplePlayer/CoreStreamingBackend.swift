@@ -18,6 +18,12 @@ public struct StreamingCoreCallbacks: Sendable {
     public var onVideoCleanup: @Sendable (_ token: UInt64) -> Void
     public var onSubmitDecodeUnit: @Sendable (_ token: UInt64, _ unit: EncodedVideoUnit) -> DecodeSubmissionResult
 
+    public var onAudioInit: @Sendable (_ token: UInt64, _ audioConfiguration: Int32, _ opusConfig: OpusAudioConfig) -> Int32
+    public var onAudioStart: @Sendable (_ token: UInt64) -> Void
+    public var onAudioStop: @Sendable (_ token: UInt64) -> Void
+    public var onAudioCleanup: @Sendable (_ token: UInt64) -> Void
+    public var onAudioDecodeAndPlay: @Sendable (_ token: UInt64, _ packet: Data?) -> Void
+
     public init(
         onStageStarting: @escaping @Sendable (UInt64, Int32, String) -> Void,
         onStageComplete: @escaping @Sendable (UInt64, Int32) -> Void,
@@ -29,7 +35,12 @@ public struct StreamingCoreCallbacks: Sendable {
         onVideoStart: @escaping @Sendable (UInt64) -> Void,
         onVideoStop: @escaping @Sendable (UInt64) -> Void,
         onVideoCleanup: @escaping @Sendable (UInt64) -> Void,
-        onSubmitDecodeUnit: @escaping @Sendable (UInt64, EncodedVideoUnit) -> DecodeSubmissionResult
+        onSubmitDecodeUnit: @escaping @Sendable (UInt64, EncodedVideoUnit) -> DecodeSubmissionResult,
+        onAudioInit: @escaping @Sendable (UInt64, Int32, OpusAudioConfig) -> Int32 = { _, _, _ in 0 },
+        onAudioStart: @escaping @Sendable (UInt64) -> Void = { _ in },
+        onAudioStop: @escaping @Sendable (UInt64) -> Void = { _ in },
+        onAudioCleanup: @escaping @Sendable (UInt64) -> Void = { _ in },
+        onAudioDecodeAndPlay: @escaping @Sendable (UInt64, Data?) -> Void = { _, _ in }
     ) {
         self.onStageStarting = onStageStarting
         self.onStageComplete = onStageComplete
@@ -42,6 +53,11 @@ public struct StreamingCoreCallbacks: Sendable {
         self.onVideoStop = onVideoStop
         self.onVideoCleanup = onVideoCleanup
         self.onSubmitDecodeUnit = onSubmitDecodeUnit
+        self.onAudioInit = onAudioInit
+        self.onAudioStart = onAudioStart
+        self.onAudioStop = onAudioStop
+        self.onAudioCleanup = onAudioCleanup
+        self.onAudioDecodeAndPlay = onAudioDecodeAndPlay
     }
 }
 
@@ -173,6 +189,38 @@ public final class ClientCoreStreamingBackend: StreamingCoreBackend, @unchecked 
                 annexBData: ownedData
             )
             return box.callbacks.onSubmitDecodeUnit(tok, unit).rawValue
+        }
+        cCallbacks.audio_init = { ctx, tok, audioCfg, opusCfgPtr in
+            guard let ctx, let opusCfgPtr else { return -1 }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            let config = OpusAudioConfig(cConfig: opusCfgPtr.pointee)
+            return box.callbacks.onAudioInit(tok, audioCfg, config)
+        }
+        cCallbacks.audio_start = { ctx, tok in
+            guard let ctx else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.callbacks.onAudioStart(tok)
+        }
+        cCallbacks.audio_stop = { ctx, tok in
+            guard let ctx else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.callbacks.onAudioStop(tok)
+        }
+        cCallbacks.audio_cleanup = { ctx, tok in
+            guard let ctx else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.callbacks.onAudioCleanup(tok)
+        }
+        cCallbacks.audio_decode_and_play = { ctx, tok, dataPtr, length in
+            guard let ctx else { return }
+            let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+            let packet: Data?
+            if let dataPtr, length > 0 {
+                packet = Data(bytes: dataPtr, count: Int(length))
+            } else {
+                packet = nil
+            }
+            box.callbacks.onAudioDecodeAndPlay(tok, packet)
         }
 
         return params.address.withCString { addrPtr in

@@ -1,17 +1,17 @@
-# FlashLink Apple 共享原生串流播放器（PR 1 · 最小播放器）
+# FlashLink Apple 共享原生串流播放器（PR 1 + PR 2 · 音视频与输入）
 
 本目录实现 [Issue #147](https://github.com/RicardoMin/FlashLink/issues/147) 的共享 Apple 原生串流播放器 Swift Package（`FlashLinkApplePlayer`），面向 **iOS 16+、iPadOS 16+ 和 macOS 13+**，直接复用仓库内 [engines/client-core](../client-core/README.md) 及其配套 ENet 与单一头文件 `Limelight.h`，不向 Flutter 或 Rust 业务层传递每帧媒体数据。
 
-## 模块边界（PR 1）
+## 模块边界（PR 1 + PR 2）
 
 | 组件 | 职责 |
 | --- | --- |
-| `CFlashLinkClientCore` | 薄 C 桥接层：直接包含 `engines/client-core/src/Limelight.h`，将全局 C 回调（含可变参 `logMessage`）安全转发到单会话桥接状态，避免复制并漂移头文件 |
-| `FlashLinkApplePlayer` | 共享核心：单活动会话门禁、尝试编号（`attemptId`）过滤、`LiInterruptConnection` / 串行 `LiStopConnection` 生命周期、Annex B 解析、VideoToolbox H.264/HEVC 硬解、呈现抽象（首版 `AVSampleBufferDisplayLayer`）、建流/解码/呈现三个时间点记录与失败分类 |
-| `FlashLinkApplePlayerDemo` | 最小测试入口（macOS CLI + 可选预览窗口），支持 `--self-test` 离线 H.264 硬解与呈现自检，或传入已授权会话参数直连 Windows 主机 |
-| `AppleStreamPlayerTestView` | 跨 iOS / iPadOS / macOS 的 SwiftUI 测试视图，供 Xcode 真机壳工程直接引用并验证首帧 |
+| `CFlashLinkClientCore` | 薄 C 桥接层：直接包含 `engines/client-core/src/Limelight.h` 与静态编译的 `libopus`，安全转发连接/视频/音频 C 回调与 `Limelight` 输入发送函数 |
+| `FlashLinkApplePlayer` | 共享核心：单活动会话门禁、尝试编号（`attemptId`）过滤、`LiInterruptConnection` / 串行 `LiStopConnection` 生命周期、Annex B 解析、VideoToolbox H.264/HEVC 硬解、`AVSampleBufferDisplayLayer` 呈现、Opus 解码与 `AVAudioEngine` 音频输出（静音/路由切换/系统中断恢复）、视频显示矩形坐标映射与失焦全输入释放 |
+| `FlashLinkApplePlayerDemo` | 最小测试入口（macOS CLI + 可选预览窗口），支持 `--self-test` 离线 H.264 硬解与显示层入队自检，或传入已授权会话参数直连 Windows 主机 |
+| `AppleStreamPlayerTestView` | 跨 iOS / iPadOS / macOS 的 SwiftUI 测试视图，集成触控/键鼠输入映射、音频静音控制与实时诊断浮层 |
 
-> PR 1 专注构建、视频解码与呈现、以及严格生命周期约定；Opus 音频与触控/键鼠输入映射（PR 2）、前后台与中断压测（PR 3）、macOS 复用对比（PR 4）将按步骤迭代。
+> 后续迭代：前后台与 10 轮连接/断开压测（PR 3）、macOS 复用与 `#142` 差异评估（PR 4）。
 
 ## 目标架构、依赖与许可矩阵
 

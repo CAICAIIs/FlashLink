@@ -1,19 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Build engines/client-core (and its bundled ENet + crypto backend) for Apple targets:
+# Build engines/client-core (and its bundled ENet, crypto backend, and libopus) for Apple targets:
 #   macos-arm64 | macos-x86_64 | ios-arm64 | ios-sim-arm64 | ios-sim-x86_64 | host
 #
 # Output layout (default under target/apple-player/prebuilt/):
 #   <output>/<target>/libflashlink-client-core-all.a
+#   <output>/include/opus/*.h
 #   <output>/licenses/*
-#   <output>/FlashLinkClientCore.xcframework   (when --xcframework is passed)
-#
-# Supports two modes:
-#   1. CMake mode (default when cmake is installed): builds engines/apple-player/cmake/CMakeLists.txt
-#      with Mbed TLS 3.6.8 (matching tools/win-player) or OpenSSL on macOS.
-#   2. Direct clang fallback (macOS CommandLineTools without cmake): compiles engines/client-core
-#      and enet directly with Apple clang + libtool, linking local Mbed TLS or Homebrew OpenSSL.
+#   <output>/FlashLinkClientCore.xcframework   (when --xcframework is passed; also staged into .prebuilt/)
 
 set -euo pipefail
 
@@ -28,7 +23,9 @@ CRYPTO_BACKEND="auto"   # auto | mbedtls | openssl
 BUILD_TYPE="Release"
 OUTPUT_DIR="$REPO_ROOT/target/apple-player/prebuilt"
 MBEDTLS_DIR="${FLASHLINK_MBEDTLS_DIR:-}"
+OPUS_DIR="${FLASHLINK_OPUS_DIR:-}"
 OPENSSL_PREFIX="${FLASHLINK_OPENSSL_PREFIX:-}"
+OPUS_PREFIX="${FLASHLINK_OPUS_PREFIX:-}"
 MAKE_XCFRAMEWORK=0
 RUN_CORE_TESTS=0
 FORCE_DIRECT_CLANG=0
@@ -48,7 +45,9 @@ Options:
   --config <type>       Release (default) or Debug
   --output <dir>        Output directory (default: target/apple-player/prebuilt)
   --mbedtls-dir <dir>   Local Mbed TLS 3.6.x source tree for offline builds
+  --opus-dir <dir>      Local Opus source tree for offline CMake builds
   --openssl-prefix <d>  OpenSSL prefix for macOS OpenSSL builds
+  --opus-prefix <d>     Prebuilt Opus prefix for macOS direct-clang builds
   --xcframework         Package built slices into FlashLinkClientCore.xcframework (requires Xcode)
   --run-core-tests      Build and run engines/client-core/tests on host macOS
   --direct-clang        Force direct clang build without CMake
@@ -78,8 +77,16 @@ while [[ $# -gt 0 ]]; do
             MBEDTLS_DIR="$2"
             shift 2
             ;;
+        --opus-dir)
+            OPUS_DIR="$2"
+            shift 2
+            ;;
         --openssl-prefix)
             OPENSSL_PREFIX="$2"
+            shift 2
+            ;;
+        --opus-prefix)
+            OPUS_PREFIX="$2"
             shift 2
             ;;
         --xcframework)
@@ -110,7 +117,6 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
     TARGETS=("host")
 fi
 
-# Expand aliases
 EXPANDED_TARGETS=()
 for t in "${TARGETS[@]}"; do
     case "$t" in
@@ -144,6 +150,24 @@ detect_openssl_prefix() {
     )
     for c in "${candidates[@]}"; do
         if [[ -d "$c/include/openssl" && -f "$c/lib/libcrypto.a" ]]; then
+            echo "$c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_opus_prefix() {
+    if [[ -n "$OPUS_PREFIX" && -d "$OPUS_PREFIX/include/opus" ]]; then
+        echo "$OPUS_PREFIX"
+        return 0
+    fi
+    local candidates=(
+        "/opt/homebrew/opt/opus"
+        "/usr/local/opt/opus"
+    )
+    for c in "${candidates[@]}"; do
+        if [[ -d "$c/include/opus" && -f "$c/lib/libopus.a" ]]; then
             echo "$c"
             return 0
         fi
@@ -224,10 +248,21 @@ collect_base_licenses() {
     cp "$CLIENT_CORE_DIR/UPSTREAM.md" "$lic_dir/client-core-UPSTREAM.md"
 }
 
+stage_opus_headers_from() {
+    local src_dir="$1"
+    local dst_dir="$OUTPUT_DIR/include/opus"
+    mkdir -p "$dst_dir"
+    for hdr in opus.h opus_defines.h opus_multistream.h opus_types.h; do
+        if [[ -f "$src_dir/$hdr" ]]; then
+            cp "$src_dir/$hdr" "$dst_dir/$hdr"
+        fi
+    done
+}
+
 build_target_with_cmake() {
     local target="$1"
     local crypto="$2"
-    local arch sdk sysname min_ver
+    local arch sdk sysname
     arch="$(arch_for_target "$target")"
     sdk="$(sdk_for_target "$target")"
     sysname="$(cmake_sysname_for_target "$target")"
@@ -270,15 +305,26 @@ build_target_with_cmake() {
         )
     fi
 
+    if [[ -n "$OPUS_DIR" ]]; then
+        cmake_args+=(-DFLASHLINK_OPUS_DIR="$OPUS_DIR")
+    fi
+
     echo "[apple-player] CMake configure ($target, crypto=$crypto, sdk=$sdk)"
     cmake "${cmake_args[@]}"
 
-    echo "[apple-player] CMake build ($target)"
-    cmake --build "$build_dir" --target flashlink-client-core --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    echo "[apple-player] CMake build ($target: flashlink-client-core + opus)"
+    cmake --build "$build_dir" --target flashlink-client-core opus --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
     local core_lib="$build_dir/client-core/libflashlink-client-core.a"
     local enet_lib="$build_dir/client-core/enet/libenet.a"
-    local merge_inputs=("$core_lib" "$enet_lib")
+    local opus_lib
+    opus_lib="$(find "$build_dir" -name 'libopus.a' | head -n 1)"
+    if [[ -z "$opus_lib" ]]; then
+        echo "Error: libopus.a not found under $build_dir" >&2
+        exit 1
+    fi
+
+    local merge_inputs=("$core_lib" "$enet_lib" "$opus_lib")
 
     if [[ "$crypto" == "mbedtls" ]]; then
         local mbedcrypto_lib
@@ -295,11 +341,12 @@ build_target_with_cmake() {
     fi
 
     libtool -static -o "$out_slice_dir/libflashlink-client-core-all.a" "${merge_inputs[@]}"
+    stage_opus_headers_from "$build_dir/staged-headers/opus"
     collect_base_licenses
     if [[ -d "$build_dir/player-licenses" ]]; then
         cp -f "$build_dir/player-licenses/"* "$OUTPUT_DIR/licenses/"
     fi
-    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a"
+    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a (with libopus)"
 }
 
 build_target_direct_clang() {
@@ -376,6 +423,17 @@ build_target_direct_clang() {
         fi
     fi
 
+    local opus_dir_detected
+    opus_dir_detected="$(detect_opus_prefix)" || {
+        echo "Error: libopus not found for direct clang build. Install via 'brew install opus', pass --opus-prefix, or install cmake." >&2
+        exit 1
+    }
+    stage_opus_headers_from "$opus_dir_detected/include/opus"
+    if [[ -f "$opus_dir_detected/COPYING" ]]; then
+        mkdir -p "$OUTPUT_DIR/licenses"
+        cp "$opus_dir_detected/COPYING" "$OUTPUT_DIR/licenses/opus.txt"
+    fi
+
     for f in "$CLIENT_CORE_DIR"/src/*.c "$CLIENT_CORE_DIR/reedsolomon/rs.c"; do
         clang -c "${common_flags[@]}" "${def_flags[@]}" \
             -Wall -Wextra -Wno-unused-parameter -Werror \
@@ -387,9 +445,9 @@ build_target_direct_clang() {
     done
 
     libtool -static -o "$out_slice_dir/libflashlink-client-core-all.a" \
-        "$obj_dir"/core/*.o "$obj_dir"/enet/*.o "${crypto_libs[@]}"
+        "$obj_dir"/core/*.o "$obj_dir"/enet/*.o "${crypto_libs[@]}" "$opus_dir_detected/lib/libopus.a"
     collect_base_licenses
-    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a"
+    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a (with libopus)"
 }
 
 run_host_client_core_tests() {
@@ -448,8 +506,11 @@ package_xcframework() {
     local xcfw="$OUTPUT_DIR/FlashLinkClientCore.xcframework"
     local headers_dir="$OUTPUT_DIR/xcframework-headers"
     rm -rf "$xcfw" "$headers_dir"
-    mkdir -p "$headers_dir"
+    mkdir -p "$headers_dir/opus"
     cp "$CLIENT_CORE_DIR/src/Limelight.h" "$headers_dir/Limelight.h"
+    if [[ -d "$OUTPUT_DIR/include/opus" ]]; then
+        cp "$OUTPUT_DIR/include/opus/"*.h "$headers_dir/opus/"
+    fi
     cat > "$headers_dir/module.modulemap" <<'EOF'
 module FlashLinkClientCoreBinary {
     header "Limelight.h"
@@ -458,7 +519,6 @@ module FlashLinkClientCoreBinary {
 EOF
 
     local args=()
-    # Merge universal macOS slice if both architectures exist
     if [[ -f "$OUTPUT_DIR/macos-arm64/libflashlink-client-core-all.a" && -f "$OUTPUT_DIR/macos-x86_64/libflashlink-client-core-all.a" ]]; then
         mkdir -p "$OUTPUT_DIR/macos-universal"
         lipo -create \

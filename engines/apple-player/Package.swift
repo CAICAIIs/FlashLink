@@ -53,8 +53,11 @@ if useXCFramework {
     )
     cBridgeDeps.append("FlashLinkClientCoreBinary")
 } else {
+    let stagedIncludeDir = repoRoot
+        .appendingPathComponent("target/apple-player/prebuilt/include")
+        .path
     cBridgeCSettings.append(
-        .unsafeFlags(["-I", clientCoreSrcDir])
+        .unsafeFlags(["-I", clientCoreSrcDir, "-I", stagedIncludeDir])
     )
     cBridgeLinkerSettings.append(
         .unsafeFlags(["-L", macOSFallbackLibDir()], .when(platforms: [.macOS]))

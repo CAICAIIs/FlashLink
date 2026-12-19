@@ -7,14 +7,26 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 
-/// UIKit host view whose sublayer hosts the presenter's `AVSampleBufferDisplayLayer`.
+/// UIKit host view hosting `AVSampleBufferDisplayLayer`, updating `VideoCoordinateMapper`
+/// on every layout/rotation change, and forwarding direct touch input to `AppleInputController`.
 public final class DisplayLayerHostUIView: UIView {
     private let displayLayer: AVSampleBufferDisplayLayer
+    private let inputController: AppleInputController?
+    private let onMappedTouch: ((MappedVideoPoint) -> Void)?
+    private var touchPointerIds: [ObjectIdentifier: UInt32] = [:]
+    private var nextPointerId: UInt32 = 1
 
-    public init(displayLayer: AVSampleBufferDisplayLayer) {
+    public init(
+        displayLayer: AVSampleBufferDisplayLayer,
+        inputController: AppleInputController? = nil,
+        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil
+    ) {
         self.displayLayer = displayLayer
+        self.inputController = inputController
+        self.onMappedTouch = onMappedTouch
         super.init(frame: .zero)
         backgroundColor = .black
+        isMultipleTouchEnabled = true
         layer.addSublayer(displayLayer)
     }
 
@@ -29,18 +41,83 @@ public final class DisplayLayerHostUIView: UIView {
         CATransaction.setDisableActions(true)
         displayLayer.frame = bounds
         CATransaction.commit()
+        inputController?.coordinateMapper.updateContainerSize(bounds.size, viewportOffset: .zero, originMode: .topLeft)
+    }
+
+    public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let inputController else { return }
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            let pointerId = nextPointerId
+            nextPointerId &+= 1
+            if nextPointerId == 0 { nextPointerId = 1 }
+            touchPointerIds[key] = pointerId
+
+            let loc = touch.location(in: self)
+            let pressure = touch.maximumPossibleForce > 0
+                ? Float(touch.force / touch.maximumPossibleForce)
+                : 0.0
+            if let mapped = inputController.handleTouchBegan(pointerId: pointerId, at: loc, pressure: pressure) {
+                onMappedTouch?(mapped)
+            }
+        }
+    }
+
+    public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let inputController else { return }
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            guard let pointerId = touchPointerIds[key] else { continue }
+            let loc = touch.location(in: self)
+            let pressure = touch.maximumPossibleForce > 0
+                ? Float(touch.force / touch.maximumPossibleForce)
+                : 0.0
+            if let mapped = inputController.handleTouchMoved(pointerId: pointerId, to: loc, pressure: pressure) {
+                onMappedTouch?(mapped)
+            }
+        }
+    }
+
+    public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finishTouches(touches, cancelled: false)
+    }
+
+    public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        finishTouches(touches, cancelled: true)
+    }
+
+    private func finishTouches(_ touches: Set<UITouch>, cancelled: Bool) {
+        guard let inputController else { return }
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            guard let pointerId = touchPointerIds.removeValue(forKey: key) else { continue }
+            let loc = touch.location(in: self)
+            _ = inputController.handleTouchEnded(pointerId: pointerId, at: loc, cancelled: cancelled)
+        }
     }
 }
 
 public struct AppleVideoDisplayView: UIViewRepresentable {
     public let presenter: AVSampleBufferDisplayLayerPresenter
+    public let inputController: AppleInputController?
+    public let onMappedTouch: ((MappedVideoPoint) -> Void)?
 
-    public init(presenter: AVSampleBufferDisplayLayerPresenter) {
+    public init(
+        presenter: AVSampleBufferDisplayLayerPresenter,
+        inputController: AppleInputController? = nil,
+        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil
+    ) {
         self.presenter = presenter
+        self.inputController = inputController
+        self.onMappedTouch = onMappedTouch
     }
 
     public func makeUIView(context: Context) -> DisplayLayerHostUIView {
-        DisplayLayerHostUIView(displayLayer: presenter.displayLayer)
+        DisplayLayerHostUIView(
+            displayLayer: presenter.displayLayer,
+            inputController: inputController,
+            onMappedTouch: onMappedTouch
+        )
     }
 
     public func updateUIView(_ uiView: DisplayLayerHostUIView, context: Context) {
@@ -51,12 +128,23 @@ public struct AppleVideoDisplayView: UIViewRepresentable {
 #elseif canImport(AppKit)
 import AppKit
 
-/// AppKit host view attaching the presenter's `AVSampleBufferDisplayLayer`.
+/// AppKit host view attaching `AVSampleBufferDisplayLayer`, updating `VideoCoordinateMapper`
+/// on window resize, forwarding pointer/mouse/scroll events, and releasing held inputs on focus loss.
 public final class DisplayLayerHostNSView: NSView {
     private let displayLayer: AVSampleBufferDisplayLayer
+    private let inputController: AppleInputController?
+    private let onMappedTouch: ((MappedVideoPoint) -> Void)?
+    private var trackingArea: NSTrackingArea?
+    nonisolated(unsafe) private var windowResignObserver: NSObjectProtocol?
 
-    public init(displayLayer: AVSampleBufferDisplayLayer) {
+    public init(
+        displayLayer: AVSampleBufferDisplayLayer,
+        inputController: AppleInputController? = nil,
+        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil
+    ) {
         self.displayLayer = displayLayer
+        self.inputController = inputController
+        self.onMappedTouch = onMappedTouch
         super.init(frame: .zero)
         wantsLayer = true
         // Use AppKit's backing layer so the presenter can identify the owning view and window.
@@ -69,24 +157,121 @@ public final class DisplayLayerHostNSView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    deinit {
+        if let obs = windowResignObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    public override var acceptsFirstResponder: Bool { true }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let obs = windowResignObserver {
+            NotificationCenter.default.removeObserver(obs)
+            windowResignObserver = nil
+        }
+        if let window {
+            windowResignObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.inputController?.releaseAllInputs()
+            }
+        }
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
     public override func layout() {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         displayLayer.frame = bounds
         CATransaction.commit()
+        inputController?.coordinateMapper.updateContainerSize(bounds.size, viewportOffset: .zero, originMode: .bottomLeft)
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let mapped = inputController?.handlePointerMoved(to: pt, clampToVideoBounds: true) {
+            onMappedTouch?(mapped)
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let pt = convert(event.locationInWindow, from: nil)
+        inputController?.handleMouseButton(.left, pressed: true, at: pt)
+        if let mapped = inputController?.coordinateMapper.mapPoint(pt, clampToVideoBounds: true) {
+            onMappedTouch?(mapped)
+        }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if let mapped = inputController?.handlePointerMoved(to: pt, clampToVideoBounds: true) {
+            onMappedTouch?(mapped)
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        inputController?.handleMouseButton(.left, pressed: false, at: pt)
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        inputController?.handleMouseButton(.right, pressed: true, at: pt)
+    }
+
+    public override func rightMouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        inputController?.handleMouseButton(.right, pressed: false, at: pt)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        let v = Int16(clamping: Int((event.scrollingDeltaY * 12).rounded()))
+        let h = Int16(clamping: Int((event.scrollingDeltaX * 12).rounded()))
+        inputController?.handleScroll(vertical: v, horizontal: h)
     }
 }
 
 public struct AppleVideoDisplayView: NSViewRepresentable {
     public let presenter: AVSampleBufferDisplayLayerPresenter
+    public let inputController: AppleInputController?
+    public let onMappedTouch: ((MappedVideoPoint) -> Void)?
 
-    public init(presenter: AVSampleBufferDisplayLayerPresenter) {
+    public init(
+        presenter: AVSampleBufferDisplayLayerPresenter,
+        inputController: AppleInputController? = nil,
+        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil
+    ) {
         self.presenter = presenter
+        self.inputController = inputController
+        self.onMappedTouch = onMappedTouch
     }
 
     public func makeNSView(context: Context) -> DisplayLayerHostNSView {
-        DisplayLayerHostNSView(displayLayer: presenter.displayLayer)
+        DisplayLayerHostNSView(
+            displayLayer: presenter.displayLayer,
+            inputController: inputController,
+            onMappedTouch: onMappedTouch
+        )
     }
 
     public func updateNSView(_ nsView: DisplayLayerHostNSView, context: Context) {
@@ -95,7 +280,7 @@ public struct AppleVideoDisplayView: NSViewRepresentable {
 }
 #endif
 
-/// Observable state wrapper for the minimal PR 1 test harness on iPhone, iPad, and macOS.
+/// Observable state wrapper for the PR 1 + PR 2 test harness on iPhone, iPad, and macOS.
 @MainActor
 public final class AppleStreamPlayerTestModel: ObservableObject {
     @Published public var address = ""
@@ -109,6 +294,7 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
     @Published public var fpsText = "60"
     @Published public var bitrateText = "20000"
     @Published public var codec: AppleVideoCodec = .h264
+    @Published public var isAudioMuted = false
 
     @Published public private(set) var statusText = "空闲"
     @Published public private(set) var attemptId: UInt64 = 0
@@ -118,6 +304,7 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
     @Published public private(set) var firstPresentElapsedMs: Double?
     @Published public private(set) var hardwareAccelerated: Bool?
     @Published public private(set) var videoDimensionsText = "-"
+    @Published public private(set) var lastInputSummary = "-"
     @Published public private(set) var lastErrorText: String?
     @Published public private(set) var isRunning = false
 
@@ -134,6 +321,36 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
                 self?.handle(event)
             }
         }
+    }
+
+    public var inputController: AppleInputController {
+        player.inputController
+    }
+
+    public var audioDiagnostics: AudioDiagnosticsSnapshot {
+        player.audioDiagnostics
+    }
+
+    public func toggleMute() {
+        isAudioMuted.toggle()
+        player.setAudioMuted(isAudioMuted)
+    }
+
+    public func handleFocusLost() {
+        player.handleFocusLost()
+    }
+
+    public func recordMappedInput(_ mapped: MappedVideoPoint) {
+        lastInputSummary = String(
+            format: "norm=(%.3f,%.3f) ref=(%d,%d/%dx%d) in=%@",
+            mapped.normalizedX,
+            mapped.normalizedY,
+            mapped.referenceX,
+            mapped.referenceY,
+            mapped.referenceWidth,
+            mapped.referenceHeight,
+            mapped.isInsideVideoRect ? "Y" : "N"
+        )
     }
 
     public func connect() {
@@ -179,6 +396,7 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
         )
 
         do {
+            player.setAudioMuted(isAudioMuted)
             try player.start(with: params)
             isRunning = true
             statusText = "正在建立串流（尝试 #\(currentAttempt)）..."
@@ -255,8 +473,9 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
 }
 
 /// Minimal SwiftUI test view ready to drop into an iPhone, iPad, or macOS app target
-/// for PR 1 first-frame verification with pre-authorized session parameters.
+/// for PR 1 + PR 2 verification (video first-frame, Opus stereo audio, and touch/mouse mapping).
 public struct AppleStreamPlayerTestView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = AppleStreamPlayerTestModel()
 
     public init() {}
@@ -264,14 +483,26 @@ public struct AppleStreamPlayerTestView: View {
     public var body: some View {
         VStack(spacing: 12) {
             ZStack(alignment: .topLeading) {
-                AppleVideoDisplayView(presenter: model.presenter)
-                    .frame(minHeight: 240)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                AppleVideoDisplayView(
+                    presenter: model.presenter,
+                    inputController: model.inputController,
+                    onMappedTouch: { mapped in
+                        Task { @MainActor in
+                            model.recordMappedInput(mapped)
+                        }
+                    }
+                )
+                .frame(minHeight: 240)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(model.statusText)
                         .font(.caption.bold())
                     Text(metricsSummary)
+                        .font(.caption2.monospaced())
+                    Text("audio: \(audioSummary)")
+                        .font(.caption2.monospaced())
+                    Text("input: \(model.lastInputSummary)")
                         .font(.caption2.monospaced())
                     if let err = model.lastErrorText {
                         Text(err)
@@ -310,14 +541,19 @@ public struct AppleStreamPlayerTestView: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 12) {
                 if model.isRunning {
+                    Button(model.isAudioMuted ? "取消静音" : "静音") {
+                        model.toggleMute()
+                    }
+                    .buttonStyle(.bordered)
+
                     Button("断开", role: .destructive) {
                         model.disconnect()
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
-                    Button("连接并验证首帧") {
+                    Button("连接并验证音视频与触控") {
                         model.connect()
                     }
                     .buttonStyle(.borderedProminent)
@@ -325,6 +561,11 @@ public struct AppleStreamPlayerTestView: View {
             }
         }
         .padding()
+        .modifier(ScenePhaseChangeObserver(scenePhase: scenePhase) { newPhase in
+            if newPhase != .active {
+                model.handleFocusLost()
+            }
+        })
     }
 
     private var metricsSummary: String {
@@ -339,5 +580,26 @@ public struct AppleStreamPlayerTestView: View {
         case .none: hw = "unknown"
         }
         return "attempt=#\(model.attemptId) size=\(model.videoDimensionsText) dec=\(hw) | conn=\(conn) decode=\(dec) enqueue=\(enq) present=\(pres)"
+    }
+
+    private var audioSummary: String {
+        let diag = model.audioDiagnostics
+        let muteTag = diag.isMuted ? "muted" : "vol=\(Int((diag.volume * 100).rounded()))%"
+        return "\(diag.sampleRate)Hz/\(diag.channelCount)ch pkt=\(diag.decodedPackets) underrun=\(diag.underrunInterruptions) int=\(diag.systemInterruptions) route=\(diag.routeChanges) \(muteTag)"
+    }
+}
+
+private struct ScenePhaseChangeObserver: ViewModifier {
+    let scenePhase: ScenePhase
+    let action: (ScenePhase) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, macOS 14.0, *) {
+            content.onChange(of: scenePhase) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            content.onChange(of: scenePhase, perform: action)
+        }
     }
 }
