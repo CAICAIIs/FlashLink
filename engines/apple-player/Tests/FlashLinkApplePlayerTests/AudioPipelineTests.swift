@@ -342,4 +342,71 @@ final class AudioPipelineTests: XCTestCase {
         callbacks.onAudioDecodeAndPlay(token, packet)
         XCTAssertEqual(player.audioDiagnostics.decodedPackets, 2)
     }
+
+    /// Regression test (PR #170 P2): returning to foreground must NOT override a system
+    /// interruption end that explicitly instructed `shouldResume == false`.
+    func testForegroundResumeDoesNotOverrideSystemInterruptionShouldNotResume() throws {
+        let renderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)
+        XCTAssertTrue(renderer.initialize(config: .stereo48k()))
+        renderer.start()
+        XCTAssertTrue(renderer.diagnostics.isRunning)
+
+        renderer.handleSystemInterruptionBegan()
+        XCTAssertFalse(renderer.diagnostics.isRunning)
+
+        renderer.suspendForBackground()
+        renderer.handleSystemInterruptionEnded(shouldResume: false)
+        XCTAssertFalse(renderer.diagnostics.isRunning)
+
+        renderer.resumeFromBackground()
+        XCTAssertFalse(
+            renderer.diagnostics.isRunning,
+            "Foreground resume must respect system shouldResume=false"
+        )
+
+        renderer.cleanup()
+    }
+
+    /// Regression test (PR #170 P2): after an explicit `stop()`, backgrounding and returning to
+    /// foreground must NOT restart audio even though configuration is still intact.
+    func testForegroundResumeDoesNotRestartAfterExplicitStop() throws {
+        let renderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)
+        XCTAssertTrue(renderer.initialize(config: .stereo48k()))
+        renderer.start()
+        XCTAssertTrue(renderer.diagnostics.isRunning)
+
+        renderer.stop()
+        XCTAssertFalse(renderer.diagnostics.isRunning)
+
+        renderer.suspendForBackground()
+        renderer.resumeFromBackground()
+        XCTAssertFalse(
+            renderer.diagnostics.isRunning,
+            "Foreground resume must not restart audio after an explicit stop()"
+        )
+
+        renderer.cleanup()
+    }
+
+    /// Regression test (PR #170 P2): calling `start()` while backgrounded must record playback
+    /// intent without running in background, and start cleanly once foreground returns.
+    func testBackgroundStartRecordsIntentAndResumesAudioOnForeground() throws {
+        let renderer = AVAudioEngineAudioRenderer(enableHardwareOutput: false)
+        XCTAssertTrue(renderer.initialize(config: .stereo48k()))
+
+        renderer.suspendForBackground()
+        renderer.start()
+        XCTAssertFalse(
+            renderer.diagnostics.isRunning,
+            "Audio must remain paused while backgrounded even after start() records intent"
+        )
+
+        renderer.resumeFromBackground()
+        XCTAssertTrue(
+            renderer.diagnostics.isRunning,
+            "Audio must resume on foreground once start() was called in background"
+        )
+
+        renderer.cleanup()
+    }
 }

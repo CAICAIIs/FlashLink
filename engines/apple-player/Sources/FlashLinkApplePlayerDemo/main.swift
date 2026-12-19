@@ -12,6 +12,7 @@ import AppKit
 
 private struct CLIOptions {
     var selfTest = false
+    var stressTest = false
     var address: String?
     var appVersion = AppleStreamLaunchParameters.defaultSunshineAppVersion
     var gfeVersion: String? = "3.23.0.74"
@@ -45,6 +46,8 @@ private struct CLIOptions {
             switch arg {
             case "--self-test":
                 opts.selfTest = true
+            case "--stress-test":
+                opts.stressTest = true
             case "--address":
                 opts.address = nextValue()
             case "--app-version":
@@ -95,6 +98,9 @@ private struct CLIOptions {
 
         离线硬解与显示层入队自检（无窗口，不替代真机上屏验证）:
           swift run FlashLinkApplePlayerDemo --self-test
+
+        10 轮中断、前后台与资源释放压测自检:
+          swift run FlashLinkApplePlayerDemo --stress-test
 
         使用已授权会话参数连接主机:
           swift run FlashLinkApplePlayerDemo \\
@@ -467,6 +473,12 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
             print(String(format: "[attempt #%llu] MILESTONE 4 firstFramePresented: %dx%d %.2f ms", attempt, w, h, ms))
         case let .videoSizeChanged(attempt, w, h, _):
             print("[attempt #\(attempt)] videoSizeChanged: \(w)x\(h)")
+        case let .backgroundSuspended(attempt, _):
+            print("[attempt #\(attempt)] backgroundSuspended")
+        case let .foregroundResumed(attempt, requestedIDR, _):
+            print("[attempt #\(attempt)] foregroundResumed (requestedIDR=\(requestedIDR))")
+        case let .foregroundFirstFramePresented(attempt, w, h, _):
+            print("[attempt #\(attempt)] foregroundFirstFramePresented: \(w)x\(h)")
         case let .failed(attempt, failure, _):
             fputs("[attempt #\(attempt)] FAILED [\(failure.category)]: \(failure.message)\n", stderr)
         case let .stopped(attempt, reason, timeline, _):
@@ -517,9 +529,65 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
     return 0
 }
 
+private func runStressTest() -> Int32 {
+    print("[stress-test] Running 10-round connect/interrupt/background/teardown cycle...")
+    let frames = makeSyntheticH264AnnexBFrames(width: 640, height: 360, frameCount: 3, startPtsMs: 0)
+    guard frames.count == 3 else {
+        fputs("[stress-test] FAIL: failed to encode synthetic H.264 frames\n", stderr)
+        return 1
+    }
+
+    let backend = SelfTestStreamingBackend(units: frames)
+    let player = AppleStreamPlayer(
+        backend: backend,
+        decoder: VideoToolboxDecoder(),
+        presenter: AVSampleBufferDisplayLayerPresenter(),
+        audioRenderer: AVAudioEngineAudioRenderer(enableHardwareOutput: false),
+        sessionGate: ProcessStreamingSessionGate()
+    )
+
+    for round in 1...10 {
+        let params = AppleStreamLaunchParameters(
+            attemptId: UInt64(round),
+            address: "127.0.0.1",
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrateKbps: 5_000,
+            codec: .h264,
+            remoteInputAesKey: Data(repeating: UInt8(round), count: 16),
+            remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: UInt32(round))
+        )
+        do {
+            try player.start(with: params)
+        } catch {
+            fputs("[stress-test] FAIL round \(round): start threw \(error)\n", stderr)
+            return 1
+        }
+        usleep(40_000)
+        if round % 2 == 0 {
+            player.handleDidEnterBackground()
+            player.handleWillEnterForeground()
+        }
+        player.stopAndWait()
+
+        let diag = player.resourceDiagnostics
+        guard diag.isCleanlyReleased else {
+            fputs("[stress-test] FAIL round \(round): resources not cleanly released: \(diag)\n", stderr)
+            return 1
+        }
+        print("[stress-test] round \(round)/10 PASS (completed=\(diag.completedSessionsCount), clean=true)")
+    }
+
+    print("[stress-test] PASS: 10 rounds completed with zero leaked decoder/audio/input/gate resources.")
+    return 0
+}
+
 private let options = CLIOptions.parse(CommandLine.arguments)
 if options.selfTest {
     exit(runSelfTest())
+} else if options.stressTest {
+    exit(runStressTest())
 } else {
     exit(runLiveSession(options))
 }

@@ -66,7 +66,16 @@ public protocol AppleVideoDecoding: AnyObject, Sendable {
         callbacks: VideoDecoderCallbacks
     ) -> Bool
     func submit(_ unit: EncodedVideoUnit) -> DecodeSubmissionResult
+    func suspendForBackground()
+    func resumeFromBackground()
+    var hasActiveSession: Bool { get }
     func shutdown()
+}
+
+public extension AppleVideoDecoding {
+    func suspendForBackground() {}
+    func resumeFromBackground() {}
+    var hasActiveSession: Bool { false }
 }
 
 /// Hardware-accelerated VideoToolbox decoder for H.264 (PR 1 primary) and HEVC.
@@ -113,6 +122,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
 
     // Protected by stateLock for cross-thread access from VT output callback and shutdown.
     private var isShutdown = false
+    private var isSuspendedInBackground = false
     private var activeSessionToken: UInt64 = 0
     private var activeGeneration: UInt64 = 0
     private var hasDecodedAnyFrame = false
@@ -156,6 +166,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
 
             stateLock.lock()
             self.isShutdown = false
+            self.isSuspendedInBackground = false
             self.activeSessionToken = sessionToken
             self.activeGeneration = 0
             self.hasDecodedAnyFrame = false
@@ -166,12 +177,46 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
         return true
     }
 
+    public var hasActiveSession: Bool {
+        decodeQueue.sync { decompressionSession != nil }
+    }
+
+    public func suspendForBackground() {
+        stateLock.lock()
+        guard !isShutdown else {
+            stateLock.unlock()
+            return
+        }
+        isSuspendedInBackground = true
+        // Advance generation so any in-flight async VT output callback from before backgrounding is dropped.
+        activeGeneration &+= 1
+        stateLock.unlock()
+
+        decodeQueue.sync {
+            invalidateSessionLockedOnQueue()
+            parameterSignature = nil
+        }
+    }
+
+    public func resumeFromBackground() {
+        decodeQueue.sync {
+            invalidateSessionLockedOnQueue()
+            parameterSignature = nil
+            stateLock.lock()
+            if !isShutdown {
+                isSuspendedInBackground = false
+                consecutiveDecodeErrors = 0
+            }
+            stateLock.unlock()
+        }
+    }
+
     public func submit(_ unit: EncodedVideoUnit) -> DecodeSubmissionResult {
         decodeQueue.sync {
             stateLock.lock()
-            let stopped = isShutdown
+            let stoppedOrSuspended = isShutdown || isSuspendedInBackground
             stateLock.unlock()
-            if stopped {
+            if stoppedOrSuspended {
                 return .ok
             }
 
@@ -248,7 +293,10 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
                 // Callback will NOT fire when VTDecompressionSessionDecodeFrame returns an error.
                 Unmanaged<DecodeFrameContext>.fromOpaque(rawFrameContext).release()
 
-                if status == kVTInvalidSessionErr {
+                if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+                    stateLock.lock()
+                    activeGeneration &+= 1
+                    stateLock.unlock()
                     invalidateSessionLockedOnQueue()
                     parameterSignature = nil
                     return .needIDR
@@ -271,6 +319,7 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     public func shutdown() {
         stateLock.lock()
         isShutdown = true
+        isSuspendedInBackground = false
         activeGeneration &+= 1
         callbacks = nil
         stateLock.unlock()
@@ -574,9 +623,10 @@ public final class VideoToolboxDecoder: AppleVideoDecoding, @unchecked Sendable 
     ) {
         stateLock.lock()
         if isShutdown ||
+            isSuspendedInBackground ||
             frameContext.sessionToken != activeSessionToken ||
             frameContext.generation != activeGeneration {
-            // Discard stale frames from older sessions, older format generations, or after shutdown.
+            // Discard stale frames from older sessions, older format generations, backgrounding, or shutdown.
             stateLock.unlock()
             return
         }

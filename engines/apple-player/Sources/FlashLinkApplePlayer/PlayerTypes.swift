@@ -264,6 +264,11 @@ public enum PlayerEvent: Sendable, Equatable {
     /// Business-layer "first frame" milestone: emitted only after a frame is confirmed presented on a mounted display layer.
     case firstFramePresented(attemptId: UInt64, width: Int, height: Int, elapsedMs: Double, timestampNs: UInt64)
     case videoSizeChanged(attemptId: UInt64, width: Int, height: Int, timestampNs: UInt64)
+    case backgroundSuspended(attemptId: UInt64, timestampNs: UInt64)
+    case foregroundResumed(attemptId: UInt64, requestedIDR: Bool, timestampNs: UInt64)
+    /// Emitted when the first post-resume frame is confirmed presented on screen after returning
+    /// from background. Does NOT reset or overwrite the session's original `firstFramePresented` metric.
+    case foregroundFirstFramePresented(attemptId: UInt64, width: Int, height: Int, timestampNs: UInt64)
     case failed(attemptId: UInt64, failure: PlayerFailure, timestampNs: UInt64)
     case stopped(attemptId: UInt64, reason: PlayerStopReason, timeline: PlayerTimelineSnapshot, timestampNs: UInt64)
     case diagnosticLog(attemptId: UInt64, message: String, timestampNs: UInt64)
@@ -276,11 +281,70 @@ public enum PlayerEvent: Sendable, Equatable {
              let .firstFrameEnqueued(id, _, _, _, _),
              let .firstFramePresented(id, _, _, _, _),
              let .videoSizeChanged(id, _, _, _),
+             let .backgroundSuspended(id, _),
+             let .foregroundResumed(id, _, _),
+             let .foregroundFirstFramePresented(id, _, _, _),
              let .failed(id, _, _),
              let .stopped(id, _, _, _),
              let .diagnosticLog(id, _, _):
             return id
         }
+    }
+}
+
+/// Diagnostic state of the C callback bridge (`CFlashLinkClientCore`) owned by the player's backend.
+/// Explicitly distinguishes unobserved mock backends from real C-bridge backends verified at zero.
+public enum CoreCallbackBridgeStatus: Sendable, Equatable {
+    case unobserved
+    case observed(hasActiveCallbackSlot: Bool, inFlightCallbackCount: Int)
+
+    /// True if either unobserved or observed with an empty slot and zero in-flight callbacks.
+    public var isCleanlyReleased: Bool {
+        switch self {
+        case .unobserved:
+            return true
+        case let .observed(hasActiveCallbackSlot, inFlightCallbackCount):
+            return !hasActiveCallbackSlot && inFlightCallbackCount == 0
+        }
+    }
+
+    /// True ONLY when backed by a real C callback bridge and verified empty with zero in-flight callbacks.
+    public var isVerifiedZero: Bool {
+        switch self {
+        case .unobserved:
+            return false
+        case let .observed(hasActiveCallbackSlot, inFlightCallbackCount):
+            return !hasActiveCallbackSlot && inFlightCallbackCount == 0
+        }
+    }
+}
+
+/// Snapshot of live resources owned by `AppleStreamPlayer` for verifying clean release
+/// across repeated connect/disconnect and interruption cycles (Issue #147 PR 3).
+public struct PlayerResourceDiagnostics: Sendable, Equatable {
+    public let lifecycleState: PlayerLifecycleState
+    public let sessionGateAttemptId: UInt64?
+    public let hasActiveVideoDecoderSession: Bool
+    public let hasActiveAudioEngine: Bool
+    public let activeAudioObserverCount: Int
+    public let hasHeldInputs: Bool
+    public let isInputEnabled: Bool
+    public let isBackgroundSuspended: Bool
+    public let callbackBridgeStatus: CoreCallbackBridgeStatus
+    public let completedSessionsCount: UInt64
+
+    /// True when the player is idle and all media, observer, gate, input, and observed C-bridge
+    /// resources are cleanly released.
+    public var isCleanlyReleased: Bool {
+        lifecycleState == .idle &&
+        sessionGateAttemptId == nil &&
+        !hasActiveVideoDecoderSession &&
+        !hasActiveAudioEngine &&
+        activeAudioObserverCount == 0 &&
+        !hasHeldInputs &&
+        !isInputEnabled &&
+        !isBackgroundSuspended &&
+        callbackBridgeStatus.isCleanlyReleased
     }
 }
 

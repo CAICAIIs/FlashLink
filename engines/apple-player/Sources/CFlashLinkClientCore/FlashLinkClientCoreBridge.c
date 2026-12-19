@@ -37,14 +37,18 @@ _Static_assert(FL_TOUCH_EVENT_CANCEL_ALL == LI_TOUCH_EVENT_CANCEL_ALL, "LI_TOUCH
 _Static_assert(FL_ERR_UNSUPPORTED == LI_ERR_UNSUPPORTED, "LI_ERR_UNSUPPORTED mismatch");
 _Static_assert(FL_FF_PEN_TOUCH_EVENTS == LI_FF_PEN_TOUCH_EVENTS, "LI_FF_PEN_TOUCH_EVENTS mismatch");
 
-typedef struct FLBridgeState {
+typedef struct FLBridgeSlot {
     uint64_t token;
     bool active;
+    int32_t in_flight;
     FLCoreCallbacks callbacks;
-} FLBridgeState;
+    struct FLBridgeSlot* next_retiring;
+} FLBridgeSlot;
 
 static pthread_mutex_t g_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
-static FLBridgeState g_bridge_state = {0};
+static FLBridgeSlot* g_active_slot = NULL;
+static FLBridgeSlot* g_retiring_slots = NULL;
+static _Atomic int32_t g_in_flight_callbacks = 0;
 
 // Scratch buffer used exclusively by the single video submit callback thread.
 static pthread_mutex_t g_decode_buf_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -57,45 +61,101 @@ static void release_context_if_present(const FLCoreCallbacks* cb) {
     }
 }
 
-static void install_bridge_callbacks(uint64_t token, const FLCoreCallbacks* callbacks) {
+static void retire_active_slot_locked(FLCoreCallbacks* out_detached_cb,
+                                      bool* out_had_detached,
+                                      FLBridgeSlot** out_slot_to_free) {
+    FLBridgeSlot* prev = g_active_slot;
+    if (!prev) {
+        return;
+    }
+    g_active_slot = NULL;
+    prev->active = false;
+    *out_detached_cb = prev->callbacks;
+    *out_had_detached = true;
+
+    if (prev->in_flight == 0) {
+        *out_slot_to_free = prev;
+    } else {
+        prev->next_retiring = g_retiring_slots;
+        g_retiring_slots = prev;
+    }
+}
+
+static bool install_bridge_callbacks(uint64_t token, const FLCoreCallbacks* callbacks) {
+    FLBridgeSlot* slot = (FLBridgeSlot*)calloc(1, sizeof(FLBridgeSlot));
+    if (!slot) {
+        release_context_if_present(callbacks);
+        return false;
+    }
+    slot->token = token;
+    slot->active = true;
+    slot->in_flight = 0;
+    if (callbacks) {
+        slot->callbacks = *callbacks;
+    }
+
     FLCoreCallbacks previous = {0};
     bool had_previous = false;
+    FLBridgeSlot* slot_to_free = NULL;
 
     pthread_mutex_lock(&g_bridge_mutex);
-    if (g_bridge_state.active) {
-        previous = g_bridge_state.callbacks;
-        had_previous = true;
-    }
-    g_bridge_state.token = token;
-    g_bridge_state.active = true;
-    if (callbacks) {
-        g_bridge_state.callbacks = *callbacks;
-    } else {
-        memset(&g_bridge_state.callbacks, 0, sizeof(g_bridge_state.callbacks));
-    }
+    retire_active_slot_locked(&previous, &had_previous, &slot_to_free);
+    g_active_slot = slot;
     pthread_mutex_unlock(&g_bridge_mutex);
 
     if (had_previous) {
         release_context_if_present(&previous);
     }
+    if (slot_to_free) {
+        free(slot_to_free);
+    }
+    return true;
 }
 
-static bool snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks) {
+static FLBridgeSlot* snapshot_bridge(uint64_t* out_token, FLCoreCallbacks* out_callbacks) {
     pthread_mutex_lock(&g_bridge_mutex);
-    bool active = g_bridge_state.active;
-    if (active) {
-        *out_token = g_bridge_state.token;
-        *out_callbacks = g_bridge_state.callbacks;
+    FLBridgeSlot* slot = g_active_slot;
+    if (slot && slot->active) {
+        *out_token = slot->token;
+        *out_callbacks = slot->callbacks;
         if (out_callbacks->context && out_callbacks->retain_context) {
             out_callbacks->retain_context(out_callbacks->context);
         }
+        slot->in_flight += 1;
+        atomic_fetch_add_explicit(&g_in_flight_callbacks, 1, memory_order_relaxed);
+    } else {
+        slot = NULL;
     }
     pthread_mutex_unlock(&g_bridge_mutex);
-    return active;
+    return slot;
 }
 
-static void release_bridge_snapshot(const FLCoreCallbacks* cb) {
+static void release_bridge_snapshot(FLBridgeSlot* slot, const FLCoreCallbacks* cb) {
     release_context_if_present(cb);
+
+    FLBridgeSlot* slot_to_free = NULL;
+    pthread_mutex_lock(&g_bridge_mutex);
+    if (slot) {
+        slot->in_flight -= 1;
+        if (!slot->active && slot->in_flight <= 0) {
+            FLBridgeSlot** cursor = &g_retiring_slots;
+            while (*cursor) {
+                if (*cursor == slot) {
+                    *cursor = slot->next_retiring;
+                    slot->next_retiring = NULL;
+                    break;
+                }
+                cursor = &(*cursor)->next_retiring;
+            }
+            slot_to_free = slot;
+        }
+    }
+    atomic_fetch_sub_explicit(&g_in_flight_callbacks, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&g_bridge_mutex);
+
+    if (slot_to_free) {
+        free(slot_to_free);
+    }
 }
 
 // MARK: - Connection listener bridge callbacks
@@ -103,44 +163,48 @@ static void release_bridge_snapshot(const FLCoreCallbacks* cb) {
 static void bridge_stage_starting(int stage) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.stage_starting) {
             cb.stage_starting(cb.context, token, (int32_t)stage);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_stage_complete(int stage) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.stage_complete) {
             cb.stage_complete(cb.context, token, (int32_t)stage);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_stage_failed(int stage, int error_code) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.stage_failed) {
             cb.stage_failed(cb.context, token, (int32_t)stage, (int32_t)error_code);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_connection_started(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.connection_started) {
             cb.connection_started(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
@@ -148,18 +212,23 @@ static void bridge_connection_terminated(int error_code) {
     bool control_lost = LiWasControlStreamLost();
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.connection_terminated) {
             cb.connection_terminated(cb.context, token, (int32_t)error_code, control_lost);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_log_message(const char* format, ...) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (!format || !snapshot_bridge(&token, &cb)) {
+    if (!format) {
+        return;
+    }
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (!slot) {
         return;
     }
     if (cb.log_message) {
@@ -170,7 +239,7 @@ static void bridge_log_message(const char* format, ...) {
         va_end(args);
         cb.log_message(cb.context, token, buffer);
     }
-    release_bridge_snapshot(&cb);
+    release_bridge_snapshot(slot, &cb);
 }
 
 // MARK: - Video decoder renderer bridge callbacks
@@ -180,47 +249,51 @@ static int bridge_dr_setup(int video_format, int width, int height, int redraw_r
     (void)dr_flags;
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (!snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (!slot) {
         return 0;
     }
     int result = 0;
     if (cb.video_setup) {
         result = (int)cb.video_setup(cb.context, token, (int32_t)video_format, (int32_t)width, (int32_t)height, (int32_t)redraw_rate);
     }
-    release_bridge_snapshot(&cb);
+    release_bridge_snapshot(slot, &cb);
     return result;
 }
 
 static void bridge_dr_start(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.video_start) {
             cb.video_start(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_dr_stop(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.video_stop) {
             cb.video_stop(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_dr_cleanup(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.video_cleanup) {
             cb.video_cleanup(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
     pthread_mutex_lock(&g_decode_buf_mutex);
     free(g_decode_buf);
@@ -236,11 +309,12 @@ static int bridge_dr_submit_decode_unit(PDECODE_UNIT du) {
 
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (!snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (!slot) {
         return DR_OK;
     }
     if (!cb.video_submit_decode_unit) {
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
         return DR_OK;
     }
 
@@ -250,7 +324,7 @@ static int bridge_dr_submit_decode_unit(PDECODE_UNIT du) {
         uint8_t* next = (uint8_t*)realloc(g_decode_buf, total_len);
         if (!next) {
             pthread_mutex_unlock(&g_decode_buf_mutex);
-            release_bridge_snapshot(&cb);
+            release_bridge_snapshot(slot, &cb);
             return DR_NEED_IDR;
         }
         g_decode_buf = next;
@@ -263,7 +337,7 @@ static int bridge_dr_submit_decode_unit(PDECODE_UNIT du) {
             size_t chunk = (size_t)entry->length;
             if (offset + chunk > total_len) {
                 pthread_mutex_unlock(&g_decode_buf_mutex);
-                release_bridge_snapshot(&cb);
+                release_bridge_snapshot(slot, &cb);
                 return DR_NEED_IDR;
             }
             memcpy(g_decode_buf + offset, entry->data, chunk);
@@ -285,7 +359,7 @@ static int bridge_dr_submit_decode_unit(PDECODE_UNIT du) {
 
     int32_t result = cb.video_submit_decode_unit(cb.context, token, &unit);
     pthread_mutex_unlock(&g_decode_buf_mutex);
-    release_bridge_snapshot(&cb);
+    release_bridge_snapshot(slot, &cb);
     return (int)result;
 }
 
@@ -302,7 +376,8 @@ static int bridge_ar_init(int audio_configuration,
     }
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (!snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (!slot) {
         return 0;
     }
     int result = 0;
@@ -316,51 +391,55 @@ static int bridge_ar_init(int audio_configuration,
         memcpy(cfg.mapping, opus_config->mapping, FL_AUDIO_MAX_CHANNELS);
         result = (int)cb.audio_init(cb.context, token, (int32_t)audio_configuration, &cfg);
     }
-    release_bridge_snapshot(&cb);
+    release_bridge_snapshot(slot, &cb);
     return result;
 }
 
 static void bridge_ar_start(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.audio_start) {
             cb.audio_start(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_ar_stop(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.audio_stop) {
             cb.audio_stop(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_ar_cleanup(void) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.audio_cleanup) {
             cb.audio_cleanup(cb.context, token);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
 static void bridge_ar_decode_and_play(char* sample_data, int sample_length) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (slot) {
         if (cb.audio_decode_and_play) {
             cb.audio_decode_and_play(cb.context, token, (const uint8_t*)sample_data, (int32_t)sample_length);
         }
-        release_bridge_snapshot(&cb);
+        release_bridge_snapshot(slot, &cb);
     }
 }
 
@@ -374,7 +453,9 @@ int32_t fl_core_start_connection(uint64_t token,
         return -1;
     }
 
-    install_bridge_callbacks(token, callbacks);
+    if (!install_bridge_callbacks(token, callbacks)) {
+        return -1;
+    }
 
     SERVER_INFORMATION server_info;
     LiInitializeServerInformation(&server_info);
@@ -449,18 +530,19 @@ void fl_core_stop_connection(void) {
 void fl_core_detach_callbacks(uint64_t token) {
     FLCoreCallbacks detached = {0};
     bool did_detach = false;
+    FLBridgeSlot* slot_to_free = NULL;
 
     pthread_mutex_lock(&g_bridge_mutex);
-    if (g_bridge_state.active && g_bridge_state.token == token) {
-        detached = g_bridge_state.callbacks;
-        g_bridge_state.active = false;
-        memset(&g_bridge_state.callbacks, 0, sizeof(g_bridge_state.callbacks));
-        did_detach = true;
+    if (g_active_slot && g_active_slot->active && g_active_slot->token == token) {
+        retire_active_slot_locked(&detached, &did_detach, &slot_to_free);
     }
     pthread_mutex_unlock(&g_bridge_mutex);
 
     if (did_detach) {
         release_context_if_present(&detached);
+    }
+    if (slot_to_free) {
+        free(slot_to_free);
     }
 }
 
@@ -475,6 +557,39 @@ const char* fl_core_get_stage_name(int32_t stage) {
 
 bool fl_core_abi_self_check(void) {
     return LiGetStageName(STAGE_RTSP_HANDSHAKE) != NULL && opus_get_version_string() != NULL;
+}
+
+bool fl_core_has_active_callback_slot(void) {
+    pthread_mutex_lock(&g_bridge_mutex);
+    bool active = (g_active_slot != NULL && g_active_slot->active);
+    pthread_mutex_unlock(&g_bridge_mutex);
+    return active;
+}
+
+int32_t fl_core_in_flight_callback_count(void) {
+    return atomic_load_explicit(&g_in_flight_callbacks, memory_order_relaxed);
+}
+
+bool fl_core_is_callback_slot_active_for_token(uint64_t token) {
+    pthread_mutex_lock(&g_bridge_mutex);
+    bool active = (g_active_slot != NULL && g_active_slot->active && g_active_slot->token == token);
+    pthread_mutex_unlock(&g_bridge_mutex);
+    return active;
+}
+
+int32_t fl_core_in_flight_callback_count_for_token(uint64_t token) {
+    int32_t total = 0;
+    pthread_mutex_lock(&g_bridge_mutex);
+    if (g_active_slot && g_active_slot->token == token) {
+        total += g_active_slot->in_flight;
+    }
+    for (FLBridgeSlot* cur = g_retiring_slots; cur != NULL; cur = cur->next_retiring) {
+        if (cur->token == token) {
+            total += cur->in_flight;
+        }
+    }
+    pthread_mutex_unlock(&g_bridge_mutex);
+    return total;
 }
 
 // MARK: - Opus multistream decoder wrapper
@@ -862,7 +977,8 @@ void fl_core_test_dispatch_stage_starting_with_hook(
     void* hook_ctx) {
     uint64_t token = 0;
     FLCoreCallbacks cb = {0};
-    if (!snapshot_bridge(&token, &cb)) {
+    FLBridgeSlot* slot = snapshot_bridge(&token, &cb);
+    if (!slot) {
         return;
     }
     if (after_snapshot_before_callback) {
@@ -871,7 +987,7 @@ void fl_core_test_dispatch_stage_starting_with_hook(
     if (cb.stage_starting) {
         cb.stage_starting(cb.context, token, stage);
     }
-    release_bridge_snapshot(&cb);
+    release_bridge_snapshot(slot, &cb);
 }
 
 int32_t fl_opus_test_encode_stereo_sine(int32_t sample_rate,

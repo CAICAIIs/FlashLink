@@ -296,6 +296,8 @@ public protocol AppleAudioRendering: AnyObject, Sendable {
     func initialize(config: OpusAudioConfig) -> Bool
     func start()
     func stop()
+    func suspendForBackground()
+    func resumeFromBackground()
     func cleanup()
     func decodeAndPlay(packet: Data?)
 
@@ -304,6 +306,11 @@ public protocol AppleAudioRendering: AnyObject, Sendable {
     func setVolume(_ volume: Float)
     var volume: Float { get }
     var diagnostics: AudioDiagnosticsSnapshot { get }
+}
+
+public extension AppleAudioRendering {
+    func suspendForBackground() { stop() }
+    func resumeFromBackground() { start() }
 }
 
 /// Production Apple native audio renderer backed by `libopus` + `AVAudioEngine` (`AVAudioSourceNode`).
@@ -319,6 +326,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     private let audioControlQueue = DispatchQueue(label: "com.flashlink.apple-player.audio-control", qos: .userInitiated)
     private let controlQueueKey = DispatchSpecificKey<Void>()
     private var playbackRequested = false  // Only accessed on audioControlQueue.
+    private var systemResumeBlocked = false  // True when system interruption ended with shouldResume == false.
     private let stateLock = NSLock()
     private let notificationCenter: NotificationCenter
     private let opusDecoder = OpusAudioDecoder()
@@ -330,6 +338,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     private var gain: Float = 1.0
     private var running = false
     private var interrupted = false
+    private var backgroundSuspended = false
     private var decodedPackets: UInt64 = 0
     private var decodeErrors: UInt64 = 0
     private var systemInterruptions: UInt64 = 0
@@ -395,6 +404,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             self.systemInterruptions = 0
             self.routeChanges = 0
             self.interrupted = false
+            self.backgroundSuspended = false
             self.running = false
             stateLock.unlock()
 
@@ -412,8 +422,12 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     public func start() {
         audioControlQueue.sync {
             stateLock.lock()
-            playbackRequested = config != nil
-            let canStart = playbackRequested && !interrupted
+            let hasConfig = (config != nil)
+            if hasConfig {
+                playbackRequested = true
+                systemResumeBlocked = false
+            }
+            let canStart = hasConfig && playbackRequested && !interrupted && !systemResumeBlocked && !backgroundSuspended
             stateLock.unlock()
             guard canStart else { return }
 
@@ -430,6 +444,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     public func stop() {
         audioControlQueue.sync {
             playbackRequested = false
+            systemResumeBlocked = false
             if let engine, engine.isRunning {
                 engine.pause()
             }
@@ -437,6 +452,53 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             ringBuffer?.clear(consumerStopped: true)
             running = false
             stateLock.unlock()
+        }
+    }
+
+    public func suspendForBackground() {
+        audioControlQueue.sync {
+            stateLock.lock()
+            guard config != nil else {
+                stateLock.unlock()
+                return
+            }
+            backgroundSuspended = true
+            running = false
+            let buffer = ringBuffer
+            stateLock.unlock()
+
+            if let engine, engine.isRunning {
+                engine.pause()
+            }
+            buffer?.clear(consumerStopped: true)
+        }
+    }
+
+    public func resumeFromBackground() {
+        audioControlQueue.sync {
+            stateLock.lock()
+            guard let currentConfig = config, let buffer = ringBuffer else {
+                stateLock.unlock()
+                return
+            }
+            backgroundSuspended = false
+            let canStart = playbackRequested && !interrupted && !systemResumeBlocked
+            stateLock.unlock()
+
+            guard canStart else { return }
+            buffer.clear(consumerStopped: true)
+
+            if enableHardwareOutput {
+                configureAudioSessionIfNeeded(sampleRate: currentConfig.sampleRate)
+                if engine == nil {
+                    _ = buildAndBindEngineOnControlQueue(config: currentConfig, buffer: buffer)
+                }
+                startEngineOnControlQueue()
+            } else {
+                stateLock.lock()
+                running = true
+                stateLock.unlock()
+            }
         }
     }
 
@@ -451,7 +513,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         let buffer = ringBuffer
         let isMutedNow = muted
         let gainNow = isMutedNow ? 0.0 : gain
-        let isActive = running && !interrupted
+        let isActive = running && !interrupted && !backgroundSuspended
         stateLock.unlock()
 
         guard isActive, let buffer else { return }
@@ -566,6 +628,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         }
         systemInterruptions &+= 1
         interrupted = true
+        systemResumeBlocked = false
         running = false
         let buffer = ringBuffer
         stateLock.unlock()
@@ -583,9 +646,11 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             return
         }
         interrupted = false
+        systemResumeBlocked = !shouldResume
+        let canStart = playbackRequested && !systemResumeBlocked && !backgroundSuspended
         stateLock.unlock()
 
-        guard playbackRequested && shouldResume else { return }
+        guard canStart else { return }
         buffer.clear(consumerStopped: true)
 
         if enableHardwareOutput {
@@ -612,7 +677,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             stateLock.unlock()
             return
         }
-        let wasRunning = running && !interrupted
+        let wasRunning = running && playbackRequested && !interrupted && !systemResumeBlocked && !backgroundSuspended
         routeChanges &+= 1
         stateLock.unlock()
 
@@ -733,6 +798,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
 
     private func teardownOnControlQueue() {
         playbackRequested = false
+        systemResumeBlocked = false
         sessionGeneration &+= 1
         for observer in sessionObservers {
             notificationCenter.removeObserver(observer)
@@ -745,6 +811,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         ringBuffer = nil
         config = nil
         interrupted = false
+        backgroundSuspended = false
         running = false
         stateLock.unlock()
 

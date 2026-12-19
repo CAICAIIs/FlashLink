@@ -312,10 +312,14 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
     private let player: AppleStreamPlayer
     private var nextAttemptId: UInt64 = 1
 
-    public init() {
+    public convenience init() {
         let presenter = AVSampleBufferDisplayLayerPresenter()
+        self.init(player: AppleStreamPlayer(presenter: presenter), presenter: presenter)
+    }
+
+    internal init(player: AppleStreamPlayer, presenter: AVSampleBufferDisplayLayerPresenter) {
         self.presenter = presenter
-        self.player = AppleStreamPlayer(presenter: presenter)
+        self.player = player
         self.player.setEventHandler { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.handle(event)
@@ -338,6 +342,14 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
 
     public func handleFocusLost() {
         player.handleFocusLost()
+    }
+
+    public func handleDidEnterBackground() {
+        player.handleDidEnterBackground()
+    }
+
+    public func handleWillEnterForeground() {
+        player.handleWillEnterForeground()
     }
 
     public func recordMappedInput(_ mapped: MappedVideoPoint) {
@@ -411,7 +423,7 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
         player.stop()
     }
 
-    private func handle(_ event: PlayerEvent) {
+    internal func handle(_ event: PlayerEvent) {
         guard event.attemptId == attemptId else { return }
 
         switch event {
@@ -437,6 +449,13 @@ public final class AppleStreamPlayerTestModel: ObservableObject {
             statusText = "播放中"
         case let .videoSizeChanged(_, width, height, _):
             videoDimensionsText = "\(width)x\(height)"
+        case .backgroundSuspended:
+            statusText = "后台已挂起"
+        case let .foregroundResumed(_, requestedIDR, _):
+            statusText = requestedIDR ? "前台恢复，等待关键帧..." : "前台已恢复"
+        case let .foregroundFirstFramePresented(_, width, height, _):
+            videoDimensionsText = "\(width)x\(height)"
+            statusText = "播放中"
         case let .failed(_, failure, _):
             let kindLabel: String
             switch failure.category {
@@ -562,7 +581,14 @@ public struct AppleStreamPlayerTestView: View {
         }
         .padding()
         .modifier(ScenePhaseChangeObserver(scenePhase: scenePhase) { newPhase in
-            if newPhase != .active {
+            switch newPhase {
+            case .background:
+                model.handleDidEnterBackground()
+            case .inactive:
+                model.handleFocusLost()
+            case .active:
+                model.handleWillEnterForeground()
+            @unknown default:
                 model.handleFocusLost()
             }
         })

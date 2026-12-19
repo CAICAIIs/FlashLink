@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import CFlashLinkClientCore
-import FlashLinkApplePlayer
+@testable import FlashLinkApplePlayer
 import Foundation
 import XCTest
 
@@ -172,5 +172,128 @@ final class ClientCoreLinkTests: XCTestCase {
         XCTAssertEqual(tracker.observedStage, FL_STAGE_RTSP_HANDSHAKE)
         XCTAssertEqual(tracker.deinitCount, 1)
         tracker.lock.unlock()
+    }
+
+    /// Regression test (PR #170 P2): verifies C callback bridge diagnostics distinguish unobserved
+    /// mock backends from real C-bridge backends, observe active slot -> empty slot with in-flight
+    /// callback == 1 -> verified zero after callback exits, and isolate per-backend token ownership.
+    func testCallbackBridgeDiagnosticsDistinguishesUnobservedInFlightAndVerifiedZero() {
+        final class Barrier: @unchecked Sendable {
+            let snapshotTaken = DispatchSemaphore(value: 0)
+            let allowResume = DispatchSemaphore(value: 0)
+        }
+
+        // 1. Mock backend without C bridge reports `.unobserved`.
+        final class UnobservedMockBackend: StreamingCoreBackend, @unchecked Sendable {
+            func startConnection(token: UInt64, params: AppleStreamLaunchParameters, callbacks: StreamingCoreCallbacks) -> Int32 { -1 }
+            func interruptConnection() {}
+            func stopConnection() {}
+            func detachCallbacks(token: UInt64) {}
+            func requestIdrFrame() {}
+            func stageName(for stage: Int32) -> String { "mock" }
+        }
+        let mockPlayer = AppleStreamPlayer(
+            backend: UnobservedMockBackend(),
+            audioRenderer: AVAudioEngineAudioRenderer(enableHardwareOutput: false),
+            sessionGate: ProcessStreamingSessionGate()
+        )
+        XCTAssertEqual(mockPlayer.resourceDiagnostics.callbackBridgeStatus, .unobserved)
+        XCTAssertFalse(mockPlayer.resourceDiagnostics.callbackBridgeStatus.isVerifiedZero)
+
+        // 2. Real ClientCoreStreamingBackend A holds slot and an in-flight snapshot across detach.
+        let backendA = ClientCoreStreamingBackend()
+        let backendB = ClientCoreStreamingBackend()
+        let playerA = AppleStreamPlayer(
+            backend: backendA,
+            audioRenderer: AVAudioEngineAudioRenderer(enableHardwareOutput: false),
+            sessionGate: ProcessStreamingSessionGate()
+        )
+
+        let tokenA: UInt64 = 99_001
+        let tokenB: UInt64 = 99_002
+        let barrier = Barrier()
+        let emptyCallbacks = StreamingCoreCallbacks(
+            onStageStarting: { _, _, _ in },
+            onStageComplete: { _, _ in },
+            onStageFailed: { _, _, _, _ in },
+            onConnectionStarted: { _ in },
+            onConnectionTerminated: { _, _, _ in },
+            onLogMessage: { _, _ in },
+            onVideoSetup: { _, _, _, _, _ in 0 },
+            onVideoStart: { _ in },
+            onVideoStop: { _ in },
+            onVideoCleanup: { _ in },
+            onSubmitDecodeUnit: { _, _ in .ok }
+        )
+
+        backendA.registerCallbacksForTesting(token: tokenA, callbacks: emptyCallbacks) {
+            // Reading before C publishes the slot cannot certify zero or lose ownership.
+            XCTAssertFalse(backendA.callbackBridgeStatus.isVerifiedZero)
+        }
+        XCTAssertTrue(fl_core_has_active_callback_slot())
+        XCTAssertEqual(
+            playerA.resourceDiagnostics.callbackBridgeStatus,
+            .observed(hasActiveCallbackSlot: true, inFlightCallbackCount: 0)
+        )
+        XCTAssertFalse(playerA.resourceDiagnostics.isCleanlyReleased)
+
+        let workerDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let hookCtx = Unmanaged.passUnretained(barrier).toOpaque()
+            fl_core_test_dispatch_stage_starting_with_hook(
+                FL_STAGE_RTSP_HANDSHAKE,
+                { raw in
+                    guard let raw else { return }
+                    let b = Unmanaged<Barrier>.fromOpaque(raw).takeUnretainedValue()
+                    b.snapshotTaken.signal()
+                    b.allowResume.wait()
+                },
+                hookCtx
+            )
+            workerDone.signal()
+        }
+
+        XCTAssertEqual(barrier.snapshotTaken.wait(timeout: .now() + 2), .success)
+
+        // Detach A while callback snapshot is paused in flight.
+        backendA.detachCallbacks(token: tokenA)
+        XCTAssertFalse(fl_core_has_active_callback_slot())
+        XCTAssertEqual(fl_core_in_flight_callback_count(), 1)
+        XCTAssertEqual(
+            playerA.resourceDiagnostics.callbackBridgeStatus,
+            .observed(hasActiveCallbackSlot: false, inFlightCallbackCount: 1)
+        )
+        XCTAssertFalse(playerA.resourceDiagnostics.isCleanlyReleased)
+
+        // Register an unrelated session on backend B: A's diagnostics must NOT inherit B's active
+        // slot, and B's diagnostics must NOT inherit A's in-flight callback.
+        backendB.registerCallbacksForTesting(token: tokenB, callbacks: emptyCallbacks)
+        XCTAssertEqual(
+            backendA.callbackBridgeStatus,
+            .observed(hasActiveCallbackSlot: false, inFlightCallbackCount: 1)
+        )
+        XCTAssertEqual(
+            backendB.callbackBridgeStatus,
+            .observed(hasActiveCallbackSlot: true, inFlightCallbackCount: 0)
+        )
+
+        // Release A's paused callback -> A must now verify zero & cleanly released.
+        barrier.allowResume.signal()
+        XCTAssertEqual(workerDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(
+            playerA.resourceDiagnostics.callbackBridgeStatus,
+            .observed(hasActiveCallbackSlot: false, inFlightCallbackCount: 0)
+        )
+        XCTAssertTrue(playerA.resourceDiagnostics.callbackBridgeStatus.isVerifiedZero)
+        XCTAssertTrue(playerA.resourceDiagnostics.isCleanlyReleased)
+
+        // Clean up B and assert process-wide globals are zero.
+        backendB.detachCallbacks(token: tokenB)
+        XCTAssertEqual(
+            backendB.callbackBridgeStatus,
+            .observed(hasActiveCallbackSlot: false, inFlightCallbackCount: 0)
+        )
+        XCTAssertFalse(fl_core_has_active_callback_slot())
+        XCTAssertEqual(fl_core_in_flight_callback_count(), 0)
     }
 }

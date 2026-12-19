@@ -198,6 +198,10 @@ void fl_core_detach_callbacks(uint64_t token);
 void fl_core_request_idr_frame(void);
 const char* fl_core_get_stage_name(int32_t stage);
 bool fl_core_abi_self_check(void);
+bool fl_core_has_active_callback_slot(void);
+int32_t fl_core_in_flight_callback_count(void);
+bool fl_core_is_callback_slot_active_for_token(uint64_t token);
+int32_t fl_core_in_flight_callback_count_for_token(uint64_t token);
 
 // Opus multistream decoder wrapper backed by libopus
 FLOpusDecoderRef fl_opus_decoder_create(const FLOpusConfig* config, int32_t* out_error);

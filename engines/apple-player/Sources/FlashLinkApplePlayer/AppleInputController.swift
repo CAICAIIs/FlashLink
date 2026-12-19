@@ -246,6 +246,14 @@ public final class AppleInputController: @unchecked Sendable {
         }
     }
 
+    /// Validate under the same lock as disable/release, so a delayed start or
+    /// resume cannot undo a stop that already closed the input gate.
+    func enableIfCurrent(_ isCurrent: () -> Bool) {
+        serialLock.lock()
+        defer { serialLock.unlock() }
+        if isCurrent() { acceptingInput = true }
+    }
+
     // MARK: - Touch input (iOS / iPadOS)
 
     @discardableResult

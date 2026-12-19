@@ -34,6 +34,19 @@ public protocol AppleVideoPresenting: AnyObject, Sendable {
     /// Clears displayed imagery without modifying decoder-owned format generation numbering.
     /// Pass `sessionToken == nil` to clear unconditionally and invalidate the active session slot.
     func flushAndClear(sessionToken: UInt64?)
+
+    /// Suspends frame presentation while app is in background and removes stale on-screen imagery.
+    func suspendForBackground(sessionToken: UInt64)
+
+    /// Re-enables frame presentation when returning to foreground.
+    func resumeFromBackground(sessionToken: UInt64)
+}
+
+public extension AppleVideoPresenting {
+    func suspendForBackground(sessionToken: UInt64) {
+        flushAndClear(sessionToken: sessionToken)
+    }
+    func resumeFromBackground(sessionToken: UInt64) {}
 }
 
 /// System display-layer presenter using `AVSampleBufferDisplayLayer`.
@@ -48,6 +61,7 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
     private var activeSessionToken: UInt64 = 0
     private var activeGeneration: UInt64 = 0
     private var clearEpoch: UInt64 = 0
+    private var isBackgroundSuspended = false
     private var lastPresentedSize: (width: Int, height: Int) = (0, 0)
 
     private let canPresent: @MainActor @Sendable (AVSampleBufferDisplayLayer) -> Bool
@@ -69,8 +83,28 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
             activeSessionToken = token
             activeGeneration = 0
             clearEpoch &+= 1
+            isBackgroundSuspended = false
             lastPresentedSize = (0, 0)
             flushLayerAndRemoveImageOnQueue()
+        }
+    }
+
+    public func suspendForBackground(sessionToken: UInt64) {
+        presentQueue.sync {
+            guard sessionToken == activeSessionToken else { return }
+            isBackgroundSuspended = true
+            clearEpoch &+= 1
+            lastPresentedSize = (0, 0)
+            flushLayerAndRemoveImageOnQueue()
+        }
+    }
+
+    public func resumeFromBackground(sessionToken: UInt64) {
+        presentQueue.sync {
+            guard sessionToken == activeSessionToken else { return }
+            isBackgroundSuspended = false
+            clearEpoch &+= 1
+            lastPresentedSize = (0, 0)
         }
     }
 
@@ -95,6 +129,7 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
                 activeSessionToken = 0
                 activeGeneration = 0
             }
+            isBackgroundSuspended = false
             // Increment clearEpoch to cancel any pending presentation confirmation,
             // while NEVER altering decoder-owned activeGeneration.
             clearEpoch &+= 1
@@ -111,7 +146,8 @@ public final class AVSampleBufferDisplayLayerPresenter: AppleVideoPresenting, @u
         var enqueuedSnapshot: (token: UInt64, generation: UInt64, epoch: UInt64)?
 
         presentQueue.sync {
-            guard frame.sessionToken == activeSessionToken,
+            guard !isBackgroundSuspended,
+                  frame.sessionToken == activeSessionToken,
                   frame.formatGeneration >= activeGeneration else {
                 return
             }
