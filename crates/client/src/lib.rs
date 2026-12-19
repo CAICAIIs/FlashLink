@@ -2,7 +2,9 @@
 //! decoded stream: the Moonlight activity also handles pairing and app selection.
 pub mod discovery;
 pub mod pairing;
+mod resolver;
 pub mod session;
+pub mod transport;
 
 use std::net::IpAddr;
 use std::sync::Mutex;

@@ -353,6 +353,10 @@ pub struct ClientSessionInfo {
     pub host_id: Option<String>,
     pub host_name: Option<String>,
     pub route: Option<String>,
+    #[serde(default)]
+    pub actual_path: Option<String>,
+    #[serde(default)]
+    pub transport: Option<String>,
     pub stage: String,
     pub pairing_code: Option<String>,
     pub failure_category: FailureCategory,
@@ -371,6 +375,8 @@ impl Default for ClientSessionInfo {
             host_id: None,
             host_name: None,
             route: None,
+            actual_path: None,
+            transport: None,
             stage: String::new(),
             pairing_code: None,
             failure_category: FailureCategory::None,

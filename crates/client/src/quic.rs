@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One generation-scoped Android tunnel. No Java pointer is used as a handle.
 //! Only the worker calling connect/close may wait for setup or port teardown.
+use crate::transport::{Carrier, Link, Path};
 use flashlink_wan_tunnel::{
     ClientBridge, ClientBridgeConfig, Identity, PairedSession, TransportTuning, TunnelError,
 };
@@ -26,7 +27,7 @@ enum Phase {
     Reserved,
     #[cfg(feature = "native-ice")]
     Gathered(flashlink_wan_tunnel::ice_agent::Agent),
-    Ready(Box<ClientBridge>),
+    Ready(Box<ClientBridge>, Link),
     Ended,
 }
 
@@ -143,20 +144,21 @@ impl Attempt {
             if !matches!(phase, Phase::Reserved) {
                 return Err(TunnelError::Binding);
             }
-            if automatic {
+            let bridge = if automatic {
                 ClientBridge::connect_bound_auto(&identity, config, session).await
             } else {
                 ClientBridge::connect_bound(&identity, config, session).await
-            }
+            }?;
+            Ok((bridge, Path::DirectUdp))
         })
     }
 
     fn run<F>(&self, connect: impl FnOnce(Phase) -> F) -> Result<(), TunnelError>
     where
-        F: std::future::Future<Output = Result<ClientBridge, TunnelError>>,
+        F: std::future::Future<Output = Result<(ClientBridge, Path), TunnelError>>,
     {
         let mut phase = self.phase.lock().map_err(|_| TunnelError::Local)?;
-        if matches!(*phase, Phase::Ready(_) | Phase::Ended) {
+        if matches!(*phase, Phase::Ready(..) | Phase::Ended) {
             return Err(TunnelError::Closed);
         }
         let initial = std::mem::replace(&mut *phase, Phase::Ended);
@@ -169,17 +171,20 @@ impl Attempt {
             }
         });
         if *self.stop.borrow() {
-            if let Ok(bridge) = result {
+            if let Ok((bridge, _)) = result {
                 self.runtime.block_on(bridge.shutdown());
             }
             return Err(TunnelError::Cancelled);
         }
-        let bridge = result?;
+        let (bridge, path) = result?;
         if let Some(error) = bridge.close_reason() {
             self.runtime.block_on(bridge.shutdown());
             return Err(error);
         }
-        *phase = Phase::Ready(Box::new(bridge));
+        *phase = Phase::Ready(
+            Box::new(bridge),
+            Link { path, carrier: Carrier::QuicV2 },
+        );
         Ok(())
     }
 
@@ -187,22 +192,24 @@ impl Attempt {
         let Ok(phase) = self.phase.try_lock() else {
             return "state=connecting".into();
         };
-        let bridge = match &*phase {
+        let (bridge, link) = match &*phase {
             Phase::Reserved => return "state=connecting".into(),
             #[cfg(feature = "native-ice")]
             Phase::Gathered(_) => return "state=connecting".into(),
             Phase::Ended => return "state=closed".into(),
-            Phase::Ready(bridge) => bridge,
+            Phase::Ready(bridge, link) => (bridge, link),
         };
         let state = bridge.close_reason().map_or("ready", category);
         let t = bridge.telemetry();
         format!(
-            "state={state} video_rx={} audio_rx={} control_tx={} control_rx={} video_bytes={}",
+            "state={state} video_rx={} audio_rx={} control_tx={} control_rx={} video_bytes={} path={} transport={}",
             t.video.recv_packets,
             t.audio.recv_packets,
             t.control.sent_packets,
             t.control.recv_packets,
-            t.video.recv_bytes
+            t.video.recv_bytes,
+            link.path.name(),
+            link.carrier.name(),
         )
     }
 }
@@ -444,7 +451,8 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
                 return Err(TunnelError::Closed);
             };
             // The local gather policy fixes the permitted signed dialect.
-            let verify = if agent.is_turn() {
+            let relay = agent.is_turn();
+            let verify = if relay {
                 flashlink_wan_tunnel::NetworkIce::verify_turn
             } else {
                 flashlink_wan_tunnel::NetworkIce::verify
@@ -463,7 +471,8 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
                 expected_host_fingerprint: host,
                 tuning: TransportTuning::paired_streaming(),
             };
-            ClientBridge::connect_ice(&identity, config, path, session).await
+            let bridge = ClientBridge::connect_ice(&identity, config, path, session).await?;
+            Ok((bridge, if relay { Path::Relay } else { Path::IceDirect }))
         })
     })();
     match result {
@@ -507,7 +516,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_metrics(
 ) -> jstring {
     let metrics = lookup(id).and_then(|attempt| {
         let phase = attempt.phase.try_lock().ok()?;
-        let Phase::Ready(bridge) = &*phase else {
+        let Phase::Ready(bridge, _) = &*phase else {
             return None;
         };
         let stats = bridge.telemetry();
@@ -527,7 +536,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_videoPacketSize(
         return 0;
     };
     match &*phase {
-        Phase::Ready(bridge) if !*attempt.stop.borrow() && bridge.close_reason().is_none() => {
+        Phase::Ready(bridge, _) if !*attempt.stop.borrow() && bridge.close_reason().is_none() => {
             bridge.video_packet_size().map_or(0, jint::from)
         }
         _ => 0,
@@ -557,7 +566,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_close(
     let Ok(mut phase) = attempt.phase.lock() else {
         return;
     };
-    if let Phase::Ready(bridge) = std::mem::replace(&mut *phase, Phase::Ended) {
+    if let Phase::Ready(bridge, _) = std::mem::replace(&mut *phase, Phase::Ended) {
         attempt.runtime.block_on(bridge.shutdown());
     }
     if let Ok(mut seat) = SEAT.lock() {

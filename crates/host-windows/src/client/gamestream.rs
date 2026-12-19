@@ -501,11 +501,11 @@ impl<'a> GameStreamClient<'a> {
             .tls_config_pinned(server_cert, true)
             .map_err(|e| GameStreamError::Protocol(e.to_string()))?;
         let path = self.build_path(endpoint, extra_query)?;
-        let socket = connect_tcp(
-            &self.host,
-            self.https_port,
-            timeout.min(Duration::from_secs(4)),
-        )?;
+        let mut connect_timeout = timeout.min(Duration::from_secs(4));
+        if let Some(request) = self.request {
+            connect_timeout = request.timeout(connect_timeout).map_err(|_| GameStreamError::Cancelled)?;
+        }
+        let socket = connect_tcp(&self.host, self.https_port, connect_timeout)?;
         // Interrupt only this socket, never the host's other RTSP sessions.
         let _pending = if let Some(request) = self.request {
             let handle = socket.try_clone().map_err(http_io_error)?;

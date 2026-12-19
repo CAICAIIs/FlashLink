@@ -36,7 +36,7 @@ impl SessionContext {
             s.route = Some(
                 temporary
                     .as_ref()
-                    .map_or(LAN_ROUTE, |(b, _)| &b.route_label)
+                    .map_or(LAN_ROUTE, |(b, _)| paired::label(b.path))
                     .into(),
             );
             s.stage = "正在校验设备身份…".into();
@@ -123,6 +123,8 @@ impl Authorization<'_> {
             remote_address: info.external_ip.clone(),
             cert_pem: String::from_utf8(encode_cert_pem(cert)).expect("PEM is ASCII"),
             last_route: None,
+            last_path: None,
+            last_transport: None,
             last_connected_unix: 0,
         }
     }

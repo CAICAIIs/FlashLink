@@ -14,41 +14,12 @@ use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{Arc, Mutex};
+use flashlink_client::{session::Request, transport::Path as NetworkPath};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WanErrorKind {
-    HostOffline,
-    AuthRevoked,
-    ConnectionSetupFailed,
-    DirectConnectFailed,
-    RelayFailed,
-    SignalingUnavailable,
-    PairCodeInvalid,
-}
-
-#[derive(Debug)]
-pub struct WanError {
-    pub kind: WanErrorKind,
-    pub message: String,
-    pub detail: String,
-}
-
-impl WanError {
-    fn new(kind: WanErrorKind, message: impl Into<String>, detail: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            detail: detail.into(),
-        }
-    }
-}
-
+pub use flashlink_client::transport::{ChannelError as WanError, ChannelErrorKind as WanErrorKind};
 pub struct WanLocatedPair {
     pub host_id: String,
     pub host_cert_der: Vec<u8>,
@@ -60,8 +31,7 @@ pub struct WanLocatedPair {
 pub struct WanBridgeSession {
     pub local_base: u16,
     pub remote_base: u16,
-    pub route_label: String,
-    pub is_relay: bool,
+    pub path: NetworkPath,
     signal_dir: PathBuf,
     child: Child,
     _job: KillOnClose,
@@ -76,7 +46,7 @@ impl WanBridgeSession {
     }
 
     pub fn has_unused_relay(&self) -> bool {
-        self.relay == RelayState::Offered && !self.is_relay
+        self.relay == RelayState::Offered && self.path != NetworkPath::Relay
     }
 
     pub fn diagnostic_summary(&self) -> String {
@@ -151,10 +121,30 @@ fn loopback_block_available(base: u16, allow_pair: bool) -> bool {
     true
 }
 
+fn signal(
+    cancel: &Request,
+    coordinator: &Coordinator,
+    envelope: &Envelope,
+) -> io::Result<Option<serde_json::Value>> {
+    exchange(cancel, || {
+        coordinator.exchange_json_guarded(
+            envelope,
+            |host, port| cancel.resolve(host, port),
+            |limit| cancel.timeout(limit).map_err(|_| io::ErrorKind::Interrupted.into()),
+            |socket| {
+                let socket = socket.try_clone()?;
+                cancel.pending(move || {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }).map_err(|_| io::ErrorKind::Interrupted.into())
+            },
+        )
+    })
+}
+
 // Keep a single signed session across transient losses, especially after
 // pair-offer has claimed a one-time code but its acknowledgement was lost.
-fn exchange<T>(cancel: &AtomicBool, mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    if cancel.load(Ordering::Acquire) {
+fn exchange<T>(cancel: &Request, mut send: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    if cancel.check().is_err() {
         return Err(io::ErrorKind::Interrupted.into());
     }
     match send() {
@@ -168,12 +158,9 @@ fn exchange<T>(cancel: &AtomicBool, mut send: impl FnMut() -> io::Result<T>) -> 
                     | io::ErrorKind::TimedOut
                     | io::ErrorKind::WouldBlock
                     | io::ErrorKind::NotConnected
-            ) && !cancel.load(Ordering::Acquire) =>
+            ) && cancel.check().is_ok() =>
         {
-            thread::sleep(Duration::from_millis(300));
-            if cancel.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
+            cancel.wait(Duration::from_millis(300)).map_err(|_| io::ErrorKind::Interrupted)?;
             send()
         }
         result => result,
@@ -211,7 +198,7 @@ pub fn open_paired_session(
     host_cert_der: &[u8],
     turn: Option<&PersonalTurnConfig>,
     wait_for_registration: bool,
-    cancel: &AtomicBool,
+    cancel: &Request,
     progress: &dyn Fn(&str),
 ) -> Result<WanBridgeSession, WanError> {
     let coordinator = Coordinator::load(signal_config_dir).map_err(|e| {
@@ -242,7 +229,7 @@ pub fn open_paired_session(
         .map_err(signing_failure)?;
     let started = Instant::now();
     let locate_body = loop {
-        match exchange(cancel, || coordinator.exchange_json(&locate_env)) {
+        match signal(cancel, &coordinator, &locate_env) {
             Ok(Some(body)) => break body,
             Err(e) => {
                 let Some(delay) = registration_retry_delay(
@@ -252,11 +239,13 @@ pub fn open_paired_session(
                 ) else {
                     return Err(classify_signaling_error(&e, false));
                 };
-                if cancel.load(Ordering::Acquire) {
+                if cancel.check().is_err() {
                     return Err(classify_signaling_error(&e, false));
                 }
                 progress("配对已完成，正在等待被控电脑更新授权信息…");
-                thread::sleep(delay);
+                if cancel.wait(delay).is_err() {
+                    return Err(classify_signaling_error(&e, false));
+                }
             }
             Ok(None) => {
                 return Err(WanError::new(
@@ -307,7 +296,7 @@ pub fn open_pairing_session(
     identity: &ClientIdentity,
     raw_code: &str,
     turn: Option<&PersonalTurnConfig>,
-    cancel: &AtomicBool,
+    cancel: &Request,
     progress: &dyn Fn(&str),
 ) -> Result<(WanLocatedPair, WanBridgeSession), WanError> {
     let code = normalize_pair_code(raw_code).ok_or_else(|| {
@@ -349,7 +338,7 @@ pub fn open_pairing_session(
             &code,
         )
         .map_err(signing_failure)?;
-    let locate_body = exchange(cancel, || coordinator.exchange_json(&locate_env))
+    let locate_body = signal(cancel, &coordinator, &locate_env)
         .map_err(|e| classify_signaling_error(&e, true))?
         .ok_or_else(|| {
             WanError::new(
@@ -508,7 +497,7 @@ fn negotiate_bridge(
     remote_base: u16,
     pair_code: Option<&str>,
     (relay, turn): (RelayState, Option<&PersonalTurnConfig>),
-    cancel: &AtomicBool,
+    cancel: &Request,
     progress: &dyn Fn(&str),
 ) -> Result<WanBridgeSession, WanError> {
     let allow_pair = pair_code.is_some();
@@ -629,12 +618,7 @@ fn negotiate_bridge(
     let mut session = WanBridgeSession {
         local_base,
         remote_base,
-        route_label: if relay_only {
-            "个人中继".into()
-        } else {
-            "跨网 P2P 直连".into()
-        },
-        is_relay: false,
+        path: NetworkPath::Unknown,
         signal_dir: signal_dir.clone(),
         child,
         _job: job,
@@ -689,7 +673,7 @@ fn negotiate_bridge(
     let offer_env = wan_id
         .sign(offer_op, host_id, wan_id.id(), session_id, &offer_data)
         .map_err(signing_failure)?;
-    exchange(cancel, || coordinator.exchange_json(&offer_env))
+    signal(cancel, coordinator, &offer_env)
         .map_err(|e| classify_signaling_error(&e, allow_pair))?;
 
     progress("已发送连接请求，正在等待被控电脑响应…");
@@ -700,7 +684,7 @@ fn negotiate_bridge(
         let read_env = wan_id
             .sign(read_op, host_id, wan_id.id(), session_id, "")
             .map_err(signing_failure)?;
-        match exchange(cancel, || coordinator.exchange_json(&read_env)) {
+        match signal(cancel, coordinator, &read_env) {
             Ok(Some(json)) => {
                 let env: Envelope = serde_json::from_value(json).map_err(|_| {
                     WanError::new(
@@ -721,7 +705,8 @@ fn negotiate_bridge(
                 session.diagnostic_summary(),
             ));
         }
-        thread::sleep(Duration::from_millis(1000));
+        // check_alive observes cancellation or expiry before the next poll.
+        let _ = cancel.wait(Duration::from_secs(1));
     };
 
     // Cryptographically verify the host's answer against the pinned host certificate.
@@ -810,12 +795,12 @@ fn negotiate_bridge(
             route_key,
         ));
     }
-    session.is_relay = route_key == "relay";
-    session.route_label = match route_key {
-        "relay" => "个人中继".into(),
-        "ipv6" => "跨网 IPv6 直连".into(),
-        "direct" | "ipv4" | "srflx" | "prflx" | "host" => "跨网 P2P 直连".into(),
-        _ => "跨网 P2P 直连".into(),
+    session.path = match route_key {
+        "relay" => NetworkPath::Relay,
+        "ipv6" => NetworkPath::Ipv6,
+        "ipv4" => NetworkPath::Ipv4,
+        "direct" | "srflx" | "prflx" | "host" => NetworkPath::IceDirect,
+        _ => NetworkPath::Unknown,
     };
     Ok(session)
 }
@@ -872,10 +857,10 @@ fn bridge_failure(stage: BridgeStage, relay: RelayState, detail: String) -> WanE
 
 fn check_alive(
     session: &mut WanBridgeSession,
-    cancel: &AtomicBool,
+    cancel: &Request,
     stage: BridgeStage,
 ) -> Result<(), WanError> {
-    if cancel.load(Ordering::Acquire) {
+    if cancel.check().is_err() {
         return Err(WanError::new(
             WanErrorKind::ConnectionSetupFailed,
             "已取消连接。",
@@ -898,7 +883,7 @@ fn wait_file(
     name: &str,
     timeout: Duration,
     limit: usize,
-    cancel: &AtomicBool,
+    cancel: &Request,
     stage: BridgeStage,
 ) -> Result<String, WanError> {
     let path = session.signal_dir.join(name);
@@ -907,7 +892,7 @@ fn wait_file(
         check_alive(session, cancel, stage)?;
         if Instant::now() >= deadline {
             let detail = format!("{} (timeout)", session.diagnostic_summary());
-            return Err(bridge_failure(stage, session.relay, detail));
+            return Err(bridge_failure(stage, session.relay, detail).network_timeout());
         }
         thread::sleep(Duration::from_millis(80));
     }
@@ -970,7 +955,13 @@ fn classify_signaling_error(err: &io::Error, is_pair: bool) -> WanError {
             format!("HTTP {code}"),
         ),
         None => WanError::new(
-            WanErrorKind::SignalingUnavailable,
+            match err.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::NotConnected | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => WanErrorKind::Network,
+                _ => WanErrorKind::SignalingUnavailable,
+            },
             "无法连接信令服务器。请检查网络连接和信令设置后重试。",
             wan_http::failure_category(err),
         ),
@@ -1006,7 +997,7 @@ mod tests {
 
     #[test]
     fn retry_transient_transport_loss_once_but_not_bad_responses_or_cancellation() {
-        let cancel = AtomicBool::new(false);
+        let cancel = Request::default();
         let mut attempts = 0;
         let reply = exchange(&cancel, || {
             attempts += 1;
@@ -1023,8 +1014,20 @@ mod tests {
             Err(io::ErrorKind::InvalidData.into())
         });
         assert_eq!(attempts, 3);
-        cancel.store(true, Ordering::Release);
+        cancel.cancel();
         assert!(exchange::<()>(&cancel, || panic!("cancelled")).is_err());
+    }
+
+    #[test]
+    fn ice_timeouts_are_retryable_without_reclassifying_configuration_errors() {
+        for relay in [RelayState::Required, RelayState::Disabled] {
+            let setup = bridge_failure(BridgeStage::Gather, relay, "exit".into());
+            let timeout = bridge_failure(BridgeStage::Gather, relay, "timeout".into()).network_timeout();
+            assert!(!setup.transient());
+            assert!(timeout.transient());
+            assert_eq!(timeout.kind, setup.kind);
+            assert_eq!(timeout.message, setup.message);
+        }
     }
 
     #[test]

@@ -788,6 +788,8 @@ mod tests {
                         remote_address: None,
                         cert_pem: "certificate".into(),
                         last_route: None,
+                        last_path: None,
+                        last_transport: None,
                         last_connected_unix: 0,
                     })
                     .unwrap();

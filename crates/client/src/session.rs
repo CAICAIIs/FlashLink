@@ -3,11 +3,13 @@
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     Cancelled,
+    RecoveryExpired,
+    Channel(crate::transport::ChannelError),
     MissingPairing,
     Identity,
     Revoked,
@@ -58,6 +60,7 @@ pub trait Platform {
     type Peer;
 
     fn load(&self, id: &str) -> Result<Option<Device<Self::Device>>, Failure>;
+    fn recovering(&self) {}
     fn discover(&self, id: &str) -> Option<(String, u16)>;
     fn on_link(&self, ip: Ipv4Addr) -> bool;
     fn probe(&self, device: &Self::Device, probe: &Probe) -> Result<Status<Self::Peer>, Failure>;
@@ -75,6 +78,7 @@ pub enum Outcome<T> {
     /// Hand off to the existing authenticated WAN path, never to pairing.
     Fallback {
         device: T,
+        uuid: String,
         reason: Option<String>,
     },
 }
@@ -89,6 +93,8 @@ pub struct Request {
     id: u64,
     attempt: AtomicU64,
     cancelled: AtomicBool,
+    pub(crate) diagnostic: Mutex<Option<String>>,
+    pub(crate) deadline: Mutex<Option<Instant>>,
     interrupt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -110,6 +116,8 @@ impl Default for Request {
             attempt: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             interrupt: Mutex::new(None),
+            deadline: Mutex::new(None),
+            diagnostic: Mutex::new(None),
         }
     }
 }
@@ -117,6 +125,10 @@ impl Default for Request {
 impl Request {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.interrupt_pending();
+    }
+
+    pub(crate) fn interrupt_pending(&self) {
         let interrupt = self.interrupt.lock().unwrap().take();
         if let Some(interrupt) = interrupt {
             interrupt();
@@ -145,9 +157,32 @@ impl Request {
     pub fn check(&self) -> Result<(), Failure> {
         if self.cancelled.load(Ordering::Acquire) {
             Err(Failure::Cancelled)
+        } else if self.deadline.lock().unwrap().is_some_and(|end| Instant::now() >= end) {
+            Err(Failure::RecoveryExpired)
         } else {
             Ok(())
         }
+    }
+
+    /// Bound TCP connect, before the adapter has a socket it can interrupt.
+    pub fn timeout(&self, maximum: Duration) -> Result<Duration, Failure> {
+        self.check()?;
+        match *self.deadline.lock().unwrap() {
+            Some(end) => end.checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .map(|remaining| remaining.min(maximum))
+                .ok_or(Failure::RecoveryExpired),
+            None => Ok(maximum),
+        }
+    }
+
+    pub fn wait(&self, delay: Duration) -> Result<(), Failure> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _pending = self.pending(move || {
+            let _ = tx.send(());
+        })?;
+        let _ = rx.recv_timeout(self.timeout(delay)?);
+        self.check()
     }
 
     pub fn next_attempt(&self) -> Playback<'_> {
@@ -155,7 +190,8 @@ impl Request {
             request: self,
             id: AttemptId(self.id, self.attempt.fetch_add(1, Ordering::AcqRel) + 1),
             phase: Phase::Starting,
-            presented: false,
+            started: None,
+            lost: None,
             error: None,
         }
     }
@@ -165,6 +201,16 @@ impl Request {
         platform: &P,
         id: &str,
         options: DirectOptions<'_>,
+    ) -> Result<Outcome<P::Device>, Failure> {
+        self.direct(platform, id, options, false)
+    }
+
+    pub(crate) fn direct<P: Platform>(
+        &self,
+        platform: &P,
+        id: &str,
+        options: DirectOptions<'_>,
+        recover: bool,
     ) -> Result<Outcome<P::Device>, Failure> {
         self.check()?;
         let device = platform.load(id)?.ok_or(Failure::MissingPairing)?;
@@ -182,20 +228,15 @@ impl Request {
             }
             for probe in probes {
                 self.check()?;
-                let mut player = self.next_attempt();
-                let result = platform.probe(&device.handle, &probe).and_then(|status| {
+                let window = recover.then_some(crate::transport::DIRECT);
+                let result = self.attempts(platform, window, |player, _| {
+                    let status = platform.probe(&device.handle, &probe)?;
                     self.check()?;
                     crate::pairing::verify_peer(&device.uuid, &status.uuid, status.paired)?;
-                    platform.stream(&device.handle, &probe, status.handle, &mut player)
+                    platform.stream(&device.handle, &probe, status.handle, player)
                 });
-                self.check()?;
                 match result {
                     Ok(()) => return Ok(Outcome::Finished),
-                    // A platform may return directly instead of sending NetworkError.
-                    // Stopping the player must not erase evidence of playback.
-                    Err(Failure::Transport(error)) if player.presented => {
-                        return Err(Failure::Interrupted(error));
-                    }
                     Err(Failure::Transport(error)) => reason = Some(error),
                     Err(error) => return Err(error),
                 }
@@ -204,6 +245,7 @@ impl Request {
         self.check()?;
         Ok(Outcome::Fallback {
             device: device.handle,
+            uuid: device.uuid,
             reason,
         })
     }
@@ -306,11 +348,14 @@ pub struct Playback<'a> {
     request: &'a Request,
     id: AttemptId,
     phase: Phase,
-    presented: bool,
+    pub(crate) started: Option<Instant>,
+    pub(crate) lost: Option<Instant>,
     error: Option<Failure>,
 }
 
 impl Playback<'_> {
+    pub(crate) fn presented(&self) -> bool { self.started.is_some() }
+
     pub fn id(&self) -> AttemptId {
         self.id
     }
@@ -332,7 +377,13 @@ impl Playback<'_> {
                 self.phase = Phase::WaitingForFrame
             }
             Event::FirstFrame if matches!(self.phase, Phase::Starting | Phase::WaitingForFrame) => {
-                self.presented = true;
+                let now = Instant::now();
+                let mut deadline = self.request.deadline.lock().unwrap();
+                if deadline.is_some_and(|end| now >= end) {
+                    return None;
+                }
+                *deadline = None;
+                self.started = Some(now);
                 self.phase = Phase::Playing
             }
             Event::UserClosed => {
@@ -344,7 +395,8 @@ impl Playback<'_> {
                 self.phase = Phase::Stopping;
             }
             Event::NetworkError(reason) if self.phase != Phase::Stopping => {
-                self.error = Some(if self.presented {
+                self.lost = Some(Instant::now());
+                self.error = Some(if self.presented() {
                     Failure::Interrupted(reason)
                 } else {
                     Failure::Transport(reason)

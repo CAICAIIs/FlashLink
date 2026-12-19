@@ -9,12 +9,23 @@ pub(super) struct Saved {
     pub player: PathBuf,
 }
 
-fn label(route: Route) -> &'static str {
-    match route {
-        Route::Lan => LAN_ROUTE,
-        Route::Ip => IP_ROUTE,
-        Route::Public => PUBLIC_ROUTE,
+pub(super) fn label(path: NetworkPath) -> &'static str {
+    match path {
+        NetworkPath::Address(Route::Lan) => LAN_ROUTE,
+        NetworkPath::Address(Route::Ip) => IP_ROUTE,
+        NetworkPath::Address(Route::Public) => PUBLIC_ROUTE,
+        NetworkPath::Relay => "个人中继",
+        NetworkPath::Ipv6 => "跨网 IPv6 直连",
+        NetworkPath::DirectUdp => "跨网 UDP 直连",
+        NetworkPath::Ipv4 | NetworkPath::IceDirect => "跨网 P2P 直连",
+        NetworkPath::Unknown => "跨网连接",
     }
+}
+
+pub(super) fn report(session: &mut ClientSessionInfo, link: Link) {
+    session.route = Some(label(link.path).into());
+    session.actual_path = Some(link.path.name().into());
+    session.transport = Some(link.carrier.name().into());
 }
 
 impl From<GameStreamError> for Failure {
@@ -45,6 +56,8 @@ impl session::Platform for SessionContext {
         self.update_session(|s| {
             s.host_id = Some(id.to_owned());
             s.route = None;
+            s.actual_path = None;
+            s.transport = None;
             s.stage = "正在读取配对记录…".into();
         });
         let Some(host) = PairedHostStore::new(&self.client_dir)
@@ -81,6 +94,13 @@ impl session::Platform for SessionContext {
         }))
     }
 
+    fn recovering(&self) {
+        self.update_session(|s| {
+            s.phase = ClientSessionPhase::Connecting;
+            s.stage = "网络中断，正在恢复连接…".into();
+        });
+    }
+
     fn discover(&self, id: &str) -> Option<(String, u16)> {
         self.update_session(|s| s.stage = "正在检查局域网直连…".into());
         discovery::find_host(id, Duration::from_millis(900))
@@ -94,7 +114,7 @@ impl session::Platform for SessionContext {
     }
 
     fn probe(&self, device: &Saved, probe: &Probe) -> Result<Status<Self::Peer>, Failure> {
-        let route = label(probe.route);
+        let route = label(NetworkPath::Address(probe.route));
         self.update_session(|s| {
             s.route = Some(route.into());
             s.stage = format!("正在尝试{route}（{}）…", probe.address);
@@ -131,8 +151,10 @@ impl session::Platform for SessionContext {
             &record,
             &probe.address,
             0,
-            label(probe.route),
-            false,
+            Link {
+                path: NetworkPath::Address(probe.route),
+                carrier: Carrier::Native,
+            },
             player,
         )
     }
@@ -155,8 +177,20 @@ impl SessionContext {
         use FailureCategory::{
             AuthRevoked, ConnectionSetupFailed, PlayerFailed, StreamConnectionFailed,
         };
+        let diagnostic = self.request.take_diagnostic();
         let (category, message) = match error {
             Failure::Cancelled => return,
+            Failure::RecoveryExpired => (
+                StreamConnectionFailed,
+                "未能及时恢复连接。请检查网络后重试。".into(),
+            ),
+            Failure::Channel(error) => {
+                let detail = match diagnostic {
+                    Some(previous) => format!("{previous}\n{}", error.detail),
+                    None => error.detail,
+                };
+                return self.fail(None, None, wan_category(error.kind), error.message, Some(detail));
+            }
             Failure::MissingPairing => (
                 AuthRevoked,
                 "本机没有这台电脑的配对记录。请重新配对。".into(),
@@ -183,6 +217,102 @@ impl SessionContext {
             | Failure::Interrupted(reason)
             | Failure::Protocol(reason) => (StreamConnectionFailed, reason),
         };
-        self.fail(None, None, category, message, None);
+        self.fail(None, None, category, message, diagnostic);
+    }
+}
+
+impl Transport for SessionContext {
+    type Handle = WanBridgeSession;
+
+    fn open(&self, device: &Saved, options: Open) -> Result<Channel<Self::Handle>, Failure> {
+        let exe = self.resolve_bridge().map_err(Failure::Setup)?;
+        let mut turn = self.turn_config().filter(|t| t.enabled);
+        if options.relay_only {
+            let config = turn.as_mut().ok_or_else(|| {
+                Failure::Setup("个人中继设置已改变，请重新连接。".into())
+            })?;
+            config.relay_only = true;
+        }
+        self.update_session(|s| {
+            s.route = None;
+            s.actual_path = None;
+            s.transport = None;
+            s.stage = if options.relay_only {
+                "正在通过个人中继连接…".into()
+            } else {
+                "正在通过信令服务器查找被控电脑…".into()
+            };
+        });
+        let bridge = wan_client::open_paired_session(
+            &self.client_dir,
+            &self.host_dir,
+            &exe,
+            &device.identity,
+            &device.host.id,
+            &device.cert,
+            turn.as_ref(),
+            options.wait_for_registration,
+            &self.request,
+            &|stage| self.update_session(|s| s.stage = stage.into()),
+        )
+        .map_err(Failure::Channel)?;
+        Ok(Channel {
+            link: Link {
+                path: bridge.path,
+                carrier: Carrier::BridgeV1,
+            },
+            unused_relay: bridge.has_unused_relay(),
+            handle: bridge,
+        })
+    }
+
+    fn diagnostic(&self, channel: &Channel<Self::Handle>) -> String {
+        channel.handle.diagnostic_summary()
+    }
+
+    fn status(&self, device: &Saved, channel: &Channel<Self::Handle>) -> Result<Status<Self::Peer>, Failure> {
+        self.update_session(|s| {
+            report(s, channel.link);
+            s.stage = format!("已建立{}，正在验证主机身份…", label(channel.link.path));
+        });
+        let info = device
+            .tunneled(&channel.handle, &self.request)
+            .server_info_https(Duration::from_secs(8))?;
+        Ok(Status {
+            uuid: info.unique_id.clone(),
+            paired: info.paired,
+            handle: info,
+        })
+    }
+
+    fn play(
+        &self,
+        device: &Saved,
+        channel: &Channel<Self::Handle>,
+        info: Self::Peer,
+        player: &mut Playback<'_>,
+    ) -> Result<(), Failure> {
+        self.launch_and_stream(
+            &device.tunneled(&channel.handle, &self.request),
+            &info,
+            &device.player,
+            &device.host,
+            "127.0.0.1",
+            channel.handle.port_offset(),
+            channel.link,
+            player,
+        )
+    }
+}
+
+impl Saved {
+    fn tunneled<'a>(&'a self, bridge: &WanBridgeSession, request: &'a Request) -> GameStreamClient<'a> {
+        GameStreamClient::new(
+            &self.identity,
+            "127.0.0.1",
+            bridge.local_base,
+            Some(self.cert.clone()),
+        )
+        .with_request(request)
     }
 }

@@ -488,8 +488,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 }
                 quicBase = pair.base;
                 optionalRelay = policy.mixed(turn) || (relay && turn != null && !turn.relayOnly);
-                quicPath = policy.wire.path;
-                selectedRoute = relay ? "QUIC 个人中继" : "QUIC 直连";
+                quicPath = FlashLinkQuicExperiment.readyPath(status, policy.wire.path);
+                selectedRoute = "personal_turn".equals(quicPath) ? "QUIC 个人中继" : "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=" + fallback);
                 markRecovery("recovery_tunnel_ms");
                 return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);

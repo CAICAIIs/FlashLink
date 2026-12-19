@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -360,13 +360,26 @@ impl Coordinator {
     }
 
     pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
-        match self.request(Some(request))? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        }
+        self.request(Some(request))?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(Into::into)
     }
 
-    // Both operations have fixed paths on the same pinned HTTPS origin.
+    /// The client owns cancellation for DNS, each TCP connect and the TLS socket.
+    pub fn exchange_json_guarded<G>(
+        &self,
+        request: &Envelope,
+        resolve: impl FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+        timeout: impl Fn(Duration) -> io::Result<Duration>,
+        watch: impl FnOnce(&TcpStream) -> io::Result<G>,
+    ) -> io::Result<Option<serde_json::Value>> {
+        let addresses = resolve(&self.host, self.port)?;
+        let reply = self.request_guarded(Some(request), None, addresses.into_iter(), timeout, watch)?;
+        reply.body.as_deref().map(serde_json::from_slice).transpose().map_err(Into::into)
+    }
+
     fn request(&self, request: Option<&Envelope>) -> io::Result<Option<Vec<u8>>> {
         Ok(self.request_with_headers(request, None)?.body)
     }
@@ -376,14 +389,30 @@ impl Coordinator {
         request: Option<&Envelope>,
         wait: Option<&WaitSocket>,
     ) -> io::Result<SignalResponse> {
+        let addresses = (self.host.as_str(), self.port).to_socket_addrs()?;
+        self.request_guarded(request, wait, addresses, Ok, |_| Ok(()))
+    }
+
+    fn request_guarded<G>(
+        &self,
+        request: Option<&Envelope>,
+        wait: Option<&WaitSocket>,
+        address: impl Iterator<Item = SocketAddr>,
+        timeout: impl Fn(Duration) -> io::Result<Duration>,
+        watch: impl FnOnce(&TcpStream) -> io::Result<G>,
+    ) -> io::Result<SignalResponse> {
         let time = Duration::from_secs(5);
-        let address = (self.host.as_str(), self.port).to_socket_addrs()?;
-        let socket = address
-            .take(4)
-            .find_map(|addr| TcpStream::connect_timeout(&addr, time).ok())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "coordinator unreachable")
-            })?;
+        let mut connected = None;
+        for addr in address.take(4) {
+            if let Ok(socket) = TcpStream::connect_timeout(&addr, timeout(time)?) {
+                connected = Some(socket);
+                break;
+            }
+        }
+        let socket = connected.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "coordinator unreachable")
+        })?;
+        let _guard = watch(&socket)?;
         socket.set_read_timeout(Some(time))?;
         socket.set_write_timeout(Some(time))?;
         if let Some(wait) = wait {

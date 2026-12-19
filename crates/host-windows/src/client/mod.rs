@@ -12,7 +12,8 @@ use crate::windows_job::KillOnClose;
 use discovery::FoundHost;
 use flashlink_client::pairing::{self, Retry};
 pub use flashlink_client::pairing::{OneTimeCode, Target};
-use flashlink_client::session::{self, DirectOptions, Failure, Outcome, Playback, Request};
+use flashlink_client::session::{self, DirectOptions, Failure, Playback, Request};
+use flashlink_client::transport::{Carrier, Channel, Link, Open, Path as NetworkPath, Transport};
 use flashlink_host_core::ui_protocol::ClientStreamSizes;
 use gamestream::{hex_upper, random_hex, GameStreamClient, GameStreamError};
 use identity::{cert_fingerprint, encode_cert_pem, parse_cert_pem, ClientIdentity};
@@ -34,17 +35,15 @@ pub use flashlink_host_core::ui_protocol::{
     PairedHostInfo,
 };
 
-impl From<WanErrorKind> for FailureCategory {
-    fn from(kind: WanErrorKind) -> Self {
-        match kind {
-            WanErrorKind::HostOffline => Self::HostOffline,
-            WanErrorKind::AuthRevoked => Self::AuthRevoked,
-            WanErrorKind::ConnectionSetupFailed => Self::ConnectionSetupFailed,
-            WanErrorKind::DirectConnectFailed => Self::DirectConnectFailed,
-            WanErrorKind::RelayFailed => Self::RelayFailed,
-            WanErrorKind::SignalingUnavailable => Self::SignalingUnavailable,
-            WanErrorKind::PairCodeInvalid => Self::PairingFailed,
-        }
+fn wan_category(kind: WanErrorKind) -> FailureCategory {
+    match kind {
+        WanErrorKind::HostOffline => FailureCategory::HostOffline,
+        WanErrorKind::AuthRevoked => FailureCategory::AuthRevoked,
+        WanErrorKind::ConnectionSetupFailed => FailureCategory::ConnectionSetupFailed,
+        WanErrorKind::DirectConnectFailed => FailureCategory::DirectConnectFailed,
+        WanErrorKind::RelayFailed => FailureCategory::RelayFailed,
+        WanErrorKind::SignalingUnavailable | WanErrorKind::Network => FailureCategory::SignalingUnavailable,
+        WanErrorKind::PairCodeInvalid => FailureCategory::PairingFailed,
     }
 }
 
@@ -464,7 +463,7 @@ impl SessionContext {
     fn update_session(&self, f: impl FnOnce(&mut ClientSessionInfo)) {
         {
             let mut guard = self.state.lock().unwrap();
-            if self.cancelled() {
+            if self.request.cancel_flag().load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
             f(&mut guard.session);
@@ -497,7 +496,7 @@ impl SessionContext {
         });
     }
 
-    fn remember_route(&self, host: &PairedHost, route: &str) {
+    fn remember_route(&self, host: &PairedHost, link: Link) {
         let mut updated = false;
         {
             let mut guard = self.state.lock().unwrap();
@@ -505,7 +504,7 @@ impl SessionContext {
                 return;
             }
             let store = PairedHostStore::new(&self.client_dir);
-            match store.remember_route(host, route, now_unix()) {
+            match store.remember_route(host, link, now_unix()) {
                 Ok(paired) => {
                     guard.paired = paired;
                     updated = true;
@@ -671,161 +670,20 @@ impl SessionContext {
         let turn_cfg = self.turn_config();
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
         let plan = ConnectionPlan::new(after_pairing, force_relay);
-        let options = DirectOptions { bridge_only: plan.bridge_only, selected };
-        match self.request.connect(self, host_id, options) {
+        let direct = DirectOptions {
+            bridge_only: plan.bridge_only,
+            selected,
+        };
+        let open = Open {
+            relay_only: force_relay,
+            wait_for_registration: plan.wait_for_registration,
+        };
+        match self.request.run(self, host_id, direct, open) {
             Err(Failure::MissingPairing) if selected.is_some() && !self.cancelled() => return true,
             Err(error) => self.session_failed(error),
-            Ok(Outcome::Finished) => {}
-            Ok(Outcome::Fallback { device, reason }) => {
-                self.connect_bridge(device, turn_cfg, plan.wait_for_registration, reason);
-            }
+            Ok(()) => {}
         }
         false
-    }
-
-    fn connect_bridge(
-        &self,
-        device: paired::Saved,
-        turn_cfg: Option<PersonalTurnConfig>,
-        wait_for_registration: bool,
-        mut direct_error: Option<String>,
-    ) {
-        let paired::Saved {
-            host: saved,
-            identity,
-            cert: cert_der,
-            player: player_exe,
-        } = device;
-        let host_id = saved.id.as_str();
-        let host_name = saved.name.clone();
-        let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
-        let bridge_exe = match self.resolve_bridge() {
-            Ok(bridge) => bridge,
-            Err(e) => return self.session_failed(Failure::Setup(e)),
-        };
-
-        // ICE may find a direct path that cannot carry the HTTPS or media traffic.
-        // A retry is a fresh authenticated session, never a replay of a pairing code.
-        let mut relay_retry = None;
-        loop {
-            if self.cancelled() {
-                return;
-            }
-            let turn = relay_retry.as_ref().or(turn_cfg.as_ref());
-            self.update_session(|s| {
-                s.route = None;
-                s.stage = if relay_retry.is_some() {
-                    "直连未能开始串流，正在改用个人中继…".into()
-                } else if force_relay {
-                    "正在查找被控电脑，准备通过个人中继连接…".into()
-                } else if wait_for_registration {
-                    "正在准备跨网串流…".into()
-                } else {
-                    "正在通过信令服务器查找被控电脑…".into()
-                };
-            });
-            let bridge = match wan_client::open_paired_session(
-                &self.client_dir,
-                &self.host_dir,
-                &bridge_exe,
-                &identity,
-                host_id,
-                &cert_der,
-                turn,
-                wait_for_registration && relay_retry.is_none(),
-                self.request.cancel_flag(),
-                &|stage| self.update_session(|s| s.stage = stage.into()),
-            ) {
-                Ok(session) => session,
-                Err(err) => {
-                    let diagnostic = match direct_error {
-                        Some(reason) => format!("直连串流失败：{reason}\n跨网连接：{}", err.detail),
-                        None => err.detail,
-                    };
-                    self.fail(
-                        Some(host_id.into()),
-                        Some(host_name),
-                        err.kind.into(),
-                        err.message,
-                        Some(diagnostic),
-                    );
-                    return;
-                }
-            };
-
-            if self.cancelled() {
-                return;
-            }
-            self.update_session(|s| {
-                s.route = Some(bridge.route_label.clone());
-                s.stage = format!("已建立{}，正在验证主机身份…", bridge.route_label);
-            });
-            let gs = GameStreamClient::new(
-                &identity,
-                "127.0.0.1",
-                bridge.local_base,
-                Some(cert_der.clone()),
-            );
-            let (error, message) = match gs.server_info_https(Duration::from_secs(8)) {
-                Ok(info) => {
-                    if let Err(error) =
-                        pairing::verify_peer(&saved.uuid, &info.unique_id, info.paired)
-                    {
-                        return self.session_failed(error);
-                    }
-                    match self.launch_and_stream(
-                        &gs,
-                        &info,
-                        &player_exe,
-                        &saved,
-                        "127.0.0.1",
-                        bridge.port_offset(),
-                        &bridge.route_label,
-                        bridge.is_relay,
-                        &mut self.request.next_attempt(),
-                    ) {
-                        Ok(()) => return,
-                        Err(Failure::Transport(reason)) => {
-                            (GameStreamError::Unreachable(reason.clone()), reason)
-                        }
-                        Err(error) => return self.session_failed(error),
-                    }
-                }
-                Err(
-                    error @ (GameStreamError::AuthRejected(..) | GameStreamError::CertMismatch(_)),
-                ) => {
-                    return self.session_failed(error.into());
-                }
-                Err(e) => (
-                    e,
-                    "已建立跨网连接，但无法获取被控电脑的状态。请检查对方的串流服务后重试。".into(),
-                ),
-            };
-            if self.cancelled() {
-                return;
-            }
-            let diagnostic = format!("{}\n{error}", bridge.diagnostic_summary());
-            if let Some(retry) = relay_after_transport_failure(turn, bridge.has_unused_relay(), &error) {
-                // Close the original bridge (including its TURN allocation)
-                // before binding a new block of ports and gathering again.
-                drop(bridge);
-                direct_error = Some(diagnostic);
-                relay_retry = Some(retry);
-                continue;
-            }
-            let diagnostic = match direct_error {
-                Some(reason) => format!("直连串流失败：{reason}\n跨网连接：{diagnostic}"),
-                None => diagnostic,
-            };
-            self.fail(
-                Some(host_id.into()),
-                Some(host_name),
-                FailureCategory::StreamConnectionFailed,
-                message,
-                Some(diagnostic),
-            );
-            return;
-        }
     }
 
     fn pair_wan_code(&self, code: OneTimeCode) {
@@ -857,13 +715,13 @@ impl SessionContext {
                 &identity,
                 code,
                 turn_cfg.as_ref(),
-                self.request.cancel_flag(),
+                &self.request,
                 &|stage| self.update_session(|s| s.stage = stage.into()),
             )
         }) {
             Ok(pair) => pair,
             Err(err) => {
-                let category = err.kind.into();
+                let category = wan_category(err.kind);
                 self.fail(None, None, category, err.message, Some(err.detail));
                 return;
             }
@@ -891,8 +749,7 @@ impl SessionContext {
         record: &PairedHost,
         connect_host: &str,
         port_offset: i32,
-        route_label: &str,
-        is_relay: bool,
+        link: Link,
         player: &mut Playback<'_>,
     ) -> Result<(), Failure> {
         self.request.check()?;
@@ -916,7 +773,7 @@ impl SessionContext {
 
         let settings = self.stream_settings();
         let (width, height, fps) = (settings.width, settings.height, settings.fps);
-        let bitrate_kbps = settings.effective_bitrate_kbps(is_relay);
+        let bitrate_kbps = settings.effective_bitrate_kbps(link.path == NetworkPath::Relay);
         self.update_session(|s| {
             s.stage = "正在启动远程桌面串流…".into();
         });
@@ -954,7 +811,7 @@ impl SessionContext {
             aes_key_hex: hex_upper(&rikey),
             aes_iv_u32: rikey_id,
             host_name: record.name.clone(),
-            route_label: route_label.to_owned(),
+            route_label: paired::label(link.path).to_owned(),
             capture_system_keys: settings.capture_system_keys,
             accent,
             dark,
@@ -963,7 +820,7 @@ impl SessionContext {
             scale_mode: settings.scale_mode,
         };
 
-        self.run_player(player_exe, &payload, record, player)
+        self.run_player(player_exe, &payload, record, link, player)
     }
 
     fn run_player(
@@ -971,9 +828,9 @@ impl SessionContext {
         player_exe: &Path,
         payload: &PlayerLaunchPayload,
         record: &PairedHost,
+        link: Link,
         player: &mut Playback<'_>,
     ) -> Result<(), Failure> {
-        let route_label = payload.route_label.as_str();
         self.request.check()?;
         let job = KillOnClose::new()
             .map_err(|e| Failure::Player(format!("无法初始化播放器进程组：{e}")))?;
@@ -1047,10 +904,10 @@ impl SessionContext {
                     self.update_session(|s| s.stage = "已连接，正在等待桌面画面…".into())
                 }
                 Some(Phase::Playing) => {
-                    self.remember_route(record, route_label);
+                    self.remember_route(record, link);
                     self.update_session(|s| {
                         s.phase = ClientSessionPhase::Streaming;
-                        s.route = Some(route_label.to_owned());
+                        paired::report(s, link);
                         s.stage = "点击串流画面使用键盘，移到顶部「操控」切换输入法。按 Alt + Enter 切换全屏。".into();
                     });
                 }
@@ -1111,21 +968,6 @@ impl SessionContext {
         self.update_session(|s| *s = ClientSessionInfo::default());
         Ok(())
     }
-}
-
-fn relay_after_transport_failure(
-    turn: Option<&PersonalTurnConfig>,
-    unused_relay: bool,
-    error: &GameStreamError,
-) -> Option<PersonalTurnConfig> {
-    if !unused_relay || !matches!(error, GameStreamError::Unreachable(_)) {
-        return None;
-    }
-    let cfg = turn.filter(|t| t.enabled && !t.relay_only)?;
-    Some(PersonalTurnConfig {
-        relay_only: true,
-        ..cfg.clone()
-    })
 }
 
 fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
@@ -1253,6 +1095,8 @@ mod routing_tests {
                 remote_address: None,
                 cert_pem: "invalid".into(),
                 last_route: None,
+                last_path: None,
+                last_transport: None,
                 last_connected_unix: 0,
             })
             .unwrap();
@@ -1269,34 +1113,5 @@ mod routing_tests {
         });
         assert!(!manager.snapshot().session.can_retry);
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn automatic_relay_is_attempted_once_only_for_a_failed_direct_transport() {
-        let auto = PersonalTurnConfig {
-            host: "turn.example.org".into(),
-            port: 3478,
-            username: "u".into(),
-            password: "p".into(),
-            enabled: true,
-            relay_only: false,
-        };
-        let lost = GameStreamError::Unreachable("RTSP timeout".into());
-        let retry = relay_after_transport_failure(Some(&auto), true, &lost).unwrap();
-        assert!(retry.relay_only);
-        assert!(!auto.relay_only);
-        assert!(relay_after_transport_failure(Some(&retry), true, &lost).is_none());
-        assert!(relay_after_transport_failure(Some(&auto), false, &lost).is_none());
-        assert!(relay_after_transport_failure(None, true, &lost).is_none());
-        let disabled = PersonalTurnConfig { enabled: false, ..auto.clone() };
-        assert!(relay_after_transport_failure(Some(&disabled), true, &lost).is_none());
-        for terminal in [
-            GameStreamError::AuthRejected(401, "revoked".into()),
-            GameStreamError::CertMismatch("changed".into()),
-            GameStreamError::Protocol("invalid response".into()),
-            GameStreamError::Cancelled,
-        ] {
-            assert!(relay_after_transport_failure(Some(&auto), true, &terminal).is_none());
-        }
     }
 }

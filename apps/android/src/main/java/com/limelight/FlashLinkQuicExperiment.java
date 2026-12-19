@@ -180,8 +180,17 @@ final class FlashLinkQuicExperiment {
     static String safeStats(String raw) {
         return raw != null && raw.matches("state=(ready|connecting|closed|revoked|cancelled|identity|binding|no_response|ice_no_response|"
                 + "protocol|timeout|network|unknown|local)( video_rx=[0-9]{1,20} audio_rx=[0-9]{1,20}"
-                + " control_tx=[0-9]{1,20} control_rx=[0-9]{1,20} video_bytes=[0-9]{1,20})?")
+                + " control_tx=[0-9]{1,20} control_rx=[0-9]{1,20} video_bytes=[0-9]{1,20}"
+                + "( path=(direct_udp|ice_direct|personal_turn) transport=quic-v2)?)?")
                 ? raw : "state=unknown";
+    }
+
+    static String readyPath(String status, String legacyPath) {
+        if (status.endsWith(" path=personal_turn transport=quic-v2")) return "personal_turn";
+        if (status.endsWith(" path=ice_direct transport=quic-v2")) return "ice_direct";
+        if (status.endsWith(" path=direct_udp transport=quic-v2")) return "direct_udp";
+        // A library from before path reporting only returned the counters.
+        return legacyPath;
     }
 
     static String safeMetrics(String raw) {

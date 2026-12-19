@@ -8,6 +8,12 @@ const PORT: u16 = 47989;
 
 #[derive(Default)]
 struct Fake {
+    opens: RefCell<Vec<Open>>,
+    open_results: RefCell<VecDeque<Result<(), Failure>>>,
+    recoveries: Cell<usize>,
+    links: RefCell<Vec<Link>>,
+    live: Rc<Cell<bool>>,
+    cancel_open: Option<Rc<Request>>,
     discoveries: Cell<usize>,
     probes: RefCell<Vec<Probe>>,
     responses: RefCell<VecDeque<Result<Status<()>, Failure>>>,
@@ -39,6 +45,10 @@ impl Platform for Fake {
             previous: self.previous,
             handle: (),
         }))
+    }
+
+    fn recovering(&self) {
+        self.recoveries.set(self.recoveries.get() + 1);
     }
 
     fn discover(&self, _: &str) -> Option<(String, u16)> {
@@ -312,4 +322,231 @@ fn cancelling_interrupts_only_the_current_wait_and_cannot_arm_another() {
     });
     assert!(matches!(request.pending(|| {}), Err(Failure::Cancelled)));
     assert_eq!(other.check(), Ok(()));
+}
+
+use flashlink_client::transport::{Carrier, Channel, Link, Open, Path, Transport};
+use std::rc::Rc;
+
+struct Lease(Rc<Cell<bool>>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl Transport for Fake {
+    type Handle = Lease;
+
+    fn open(&self, _: &(), options: Open) -> Result<Channel<Lease>, Failure> {
+        assert!(!self.live.replace(true), "previous channel is still open");
+        self.opens.borrow_mut().push(options);
+        let handle = Lease(self.live.clone());
+        self.open_results.borrow_mut().pop_front().unwrap_or(Ok(()))?;
+        if let Some(cancel) = &self.cancel_open {
+            cancel.cancel();
+        }
+        Ok(Channel {
+            handle,
+            link: Link {
+                path: if options.relay_only { Path::Relay } else { Path::Ipv6 },
+                carrier: Carrier::BridgeV1,
+            },
+            unused_relay: !options.relay_only,
+        })
+    }
+
+    fn diagnostic(&self, _: &Channel<Lease>) -> String {
+        assert!(self.live.get(), "bridge already released");
+        "ice_ready".into()
+    }
+
+    fn status(&self, _: &(), _: &Channel<Lease>) -> Result<Status<()>, Failure> {
+        self.responses.borrow_mut().pop_front().unwrap_or(Ok(Status {
+            uuid: "paired".into(),
+            paired: true,
+            handle: (),
+        }))
+    }
+
+    fn play(
+        &self,
+        _: &(),
+        channel: &Channel<Lease>,
+        _: (),
+        player: &mut Playback<'_>,
+    ) -> Result<(), Failure> {
+        let id = player.id();
+        self.attempts.borrow_mut().push(id);
+        for event in self.scripts.borrow_mut().pop_front().expect("unexpected player") {
+            if player.event(id, event) == Some(Phase::Playing) {
+                self.links.borrow_mut().push(channel.link);
+            }
+        }
+        player.stopped(None)
+    }
+}
+
+fn bridge(request: &Request, fake: &Fake, relay_only: bool) -> Result<(), Failure> {
+    request.run(
+        fake,
+        "pc",
+        DirectOptions {
+            bridge_only: !relay_only,
+            selected: Some((LOCAL, PORT)),
+        },
+        Open {
+            relay_only,
+            wait_for_registration: true,
+        },
+    )
+}
+
+#[test]
+fn direct_bridge_loss_before_video_releases_then_forces_relay_once() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().extend([
+        vec![Event::NetworkError("RTSP".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    assert!(!fake.live.get());
+    let opens = fake.opens.borrow();
+    assert_eq!(opens.len(), 2);
+    assert!(!opens[0].relay_only && opens[0].wait_for_registration);
+    assert!(opens[1].relay_only && !opens[1].wait_for_registration);
+    assert_eq!(fake.links.borrow()[0].path, Path::Relay);
+    assert_eq!(fake.links.borrow()[0].carrier, Carrier::BridgeV1);
+}
+
+#[test]
+fn forced_relay_reopens_after_video_loss_and_checks_grant_again() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().push_back(vec![
+        Event::FirstFrame,
+        Event::NetworkError("lost".into()),
+    ]);
+    fake.responses.borrow_mut().extend([true, false].map(|paired| {
+        Ok(Status { uuid: "paired".into(), paired, handle: () })
+    }));
+    assert_eq!(bridge(&Request::default(), &fake, true), Err(Failure::Revoked));
+    assert_eq!(fake.opens.borrow().len(), 2);
+    assert!(fake.opens.borrow().iter().all(|o| o.relay_only));
+    assert!(fake.probes.borrow().is_empty());
+    assert!(!fake.live.get());
+}
+
+#[test]
+fn cancelled_open_and_terminal_errors_release_without_switching() {
+    let request = Rc::new(Request::default());
+    let cancelled = Fake {
+        cancel_open: Some(request.clone()),
+        ..Fake::default()
+    };
+    assert_eq!(bridge(&request, &cancelled, false), Err(Failure::Cancelled));
+    assert!(!cancelled.live.get());
+
+    let fake = Fake::default();
+    fake.responses.borrow_mut().push_back(Ok(Status {
+        uuid: "other".into(),
+        paired: true,
+        handle: (),
+    }));
+    assert_eq!(bridge(&Request::default(), &fake, false), Err(Failure::Identity));
+    assert_eq!(fake.opens.borrow().len(), 1);
+    assert!(!fake.live.get());
+
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().push_back(vec![
+        Event::FirstFrame,
+        Event::PlayerError("decoder".into()),
+    ]);
+    assert_eq!(bridge(&Request::default(), &fake, false), Err(Failure::Player("decoder".into())));
+    assert_eq!(fake.opens.borrow().len(), 1);
+    assert!(!fake.live.get());
+}
+
+#[test]
+fn interrupted_native_session_recovers_the_same_endpoint_with_a_new_attempt() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().extend([
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    Request::default().run(&fake, "pc", DirectOptions::default(), Open::default()).unwrap();
+    assert_eq!(*fake.saved.borrow(), [LOCAL, LOCAL]);
+    assert_ne!(fake.attempts.borrow()[0], fake.attempts.borrow()[1]);
+    assert!(fake.opens.borrow().is_empty());
+}
+
+#[test]
+fn recovery_retries_gather_timeout_but_not_an_invalid_relay() {
+    use flashlink_client::transport::{ChannelError, ChannelErrorKind};
+    for temporary in [true, false] {
+        let fake = Fake::default();
+        let error = ChannelError::new(ChannelErrorKind::RelayFailed, "gather", "trace");
+        let failure = if temporary { error.network_timeout() } else { error };
+        fake.open_results.borrow_mut().extend([Ok(()), Err(Failure::Channel(failure))]);
+        fake.scripts.borrow_mut().extend([
+            vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+            vec![Event::FirstFrame, Event::UserClosed],
+        ]);
+        let result = bridge(&Request::default(), &fake, true);
+        if temporary {
+            result.unwrap();
+            assert_eq!(fake.opens.borrow().len(), 3);
+            assert_eq!(fake.recoveries.get(), 2);
+        } else {
+            assert!(matches!(result, Err(Failure::Channel(_))));
+            assert_eq!(fake.opens.borrow().len(), 2);
+        }
+        assert!(fake.opens.borrow().iter().all(|o| o.relay_only));
+        assert!(!fake.live.get());
+    }
+}
+
+#[test]
+fn lost_handshake_during_recovery_keeps_automatic_routing_and_backoff() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().extend([
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+        vec![Event::NetworkError("RTSP".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    assert_eq!(fake.recoveries.get(), 2);
+    assert_eq!(fake.opens.borrow().len(), 3);
+    assert!(fake.opens.borrow().iter().all(|o| !o.relay_only));
+}
+
+#[test]
+fn failed_tls_after_direct_keeps_trace_and_original_error() {
+    let fake = Fake::default();
+    fake.responses.borrow_mut().extend([
+        Err(Failure::Transport("LAN".into())),
+        Err(Failure::Transport("public".into())),
+        Err(Failure::Transport("HTTPS".into())),
+        Err(Failure::Transport("relay HTTPS".into())),
+    ]);
+    let request = Request::default();
+    let result = request.run(&fake, "pc", DirectOptions::default(), Open::default());
+    assert_eq!(result, Err(Failure::Transport("relay HTTPS".into())));
+    assert!(!fake.live.get());
+    assert_eq!(
+        request.take_diagnostic().as_deref(),
+        Some("public\nice_ready\nHTTPS\nice_ready\nrelay HTTPS")
+    );
+}
+
+#[test]
+fn startup_relay_fallback_is_only_for_one_attempt() {
+    let fake = Fake::default();
+    fake.scripts.borrow_mut().extend([
+        vec![Event::NetworkError("RTSP".into())],
+        vec![Event::FirstFrame, Event::NetworkError("lost".into())],
+        vec![Event::FirstFrame, Event::UserClosed],
+    ]);
+    bridge(&Request::default(), &fake, false).unwrap();
+    let forced: Vec<_> = fake.opens.borrow().iter().map(|o| o.relay_only).collect();
+    assert_eq!(forced, [false, true, false]);
 }

@@ -244,7 +244,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     stage = "counters";
                     String stats = route.quicStats();
                     check(stats.equals("state=ready video_rx=" + 100 * packets
-                            + " audio_rx=100 control_tx=100 control_rx=100 video_bytes=" + 100 * packets * videoSize));
+                            + " audio_rx=100 control_tx=100 control_rx=100 video_bytes=" + 100 * packets * videoSize
+                            + " path=" + path + " transport=quic-v2"));
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
                     check(!diagnostic.contains("recovery_first_frame_ms="));

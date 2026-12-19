@@ -1,4 +1,5 @@
 //! Atomic persistence for paired remote Windows hosts.
+use flashlink_client::transport::Link;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -25,6 +26,10 @@ pub struct PairedHost {
     pub cert_pem: String,
     #[serde(default)]
     pub last_route: Option<String>,
+    #[serde(default)]
+    pub last_path: Option<String>,
+    #[serde(default)]
+    pub last_transport: Option<String>,
     #[serde(default)]
     pub last_connected_unix: u64,
 }
@@ -74,7 +79,7 @@ impl PairedHostStore {
     pub fn remember_route(
         &self,
         connected: &PairedHost,
-        route: &str,
+        link: Link,
         timestamp: u64,
     ) -> io::Result<Vec<PairedHost>> {
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -84,7 +89,9 @@ impl PairedHostStore {
                 current.address.clone_from(&connected.address);
                 current.port = connected.port;
                 current.remote_address.clone_from(&connected.remote_address);
-                current.last_route = Some(route.to_owned());
+                current.last_route = Some(super::paired::label(link.path).into());
+                current.last_path = Some(link.path.name().into());
+                current.last_transport = Some(link.carrier.name().into());
                 current.last_connected_unix = timestamp;
                 self.save_locked(&hosts)?;
             }
@@ -175,6 +182,8 @@ mod tests {
             remote_address: None,
             cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".into(),
             last_route: Some("局域网直连".into()),
+            last_path: None,
+            last_transport: None,
             last_connected_unix: 100,
         }
     }
@@ -209,17 +218,23 @@ mod tests {
         connecting.address = "192.168.1.99".into();
         connecting.port = 48000;
         connecting.remote_address = Some("203.0.113.9".into());
-        store.remember_route(&connecting, "LAN", 123).unwrap();
+        let link = Link {
+            path: flashlink_client::transport::Path::Address(flashlink_client::session::Route::Lan),
+            carrier: flashlink_client::transport::Carrier::Native,
+        };
+        store.remember_route(&connecting, link, 123).unwrap();
         let saved = store.find(&connecting.id).unwrap().unwrap();
         assert_eq!(saved.name, "B");
         assert_eq!(saved.address, connecting.address);
         assert_eq!(saved.port, connecting.port);
         assert_eq!(saved.remote_address, connecting.remote_address);
-        assert_eq!(saved.last_route.as_deref(), Some("LAN"));
+        assert_eq!(saved.last_route.as_deref(), Some("局域网直连"));
+        assert_eq!(saved.last_path.as_deref(), Some("lan"));
+        assert_eq!(saved.last_transport.as_deref(), Some("native"));
         assert_eq!(saved.last_connected_unix, 123);
 
         store.remove(&connecting.id).unwrap();
-        assert!(store.remember_route(&connecting, "LAN", 124).unwrap().is_empty());
+        assert!(store.remember_route(&connecting, link, 124).unwrap().is_empty());
         assert!(store.load().unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
