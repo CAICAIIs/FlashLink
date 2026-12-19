@@ -80,6 +80,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private int quicBase;
     private volatile String quicPath;
     private boolean optionalRelay;
+    private boolean liveRejected;
     private String iceMapping;
     private Process child;
     private Thread bridgeOutput;
@@ -121,6 +122,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     static synchronized void playbackEvent(String id, String event) {
         if (!ownsPlayback(id)) return;
         playing.diagnostic.mark(event);
+        if ("first_frame_presented".equals(event)) playing.markRecovery("recovery_first_frame_ms");
         if (playing.usingQuic()) {
             playing.diagnostic.mark("quic_stats " + playing.quicStats());
             String metrics = FlashLinkQuicExperiment.safeMetrics(FlashLinkQuicTunnel.metrics(playing.quicHandle));
@@ -132,8 +134,20 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return ownsPlayback(id) ? playing.quicPath : null;
     }
 
+    private void markRecovery(String metric) {
+        long elapsed = recovery.recoveryElapsed(SystemClock.elapsedRealtime());
+        if (elapsed >= 0) diagnostic.mark(metric + "=" + elapsed);
+    }
+
     static synchronized boolean ownsQuicChannel(String id, int base) {
-        return ownsPlayback(id) && playing.usingQuic() && playing.quicBase == base && playing.canStartPlayback();
+        return ownsPlayback(id) && !playing.liveRejected && playing.usingQuic()
+                && playing.quicBase == base && playing.canStartPlayback();
+    }
+
+    // Latch a terminal live-channel failure before closing its TLS socket.
+    // A later transport timeout must never turn it into a relay request.
+    static synchronized void rejectLiveChannel(String id) {
+        if (ownsPlayback(id) && playing.usingQuic()) playing.liveRejected = true;
     }
 
     static synchronized int quicPlaybackPacketSize(String id) {
@@ -161,15 +175,31 @@ final class FlashLinkWanRoute implements AutoCloseable {
         // LAN has no room. A fresh Android process also has no live
         // tunnel, so a restored player must renegotiate from scratch.
         if (id == null || playing == null) return Recovery.RETRY;
-        if (!ownsPlayback(id) || playing.closed || playing.quicTerminal()) return Recovery.STOP;
+        if (!ownsPlayback(id) || playing.closed || playing.liveRejected || playing.quicTerminal())
+            return Recovery.STOP;
         if (!playing.optionalRelay) return Recovery.RETRY;
         return FlashLinkQuicDescription.Wire.ICE.path.equals(playing.quicPath)
                 ? Recovery.PERSONAL : Recovery.KEEP_PERSONAL;
     }
 
     static synchronized boolean maySwitchLive(String id) {
-        return ownsPlayback(id) && playing.optionalRelay && !playing.closed
+        return ownsPlayback(id) && playing.optionalRelay && !playing.closed && !playing.liveRejected
                 && FlashLinkQuicDescription.Wire.ICE.path.equals(playing.quicPath);
+    }
+
+    static synchronized FlashLinkReconnect.TunnelStatus playbackStatus(String id) {
+        if (!ownsPlayback(id) || playing.closed || playing.liveRejected)
+            return FlashLinkReconnect.TunnelStatus.STOP;
+        if (!playing.usingQuic()) return FlashLinkReconnect.TunnelStatus.WAIT;
+        return FlashLinkReconnect.tunnelStatus(FlashLinkQuicTunnel.stats(playing.quicHandle));
+    }
+
+    // Activity results can be delivered before onDestroy. Publish the old
+    // room's shutdown job before the parent can open its replacement.
+    static synchronized Recovery finishForRecovery(String id) {
+        Recovery action = playbackRecovery(id);
+        if (action == Recovery.PERSONAL) endPlayback(id);
+        return action;
     }
 
     static synchronized void endPlayback(String id) {
@@ -461,6 +491,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 quicPath = policy.wire.path;
                 selectedRoute = relay ? "QUIC 个人中继" : "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=" + fallback);
+                markRecovery("recovery_tunnel_ms");
                 return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);
             }
         } catch (LinkageError missing) {
@@ -591,6 +622,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         progress.onRouteSelected(selected);
         emitProgress.accept(progress.detailText());
         diagnostic.mark(selection.readyEvent(selected, fallback));
+        markRecovery("recovery_tunnel_ms");
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 

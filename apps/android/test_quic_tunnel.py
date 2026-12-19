@@ -128,6 +128,15 @@ def personal_turn(fixture, ip, observe=None):
                     client.sendall(password.encode("ascii"))
                     if client.recv(1) == b"1":
                         delivered.set()
+                if observe and observe["outage"]:
+                    # A second connection to the test-only socket arms the
+                    # UDP drop window. The emulator waits for acknowledgement
+                    # before timing a reliable write over its existing room.
+                    with secret.accept()[0] as trigger:
+                        trigger.settimeout(5)
+                        observe["drop_until"] = time.monotonic() + 2.0
+                        trigger.sendall(b"1")
+                        trigger.recv(1)  # Keep the emulator's loopback proxy open until the ACK.
             except OSError:
                 pass
 
@@ -151,6 +160,12 @@ def count_turn(ip, port, counts):
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             packet, sock = self.request
+            if time.monotonic() < counts.get("drop_until", 0):
+                if self.client_address == (ip, port):
+                    counts["drop_down"] += 1
+                elif self.client_address == self.server.peer:
+                    counts["drop_up"] += 1
+                return
             if self.client_address == (ip, port):
                 if not self.server.peer:
                     return
@@ -216,7 +231,7 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
             other = observed if args.mapping == "same" else ("127.0.0.1", 45002)
             alternate = stack.enter_context(local_stun(other))
         turn_args = []
-        counts = {"requests": 0, "allocations": 0}
+        counts = {"requests": 0, "allocations": 0, "outage": bool(silent), "drop_up": 0, "drop_down": 0}
         if args.turn:
             fixture_path, ip = args.turn
             turn_args = stack.enter_context(personal_turn(Path(fixture_path), ip, counts if args.mixed else None))
@@ -340,6 +355,10 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                         path = "personal_turn"
                         if not counts["allocations"]:
                             raise AssertionError("missing TURN allocation")
+                    if silent:
+                        print(f"outage_ms=2000 drop_up={counts['drop_up']} drop_down={counts['drop_down']}", flush=True)
+                        if not counts["drop_up"] or not counts["drop_down"] or counts["allocations"] != 1:
+                            raise AssertionError("short outage was not bidirectional or allocated another relay")
                     if not bridge and not silent and f"ice_mapping={args.mapping}" not in previous_trace + trace:
                         raise AssertionError("unexpected host ICE mapping")
                 elif turn_args:
@@ -354,9 +373,9 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                 stats = [line.split("quic_stats ", 1)[1] for line in trace.splitlines() if "quic_stats " in line]
                 # Independent check on Windows for 100 padded, 32 KiB frames + short frame header.
                 video = {None: 100, 1024: 3400, 1136: 3100}[packet_size]
-                # One capability query and two TCP echo sockets, plus live
-                # reports over one stream or a separate stream per request.
-                streams = 3 + {None: 0, "persistent": 1, "legacy": 21}[live]
+                # One capability query, two TCP echo sockets, one extra
+                # reliable stream for the outage case and any live reports.
+                streams = 3 + int(bool(silent)) + {None: 0, "persistent": 1, "legacy": 21}[live]
                 expected = (f"tcp_streams={streams} video_tx={video} video_rx={video} audio_tx=100 audio_rx=100 "
                             "control_tx=100 control_rx=100")
                 if args.mixed == "direct_degraded":

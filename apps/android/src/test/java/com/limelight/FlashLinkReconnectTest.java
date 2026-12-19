@@ -66,6 +66,40 @@ public final class FlashLinkReconnectTest {
         return new FlashLinkStreamMetrics.VideoWindow(duration, received, rendered, lost, decodeMs, 100_000);
     }
 
+    private static void tunnelLoss() {
+        for (String sample : new String[]{"state=ready", "state=connecting",
+                "state=ready video_rx=0 audio_rx=0 control_tx=0 control_rx=0 video_bytes=0"})
+            assert FlashLinkReconnect.tunnelStatus(sample) == FlashLinkReconnect.TunnelStatus.WAIT;
+        for (String sample : new String[]{"state=timeout", "state=network",
+                "state=timeout video_rx=25 audio_rx=9 control_tx=7 control_rx=5 video_bytes=2000"})
+            assert FlashLinkReconnect.tunnelStatus(sample) == FlashLinkReconnect.TunnelStatus.LOST;
+        for (String sample : new String[]{null, "", "state=network bogus", "state=identity",
+                "state=closed", "state=revoked", "state=binding", "state=protocol", "state=unknown",
+                "state=cancelled", "state=no_response", "state=ice_no_response"})
+            assert FlashLinkReconnect.tunnelStatus(sample) == FlashLinkReconnect.TunnelStatus.STOP;
+
+        FlashLinkReconnect r = new FlashLinkReconnect();
+        assert r.recoveryElapsed(100) == -1;
+        r.interrupted(100, 65100);
+        assert r.recoveryElapsed(99) == -1;
+        assert r.recoveryElapsed(100) == 0;
+        assert r.recoveryElapsed(2100) == 2000;
+        for (String reason : new String[]{"direct_lost", "direct_degraded"}) {
+            r.interrupted(0, 65000);
+            r.playbackScope = null;
+            r.requestRelay(reason);
+            assert r.nextDelay(0) == 750;
+            r.playbackScope = new byte[]{1};
+            assert r.nextDelay(0) == 0 && r.nextDelay(64999) == -1;
+            assert r.retryRegistration(5, false) && r.nextDelay(5) == 750;
+            r.attempts++;
+            assert r.nextDelay(20) == 1500 && r.deadline == 65000;
+        }
+        r.interrupted(0, 65000);
+        r.requestRelay("relay_reconnect");
+        assert r.nextDelay(0) == 750;
+    }
+
     private static void personalRelay() {
         FlashLinkReconnect r = new FlashLinkReconnect();
         r.requestRelay("direct_lost");
@@ -106,6 +140,7 @@ public final class FlashLinkReconnectTest {
     }
 
     public static void main(String[] args) throws Exception {
+        tunnelLoss();
         personalRelay();
         registration();
         FlashLinkReconnect.PlaybackLoss wan = new FlashLinkReconnect.PlaybackLoss();

@@ -102,7 +102,8 @@ public final class FlashLinkAudioControlTest {
     private static void persistentHeartbeats() throws IOException {
         class Wire extends FlashLinkAudioControl.LiveWire {
             String negotiated = ALPN, response = "READY OK";
-            int opens, sends;
+            int opens, sends, rejections;
+            void rejected() { rejections++; }
             boolean owner = true, open;
             boolean active() { return owner; }
             String open(boolean offer) throws IOException {
@@ -136,7 +137,7 @@ public final class FlashLinkAudioControlTest {
             assert live.restricted && wire.isPersistent() && wire.opens == 1 && wire.sends == 2;
             wire.response = null;
             wire.rejects(beat);
-            assert wire.sends == 3 && wire.opens == 1 && !wire.isClosed();
+            assert wire.sends == 3 && wire.opens == 1 && !wire.isClosed() && wire.rejections == 0;
             wire.response = "READY OK";
             assert wire.send(beat).equals("READY OK") && wire.opens == 2;
             wire.response = null;
@@ -147,12 +148,12 @@ public final class FlashLinkAudioControlTest {
             assert wire.sends == 5 && wire.isClosed();
         }
         wire.rejects(beat);
-        assert wire.opens == 3;
+        assert wire.opens == 3 && wire.rejections == 1;
 
         Wire refused = new Wire();
         refused.response = "NO";
         refused.rejects(beat);
-        assert refused.isClosed() && refused.sends == 1;
+        assert refused.isClosed() && refused.sends == 1 && refused.rejections == 1;
 
         for (String invalid : new String[]{"FLASHLINK_PRIVACY/1 query", "FLASHLINK_STREAM/2 4 8 live both sync 35 1",
                 "FLASHLINK_STREAM/3 4 9 end both sync 35 1", beat + "\n" + beat}) {
@@ -192,7 +193,7 @@ public final class FlashLinkAudioControlTest {
             assert channel.isClosed();
             channel.negotiated = "";
             channel.rejects(beat);
-            assert channel.opens == 1 && channel.sends == 0;
+            assert channel.opens == 1 && channel.sends == 0 && channel.rejections == 1;
         }
         Wire old = new Wire();
         old.negotiated = "";

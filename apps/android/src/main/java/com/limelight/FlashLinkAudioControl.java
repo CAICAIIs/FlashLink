@@ -27,6 +27,7 @@ final class FlashLinkAudioControl {
         abstract String open(boolean offer) throws IOException;
         abstract String report(String message) throws IOException;
         abstract void disconnect();
+        abstract void rejected();
 
         boolean isPersistent() { return connected && state == State.PERSISTENT; }
         boolean isClosed() { return state == State.CLOSED; }
@@ -54,12 +55,14 @@ final class FlashLinkAudioControl {
                 if (state == State.LEGACY) return line;
                 if (!line.matches("(READY|RESTRICTED) (OK|NO|AUDIO_ROUTE_IN_USE)")) {
                     state = State.CLOSED;
+                    rejected();
                     throw new IOException("Invalid live heartbeat response");
                 }
                 keep = true;
                 return line;
             } catch (SSLHandshakeException | SSLPeerUnverifiedException rejected) {
                 state = State.CLOSED;
+                rejected();
                 throw rejected;
             } finally {
                 if (!keep) {

@@ -17,9 +17,28 @@ final class FlashLinkReconnect {
     private int locateRetries;
     private boolean waitingForRegistration;
     private String relayReason;
+    private long interruptedAt;
     byte[] playbackScope;
     long deadline;
     int attempts;
+
+    enum TunnelStatus { WAIT, LOST, STOP }
+
+    // Called only after the signed QUIC tunnel reached READY. The JNI
+    // status snapshot can temporarily be busy. Missing video alone is
+    // never proof of network loss or permission to reconnect.
+    static TunnelStatus tunnelStatus(String stats) {
+        switch (FlashLinkQuicExperiment.safeStats(stats).split(" ", 2)[0]) {
+            case "state=ready":
+            case "state=connecting":
+                return TunnelStatus.WAIT;
+            case "state=network":
+            case "state=timeout":
+                return TunnelStatus.LOST;
+            default:
+                return TunnelStatus.STOP;
+        }
+    }
 
     // One controller per player. Require sustained network frame loss, not
     // just a stale "poor" edge, a slow local decoder or a short IDR burst.
@@ -69,11 +88,18 @@ final class FlashLinkReconnect {
     }
 
     void interrupted(long now, long previousDeadline) {
+        interruptedAt = now;
         deadline = previousDeadline > 0 ? previousDeadline : now + WINDOW_MS;
         relayReason = null;
         attempts = 0;
         locateRetries = 0;
         waitingForRegistration = false;
+    }
+
+    // The same elapsed clock spans player teardown, retries and presentation.
+    // A player restored after process death may lack the original observation.
+    long recoveryElapsed(long now) {
+        return interruptedAt > 0 && now >= interruptedAt ? now - interruptedAt : -1;
     }
 
     // Retain only a digest in saved instance state, never the TURN credentials.
@@ -143,7 +169,13 @@ final class FlashLinkReconnect {
 
     long nextDelay(long now) {
         long delay = DELAYS_MS[Math.min(attempts, DELAYS_MS.length - 1)];
-        return now + delay < deadline ? delay : -1;
+        if (now + delay >= deadline) return -1;
+        // A new personal TURN room has its own socket. There is no need
+        // to wait for the direct endpoint to re-register. Keep backoff for
+        // repeated failures and registration misses.
+        if (attempts == 0 && !waitingForRegistration && playbackScope != null
+                && ("direct_lost".equals(relayReason) || "direct_degraded".equals(relayReason))) return 0;
+        return delay;
     }
 
     // The core reports a truncated RTSP response as ECONNRESET (104). A generic

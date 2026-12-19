@@ -218,6 +218,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     String path = turn != null && !mixed.equals("direct") ? "personal_turn"
                             : ice ? "ice_direct" : "direct_udp";
                     check(path.equals(FlashLinkWanRoute.quicPlaybackPath(id)) && FlashLinkQuicTunnel.create() == 0);
+                    FlashLinkWanRoute.rejectLiveChannel("stale");
+                    check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT);
                     check(FlashLinkWanRoute.maySwitchLive(id) == mixed.equals("direct"));
                     check(FlashLinkWanRoute.quicPlaybackPath("stale") == null);
                     check(FlashLinkWanRoute.playbackRecovery("stale") == FlashLinkWanRoute.Recovery.STOP);
@@ -236,6 +238,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     int capability = FlashLinkPrivacyLease.audioCapability(getTargetContext(), address.address,
                             base, host.getEncoded());
                     check(capability >= 1);
+                    if (mixed.equals("ice_no_response")) timing += briefOutage(id, base);
                     String samples = timing + " packet_size=" + size + traffic(base, videoSize, packets);
                     if (live != null) samples += heartbeats(live);
                     stage = "counters";
@@ -244,6 +247,14 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             + " audio_rx=100 control_tx=100 control_rx=100 video_bytes=" + 100 * packets * videoSize));
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
+                    check(!diagnostic.contains("recovery_first_frame_ms="));
+                    Matcher recovered = Pattern.compile("(?m) recovery_tunnel_ms=([0-9]+)$").matcher(diagnostic);
+                    boolean recovering = mixed.equals("direct_lost") || mixed.equals("direct_degraded");
+                    check(recovered.find() == recovering);
+                    if (recovering) {
+                        check(Long.parseLong(recovered.group(1)) > 0);
+                        samples += " recovery_tunnel_ms=" + recovered.group(1);
+                    }
                     if (turn != null) check(diagnostic.contains("relay_required") == path.equals("personal_turn")
                             && !diagnostic.contains(turn.username) && !diagnostic.contains(turn.password)
                             && !diagnostic.contains(turn.host));
@@ -281,6 +292,16 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                                 && Integer.parseInt(metrics.group(3)) >= videoSize + 1);
                         samples += " " + metrics.group(1);
                     }
+                    // A rejected live channel must veto an otherwise healthy
+                    // optional direct room, even before the host withdraws it.
+                    if (mixed.equals("direct")) {
+                        stage = "live-rejection";
+                        FlashLinkWanRoute.rejectLiveChannel(id);
+                        check(!FlashLinkWanRoute.maySwitchLive(id));
+                        check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.STOP);
+                        check(FlashLinkWanRoute.playbackRecovery(id) == FlashLinkWanRoute.Recovery.STOP);
+                        samples += " live_rejected=1";
+                    }
                     stage = "revoke";
                     Bundle ready = new Bundle();
                     ready.putString("echo", stats + " sidecar=" + capability + " ready_ms=" + readyMs
@@ -288,9 +309,14 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     revokeStart = SystemClock.elapsedRealtime();
                     sendStatus(1, ready);
                     long end = revokeStart + 25000;
-                    while (!route.quicTerminal() && SystemClock.elapsedRealtime() < end) SystemClock.sleep(100);
+                    // Always check the native revocation independently of the
+                    // Java-side rejection injected in the direct scenario.
+                    while (SystemClock.elapsedRealtime() < end
+                            && (FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT
+                            || !route.quicStats().startsWith("state=revoked"))) SystemClock.sleep(100);
                     stage = "revoke " + route.quicStats();
-                    check(route.quicStats().startsWith("state=revoked")
+                    check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.STOP
+                            && route.quicStats().startsWith("state=revoked")
                             && FlashLinkWanRoute.playbackRecovery(id) == FlashLinkWanRoute.Recovery.STOP);
                     check(!route.canStartPlayback() && FlashLinkWanRoute.quicPlaybackPacketSize(id) == 0);
                     revokeEnd = SystemClock.elapsedRealtime();
@@ -326,6 +352,36 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         }
     }
 
+    // Hold an existing reliable stream open across a two-second bidirectional
+    // network outage. Subsequent TCP and media probes must use the same room.
+    private String briefOutage(String id, int base) throws Exception {
+        stage = "outage-prepare";
+        try (Socket echo = new Socket()) {
+            echo.connect(new InetSocketAddress("127.0.0.1", base + 21), 3000);
+            echo.setSoTimeout(5000);
+            echo.getOutputStream().write(1);
+            check(echo.getInputStream().read() == 1);
+            stage = "outage-arm";
+            try (Socket arm = new Socket()) {
+                arm.connect(new InetSocketAddress("10.0.2.2", Integer.parseInt(args.getString("secretPort"))), 3000);
+                arm.setSoTimeout(3000);
+                check(arm.getInputStream().read() == '1');
+                arm.getOutputStream().write('1');
+            }
+            stage = "outage-resume";
+            long start = SystemClock.elapsedRealtime();
+            echo.getOutputStream().write(2);
+            while (SystemClock.elapsedRealtime() - start < 1800) {
+                check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT);
+                check(echo.getInputStream().available() == 0);
+                SystemClock.sleep(50);
+            }
+            check(echo.getInputStream().read() == 2);
+            check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT);
+            return " outage_echo_ms=" + (SystemClock.elapsedRealtime() - start);
+        }
+    }
+
     // Exercise the handoff at the player's recovery boundary. For direct_lost
     // the old host actually disappears. For direct_degraded inject eight
     // synthetic video windows into the actual detector, without decoding.
@@ -345,9 +401,10 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 Bundle cut = new Bundle();
                 cut.putString("cut", "direct");
                 sendStatus(1, cut);
-                while (route.canStartPlayback() && SystemClock.elapsedRealtime() - interrupted < 25000)
+                while (FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT
+                        && SystemClock.elapsedRealtime() - interrupted < 12000)
                     SystemClock.sleep(50);
-                check(!route.canStartPlayback());
+                check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.LOST);
             } else {
                 FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
                 FlashLinkStreamMetrics.VideoWindow sample = new FlashLinkStreamMetrics.VideoWindow(
@@ -357,6 +414,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             FlashLinkWanRoute.maySwitchLive(id)) == (i == 8));
             }
             check("direct_lost".equals(FlashLinkWanRoute.playbackRecovery(id).reason));
+            check(FlashLinkWanRoute.finishForRecovery(id) == FlashLinkWanRoute.Recovery.PERSONAL);
+            check(!FlashLinkWanRoute.ownsPlayback(id));
         } finally {
             FlashLinkWanRoute.endPlayback(id);
         }

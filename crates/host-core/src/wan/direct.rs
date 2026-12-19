@@ -156,7 +156,7 @@ impl Endpoint {
             tuning: TransportTuning {
                 host_loopback_source: WAN_SOURCE,
                 require_host_loopback_source: true,
-                ..Default::default()
+                ..TransportTuning::paired_streaming()
             },
         };
         let (permit, authorized) = watch::channel(true);
@@ -208,7 +208,7 @@ impl Reservation {
         let _ = sock.set_recv_buffer_size(tuning.loopback_udp_buf_size);
         let _ = sock.set_send_buffer_size(tuning.loopback_udp_buf_size);
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(flashlink_wan_tunnel::runtime_worker_threads(2))
             .thread_name("FlashLink QUIC")
             .enable_all()
             .build()?;

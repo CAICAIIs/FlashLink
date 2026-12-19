@@ -32,6 +32,14 @@
 - 手机记录 `ice_mapping` 和 `ice_nomination_ms`。打洞静默后新房间保留 `previous_ice_mapping`。双端均不在该观测字段写入 IP、端口或原始候选。
 - 仅授权隧道就绪后才记录实际选择，例如 `quic_ready path=ice_direct transport=quic-v2 fallback=none` 或 `quic_ready path=personal_turn transport=quic-v2 fallback=ice_no_response`。选择了个人中继仍可继续使用 QUIC。
 
+## 断线检测与恢复计时
+
+已配对的固定端点、ICE 直连和个人 TURN 使用 5 秒 QUIC 空闲超时和 1 秒保活。播放开始后，Android 前台每 500 毫秒查询当前隧道状态。仅网络中断和超时进入恢复。忙锁、没有新画面、进入后台都不会单独触发切换。撤销、签名或心跳身份被拒绝时终止。用户退出和防窥退出流程优先。
+
+首次从已验证直连切至备用个人中继时，手机在原房间开始释放后立即尝试新房间，后续失败仍按原有间隔退避。诊断从播放器识别中断或决定切换开始计时。`recovery_tunnel_ms` 记录隧道重新就绪，`recovery_first_frame_ms` 只在播放器确认首帧后记录。两者均不含判断网络断开的时间。
+
+同机断线对照和短断保活见[模拟器复测](wan-fast-recovery-avd.md)。[单核调度对照](wan-probe-scheduling.md)另测了 CPU 受限时的控制和音频及时性。
+
 ## 验证与限制
 
 - [Android 模拟器与 Windows 探针实测](wan-relay-recovery-avd.md)和[逐轮记录](wan-relay-recovery-avd.csv)覆盖直连、旧桥、打洞静默、断线和注入的丢帧窗口。使用本地测试服务，不访问用户的中继。探针测量到隧道可用为止，不含完整游戏编解码、播放器重启或首帧展示时间。

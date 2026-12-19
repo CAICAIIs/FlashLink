@@ -2,7 +2,7 @@
 //! One generation-scoped Android tunnel. No Java pointer is used as a handle.
 //! Only the worker calling connect/close may wait for setup or port teardown.
 use flashlink_wan_tunnel::{
-    ClientBridge, ClientBridgeConfig, Identity, PairedSession, TunnelError,
+    ClientBridge, ClientBridgeConfig, Identity, PairedSession, TransportTuning, TunnelError,
 };
 use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
@@ -246,7 +246,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connect(
             },
             remote_addr,
             expected_host_fingerprint: read(&host_pin)?,
-            tuning: Default::default(),
+            tuning: TransportTuning::paired_streaming(),
         };
         attempt.connect(
             identity(&mut env, cert, signer)?,
@@ -461,7 +461,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
                 bind_addr: path.local_addr().map_err(|_| TunnelError::Local)?,
                 remote_addr: path.peer_addr().map_err(|_| TunnelError::Network)?,
                 expected_host_fingerprint: host,
-                tuning: Default::default(),
+                tuning: TransportTuning::paired_streaming(),
             };
             ClientBridge::connect_ice(&identity, config, path, session).await
         })

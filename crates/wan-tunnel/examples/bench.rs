@@ -7,6 +7,8 @@
 //! `--burst-factor N` multiplies the first frame each second at constant total bytes.
 //! `--frame-deadline-ms` measures complete frame delivery from source generation.
 //! `--dip-kbps N` lowers the rate during the middle third of a wan-tunnel run.
+//! `--probe-diagnostics` adds scheduling delays and QUIC route counters.
+//! `--workers N` fixes the benchmark worker count for scheduler comparisons.
 
 #[cfg(flashlink_ice_lab)]
 mod ice_lab;
@@ -16,6 +18,8 @@ mod identity;
 mod impairment;
 #[path = "bench/legacy.rs"]
 mod legacy;
+#[path = "bench/probes.rs"]
+mod probes;
 #[path = "bench/recovery.rs"]
 mod recovery;
 #[path = "bench/video.rs"]
@@ -81,6 +85,8 @@ struct BenchReport {
     client_video_received_packets: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery: Option<recovery::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_diagnostics: Option<probes::Report>,
     #[cfg(flashlink_ice_lab)]
     #[serde(flatten)]
     ice: Option<ice_lab::Measurements>,
@@ -102,6 +108,8 @@ struct Args {
     bandwidth_kbps: Option<u64>,
     dip_kbps: Option<u64>,
     dip: impairment::BandwidthDip,
+    probe_diagnostics: bool,
+    workers: Option<usize>,
 }
 
 impl Args {
@@ -142,6 +150,8 @@ fn parse_args() -> Args {
         bandwidth_kbps: None,
         dip_kbps: None,
         dip: Default::default(),
+        probe_diagnostics: false,
+        workers: None,
     };
     let mut it = env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -168,6 +178,8 @@ fn parse_args() -> Args {
             "--loss-pct" => args.loss_pct = val().parse().unwrap(),
             "--bandwidth-kbps" => args.bandwidth_kbps = Some(val().parse().unwrap()),
             "--dip-kbps" => args.dip_kbps = Some(val().parse().unwrap()),
+            "--probe-diagnostics" => args.probe_diagnostics = true,
+            "--workers" => args.workers = Some(val().parse().unwrap()),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -200,6 +212,10 @@ fn parse_args() -> Args {
     assert!(
         args.bandwidth_kbps != Some(0),
         "--bandwidth-kbps must be positive"
+    );
+    assert!(
+        args.workers.is_none_or(|n| (1..=4).contains(&n)),
+        "--workers must be in 1..=4"
     );
     if let Some(rate) = args.dip_kbps {
         assert!(
@@ -377,26 +393,33 @@ async fn probes<const SIZE: usize>(
     count: u32,
     started: Instant,
     deadline: Instant,
-) -> io::Result<Vec<Option<f64>>> {
+) -> io::Result<(Vec<Option<f64>>, probes::Timing)> {
+    let mut timing = probes::Timing::default();
     let send = async {
         let mut packet = [0u8; SIZE];
         for seq in 0..count {
-            sleep_until((started + Duration::from_millis(seq as u64 * 20)).into()).await;
+            let scheduled = probes::scheduled(seq);
+            sleep_until((started + scheduled).into()).await;
             packet[..4].copy_from_slice(&seq.to_be_bytes());
-            packet[4..12].copy_from_slice(&(started.elapsed().as_nanos() as u64).to_be_bytes());
+            let elapsed = started.elapsed();
+            timing.sent(elapsed.saturating_sub(scheduled));
+            packet[4..12].copy_from_slice(&(elapsed.as_nanos() as u64).to_be_bytes());
             socket.send(&packet).await?;
         }
         Ok(())
     };
     let mut rtts = vec![None; count as usize];
+    let mut on_time = 0;
     let recv = receive_unique(&socket, SIZE, count, deadline, |packet, now| {
         let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
         let nanos = u64::from_be_bytes(packet[4..12].try_into().unwrap());
         let rtt = (now - started).saturating_sub(Duration::from_nanos(nanos));
+        on_time += u32::from(probes::on_time(seq, now - started));
         rtts[seq as usize] = Some(rtt.as_secs_f64() * 1000.0);
     });
     tokio::try_join!(send, recv)?;
-    Ok(rtts)
+    timing.replies_within_200ms = on_time;
+    Ok((rtts, timing))
 }
 
 async fn client_socket(base: u16, route: UdpRoute) -> io::Result<UdpSocket> {
@@ -491,8 +514,8 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         return Err(io::Error::other("video source sent no packets"));
     }
     let ((received, arrivals), video_duration, max_gap) = rx??;
-    let control = ctrl??;
-    let audio = audio??;
+    let (control, control_timing) = ctrl??;
+    let (audio, audio_timing) = audio??;
     let recovery = args
         .dip_kbps
         .map(|rate| recovery::measure(args, rate, &generated, &arrivals, &control, &audio));
@@ -548,6 +571,11 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         host_video: None,
         client_video_received_packets: None,
         recovery,
+        probe_diagnostics: args.probe_diagnostics.then(|| probes::Report {
+            workers: tokio::runtime::Handle::current().metrics().num_workers(),
+            control: control_timing,
+            audio: audio_timing,
+        }),
         #[cfg(flashlink_ice_lab)]
         ice: None,
     })
@@ -555,6 +583,11 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
 
 fn record_quic(report: &mut BenchReport, host: &HostBridge, client: &ClientBridge) {
     let tel = host.telemetry();
+    let client = client.telemetry();
+    if let Some(probes) = report.probe_diagnostics.as_mut() {
+        probes.control.counters(&client.control, &tel.control);
+        probes.audio.counters(&client.audio, &tel.audio);
+    }
     if let Some(path) = tel.quic {
         report.quic_pmtu = Some(path.current_mtu);
         report.quic_max_datagram_size = Some(path.max_datagram_size);
@@ -562,12 +595,22 @@ fn record_quic(report: &mut BenchReport, host: &HostBridge, client: &ClientBridg
         report.quic_lost_packets = Some(path.lost_packets);
     }
     report.host_video = Some(tel.video);
-    report.client_video_received_packets = Some(client.telemetry().video.recv_packets);
+    report.client_video_received_packets = Some(client.video.recv_packets);
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() -> io::Result<()> {
+fn main() -> io::Result<()> {
     let args = parse_args();
+    let workers = args
+        .workers
+        .unwrap_or_else(|| flashlink_wan_tunnel::runtime_worker_threads(4));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?
+        .block_on(benchmark(args))
+}
+
+async fn benchmark(args: Args) -> io::Result<()> {
     let profile = args.network_profile();
     let host_base = find_free_base_port(44100);
     let client_base = find_free_base_port(host_base + 64);

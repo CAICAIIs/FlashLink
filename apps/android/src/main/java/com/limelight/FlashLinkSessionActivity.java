@@ -72,6 +72,8 @@ public final class FlashLinkSessionActivity extends Activity {
     private boolean resumed;
     private final FlashLinkReconnect recovery = new FlashLinkReconnect();
     private final Runnable recoveryTimeout = this::expireRecovery;
+    private final Runnable recoveryAttempt = this::startRecoveryAttempt;
+    private boolean retryOnResume;
     private boolean gameOpen;
     private boolean useIce;
     private Intent ready;
@@ -1019,7 +1021,8 @@ public final class FlashLinkSessionActivity extends Activity {
             expireRecovery();
         } else if (result == FlashLinkGame.NETWORK_LOST && data != null) {
             long deadline = data.getLongExtra(FlashLinkGame.DEADLINE, 0);
-            if (recovery.deadline != deadline) recovery.interrupted(SystemClock.elapsedRealtime(), deadline);
+            if (recovery.deadline != deadline)
+                recovery.interrupted(data.getLongExtra(FlashLinkGame.INTERRUPTED_AT, 0), deadline);
             recovery.requestRelay(data.getStringExtra(FlashLinkGame.RELAY_REASON));
             scheduleRecovery();
         } else {
@@ -1043,19 +1046,25 @@ public final class FlashLinkSessionActivity extends Activity {
         setDetail("direct_degraded".equals(recovery.relayReason()) ? "直连持续丢帧，正在切换线路"
                 : "正在重新查找已配对电脑的可用连接");
         closeButton.setText("取消重连");
+        retryOnResume = false;
+        handler.removeCallbacks(recoveryAttempt);
         handler.removeCallbacks(recoveryTimeout);
         handler.postDelayed(recoveryTimeout, recovery.deadline - now);
-        if (delay < 0) return;
-        handler.postDelayed(() -> {
-            if (stopped || !resumed) return;
-            if (SystemClock.elapsedRealtime() >= recovery.deadline) {
-                expireRecovery();
-                return;
-            }
-            recovery.attempts++;
-            Log.i(FlashLinkGame.LOG, "RETRY_ATTEMPT");
-            new Thread(this::connect, "FlashLink reconnect").start();
-        }, delay);
+        if (delay >= 0) handler.postDelayed(recoveryAttempt, delay);
+    }
+
+    private void startRecoveryAttempt() {
+        if (stopped || isFinishing() || gameOpen) return;
+        // An immediate relay handoff can arrive before onResume.
+        retryOnResume = !resumed;
+        if (retryOnResume) return;
+        if (SystemClock.elapsedRealtime() >= recovery.deadline) {
+            expireRecovery();
+            return;
+        }
+        recovery.attempts++;
+        Log.i(FlashLinkGame.LOG, "RETRY_ATTEMPT");
+        new Thread(this::connect, "FlashLink reconnect").start();
     }
 
     private void expireRecovery() {
@@ -1107,6 +1116,7 @@ public final class FlashLinkSessionActivity extends Activity {
         if (rendererProbe != null) rendererProbe.onResume();
         resumed = true;
         applyMotion();
+        if (retryOnResume) startRecoveryAttempt();
         openIfResumed();
     }
     @Override protected void onPause() {

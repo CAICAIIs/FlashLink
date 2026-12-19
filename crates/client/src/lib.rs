@@ -10,6 +10,9 @@ use std::sync::Mutex;
 #[cfg(target_os = "android")]
 mod quic;
 
+#[cfg(any(test, all(target_os = "android", target_arch = "x86_64")))]
+mod android_alloc;
+
 const INVALID: i64 = -1;
 const BUSY: i64 = -2;
 const UNAVAILABLE: i64 = -3;

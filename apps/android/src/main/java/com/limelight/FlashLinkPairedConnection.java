@@ -117,6 +117,10 @@ final class FlashLinkPairedConnection {
                     && FlashLinkWanRoute.ownsQuicChannel(room, base);
         }
 
+        @Override void rejected() {
+            FlashLinkWanRoute.rejectLiveChannel(room);
+        }
+
         @Override String open(boolean offer) throws IOException {
             stream = connect(tls, host, base, null, offer);
             return Build.VERSION.SDK_INT >= 29 ? stream.getApplicationProtocol() : null;

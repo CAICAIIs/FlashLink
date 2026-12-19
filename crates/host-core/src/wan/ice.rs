@@ -108,7 +108,7 @@ impl Endpoint {
             .map_err(|_| TunnelError::Local)?;
         let sidecar_port = listener.port().map_err(|_| TunnelError::Local)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(flashlink_wan_tunnel::runtime_worker_threads(2))
             .thread_name("FlashLink ICE")
             .enable_all()
             .build()
@@ -177,7 +177,7 @@ impl Endpoint {
                     tuning: TransportTuning {
                         host_loopback_source: direct::WAN_SOURCE,
                         require_host_loopback_source: true,
-                        ..Default::default()
+                        ..TransportTuning::paired_streaming()
                     },
                 };
                 HostBridge::start_ice(

@@ -17,6 +17,7 @@ pub mod ice_agent;
 pub use flashlink_wan_signaling::ice as ice_signaling;
 mod pacing;
 pub mod protocol;
+mod runtime;
 pub mod telemetry;
 #[cfg(windows)]
 mod timer;
@@ -31,4 +32,5 @@ pub use protocol::{
     validate_base_port, Priority, TcpRoute, UdpRoute, ALPN, MAX_BASE_PORT, MAX_TCP_FLOWS,
     MAX_UDP_DATAGRAM, MIN_BASE_PORT, WIRE_VERSION,
 };
+pub use runtime::runtime_worker_threads;
 pub use telemetry::{QuicSnapshot, RouteSnapshot, Telemetry, TelemetrySnapshot};

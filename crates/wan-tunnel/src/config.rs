@@ -86,6 +86,18 @@ impl Default for TransportTuning {
 }
 
 impl TransportTuning {
+    /// Paired streaming peers need a prompt transport failure even when
+    /// the decoder has stopped producing samples. QUIC's idle timer is
+    /// negotiated with the peer and reset by authenticated traffic. A ping
+    /// can extend the silent interval by one keep-alive period.
+    pub fn paired_streaming() -> Self {
+        Self {
+            max_idle_timeout: Duration::from_secs(5),
+            keep_alive_interval: Duration::from_secs(1),
+            ..Self::default()
+        }
+    }
+
     pub fn build_quinn_transport(&self) -> io::Result<Arc<TransportConfig>> {
         self.quinn_transport().map(Arc::new)
     }

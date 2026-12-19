@@ -104,6 +104,8 @@ fn late_arrivals_remain_in_their_original_phase_and_losses_are_counted() {
         bandwidth_kbps: Some(50_000),
         dip_kbps: Some(28_000),
         dip: Default::default(),
+        probe_diagnostics: false,
+        workers: None,
     };
     let origin = Instant::now();
     let generated = vec![origin; 6 * FPS as usize];
