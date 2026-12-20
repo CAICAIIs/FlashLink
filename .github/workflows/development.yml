@@ -180,6 +180,7 @@ jobs:
           cmake --build "$FLASHLINK_ICE_NATIVE_DIR" --target ice_lab test_ice_relay
           "$FLASHLINK_ICE_NATIVE_DIR/test_ice_relay"
           cargo test --locked -p flashlink-wan-tunnel --features native-ice --test ice_binding
+          cargo test --locked -p flashlink-client --features native-ice --test inprocess_quic
           cargo test --locked -p flashlink-host-core --features native-ice --lib wan::
           cargo check --locked -p flashlink-host-core --features native-ice --example quic_probe
 

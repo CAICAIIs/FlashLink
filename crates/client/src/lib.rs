@@ -2,6 +2,7 @@
 //! decoded stream: the Moonlight activity also handles pairing and app selection.
 pub mod discovery;
 pub mod pairing;
+pub mod quic_tunnel;
 mod resolver;
 pub mod session;
 pub mod transport;

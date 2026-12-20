@@ -12,10 +12,16 @@ native-ice = ["flashlink-wan-tunnel/native-ice"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+flashlink-wan-signaling = { path = "../wan-signaling" }
+flashlink-wan-tunnel = { path = "../wan-tunnel" }
 sha2 = "0.10.9"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+rsa = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-flashlink-wan-tunnel = { path = "../wan-tunnel" }
 jni = { version = "0.21.1", default-features = false }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
