@@ -12,11 +12,12 @@ import java.util.LinkedHashMap;
 /** Per-pair local policy. Only debug builds accept a forced comparison. */
 final class FlashLinkQuicExperiment {
     static final String DISCOVER = "auto";
-    private enum Mode { DIRECT, BRIDGE, ICE, TURN }
+    private enum Mode { DIRECT, BRIDGE, ICE, TURN, FALLBACK_TURN }
 
     final InetSocketAddress endpoint; // only direct UDP uses a preconfigured destination
     final boolean automatic;
     final boolean ice;
+    private final boolean fallbackTurn;
     final FlashLinkQuicDescription.Wire wire;
 
     static boolean supportsIce() {
@@ -34,7 +35,8 @@ final class FlashLinkQuicExperiment {
     private FlashLinkQuicExperiment(Mode mode, InetSocketAddress endpoint, boolean automatic) {
         this.endpoint = endpoint;
         this.automatic = automatic;
-        wire = mode == Mode.TURN ? FlashLinkQuicDescription.Wire.TURN
+        fallbackTurn = mode == Mode.FALLBACK_TURN;
+        wire = mode == Mode.TURN || fallbackTurn ? FlashLinkQuicDescription.Wire.TURN
                 : mode == Mode.ICE ? FlashLinkQuicDescription.Wire.ICE : FlashLinkQuicDescription.Wire.DIRECT;
         ice = wire != FlashLinkQuicDescription.Wire.DIRECT;
     }
@@ -117,7 +119,13 @@ final class FlashLinkQuicExperiment {
 
     FlashLinkQuicExperiment personalRelay(FlashLinkTurn turn) {
         if (!mixed(turn)) throw new IllegalArgumentException("No optional personal TURN");
-        return new FlashLinkQuicExperiment(Mode.TURN, null, true);
+        return new FlashLinkQuicExperiment(Mode.FALLBACK_TURN, null, true);
+    }
+
+    // A fallback can require TURN for this attempt even though the saved
+    // preference remains automatic. Keep that choice across interruptions.
+    boolean recoverOnPersonalRelay(FlashLinkTurn turn) {
+        return fallbackTurn || mixed(turn);
     }
 
     boolean mayRelay(String error, FlashLinkTurn turn, boolean closed, long now, long deadline) {

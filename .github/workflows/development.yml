@@ -69,14 +69,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Test Android controls and streaming settings on the JVM
+      - name: Test Android sessions, controls and streaming settings on the JVM
         run: |
+          cargo build --locked -p flashlink-client
           classes="$RUNNER_TEMP/android-tests"
           mkdir -p "$classes"
           tests=(apps/android/src/test/java/com/limelight/*Test.java)
           javac --release 17 -encoding UTF-8 -sourcepath apps/android/src/main/java -d "$classes" "${tests[@]}"
           for test in "${tests[@]}"; do
-            java -ea -cp "$classes" "com.limelight.$(basename "$test" .java)"
+            java -ea -Xcheck:jni -Djava.library.path="${CARGO_TARGET_DIR:-target}/debug" \
+              -cp "$classes" "com.limelight.$(basename "$test" .java)"
           done
       - name: Test Android decoder frame pacing and JNI buffer lifetime on the JVM
         run: |

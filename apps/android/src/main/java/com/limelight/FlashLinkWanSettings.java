@@ -9,6 +9,9 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.ResultReceiver;
+import android.util.Log;
 import android.content.SharedPreferences;
 import android.text.InputType;
 import android.text.InputFilter;
@@ -21,8 +24,12 @@ import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.Toast;
 
+import com.limelight.computers.ComputerDatabaseManager;
+import com.limelight.nvstream.http.ComputerDetails;
+
 final class FlashLinkWanSettings {
     static final String ROUTE = "dev.flashlink.connectionRoute";
+    private static final String UPDATE_ADDRESS = "dev.flashlink.updateAddress";
     private static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences("flashlink-wan-routes", Context.MODE_PRIVATE);
     }
@@ -53,6 +60,27 @@ final class FlashLinkWanSettings {
         FlashLinkQuicExperiment.cooldown.reset(id);
     }
 
+    // The callback belongs to this Intent only. The player need not retain
+    // the connection Activity or carry the pairing record across JNI.
+    static void deferAddressUpdate(Context app, Intent game, ComputerDetails verified) {
+        game.putExtra(UPDATE_ADDRESS, new ResultReceiver(null) {
+            @Override protected void onReceiveResult(int code, Bundle data) {
+                long request = data.getLong("request"), attempt = data.getLong("attempt");
+                new Thread(() -> {
+                    ComputerDatabaseManager db = null;
+                    try {
+                        db = new ComputerDatabaseManager(app);
+                        db.updatePairedAddresses(verified, () -> FlashLinkSession.active(request, attempt));
+                    } catch (android.database.sqlite.SQLiteException unavailable) {
+                        Log.w(FlashLinkGame.LOG, "Paired address storage unavailable");
+                    } finally {
+                        if (db != null) db.close();
+                    }
+                }, "FlashLink paired address").start();
+            }
+        });
+    }
+
     static void record(Context context, Intent game) {
         String id = game.getStringExtra(FlashLinkActivity.ID);
         String route = game.getStringExtra(ROUTE);
@@ -61,6 +89,13 @@ final class FlashLinkWanSettings {
         String endpoint = game.hasExtra(FlashLinkGame.WAN_BRIDGE) ? "" :
                 game.getStringExtra(Game.EXTRA_HOST) + ":" + game.getIntExtra(Game.EXTRA_PORT, 0);
         prefs(context).edit().putString("last-" + id, route).putString("endpoint-" + id, endpoint).apply();
+        ResultReceiver update = game.getParcelableExtra(UPDATE_ADDRESS);
+        if (update != null) {
+            Bundle data = new Bundle();
+            data.putLong("request", FlashLinkActivity.requestOf(game));
+            data.putLong("attempt", game.getLongExtra(FlashLinkGame.ATTEMPT, 0));
+            update.send(0, data);
+        }
     }
 
     static void copyDiagnostic(Context context, String id) {

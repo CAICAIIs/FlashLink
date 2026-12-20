@@ -13,7 +13,9 @@ flowchart LR
     Player["Moonlight 原生播放器"]
     UI <-->|Dart FFI| Core
     UI <-->|MethodChannel| Native
+    Native <-->|JNI 准入与重试| Core
     Native -->|启动 Desktop| Player
+    Player -->|建流、首帧与停止事件| Core
   end
   subgraph Windows["Windows · 当前用户会话"]
     Host["Rust 主机窗口与授权"]
@@ -45,7 +47,13 @@ flowchart LR
 
 Flutter 呈现手机设备列表及平板的列表／详情双栏。串流打开后由 Android 原生播放器管理覆盖在画面上的鼠标和工具面板。播放器将分时段的接收帧、提交至 Surface 的帧以及丢帧写入诊断计数。[原生播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)
 
-Android 根据媒体中断回调发起重连，使用单调时钟计时。直接访问电脑地址的会话限时 15 秒，经过跨网桥的会话限时 65 秒。主动断开不触发重连。恢复期间若 `locate` 返回 404，客户端按原退避间隔最多再查 8 次，不延长截止时间。每次都重新读取配对、身份、信令和路由配置，与原会话核对后签名发起查询。首次连接的 404、明确拒绝、证书或签名失败立即终止。[重连策略](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java) · [签名查询](../apps/android/src/main/java/com/limelight/FlashLinkWanRoute.java)
+Android 沿用 Dart 通过 C ABI 申请的连接编号。每次启动原生播放器前，[JNI 适配器](../crates/client/src/android_session.rs)在该请求下分配一次播放编号。换路前先停止旧播放器并交还通道，只有匹配的结果能释放当前编号。进程重启后旧编号失效，用户可从设备列表重新连接。Android 继续管理网络绑定、凭据、授权交互、通道和 Activity 生命周期。JNI 只传编号、状态和单调时间，音视频保留在原生管线。
+
+[C 核心](../engines/client-core/src/Connection.c)派发异步断流通知时保存监听器编号和控制链路中断标记。[Android 播放器](../engines/android-player/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java)只把通知交给匹配的监听器。这样旧连接的错误不会误投给新播放器，也能区分返回相同错误码的 ENet 断开和本地内存分配失败。
+
+Windows 和 Android 共用[播放状态转换](../crates/client/src/session.rs)和[失败处理规则](../crates/client/src/transport.rs)。首次授权成功即保存身份。Android 收到 MediaCodec 首帧呈现通知后，按实际渲染时间判断是否超时。确认成功后才记录路径并解除恢复超时。更新已有配对的地址时，在同一写事务内核对设备、证书和播放编号。首帧前遇到传输故障且有可用的个人中继时，可单独尝试一次中继。主动退出、本地解码错误、身份不符和授权撤销都不会自动换路。
+
+画面出现后发生网络中断，直接地址的恢复窗口为 15 秒，桥接为 65 秒。Android 用 `elapsedRealtime` 计入播放器退出和后台等待的时间。连续播放满 15 秒后再次断网，才开启新窗口。常规退避为 750 毫秒、1.5 秒、3 秒，之后每次 4 秒。Android 在直连失效或持续丢帧后可立即切换到可用的个人中继。恢复期间若 `locate` 返回 404，客户端最多再查 8 次，不延长截止时间。每次都重新读取配对、身份、信令和路由配置，与原会话核对后签名发起查询。首次连接的 404、明确拒绝、证书或签名失败立即终止。[Android 重连](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java) · [签名查询](../apps/android/src/main/java/com/limelight/FlashLinkWanRoute.java) · [JNI 场景测试](../apps/android/src/test/java/com/limelight/FlashLinkSessionTest.java)
 
 Windows 与 Android 会优先尝试当前网络可达性较高的地址，最近成功显示首帧的地址只参与已有候选排序。Windows 针对已配对电脑的发现请求收到匹配回复后立即开始验证。两端仍需核验主机证书、设备标识和配对状态。视频接收线程从开始轮询起给首个完整关键帧 10 秒，零散分片不会重新计时。[视频接收](../engines/client-core/src/VideoStream.c)
 

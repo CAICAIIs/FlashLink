@@ -402,6 +402,11 @@ typedef void(*ConnListenerConnectionTerminated)(int errorCode);
 // error (or -1 for a disconnect), which by itself does not identify the cause.
 bool LiWasControlStreamLost(void);
 
+// Optional listener tag. Set it before LiStartConnection, while no connection
+// is running. A detached termination callback can outlive that connection.
+void LiSetTerminationTag(uint64_t tag);
+uint64_t LiGetTerminationTag(void); // Returns 0 outside the callback.
+
 // This error code is passed to ConnListenerConnectionTerminated() when the stream
 // is being gracefully terminated by the host. It usually means the app on the host
 // PC has exited.

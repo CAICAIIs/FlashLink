@@ -80,6 +80,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private int quicBase;
     private volatile String quicPath;
     private boolean optionalRelay;
+    private boolean unusedRelay;
     private boolean liveRejected;
     private String iceMapping;
     private Process child;
@@ -172,9 +173,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     // Take one native status snapshot. A terminal state must never be
     // mistaken for an ordinary interruption with no relay preference.
     static synchronized Recovery playbackRecovery(String id) {
-        // LAN has no room. A fresh Android process also has no live
-        // tunnel, so a restored player must renegotiate from scratch.
-        if (id == null || playing == null) return Recovery.RETRY;
+        if (id == null) return Recovery.RETRY;
         if (!ownsPlayback(id) || playing.closed || playing.liveRejected || playing.quicTerminal())
             return Recovery.STOP;
         if (!playing.optionalRelay) return Recovery.RETRY;
@@ -198,7 +197,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     // room's shutdown job before the parent can open its replacement.
     static synchronized Recovery finishForRecovery(String id) {
         Recovery action = playbackRecovery(id);
-        if (action == Recovery.PERSONAL) endPlayback(id);
+        endPlayback(id);
         return action;
     }
 
@@ -487,8 +486,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     if (elapsed >= 0) diagnostic.mark("ice_nomination_ms=" + elapsed);
                 }
                 quicBase = pair.base;
-                optionalRelay = policy.mixed(turn) || (relay && turn != null && !turn.relayOnly);
+                optionalRelay = policy.recoverOnPersonalRelay(turn);
                 quicPath = FlashLinkQuicExperiment.readyPath(status, policy.wire.path);
+                if (relay && !FlashLinkQuicDescription.Wire.TURN.path.equals(quicPath))
+                    throw new Rejected("实际连接路径与要求的个人中继不符，已停止连接。", null);
+                unusedRelay = optionalRelay && FlashLinkQuicDescription.Wire.ICE.path.equals(quicPath);
                 selectedRoute = "personal_turn".equals(quicPath) ? "QUIC 个人中继" : "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=" + fallback);
                 markRecovery("recovery_tunnel_ms");
@@ -619,6 +621,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         checkOpen();
         selectedRoute = FlashLinkWanProbe.routeLabel(selected);
+        unusedRelay = turn != null && !turn.relayOnly && !"relay".equals(selected);
         progress.onRouteSelected(selected);
         emitProgress.accept(progress.detailText());
         diagnostic.mark(selection.readyEvent(selected, fallback));
@@ -627,6 +630,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     String selectedRoute() { return selectedRoute; }
+    boolean hasUnusedRelay() { return unusedRelay; }
 
     private FlashLinkTurn personalTurn(JSONObject location, FlashLinkTurn saved) throws Failure {
         if (saved == null) return null;

@@ -45,7 +45,7 @@ public final class FlashLinkSignalSettingsTest extends Instrumentation {
             FlashLinkTurn privateTurn = FlashLinkTurn.fromInput("relay.example", "user", "private-password", true);
             FlashLinkTurnStore.save(app, host, privateTurn, false);
             check(FlashLinkTurnStore.active(reopened, host) == null);
-            check(FlashLinkWanProbe.tryKnownAddresses(false, FlashLinkTurnStore.active(reopened, host)));
+            check(FlashLinkWanProbe.allowsRoute("direct", FlashLinkTurnStore.active(reopened, host)));
             check(FlashLinkTurnStore.load(reopened, host).relayOnly);
             check(FlashLinkSignalStore.custom(app, host));
             FlashLinkTurnStore.save(app, host, privateTurn, true);

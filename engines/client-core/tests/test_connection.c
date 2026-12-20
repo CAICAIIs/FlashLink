@@ -66,10 +66,12 @@ static int serviceSend(void) {
 
 static int reportedCode;
 static bool reportedLoss;
+static uint64_t reportedTag;
 
 static void onTermination(int code) {
     reportedCode = code;
     reportedLoss = LiWasControlStreamLost();
+    reportedTag = LiGetTerminationTag();
 }
 
 static void deliverNotification(void) {
@@ -92,6 +94,17 @@ int main(void) {
     originalTerminationCallback = onTermination;
     ListenerCallbacks.connectionTerminated = ClInternalConnectionTerminated;
     assert(PltCreateMutex(&enetMutex) == 0);
+
+    // A detached callback queued by A must still identify A after B has
+    // registered the same static JNI function for another player.
+    LiSetTerminationTag(0x100000001ULL);
+    notifyControlStreamLoss(-1);
+    LiSetTerminationTag(0x200000001ULL);
+    checkNotification(-1, true);
+    assert(reportedTag == 0x100000001ULL && LiGetTerminationTag() == 0);
+    ListenerCallbacks.connectionTerminated(-1);
+    checkNotification(-1, false);
+    assert(reportedTag == 0x200000001ULL && LiGetTerminationTag() == 0);
 
     const int errors[] = {10054, 10060, -1, 0};
     for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {

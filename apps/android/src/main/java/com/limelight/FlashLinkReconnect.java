@@ -9,9 +9,6 @@ import java.security.NoSuchAlgorithmException;
 
 /** Uses Android monotonic elapsed time for one interrupted foreground session. */
 final class FlashLinkReconnect {
-    static final long WINDOW_MS = 15_000;
-    static final long WAN_WINDOW_MS = 65_000;
-    private static final long[] DELAYS_MS = {750, 1500, 3000, 4000};
     // Allow several 9 s registration polls while leaving time for ICE in the WAN window.
     private static final int MAX_LOCATE_RETRIES = 8;
     private int locateRetries;
@@ -43,6 +40,7 @@ final class FlashLinkReconnect {
     // One controller per player. Require sustained network frame loss, not
     // just a stale "poor" edge, a slow local decoder or a short IDR burst.
     static final class RelayHealth {
+        static final long MIN_PLAYBACK_MS = 15_000;
         private int windows;
         private long lastAt, since;
 
@@ -69,14 +67,8 @@ final class FlashLinkReconnect {
     static final class PlaybackLoss {
         private long deadline;
 
-        void record(long now, long startedAt, long previousDeadline) {
-            record(now, startedAt, previousDeadline, false);
-        }
-
-        void record(long now, long startedAt, long previousDeadline, boolean wan) {
-            if (deadline != 0) return;
-            boolean stable = startedAt > 0 && now - startedAt >= WINDOW_MS;
-            deadline = previousDeadline == 0 || stable ? now + (wan ? WAN_WINDOW_MS : WINDOW_MS) : previousDeadline;
+        void record(long recoveryDeadline) {
+            if (deadline == 0) deadline = recoveryDeadline;
         }
 
         long takeDeadline(boolean resumed) {
@@ -87,9 +79,9 @@ final class FlashLinkReconnect {
         }
     }
 
-    void interrupted(long now, long previousDeadline) {
+    void interrupted(long now, long recoveryDeadline) {
         interruptedAt = now;
-        deadline = previousDeadline > 0 ? previousDeadline : now + WINDOW_MS;
+        deadline = recoveryDeadline;
         relayReason = null;
         attempts = 0;
         locateRetries = 0;
@@ -97,7 +89,6 @@ final class FlashLinkReconnect {
     }
 
     // The same elapsed clock spans player teardown, retries and presentation.
-    // A player restored after process death may lack the original observation.
     long recoveryElapsed(long now) {
         return interruptedAt > 0 && now >= interruptedAt ? now - interruptedAt : -1;
     }
@@ -168,14 +159,12 @@ final class FlashLinkReconnect {
     void located() { waitingForRegistration = false; }
 
     long nextDelay(long now) {
-        long delay = DELAYS_MS[Math.min(attempts, DELAYS_MS.length - 1)];
-        if (now + delay >= deadline) return -1;
         // A new personal TURN room has its own socket. There is no need
         // to wait for the direct endpoint to re-register. Keep backoff for
         // repeated failures and registration misses.
-        if (attempts == 0 && !waitingForRegistration && playbackScope != null
-                && ("direct_lost".equals(relayReason) || "direct_degraded".equals(relayReason))) return 0;
-        return delay;
+        boolean immediate = !waitingForRegistration && playbackScope != null
+                && ("direct_lost".equals(relayReason) || "direct_degraded".equals(relayReason));
+        return FlashLinkSession.retryDelay(attempts, deadline - now, immediate);
     }
 
     // The core reports a truncated RTSP response as ECONNRESET (104). A generic
@@ -188,16 +177,17 @@ final class FlashLinkReconnect {
 
     // The control channel can disconnect before the video receiver reports -100.
     // EAGAIN can also be reported if the loss-stats sender notices this first.
-    static boolean retryBeforeFirstFrame(boolean publicDirect, boolean hasFrame, int error) {
-        return publicDirect && !hasFrame && (transportLost(error) || error == 11);
+    static boolean transportLost(int error, boolean pendingPublicVideo, boolean controlLost) {
+        // A local allocation failure also reports -1. Only the native
+        // control transport can disambiguate an ENet disconnect.
+        return transportLost(error) || (controlLost && error == -1) || (pendingPublicVideo && error == 11);
     }
 
-    // connectionTerminated uses -1 for an unexpected ENet disconnect, -100 for
-    // lost video traffic, and Android socket errno for failed send/receive.
+    // -100 means lost video traffic. The other values are socket errno.
     // Host termination reasons and local decoder failures are terminal.
     static boolean transportLost(int code) {
         switch (code) {
-            case -1: case -100: case 32:
+            case -100: case 32:
             case 100: case 101: case 102: case 103: case 104:
             case 107: case 110: case 111: case 112: case 113:
                 return true;

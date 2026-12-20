@@ -3,12 +3,14 @@
 static int stage = STAGE_NONE;
 static ConnListenerConnectionTerminated originalTerminationCallback;
 static PLT_THREAD terminationCallbackThread;
+static uint64_t terminationTag;
 
 // Control, video and the caller can tear down a connection concurrently.
 // Claim exactly one notification before capturing its source and error.
 #ifdef _MSC_VER
 static LONG alreadyTerminated;
 static __declspec(thread) bool controlStreamLost;
+static __declspec(thread) uint64_t callbackTag;
 static bool setTerminated(bool value) {
     return InterlockedExchange(&alreadyTerminated, value) != 0;
 }
@@ -16,6 +18,7 @@ static bool setTerminated(bool value) {
 #include <stdatomic.h>
 static atomic_bool alreadyTerminated;
 static _Thread_local bool controlStreamLost;
+static _Thread_local uint64_t callbackTag;
 static bool setTerminated(bool value) {
     return atomic_exchange(&alreadyTerminated, value);
 }
@@ -23,6 +26,7 @@ static bool setTerminated(bool value) {
 
 typedef struct {
     ConnListenerConnectionTerminated callback;
+    uint64_t tag;
     int errorCode;
     bool controlLoss;
 } TERMINATION_NOTIFICATION;
@@ -174,6 +178,16 @@ bool LiWasControlStreamLost(void)
     return controlStreamLost;
 }
 
+void LiSetTerminationTag(uint64_t tag)
+{
+    terminationTag = tag;
+}
+
+uint64_t LiGetTerminationTag(void)
+{
+    return callbackTag;
+}
+
 static void terminationCallbackThreadFunc(void* context)
 {
     // Keep the error and its origin together even if a new connection starts
@@ -181,7 +195,9 @@ static void terminationCallbackThreadFunc(void* context)
     TERMINATION_NOTIFICATION notification = *(TERMINATION_NOTIFICATION*)context;
     free(context);
     controlStreamLost = notification.controlLoss;
+    callbackTag = notification.tag;
     notification.callback(notification.errorCode);
+    callbackTag = 0;
     controlStreamLost = false;
 }
 
@@ -206,6 +222,7 @@ static void dispatchTermination(int errorCode, bool controlLoss)
         return;
     }
     notification->callback = originalTerminationCallback;
+    notification->tag = terminationTag;
     notification->errorCode = errorCode;
     notification->controlLoss = controlLoss;
 

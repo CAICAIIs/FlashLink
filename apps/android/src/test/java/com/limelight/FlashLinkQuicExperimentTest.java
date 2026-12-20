@@ -28,12 +28,18 @@ public final class FlashLinkQuicExperimentTest {
             assert policy.wire == (relay ? FlashLinkQuicDescription.Wire.TURN : FlashLinkQuicDescription.Wire.ICE);
             assert policy.mayUseBridgeBeforeOffer(turn) == (turn == null || turn == optional);
             assert policy.mixed(turn) == (turn == optional);
+            assert policy.recoverOnPersonalRelay(turn) == (turn == optional);
             assert policy.mayRelay("ice_no_response", turn, false, 100, 101) == (turn == optional);
             assert !policy.mayRelay("ice_no_response", turn, true, 100, 101);
             assert !policy.mayRelay("ice_no_response", turn, false, 101, 101);
             if (turn == optional) {
                 FlashLinkQuicExperiment retry = policy.personalRelay(turn);
                 assert retry.wire == FlashLinkQuicDescription.Wire.TURN;
+                // Startup fallback forces TURN for this room. After the first
+                // frame a later interruption must stay on the personal relay.
+                assert retry.recoverOnPersonalRelay(forced);
+                assert retry.recoverOnPersonalRelay(optional);
+                assert !retry.mixed(forced);
                 assert !retry.mayRelay("ice_no_response", turn, false, 100, 101);
                 assert !retry.mayUseBridgeBeforeOffer(turn);
                 assert !retry.maySwitch("no_response", false, 100, 101);

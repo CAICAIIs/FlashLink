@@ -422,7 +422,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         }
         long now = SystemClock.elapsedRealtime();
         check(FlashLinkWanRoute.playbackRecovery(id).reason == null);
-        recovery.interrupted(now, now + FlashLinkReconnect.WAN_WINDOW_MS);
+        recovery.interrupted(now, now + 65_000);
         recovery.requestRelay(reason);
         check(reason.equals(recovery.relayReason()));
         return " handoff_ms=" + (now - interrupted);

@@ -127,6 +127,7 @@ public class MoonBridge {
     private static AudioRenderer audioRenderer;
     private static VideoDecoderRenderer videoRenderer;
     private static NvConnectionListener connectionListener;
+    private static long listenerTag;
 
     static {
         System.loadLibrary("moonlight-core");
@@ -284,10 +285,15 @@ public class MoonBridge {
         }
     }
 
-    public static void bridgeClConnectionTerminated(int errorCode) {
-        if (connectionListener != null) {
-            connectionListener.connectionTerminated(errorCode);
+    public static void bridgeClConnectionTerminated(long tag, int errorCode, boolean controlLost) {
+        // The native notification runs on a detached thread. Snapshot the
+        // matching listener under the same lock as setup and teardown.
+        NvConnectionListener listener;
+        synchronized (MoonBridge.class) {
+            if (tag != listenerTag) return;
+            listener = connectionListener;
         }
+        if (listener != null) listener.connectionTerminated(errorCode, controlLost);
     }
 
     public static void bridgeClRumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) {
@@ -372,13 +378,14 @@ public class MoonBridge {
     private static native int sendFrameRateRequest(int id, int fps);
     private static native int sendBitrateRequest(int id, int kbps);
 
-    public static void setupBridge(VideoDecoderRenderer videoRenderer, AudioRenderer audioRenderer, NvConnectionListener connectionListener) {
+    public static synchronized long setupBridge(VideoDecoderRenderer videoRenderer, AudioRenderer audioRenderer, NvConnectionListener connectionListener) {
         MoonBridge.videoRenderer = videoRenderer;
         MoonBridge.audioRenderer = audioRenderer;
         MoonBridge.connectionListener = connectionListener;
+        return ++listenerTag;
     }
 
-    public static void cleanupBridge() {
+    public static synchronized void cleanupBridge() {
         MoonBridge.videoRenderer = null;
         MoonBridge.audioRenderer = null;
         MoonBridge.connectionListener = null;
@@ -392,7 +399,7 @@ public class MoonBridge {
                                               int clientRefreshRateX100,
                                               byte[] riAesKey, byte[] riAesIv,
                                               int videoCapabilities,
-                                              int colorSpace, int colorRange);
+                                              int colorSpace, int colorRange, long listenerTag);
 
     public static native void stopConnection();
 

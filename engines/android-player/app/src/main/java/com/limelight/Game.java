@@ -2544,6 +2544,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     protected void onStreamFrameReady(FlashLinkQuality active) {}
 
+    @Override public final void onFirstFrameRendered(MediaCodecDecoderRenderer renderer, long renderTimeNanos) {
+        // MediaCodec dispatches this listener on the main looper. Presentation
+        // can beat the connectionStarted() or onFirstFrameSubmitted() UI task.
+        if (renderer == decoderRenderer && (connecting || connected) && !stopInProgress
+                && !isFinishing() && !isDestroyed()) {
+            onFirstFramePresented(renderTimeNanos);
+        }
+    }
+
+    protected void onFirstFramePresented(long renderTimeNanos) {}
+
     protected final void rememberStreamQuality(FlashLinkQuality quality) {
         PreferenceConfiguration.saveStreamQuality(this, quality.width, quality.height, quality.fps, quality.bitrateKbps);
     }
@@ -2633,7 +2644,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     @Override
-    public void connectionTerminated(final int errorCode) {
+    public void connectionTerminated(final int errorCode, boolean controlLost) {
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final int portFlags = MoonBridge.getPortFlagsFromTerminationErrorCode(errorCode);

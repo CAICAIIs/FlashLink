@@ -100,6 +100,8 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     private MediaFormat inputFormat;
     private MediaFormat outputFormat;
+    private static final int FIRST_FRAME_PRESENTED = -1;
+    private final AtomicInteger presentationGeneration = new AtomicInteger();
     private volatile int presentedSize;
     private int decoderOutputSize;
     private final AtomicInteger confirmOutputAt = new AtomicInteger();
@@ -603,10 +605,44 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
         // Start the decoder
         videoDecoder.start();
+        listenForPresentation();
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
             legacyInputBuffers = videoDecoder.getInputBuffers();
         }
+    }
+
+    private void listenForPresentation() {
+        // Codec recovery can reuse the same MediaCodec. Invalidate its old
+        // listener, but never re-arm a first frame already reported to Game.
+        int generation = presentationGeneration.updateAndGet(
+                previous -> previous == FIRST_FRAME_PRESENTED ? previous : previous + 1);
+        if (stopping || (generation == FIRST_FRAME_PRESENTED && !USE_FRAME_RENDER_TIME)) return;
+
+        // Android may deliver a batch of old notifications to the new listener.
+        // Picture timestamps increase strictly across flushes and restarts.
+        long previousTimestampUs = lastTimestampUs;
+        long listeningSinceNanos = System.nanoTime();
+        videoDecoder.setOnFrameRenderedListener((codec, timestampUs, renderTimeNanos) -> {
+            if (stopping || codecRecoveryType.get() != CR_RECOVERY_TYPE_NONE || codec != videoDecoder
+                    || timestampUs <= previousTimestampUs || timestampUs == Long.MAX_VALUE
+                    || (renderTimeNanos > 0 && renderTimeNanos < listeningSinceNanos)) return;
+
+            if (USE_FRAME_RENDER_TIME) {
+                long delta = renderTimeNanos / 1000000L - timestampUs / 1000;
+                if (delta >= 0 && delta < 1000) activeWindowVideoStats.totalTimeMs += delta;
+            }
+            if (generation == FIRST_FRAME_PRESENTED
+                    || !presentationGeneration.compareAndSet(generation, FIRST_FRAME_PRESENTED)) return;
+            if (!USE_FRAME_RENDER_TIME) {
+                try {
+                    codec.setOnFrameRenderedListener(null, null);
+                } catch (IllegalStateException ignored) {
+                    // Codec teardown can race listener removal.
+                }
+            }
+            if (!stopping) perfListener.onFirstFrameRendered(this, renderTimeNanos);
+        }, new Handler(activity.getMainLooper()));
     }
 
     private boolean tryConfigureDecoder(MediaCodecInfo selectedDecoderInfo, MediaFormat format, boolean throwOnCodecError) {
@@ -733,20 +769,6 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
             }
         }
 
-        if (USE_FRAME_RENDER_TIME && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            videoDecoder.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
-                @Override
-                public void onFrameRendered(MediaCodec mediaCodec, long presentationTimeUs, long renderTimeNanos) {
-                    long delta = (renderTimeNanos / 1000000L) - (presentationTimeUs / 1000);
-                    if (delta >= 0 && delta < 1000) {
-                        if (USE_FRAME_RENDER_TIME) {
-                            activeWindowVideoStats.totalTimeMs += delta;
-                        }
-                    }
-                }
-            }, null);
-        }
-
         return 0;
     }
 
@@ -790,6 +812,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
                     LimeLog.warning("Flushing decoder");
                     try {
                         videoDecoder.flush();
+                        listenForPresentation();
                         codecRecoveryType.set(CR_RECOVERY_TYPE_NONE);
                     } catch (IllegalStateException e) {
                         e.printStackTrace();
@@ -1361,6 +1384,7 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
 
     @Override
     public void cleanup() {
+        stopping = true;
         videoDecoder.release();
     }
 

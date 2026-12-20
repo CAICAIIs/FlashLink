@@ -6,7 +6,7 @@ public interface NvConnectionListener {
     void stageFailed(String stage, int portFlags, int errorCode);
     
     void connectionStarted();
-    void connectionTerminated(int errorCode);
+    void connectionTerminated(int errorCode, boolean controlLost);
     void connectionStatusUpdate(int connectionStatus);
     
     void displayMessage(String message);

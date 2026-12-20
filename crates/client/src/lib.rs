@@ -6,6 +6,10 @@ mod resolver;
 pub mod session;
 pub mod transport;
 
+// Debug host builds also run the Android adapter against the real JVM.
+#[cfg(any(target_os = "android", debug_assertions, test))]
+mod android_session;
+
 use std::net::IpAddr;
 use std::sync::Mutex;
 
@@ -30,6 +34,8 @@ struct Attempt {
     id: i64,
     host: String,
     phase: Phase,
+    #[cfg(any(target_os = "android", debug_assertions, test))]
+    players: android_session::Players,
 }
 
 #[derive(Default)]
@@ -54,6 +60,8 @@ impl Client {
             id,
             host,
             phase: Phase::Launching,
+            #[cfg(any(target_os = "android", debug_assertions, test))]
+            players: android_session::Players::default(),
         });
         id
     }

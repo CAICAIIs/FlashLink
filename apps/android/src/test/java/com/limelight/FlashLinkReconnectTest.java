@@ -21,14 +21,14 @@ public final class FlashLinkReconnectTest {
 
         assert !recovery.retryLocate("locate", 404, 0, false); // First connection
         assert !recovery.retryRegistration(0, false);
-        recovery.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        recovery.interrupted(0, 65_000);
         assert !recovery.retryRegistration(750, true);
-        assert !recovery.retryRegistration(FlashLinkReconnect.WAN_WINDOW_MS, false);
+        assert !recovery.retryRegistration(65_000, false);
         assert recovery.retryRegistration(750, false);
         assert recovery.waitingForRegistration();
         for (int i = 1; i < 8; i++) assert recovery.retryLocate("locate", 404, i * 4000L, false);
         assert !recovery.retryRegistration(33000, false);
-        recovery.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        recovery.interrupted(0, 65_000);
         assert !recovery.retryLocate("locate", 404, 750, true); // Cancelled
         assert !recovery.retryLocate("offer", 404, 750, false);
         assert !recovery.retryLocate("read", 404, 750, false);
@@ -104,7 +104,7 @@ public final class FlashLinkReconnectTest {
         FlashLinkReconnect r = new FlashLinkReconnect();
         r.requestRelay("direct_lost");
         assert r.relayReason() == null;
-        r.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        r.interrupted(0, 65_000);
         for (String value : new String[]{"", "timeout", "revoked", "identity", "cancelled", null}) {
             r.requestRelay(value);
             assert r.relayReason() == null;
@@ -112,9 +112,9 @@ public final class FlashLinkReconnectTest {
         for (String value : new String[]{"direct_lost", "direct_degraded", "relay_reconnect", "ice_no_response"}) {
             r.requestRelay(value);
             assert value.equals(r.relayReason());
-            assert r.deadline == FlashLinkReconnect.WAN_WINDOW_MS && r.attempts == 0;
+            assert r.deadline == 65_000 && r.attempts == 0;
         }
-        r.interrupted(0, FlashLinkReconnect.WAN_WINDOW_MS);
+        r.interrupted(0, 65_000);
         assert r.relayReason() == null;
 
         FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
@@ -143,25 +143,16 @@ public final class FlashLinkReconnectTest {
         tunnelLoss();
         personalRelay();
         registration();
-        FlashLinkReconnect.PlaybackLoss wan = new FlashLinkReconnect.PlaybackLoss();
-        wan.record(5000, 1000, 0, true);
-        assert wan.takeDeadline(true) == 70000;
-        wan.record(9000, 8500, 70000, true);
-        assert wan.takeDeadline(true) == 70000; // Failed ICE retries share the original budget.
         FlashLinkReconnect.PlaybackLoss pip = new FlashLinkReconnect.PlaybackLoss();
         assert pip.takeDeadline(true) == 0;
-        pip.record(5000, 1000, 0);
+        pip.record(20000);
         assert pip.takeDeadline(false) == 0;
-        pip.record(7000, 1000, 0);
-        assert pip.takeDeadline(true) == 20000; // Original deadline, even when resumed after expiry.
+        pip.record(22000);
+        assert pip.takeDeadline(true) == 20000; // Preserve the first loss across PiP.
         assert pip.takeDeadline(true) == 0;
-        pip.record(10000, 9000, 15000);
-        assert pip.takeDeadline(true) == 15000; // An unstable recovery retains its deadline.
-        pip.record(40000, 20000, 15000);
-        assert pip.takeDeadline(true) == 55000; // A stable session starts a fresh recovery window.
 
         FlashLinkReconnect retry = new FlashLinkReconnect();
-        retry.interrupted(1000, 0);
+        retry.interrupted(1000, 16000);
         assert retry.deadline == 16000;
         long now = 1000;
         for (long expected : new long[]{750, 1500, 3000, 4000, 4000}) {
@@ -176,7 +167,7 @@ public final class FlashLinkReconnectTest {
         assert retry.nextDelay(15000) == 750;
         assert retry.nextDelay(15250) == -1;
         assert retry.nextDelay(16500) == -1;
-        for (int code : new int[]{-1, -100, 101, 104, 110, 113}) {
+        for (int code : new int[]{-100, 101, 104, 110, 113}) {
             assert FlashLinkReconnect.transportLost(code);
         }
         for (int code : new int[]{0, -101, -102, -103, -104, 401, 403, 0x80030023}) {
@@ -196,13 +187,14 @@ public final class FlashLinkReconnectTest {
         }
         // With only the public video port blocked, audio starts normally. ENet (-1) or
         // the loss-stats sender (EAGAIN) can beat the video thread's timeout (-100).
-        for (int code : new int[]{-1, 11, -100, 110}) {
-            assert FlashLinkReconnect.retryBeforeFirstFrame(true, false, code);
-            assert !FlashLinkReconnect.retryBeforeFirstFrame(true, true, code);
-            assert !FlashLinkReconnect.retryBeforeFirstFrame(false, false, code);
+        for (boolean pending : new boolean[]{false, true}) {
+            assert FlashLinkReconnect.transportLost(-1, pending, true);
+            assert !FlashLinkReconnect.transportLost(-1, pending, false);
         }
+        assert FlashLinkReconnect.transportLost(11, true, true);
+        assert !FlashLinkReconnect.transportLost(11, false, true);
         for (int code : new int[]{0, -101, -102, -103, -104, 0x80030023}) {
-            assert !FlashLinkReconnect.retryBeforeFirstFrame(true, false, code);
+            assert !FlashLinkReconnect.transportLost(code, true, false);
         }
         System.out.println("Android recovery policy passed");
     }

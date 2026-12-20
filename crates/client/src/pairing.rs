@@ -17,9 +17,17 @@ pub fn verify_certificate(id: &str, der: &[u8]) -> Result<(), Failure> {
 }
 
 pub fn verify_peer(expected_uuid: &str, actual_uuid: &str, paired: bool) -> Result<(), Failure> {
+    verify_status(
+        !expected_uuid.is_empty() && expected_uuid == actual_uuid,
+        paired,
+    )
+}
+
+/// Only called after the adapter has validated the pinned connection.
+pub(crate) fn verify_status(same_device: bool, paired: bool) -> Result<(), Failure> {
     if !paired {
         Err(Failure::Revoked)
-    } else if expected_uuid.is_empty() || expected_uuid != actual_uuid {
+    } else if !same_device {
         Err(Failure::Identity)
     } else {
         Ok(())

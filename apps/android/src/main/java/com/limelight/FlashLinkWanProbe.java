@@ -20,7 +20,7 @@ final class FlashLinkWanProbe {
     }
 
     static boolean tryKnownAddresses(boolean retryWithIce, FlashLinkTurn turn) {
-        return !retryWithIce && (turn == null || !turn.relayOnly);
+        return FlashLinkSession.tryAddresses(retryWithIce, turn != null && turn.relayOnly);
     }
 
     // A previous endpoint only ranks current candidates. Never resurrect a deleted override.

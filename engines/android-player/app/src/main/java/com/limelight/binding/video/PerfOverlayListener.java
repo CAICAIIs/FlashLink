@@ -6,5 +6,6 @@ public interface PerfOverlayListener {
     void onStreamSizeChanged(int width, int height);
     void onOversizedStreamFrame(int size);
     void onFirstFrameSubmitted(int width, int height, int fps);
+    void onFirstFrameRendered(MediaCodecDecoderRenderer renderer, long renderTimeNanos);
     void onPerfUpdate(final String text);
 }

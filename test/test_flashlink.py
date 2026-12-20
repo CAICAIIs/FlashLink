@@ -153,7 +153,8 @@ def development():
     android = ROOT / "apps/android/src"
     test_java = android / "test/java/com/limelight"
     with tempfile.TemporaryDirectory() as java_classes:
-        for check_name, name in (("android_recovery", "FlashLinkReconnect"),
+        for check_name, name in (("android_session", "FlashLinkSession"),
+                                 ("android_recovery", "FlashLinkReconnect"),
                                  ("android_touch", "FlashLinkTouchGesture"),
                                  ("android_three_finger", "FlashLinkThreeFingerGesture"),
                                  ("android_trackpad_motion", "FlashLinkTrackpadMotion"),
@@ -181,8 +182,8 @@ def development():
             check(compile_check, [jdk_tool("javac"), "-encoding", "UTF-8", "-sourcepath", android / "main/java", "-d", java_classes,
                   test_java / (name + "Test.java")])
             if checks[compile_check]["status"] == "passed":
-                check(check_name + "_policy", [jdk_tool("java"), "-ea", "-cp", java_classes,
-                      "com.limelight." + name + "Test"])
+                check(check_name + "_policy", [jdk_tool("java"), "-ea", "-Xcheck:jni",
+                      f"-Djava.library.path={native.parent}", "-cp", java_classes, "com.limelight." + name + "Test"])
     return checks
 
 

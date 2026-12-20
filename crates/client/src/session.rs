@@ -189,10 +189,7 @@ impl Request {
         Playback {
             request: self,
             id: AttemptId(self.id, self.attempt.fetch_add(1, Ordering::AcqRel) + 1),
-            phase: Phase::Starting,
-            started: None,
-            lost: None,
-            error: None,
+            state: PlaybackState::default(),
         }
     }
 
@@ -229,7 +226,7 @@ impl Request {
             for probe in probes {
                 self.check()?;
                 let window = recover.then_some(crate::transport::DIRECT);
-                let result = self.attempts(platform, window, |player, _| {
+                let result = self.attempts(platform, window, |player, _, _| {
                     let status = platform.probe(&device.handle, &probe)?;
                     self.check()?;
                     crate::pairing::verify_peer(&device.uuid, &status.uuid, status.paired)?;
@@ -347,14 +344,33 @@ pub enum Event {
 pub struct Playback<'a> {
     request: &'a Request,
     id: AttemptId,
+    pub(crate) state: PlaybackState<Instant>,
+}
+
+/// Owned by the blocking desktop driver or by the foreground Android seat.
+/// Android reports elapsedRealtime (including suspend) instead of Instant.
+pub(crate) struct PlaybackState<T> {
     phase: Phase,
-    pub(crate) started: Option<Instant>,
-    pub(crate) lost: Option<Instant>,
-    error: Option<Failure>,
+    pub(crate) started: Option<T>,
+    pub(crate) lost: Option<T>,
+    pub(crate) error: Option<Failure>,
+}
+
+impl<T> Default for PlaybackState<T> {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Starting,
+            started: None,
+            lost: None,
+            error: None,
+        }
+    }
 }
 
 impl Playback<'_> {
-    pub(crate) fn presented(&self) -> bool { self.started.is_some() }
+    pub(crate) fn presented(&self) -> bool {
+        self.state.started.is_some()
+    }
 
     pub fn id(&self) -> AttemptId {
         self.id
@@ -372,17 +388,38 @@ impl Playback<'_> {
         if !self.active(id) {
             return None;
         }
+        let now = Instant::now();
+        if matches!(event, Event::FirstFrame) {
+            let mut deadline = self.request.deadline.lock().unwrap();
+            if deadline.is_some_and(|end| now >= end) {
+                return None;
+            }
+            let phase = self.state.event(event, now)?;
+            *deadline = None;
+            return Some(phase);
+        }
+        self.state.event(event, now)
+    }
+
+    pub fn stopped(&mut self, exit_error: Option<String>) -> Result<(), Failure> {
+        if !self.active(self.id) {
+            return Err(Failure::Cancelled);
+        }
+        self.state.stopped(exit_error)
+    }
+}
+
+impl<T> PlaybackState<T> {
+    pub(crate) fn stopping(&self) -> bool {
+        self.phase == Phase::Stopping
+    }
+
+    pub(crate) fn event(&mut self, event: Event, now: T) -> Option<Phase> {
         match event {
             Event::Connected if self.phase == Phase::Starting => {
                 self.phase = Phase::WaitingForFrame
             }
             Event::FirstFrame if matches!(self.phase, Phase::Starting | Phase::WaitingForFrame) => {
-                let now = Instant::now();
-                let mut deadline = self.request.deadline.lock().unwrap();
-                if deadline.is_some_and(|end| now >= end) {
-                    return None;
-                }
-                *deadline = None;
                 self.started = Some(now);
                 self.phase = Phase::Playing
             }
@@ -390,13 +427,13 @@ impl Playback<'_> {
                 self.error = None;
                 self.phase = Phase::Stopping;
             }
-            Event::PlayerError(reason) if self.phase != Phase::Stopping || self.error.is_some() => {
+            Event::PlayerError(reason) if !self.stopping() || self.error.is_some() => {
                 self.error = Some(Failure::Player(reason));
                 self.phase = Phase::Stopping;
             }
-            Event::NetworkError(reason) if self.phase != Phase::Stopping => {
-                self.lost = Some(Instant::now());
-                self.error = Some(if self.presented() {
+            Event::NetworkError(reason) if !self.stopping() => {
+                self.lost = Some(now);
+                self.error = Some(if self.started.is_some() {
                     Failure::Interrupted(reason)
                 } else {
                     Failure::Transport(reason)
@@ -408,10 +445,7 @@ impl Playback<'_> {
         Some(self.phase)
     }
 
-    pub fn stopped(&mut self, exit_error: Option<String>) -> Result<(), Failure> {
-        if !self.active(self.id) {
-            return Err(Failure::Cancelled);
-        }
+    fn stopped(&mut self, exit_error: Option<String>) -> Result<(), Failure> {
         if self.phase != Phase::Stopping {
             self.error = exit_error.map(Failure::Player);
         }

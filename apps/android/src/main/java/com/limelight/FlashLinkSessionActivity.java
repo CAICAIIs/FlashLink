@@ -55,7 +55,7 @@ import java.util.Map;
 import java.util.Set;
 
 public final class FlashLinkSessionActivity extends Activity {
-    private static final int PLAY_DESKTOP = 71;
+    private static final String REAUTHORIZE = "dev.flashlink.reauthorize";
     private static final String REVOKED = "此电脑已取消授权。请回到同一局域网后重新配对。";
 
     private enum Phase { CONNECTING, PAIRING, ERROR }
@@ -74,8 +74,10 @@ public final class FlashLinkSessionActivity extends Activity {
     private final Runnable recoveryTimeout = this::expireRecovery;
     private final Runnable recoveryAttempt = this::startRecoveryAttempt;
     private boolean retryOnResume;
-    private boolean gameOpen;
+    private long requestId, player;
+    private boolean offerPairing;
     private boolean useIce;
+    private boolean startupRelay;
     private Intent ready;
     private volatile boolean stopped;
     private volatile NvHTTP current;
@@ -90,10 +92,16 @@ public final class FlashLinkSessionActivity extends Activity {
         buildInterface();
         setContentView(root);
         applyChrome();
-        gameOpen = state != null && state.getBoolean("player");
+        requestId = FlashLinkActivity.requestOf(getIntent());
+        if (requestId == 0) {
+            finish();
+            return;
+        }
+        player = state == null ? 0 : state.getLong(FlashLinkGame.ATTEMPT);
         useIce = state != null && state.getBoolean("useIce");
+        startupRelay = state != null && state.getBoolean("startupRelay");
         if (state != null) recovery.playbackScope = state.getByteArray("playbackScope");
-        if (gameOpen) return; // Android will deliver the result of the existing child.
+        if (player != 0) return; // Android will deliver the result of the existing child.
         if (state != null && state.getBoolean("recovering")) {
             fail("连接已中断，点返回后可重新连接。");
             return;
@@ -515,11 +523,20 @@ public final class FlashLinkSessionActivity extends Activity {
         // Keep Flutter's activity-result recipient and isolate callbacks still
         // unwinding from the failed attempt, including its expired deadline.
         Intent retry = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+        retry.putExtra(REAUTHORIZE, offerPairing);
         startActivity(retry);
         finish();
     }
 
     // ---- Connection flow --------------------------------------------------
+
+    private static boolean authorized(ComputerDetails saved, ComputerDetails peer) throws CertificateException {
+        boolean same = peer.uuid != null && !peer.uuid.isEmpty() && (saved == null || peer.uuid.equals(saved.uuid));
+        int status = FlashLinkSession.peerStatus(same, peer.pairState == PairingManager.PairState.PAIRED);
+        if (!same || status == FlashLinkSession.IDENTITY_ERROR)
+            throw new CertificateException("Unexpected paired computer");
+        return status == FlashLinkSession.VERIFIED;
+    }
 
     private NvHTTP client(ComputerDetails.AddressTuple address, String uid, X509Certificate cert,
                           LimelightCryptoProvider identity) throws IOException {
@@ -663,7 +680,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     && PreferenceConfiguration.readPreferences(this).audioConfiguration.channelCount > 6) {
                 throw new UserVisibleError("QUIC ICE 测试暂不支持 7.1 声道。请选择立体声或 5.1 声道，或关闭该测试。");
             }
-            if (recovery.deadline > 0) {
+            if (recovery.deadline > 0 || useIce) {
                 if (saved == null) throw new UserVisibleError(REVOKED);
                 if (!recovery.samePlayback(FlashLinkReconnect.scope(digest, saved.uuid, clientId, uid,
                         signal, turn, configuredAddress, experiment))) {
@@ -726,10 +743,10 @@ public final class FlashLinkSessionActivity extends Activity {
                         // Limit only the TCP connect on known-address probes. Keep normal read
                         // timeouts and all TLS, paired-host and audio checks intact.
                         checked = http.getComputerDetails(http.getAuthenticatedServerInfo(custom ? 2500 : 1200));
-                        if (!saved.uuid.equals(checked.uuid)) throw new CertificateException("Unexpected paired computer");
+                        if (!authorized(saved, checked)) checked = null;
                         // Port forwarding can make the engine reachable while the authenticated
                         // controls still have no route. Keep looking before committing to this peer.
-                        if (checked.pairState == PairingManager.PairState.PAIRED && (custom || !localLink)) {
+                        if (checked != null && (custom || !localLink)) {
                             int caps = FlashLinkPrivacyLease.audioCapability(this, candidate.address,
                                     candidate.port, trusted.getEncoded(), null);
                             if (caps < 1) continue;
@@ -743,10 +760,20 @@ public final class FlashLinkSessionActivity extends Activity {
                         if (FlashLinkWanProbe.identityFailure(unreachable)) throw unreachable;
                         continue;
                     }
-                    if (checked == null || checked.pairState != PairingManager.PairState.PAIRED) {
-                        // Stop this paired attempt. Only a fresh local connection can request
-                        // a new approval, with rediscovery and a PIN on this same address below.
+                    if (checked == null) {
                         if (custom || !localLink || recovery.deadline > 0) throw new UserVisibleError(REVOKED);
+                        // A revoked session must stop. Only a separate user action can
+                        // request fresh approval, after rediscovery on the same LAN.
+                        if (!getIntent().getBooleanExtra(REAUTHORIZE, false)) {
+                            runOnUiThread(() -> {
+                                if (stopped) return;
+                                offerPairing = true;
+                                retryButton.setText("重新配对");
+                                fail("此电脑已取消授权", "请确认电脑身份后，在同一局域网内重新配对。");
+                            });
+                            return;
+                        }
+                        getIntent().removeExtra(REAUTHORIZE);
                         revoked = true;
                         address = candidate;
                         break;
@@ -767,7 +794,19 @@ public final class FlashLinkSessionActivity extends Activity {
                     X509Certificate paired = trusted;
                     FlashLinkWanRoute first = newWanRoute(paired, identity);
                     attempt = first;
-                    String path = forcedTest ? "path_fallback=none" : FlashLinkWanProbe.pathFallback(useIce, turn);
+                    // Use the verified settings above unchanged for future recoveries.
+                    // A legacy bridge has no QUIC recovery hint. Keep its
+                    // temporary relay requirement until the user disconnects.
+                    boolean relay = startupRelay && recovery.relayReason() == null;
+                    if (relay) {
+                        if (turn == null || turn.relayOnly || forcedTest)
+                            throw new UserVisibleError("中继设置已变更，请重新连接。");
+                        experiment = experiment != null && experiment.mixed(turn)
+                                ? experiment.personalRelay(turn) : null;
+                        turn = new FlashLinkTurn(turn.host, turn.port, turn.username, turn.password, true);
+                    }
+                    String path = relay ? "path_fallback=direct_lost" : forcedTest ? "path_fallback=none"
+                            : FlashLinkWanProbe.pathFallback(useIce, turn);
                     if (recovery.relayReason() == null) first.diagnostic.mark(path);
                     String prior = experiment != null && experiment.mixed(turn) ? "previous_" + path : path;
                     String uuid = saved.uuid;
@@ -786,12 +825,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     rememberAddress = false;
                     http = client(address, uid, trusted, identity);
                     details = http.getComputerDetails(http.getAuthenticatedServerInfo());
-                    if (details.pairState != PairingManager.PairState.PAIRED) {
-                        throw new UserVisibleError(REVOKED);
-                    }
-                }
-                if (details != null && !saved.uuid.equals(details.uuid)) {
-                    throw new CertificateException("Unexpected paired computer");
+                    if (!authorized(saved, details)) throw new UserVisibleError(REVOKED);
                 }
                 if (bridged) {
                     synchronized (this) {
@@ -803,7 +837,8 @@ public final class FlashLinkSessionActivity extends Activity {
             }
             host = address.address;
             port = address.port;
-            if (details == null || details.pairState != PairingManager.PairState.PAIRED) {
+            boolean newPairing = details == null;
+            if (newPairing) {
                 if (recovery.deadline > 0) {
                     throw new UserVisibleError("此电脑已取消配对。请从设备列表重新连接并授权。");
                 }
@@ -856,13 +891,13 @@ public final class FlashLinkSessionActivity extends Activity {
                 stage = "验证配对结果";
                 setStage(stage);
                 details = http.getComputerDetails(http.getAuthenticatedServerInfo());
-                if (details.pairState != PairingManager.PairState.PAIRED) {
+                if (!authorized(saved, details)) {
                     throw new UserVisibleError("电脑没有确认配对，请重新连接。");
                 }
                 handler.removeCallbacks(timeout);
             }
             details.serverCert = trusted;
-            if (recovery.deadline == 0) {
+            if (recovery.deadline == 0 && !useIce) {
                 recovery.playbackScope = FlashLinkReconnect.scope(digest, details.uuid, clientId, uid,
                         signal, turn, configuredAddress, experiment);
             }
@@ -871,7 +906,9 @@ public final class FlashLinkSessionActivity extends Activity {
             String displayName = getIntent().getStringExtra(FlashLinkActivity.NAME);
             if (displayName != null && !displayName.trim().isEmpty()) details.name = displayName;
             if (stopped) return;
-            if (rememberAddress && !database.updateComputer(details)) {
+            // Commit a newly approved identity now, even if playback fails.
+            // An existing record keeps its old addresses until presentation.
+            if (newPairing && !database.updateComputer(details)) {
                 throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
             }
             runOnUiThread(() -> {
@@ -891,9 +928,13 @@ public final class FlashLinkSessionActivity extends Activity {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
             }
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
+            if (rememberAddress && !newPairing)
+                FlashLinkWanSettings.deferAddressUpdate(getApplicationContext(), game, details);
             game.putExtra(FlashLinkActivity.ID, digest);
             game.putExtra(FlashLinkWanSettings.ROUTE, route);
             game.putExtra(FlashLinkGame.PUBLIC_DIRECT, verifiedCapability >= 0);
+            game.putExtra(FlashLinkGame.UNUSED_RELAY, !forcedTest && saved != null
+                    && (bridged ? attempt.hasUnusedRelay() : turn != null && !turn.relayOnly));
             game.putExtra(Game.EXTRA_HTTPS_PORT, port - 5);
             if (!bridged && activeRoute != null) {
                 game.putExtra(FlashLinkActivity.ROUTE_INTERFACE, activeRoute.interfaceName);
@@ -974,7 +1015,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void openIfResumed() {
-        if (ready == null || !resumed || stopped || isFinishing()) return;
+        if (ready == null || player != 0 || !resumed || stopped || isFinishing()) return;
         long now = SystemClock.elapsedRealtime();
         if (recovery.deadline > 0 && now >= recovery.deadline) {
             expireRecovery();
@@ -989,7 +1030,19 @@ public final class FlashLinkSessionActivity extends Activity {
             return;
         }
         handler.removeCallbacks(recoveryTimeout);
-        gameOpen = true;
+        int route = wan != null ? FlashLinkSession.BRIDGE
+                : ready.getBooleanExtra(FlashLinkGame.PUBLIC_DIRECT, false)
+                ? FlashLinkSession.PUBLIC : FlashLinkSession.ADDRESS;
+        long attempt = FlashLinkSession.open(requestId, route, SystemClock.elapsedRealtime(), recovery.deadline);
+        if (attempt <= 0) {
+            ready = null;
+            if (attempt == FlashLinkSession.EXPIRED) expireRecovery();
+            else fail("当前连接已失效或播放器已打开，请返回设备列表。");
+            return;
+        }
+        player = attempt;
+        FlashLinkActivity.putRequest(ready, requestId);
+        ready.putExtra(FlashLinkGame.ATTEMPT, player);
         String playbackId = null;
         try {
             if (wan != null) {
@@ -997,23 +1050,36 @@ public final class FlashLinkSessionActivity extends Activity {
                 ready.putExtra(FlashLinkGame.WAN_BRIDGE, playbackId);
                 wan = null; // The Game now owns the bridge until playback ends.
             }
-            startActivityForResult(ready, PLAY_DESKTOP);
+            startActivityForResult(ready, playerRequestCode());
         } catch (RuntimeException unavailable) {
             FlashLinkWanRoute.endPlayback(playbackId);
-            gameOpen = false;
+            FlashLinkSession.release(requestId, player);
+            player = 0;
             fail("无法打开串流播放器，请重试。");
         }
         ready = null;
     }
 
+    // Android reserves the high bits. The full generation also travels with
+    // explicit results. A system cancellation can arrive with null data.
+    private int playerRequestCode() { return (int) (player & 0xffff); }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PLAY_DESKTOP) return;
+        if (player == 0 || request != playerRequestCode()
+                || (data != null && data.getLongExtra(FlashLinkGame.ATTEMPT, 0) != player)) return;
+        boolean current = FlashLinkSession.release(requestId, player);
+        player = 0;
+        if (stopped || isFinishing()) return;
+        if (!current) {
+            finish();
+            return;
+        }
         closeWan();
-        gameOpen = false;
-        if (result == FlashLinkGame.RETRY_WITH_ICE && !useIce && !stopped) {
+        if ((result == FlashLinkGame.RETRY_WITH_ICE || result == FlashLinkGame.RETRY_WITH_RELAY) && !useIce) {
             useIce = true;
-            setStatus("公网串流端口无法连接，正在协商跨网连接…");
+            startupRelay = result == FlashLinkGame.RETRY_WITH_RELAY;
+            setStatus(startupRelay ? "直连中断，正在尝试个人中继…" : "公网串流端口无法连接，正在协商跨网连接…");
             new Thread(this::connect, "FlashLink P2P fallback").start();
         } else if (result == FlashLinkGame.STREAM_FAILED && data != null) {
             fail(data.getStringExtra(FlashLinkGame.ERROR_TITLE), data.getStringExtra(FlashLinkGame.ERROR_DETAIL));
@@ -1054,7 +1120,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void startRecoveryAttempt() {
-        if (stopped || isFinishing() || gameOpen) return;
+        if (stopped || isFinishing() || player != 0) return;
         // An immediate relay handoff can arrive before onResume.
         retryOnResume = !resumed;
         if (retryOnResume) return;
@@ -1074,15 +1140,16 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
-        state.putBoolean("player", gameOpen);
+        state.putLong(FlashLinkGame.ATTEMPT, player);
         state.putBoolean("useIce", useIce);
+        state.putBoolean("startupRelay", startupRelay);
         state.putByteArray("playbackScope", recovery.playbackScope);
         state.putBoolean("recovering", recovery.deadline > 0);
         super.onSaveInstanceState(state);
     }
 
     @Override protected void onStop() {
-        if (!gameOpen && !isFinishing() && recovery.deadline > 0) finish();
+        if (player == 0 && !isFinishing() && recovery.deadline > 0) finish();
         super.onStop();
     }
 

@@ -8,6 +8,7 @@ import java.security.cert.X509Certificate;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 import com.limelight.LimeLog;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -107,22 +108,43 @@ public class ComputerDatabaseManager {
                 address.getString(AddressFields.ADDRESS), address.getInt(AddressFields.PORT));
     }
 
-    public boolean updateComputer(ComputerDetails details) {
-        ContentValues values = new ContentValues();
-        values.put(COMPUTER_UUID_COLUMN_NAME, details.uuid);
-        values.put(COMPUTER_NAME_COLUMN_NAME, details.name);
-
+    private static String serializeAddresses(ComputerDetails details) {
         try {
             JSONObject addresses = new JSONObject();
             addresses.put(AddressFields.LOCAL, tupleToJson(details.localAddress));
             addresses.put(AddressFields.REMOTE, tupleToJson(details.remoteAddress));
             addresses.put(AddressFields.MANUAL, tupleToJson(details.manualAddress));
             addresses.put(AddressFields.IPv6, tupleToJson(details.ipv6Address));
-            values.put(ADDRESSES_COLUMN_NAME, addresses.toString());
+            return addresses.toString();
         } catch (JSONException e) {
             throw new RuntimeException(e);
         }
+    }
 
+    // A delayed first frame must never restore a forgotten or replaced pairing.
+    public void updatePairedAddresses(ComputerDetails verified, BooleanSupplier isCurrentAttempt) {
+        if (verified.serverCert == null) return;
+        ContentValues values = new ContentValues();
+        values.put(ADDRESSES_COLUMN_NAME, serializeAddresses(verified));
+        computerDb.beginTransaction();
+        try {
+            ComputerDetails saved = getComputerByUUID(verified.uuid);
+            if (saved == null || !verified.serverCert.equals(saved.serverCert)
+                    || !isCurrentAttempt.getAsBoolean()) return;
+
+            computerDb.update(COMPUTER_TABLE_NAME, values, COMPUTER_UUID_COLUMN_NAME + "=?",
+                    new String[]{verified.uuid});
+            computerDb.setTransactionSuccessful();
+        } finally {
+            computerDb.endTransaction();
+        }
+    }
+
+    public boolean updateComputer(ComputerDetails details) {
+        ContentValues values = new ContentValues();
+        values.put(COMPUTER_UUID_COLUMN_NAME, details.uuid);
+        values.put(COMPUTER_NAME_COLUMN_NAME, details.name);
+        values.put(ADDRESSES_COLUMN_NAME, serializeAddresses(details));
         values.put(MAC_ADDRESS_COLUMN_NAME, details.macAddress);
         try {
             if (details.serverCert != null) {

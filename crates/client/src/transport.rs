@@ -88,8 +88,47 @@ pub trait Transport: Platform {
 }
 
 pub(crate) const DIRECT: Duration = Duration::from_secs(15);
-const TUNNEL: Duration = Duration::from_secs(65);
+pub(crate) const TUNNEL: Duration = Duration::from_secs(65);
 const DELAYS_MS: [u64; 4] = [750, 1500, 3000, 4000];
+
+pub(crate) fn try_addresses(bridge_only: bool, relay_only: bool) -> bool {
+    !bridge_only && !relay_only
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    Stop,
+    Fallback,
+    Recover,
+}
+
+/// Both drivers use this after classifying a platform failure. Only a first
+/// connection gets a one-shot fallback. A retry cannot restart that chain.
+pub(crate) fn retry(
+    error: &Failure,
+    presented: bool,
+    recovering: bool,
+    alternative: bool,
+) -> Retry {
+    match error {
+        Failure::Transport(_) | Failure::Interrupted(_) if presented => Retry::Recover,
+        Failure::Transport(_) if recovering => Retry::Recover,
+        Failure::Transport(_) if alternative => Retry::Fallback,
+        Failure::Channel(error) if recovering && error.transient() => Retry::Recover,
+        _ => Retry::Stop,
+    }
+}
+
+// Brief returns of video must not reset the budget. Keep the caller's
+// monotonic clock and measure stable playback from presentation, not setup.
+pub(crate) fn renew_window(played: Duration) -> bool {
+    played >= DIRECT
+}
+
+pub(crate) fn retry_delay(step: usize, remaining: Duration) -> Option<Duration> {
+    let delay = Duration::from_millis(DELAYS_MS[step.min(DELAYS_MS.len() - 1)]);
+    (delay < remaining).then_some(delay)
+}
 
 #[derive(Default)]
 struct Recovery {
@@ -99,17 +138,16 @@ struct Recovery {
 
 impl Recovery {
     fn lost(&mut self, now: Instant, started: Instant, window: Duration) {
-        // A brief return of video must not make recovery unbounded.
-        if self.deadline.is_none() || now.duration_since(started) >= DIRECT {
+        if self.deadline.is_none() || renew_window(now.duration_since(started)) {
             self.deadline = Some(now + window);
             self.step = 0;
         }
     }
 
     fn next(&mut self, now: Instant) -> Option<Duration> {
-        let delay = Duration::from_millis(DELAYS_MS[self.step]);
-        self.step = (self.step + 1).min(DELAYS_MS.len() - 1);
-        (now + delay < self.deadline?).then_some(delay)
+        let delay = retry_delay(self.step, self.deadline?.saturating_duration_since(now))?;
+        self.step += 1;
+        Some(delay)
     }
 }
 
@@ -128,21 +166,18 @@ impl Request {
         mut open: Open,
     ) -> Result<(), Failure> {
         *self.diagnostic.lock().unwrap() = None;
-        direct.bridge_only |= open.relay_only;
+        direct.bridge_only = !try_addresses(direct.bridge_only, open.relay_only);
         let Outcome::Fallback { device, uuid, reason } =
             self.direct(platform, id, direct, true)?
         else {
             return Ok(());
         };
         let mut diagnostics: Vec<String> = reason.into_iter().collect();
-        let mut played = false;
-        let mut fallback = false;
-        let result = self.attempts(platform, Some(TUNNEL), |player, switch| {
+        let result = self.attempts(platform, Some(TUNNEL), |player, fallback, alternative| {
             let options = Open {
                 relay_only: open.relay_only || fallback,
                 ..open
             };
-            fallback = false;
             let channel = platform.open(&device, options)?;
             self.check()?;
             open.wait_for_registration = false;
@@ -156,7 +191,6 @@ impl Request {
                 platform.play(&device, &channel, status.handle, player)
             });
             if player.presented() {
-                played = true;
                 diagnostics.clear();
             }
             if let Err(error) = &result {
@@ -172,15 +206,8 @@ impl Request {
                     diagnostics.remove(1);
                 }
                 diagnostics.push(detail);
-                if matches!(error, Failure::Transport(_))
-                    && !played
-                    && !options.relay_only
-                    && !relay
-                    && channel.unused_relay
-                {
-                    fallback = true;
-                    *switch = true;
-                }
+                // The driver decides whether another attempt is permitted.
+                *alternative = !options.relay_only && !relay && channel.unused_relay;
             }
             result
         });
@@ -217,17 +244,29 @@ impl Request {
         &self,
         platform: &impl Platform,
         window: Option<Duration>,
-        mut attempt: impl FnMut(&mut Playback<'_>, &mut bool) -> Result<(), Failure>,
+        mut attempt: impl FnMut(&mut Playback<'_>, bool, &mut bool) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let mut recovery = Recovery::default();
+        let mut fallback = false;
         loop {
             self.check()?;
             let mut player = self.next_attempt();
-            let mut switch = false;
-            let result = self.with_deadline(|| attempt(&mut player, &mut switch));
+            let mut alternative = false;
+            let result = self.with_deadline(|| attempt(&mut player, fallback, &mut alternative));
             self.check()?;
-            match result {
-                Err(Failure::Transport(_) | Failure::Interrupted(_)) if player.presented() => {
+            let Err(error) = &result else { return result };
+            match retry(
+                error,
+                player.presented(),
+                recovery.deadline.is_some(),
+                alternative,
+            ) {
+                Retry::Stop => return result,
+                Retry::Fallback => {
+                    fallback = true;
+                    continue;
+                }
+                Retry::Recover if player.presented() => {
                     let Some(window) = window else {
                         return result.map_err(|e| match e {
                             Failure::Transport(reason) => Failure::Interrupted(reason),
@@ -235,17 +274,15 @@ impl Request {
                         });
                     };
                     recovery.lost(
-                        player.lost.unwrap_or_else(Instant::now),
-                        player.started.unwrap(),
+                        player.state.lost.unwrap_or_else(Instant::now),
+                        player.state.started.unwrap(),
                         window,
                     );
                     *self.deadline.lock().unwrap() = recovery.deadline;
                 }
-                Err(Failure::Transport(_)) if switch => continue,
-                Err(Failure::Transport(_)) if recovery.deadline.is_some() => {}
-                Err(Failure::Channel(ref e)) if recovery.deadline.is_some() && e.transient() => {}
-                _ => return result,
+                Retry::Recover => {}
             }
+            fallback = false;
             platform.recovering();
             let delay = recovery.next(Instant::now()).ok_or(Failure::RecoveryExpired)?;
             self.wait(delay)?;
@@ -303,6 +340,24 @@ impl ChannelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_errors_never_select_an_alternative_or_extend_recovery() {
+        for error in [
+            Failure::Identity,
+            Failure::Revoked,
+            Failure::Cancelled,
+            Failure::RecoveryExpired,
+            Failure::Player("decoder".into()),
+            Failure::Channel(ChannelError::new(ChannelErrorKind::AuthRevoked, "", "")),
+        ] {
+            for (presented, recovering) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_eq!(retry(&error, presented, recovering, true), Retry::Stop);
+            }
+        }
+    }
 
     #[test]
     fn recovery_keeps_the_original_budget_until_video_is_stable() {

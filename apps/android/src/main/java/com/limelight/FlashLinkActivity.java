@@ -58,6 +58,17 @@ public final class FlashLinkActivity extends FlutterActivity {
 
     boolean playerOpen() { return attemptId != 0; }
 
+    static void putRequest(Intent intent, long request) {
+        intent.putExtra(SAVED_ATTEMPT, request).putExtra(SAVED_PROCESS, PROCESS_TOKEN);
+    }
+
+    static long requestOf(Intent intent) {
+        // Native request numbers are process-local. Never adopt a restored
+        // Intent from a dead process, even if its number has been reused.
+        return PROCESS_TOKEN.equals(intent.getStringExtra(SAVED_PROCESS))
+                ? intent.getLongExtra(SAVED_ATTEMPT, 0) : 0;
+    }
+
     @Override public void onPostResume() {
         super.onPostResume();
         coverForeground = true;
@@ -199,6 +210,7 @@ public final class FlashLinkActivity extends FlutterActivity {
                 }
                 pendingLaunch = result;
                 attemptId = attempt.longValue();
+                putRequest(intent, attemptId);
                 startActivityForResult(intent, PLAYER_REQUEST);
             } catch (IllegalArgumentException | ActivityNotFoundException e) {
                 pendingLaunch = null;
