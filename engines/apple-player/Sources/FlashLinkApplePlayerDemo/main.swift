@@ -7,7 +7,7 @@ import Foundation
 import VideoToolbox
 
 #if canImport(AppKit)
-import AppKit
+import CFlashLinkClientCore
 #endif
 
 private struct CLIOptions {
@@ -76,7 +76,11 @@ private struct CLIOptions {
             case "--attempt-id":
                 opts.attemptId = UInt64(nextValue()) ?? 1
             case "--timeout":
-                opts.timeoutSeconds = Double(nextValue()) ?? 30
+                guard let timeout = Double(nextValue()), timeout.isFinite, timeout > 0 else {
+                    fputs("--timeout requires a positive number of seconds\n", stderr)
+                    exit(2)
+                }
+                opts.timeoutSeconds = timeout
             case "--window":
                 opts.showWindow = true
             case "-h", "--help":
@@ -94,10 +98,13 @@ private struct CLIOptions {
 
     static func printUsage() {
         print("""
-        FlashLinkApplePlayerDemo — PR 1 最小播放器测试入口
+        FlashLinkApplePlayerDemo — Apple 共享播放器测试入口
 
         离线硬解与显示层入队自检（无窗口，不替代真机上屏验证）:
           swift run FlashLinkApplePlayerDemo --self-test
+
+        Mac 可见窗口、缩放与静音 Opus 输出自检:
+          swift run FlashLinkApplePlayerDemo --self-test --window
 
         10 轮中断、前后台与资源释放压测自检:
           swift run FlashLinkApplePlayerDemo --stress-test
@@ -105,7 +112,7 @@ private struct CLIOptions {
         使用已授权会话参数连接主机:
           swift run FlashLinkApplePlayerDemo \\
             --address <host> \\
-            --rikey <32-hex-chars> \\
+            --rikey <32-hex-chars|-> \\
             [--rikeyid <uint32>] \\
             [--rtsp-url <url>] \\
             [--app-version 7.1.431.-1] \\
@@ -115,6 +122,8 @@ private struct CLIOptions {
             [--attempt-id 1] \\
             [--timeout 30] \\
             [--window]
+
+        --rikey - 可从标准输入读取一行本次会话的密钥。Mac 联调与验收见 MACOS.md。
         """)
     }
 }
@@ -286,9 +295,12 @@ private func sampleBufferToAnnexB(_ sampleBuffer: CMSampleBuffer) -> (data: Data
 
 private final class SelfTestStreamingBackend: StreamingCoreBackend, @unchecked Sendable {
     private let units: [EncodedVideoUnit]
-    private let doneSemaphore = DispatchSemaphore(value: 0)
+    private let audioPacket: Data?
+    private let feedQueue = DispatchQueue(label: "com.flashlink.apple-player.demo-feed")
+    private var stopFeed = DispatchSemaphore(value: 0)
 
-    init(units: [EncodedVideoUnit]) {
+    init(units: [EncodedVideoUnit], audioPacket: Data? = nil) {
+        self.audioPacket = audioPacket
         self.units = units
     }
 
@@ -297,16 +309,39 @@ private final class SelfTestStreamingBackend: StreamingCoreBackend, @unchecked S
         params: AppleStreamLaunchParameters,
         callbacks: StreamingCoreCallbacks
     ) -> Int32 {
-        callbacks.onStageStarting(token, 4, "RTSP handshake")
         let setupRes = callbacks.onVideoSetup(token, params.codec.limelightFormatMask, params.width, params.height, params.fps)
         guard setupRes == 0 else { return -1 }
         callbacks.onVideoStart(token)
+        if audioPacket != nil {
+            guard callbacks.onAudioInit(token, 0, .stereo48k()) == 0 else { return -1 }
+            callbacks.onAudioStart(token)
+        }
         callbacks.onConnectionStarted(token)
 
-        DispatchQueue.global(qos: .userInitiated).async { [units] in
-            for unit in units {
+        // The player serializes stopConnection after this start call returns.
+        stopFeed = DispatchSemaphore(value: 0)
+        feedQueue.async { [units, audioPacket, stopFeed] in
+            guard let audioPacket, let idr = units.first else {
+                for unit in units {
+                    _ = callbacks.onSubmitDecodeUnit(token, unit)
+                    if stopFeed.wait(timeout: .now() + .milliseconds(5)) == .success { return }
+                }
+                return
+            }
+
+            // Keep feeding the window until close or timeout, even across a slow resize or restore.
+            var frameNumber = idr.frameNumber
+            var pts = idr.presentationTimeMs
+            while true {
+                let unit = EncodedVideoUnit(frameNumber: frameNumber, isKeyFrame: true,
+                                            presentationTimeMs: pts, annexBData: idr.annexBData)
                 _ = callbacks.onSubmitDecodeUnit(token, unit)
-                usleep(5_000)
+                for _ in 0..<3 {
+                    callbacks.onAudioDecodeAndPlay(token, audioPacket)
+                    if stopFeed.wait(timeout: .now() + .milliseconds(5)) == .success { return }
+                }
+                frameNumber &+= 1
+                pts &+= 15
             }
         }
         return 0
@@ -314,12 +349,44 @@ private final class SelfTestStreamingBackend: StreamingCoreBackend, @unchecked S
 
     func interruptConnection() {}
     func stopConnection() {
-        doneSemaphore.signal()
+        stopFeed.signal()
+        feedQueue.sync {}
     }
     func detachCallbacks(token: UInt64) {}
     func requestIdrFrame() {}
     func stageName(for stage: Int32) -> String { "self-test(\(stage))" }
 }
+
+#if canImport(AppKit)
+@MainActor
+private func runWindowSelfTest(timeout: TimeInterval) -> Int32 {
+    print("[mac-self-test] Local H.264 and muted stereo Opus, no network session.")
+    guard let frame = makeSyntheticH264AnnexBFrames(width: 640, height: 360, frameCount: 1, startPtsMs: 0).first,
+          frame.isKeyFrame else {
+        fputs("[mac-self-test] H.264 encoding failed\n", stderr)
+        return 1
+    }
+    var packet = [UInt8](repeating: 0, count: 1500)
+    let count = packet.withUnsafeMutableBufferPointer {
+        fl_opus_test_encode_stereo_sine(48_000, 240, 440, $0.baseAddress, Int32($0.count))
+    }
+    guard count > 0 else {
+        fputs("[mac-self-test] Opus encoding failed\n", stderr)
+        return 1
+    }
+    let backend = SelfTestStreamingBackend(units: [frame], audioPacket: Data(packet.prefix(Int(count))))
+    let presenter = AVSampleBufferDisplayLayerPresenter()
+    let player = AppleStreamPlayer(backend: backend, presenter: presenter)
+    player.setAudioMuted(true)
+    let params = AppleStreamLaunchParameters(
+        attemptId: 1, address: "127.0.0.1", width: 640, height: 360,
+        remoteInputAesKey: Data(repeating: 0, count: 16),
+        remoteInputAesIv: AppleStreamLaunchParameters.makeAesIv(rikeyId: 1)
+    )
+    return MacPlayerWindow(player: player, presenter: presenter, selfTest: true)
+        .run(params: params, timeout: timeout)
+}
+#endif
 
 private func runSelfTest() -> Int32 {
     print("[self-test] Generating real H.264 Annex B frames (640x360 -> 1280x720)...")
@@ -427,13 +494,44 @@ private func runSelfTest() -> Int32 {
 
 // MARK: - Live pre-authorized host verification
 
+func logSessionEvent(_ event: PlayerEvent) {
+    switch event {
+    case let .stageStarting(attempt, stage, name, isNet, _):
+        print("[attempt #\(attempt)] stage \(stage) (\(name), network=\(isNet))")
+    case let .connectionStarted(attempt, ms, _):
+        print(String(format: "[attempt #%llu] MILESTONE 1 connectionStarted: %.2f ms", attempt, ms))
+    case let .firstFrameDecoded(attempt, w, h, hw, ms, _):
+        print(String(format: "[attempt #%llu] MILESTONE 2 firstFrameDecoded: %dx%d hw=%@ %.2f ms", attempt, w, h, formatHardwareFlag(hw), ms))
+    case let .firstFrameEnqueued(attempt, w, h, ms, _):
+        print(String(format: "[attempt #%llu] MILESTONE 3 firstFrameEnqueued: %dx%d %.2f ms", attempt, w, h, ms))
+    case let .firstFramePresented(attempt, w, h, ms, _):
+        print(String(format: "[attempt #%llu] MILESTONE 4 firstFramePresented: %dx%d %.2f ms", attempt, w, h, ms))
+    case let .videoSizeChanged(attempt, w, h, _):
+        print("[attempt #\(attempt)] videoSizeChanged: \(w)x\(h)")
+    case let .backgroundSuspended(attempt, _):
+        print("[attempt #\(attempt)] backgroundSuspended")
+    case let .foregroundResumed(attempt, requestedIDR, _):
+        print("[attempt #\(attempt)] foregroundResumed (requestedIDR=\(requestedIDR))")
+    case let .foregroundFirstFramePresented(attempt, w, h, _):
+        print("[attempt #\(attempt)] foregroundFirstFramePresented: \(w)x\(h)")
+    case let .failed(attempt, failure, _):
+        fputs("[attempt #\(attempt)] FAILED [\(failure.category)]: \(failure.message)\n", stderr)
+    case let .stopped(attempt, reason, timeline, _):
+        print("[attempt #\(attempt)] stopped(\(reason)) receivedUnits=\(timeline.receivedVideoUnits) decoded=\(timeline.decodedFrames) enqueued=\(timeline.enqueuedFrames) presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
+    case let .diagnosticLog(attempt, message, _):
+        print("[attempt #\(attempt)] core: \(message)")
+    }
+}
+
+@MainActor
 private func runLiveSession(_ options: CLIOptions) -> Int32 {
     guard let address = options.address, !address.isEmpty else {
         fputs("Error: --address is required (or pass --self-test).\n", stderr)
         CLIOptions.printUsage()
         return 2
     }
-    guard let rikeyHex = options.rikeyHex,
+    let keyInput = options.rikeyHex == "-" ? readLine() : options.rikeyHex
+    guard let rikeyHex = keyInput,
           let aesKey = AppleStreamLaunchParameters.decodeHex16(rikeyHex) else {
         fputs("Error: --rikey must be a 32-character hex string (16-byte AES key).\n", stderr)
         return 2
@@ -458,35 +556,17 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
     let presenter = AVSampleBufferDisplayLayerPresenter()
     let player = AppleStreamPlayer(presenter: presenter)
 
+    #if canImport(AppKit)
+    if options.showWindow {
+        return MacPlayerWindow(player: player, presenter: presenter, selfTest: false)
+            .run(params: params, timeout: options.timeoutSeconds)
+    }
+    #endif
+
     let stopSignal = DispatchSemaphore(value: 0)
     player.setEventHandler { event in
-        switch event {
-        case let .stageStarting(attempt, stage, name, isNet, _):
-            print("[attempt #\(attempt)] stage \(stage) (\(name), network=\(isNet))")
-        case let .connectionStarted(attempt, ms, _):
-            print(String(format: "[attempt #%llu] MILESTONE 1 connectionStarted: %.2f ms", attempt, ms))
-        case let .firstFrameDecoded(attempt, w, h, hw, ms, _):
-            print(String(format: "[attempt #%llu] MILESTONE 2 firstFrameDecoded: %dx%d hw=%@ %.2f ms", attempt, w, h, formatHardwareFlag(hw), ms))
-        case let .firstFrameEnqueued(attempt, w, h, ms, _):
-            print(String(format: "[attempt #%llu] MILESTONE 3 firstFrameEnqueued: %dx%d %.2f ms", attempt, w, h, ms))
-        case let .firstFramePresented(attempt, w, h, ms, _):
-            print(String(format: "[attempt #%llu] MILESTONE 4 firstFramePresented: %dx%d %.2f ms", attempt, w, h, ms))
-        case let .videoSizeChanged(attempt, w, h, _):
-            print("[attempt #\(attempt)] videoSizeChanged: \(w)x\(h)")
-        case let .backgroundSuspended(attempt, _):
-            print("[attempt #\(attempt)] backgroundSuspended")
-        case let .foregroundResumed(attempt, requestedIDR, _):
-            print("[attempt #\(attempt)] foregroundResumed (requestedIDR=\(requestedIDR))")
-        case let .foregroundFirstFramePresented(attempt, w, h, _):
-            print("[attempt #\(attempt)] foregroundFirstFramePresented: \(w)x\(h)")
-        case let .failed(attempt, failure, _):
-            fputs("[attempt #\(attempt)] FAILED [\(failure.category)]: \(failure.message)\n", stderr)
-        case let .stopped(attempt, reason, timeline, _):
-            print("[attempt #\(attempt)] stopped(\(reason)) receivedUnits=\(timeline.receivedVideoUnits) decoded=\(timeline.decodedFrames) enqueued=\(timeline.enqueuedFrames) presented=\(timeline.presentedFrames) dropped=\(timeline.droppedFrames)")
-            stopSignal.signal()
-        case let .diagnosticLog(attempt, message, _):
-            print("[attempt #\(attempt)] core: \(message)")
-        }
+        logSessionEvent(event)
+        if case .stopped = event { stopSignal.signal() }
     }
 
     do {
@@ -495,31 +575,6 @@ private func runLiveSession(_ options: CLIOptions) -> Int32 {
         fputs("Failed to start player: \(error)\n", stderr)
         return 1
     }
-
-    #if canImport(AppKit)
-    if options.showWindow {
-        DispatchQueue.main.async {
-            let app = NSApplication.shared
-            app.setActivationPolicy(.regular)
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: Int(options.width / 2), height: Int(options.height / 2)),
-                styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                backing: .buffered,
-                defer: false
-            )
-            window.title = "FlashLink Apple Player Demo — \(address)"
-            window.contentView = DisplayLayerHostNSView(
-                displayLayer: presenter.displayLayer,
-                inputController: player.inputController
-            )
-            window.center()
-            window.makeKeyAndOrderFront(nil)
-            app.activate(ignoringOtherApps: true)
-            app.run()
-        }
-        dispatchMain()
-    }
-    #endif
 
     let result = stopSignal.wait(timeout: .now() + options.timeoutSeconds)
     if result == .timedOut {
@@ -583,11 +638,19 @@ private func runStressTest() -> Int32 {
     return 0
 }
 
-private let options = CLIOptions.parse(CommandLine.arguments)
-if options.selfTest {
-    exit(runSelfTest())
-} else if options.stressTest {
-    exit(runStressTest())
-} else {
-    exit(runLiveSession(options))
+// main.swift starts on the main thread in both Swift 5 and Swift 6 language modes.
+MainActor.assumeIsolated {
+    let options = CLIOptions.parse(CommandLine.arguments)
+    if options.selfTest {
+        #if canImport(AppKit)
+        if options.showWindow {
+            exit(runWindowSelfTest(timeout: options.timeoutSeconds))
+        }
+        #endif
+        exit(runSelfTest())
+    } else if options.stressTest {
+        exit(runStressTest())
+    } else {
+        exit(runLiveSession(options))
+    }
 }

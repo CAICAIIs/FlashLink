@@ -77,6 +77,9 @@ public struct AudioDiagnosticsSnapshot: Sendable, Equatable {
     public let sampleRate: Int
     public let channelCount: Int
     public let decodedPackets: UInt64
+    /// PCM frames pulled from the ring, including muted frames but excluding underrun padding.
+    /// A render pull does not establish audibility at the device.
+    public let renderedFrames: UInt64
     public let decodeErrors: UInt64
     public let underrunInterruptions: UInt64
     public let overflowDrops: UInt64
@@ -92,6 +95,7 @@ public struct AudioDiagnosticsSnapshot: Sendable, Equatable {
         sampleRate: 0,
         channelCount: 0,
         decodedPackets: 0,
+        renderedFrames: 0,
         decodeErrors: 0,
         underrunInterruptions: 0,
         overflowDrops: 0,
@@ -130,6 +134,10 @@ public final class AudioPCMBuffer: @unchecked Sendable {
 
     public var queuedFrames: Int {
         Int(fl_audio_ring_queued_frames(ring))
+    }
+
+    public var renderedFrames: UInt64 {
+        fl_audio_ring_rendered_frames(ring)
     }
 
     public var underrunInterruptions: UInt64 {
@@ -340,6 +348,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
     private var interrupted = false
     private var backgroundSuspended = false
     private var decodedPackets: UInt64 = 0
+    private var finalRenderedFrames: UInt64 = 0
     private var decodeErrors: UInt64 = 0
     private var systemInterruptions: UInt64 = 0
     private var routeChanges: UInt64 = 0
@@ -400,6 +409,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             self.config = config
             self.ringBuffer = newRing
             self.decodedPackets = 0
+            self.finalRenderedFrames = 0
             self.decodeErrors = 0
             self.systemInterruptions = 0
             self.routeChanges = 0
@@ -566,6 +576,7 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
             sampleRate: config?.sampleRate ?? 0,
             channelCount: config?.channelCount ?? 0,
             decodedPackets: decodedPackets,
+            renderedFrames: ringBuffer?.renderedFrames ?? finalRenderedFrames,
             decodeErrors: decodeErrors,
             underrunInterruptions: ringBuffer?.underrunInterruptions ?? 0,
             overflowDrops: ringBuffer?.overflowDrops ?? 0,
@@ -807,7 +818,11 @@ public final class AVAudioEngineAudioRenderer: AppleAudioRendering, @unchecked S
         stopAndDetachEngineOnControlQueue()
 
         stateLock.lock()
-        ringBuffer?.clear(consumerStopped: true)
+        // Keep the final count for the stopped event, including after repeated cleanup.
+        if let ringBuffer {
+            finalRenderedFrames = ringBuffer.renderedFrames
+            ringBuffer.clear(consumerStopped: true)
+        }
         ringBuffer = nil
         config = nil
         interrupted = false

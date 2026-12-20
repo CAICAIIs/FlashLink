@@ -92,7 +92,7 @@ targets.append(contentsOf: [
     ),
     .executableTarget(
         name: "FlashLinkApplePlayerDemo",
-        dependencies: ["FlashLinkApplePlayer"],
+        dependencies: ["FlashLinkApplePlayer", "CFlashLinkClientCore"],
         path: "Sources/FlashLinkApplePlayerDemo"
     ),
     .testTarget(

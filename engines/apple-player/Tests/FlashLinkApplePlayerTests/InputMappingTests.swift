@@ -6,6 +6,12 @@ import FlashLinkApplePlayer
 import Foundation
 import XCTest
 
+#if canImport(AppKit)
+import AppKit
+import AVFoundation
+import Carbon.HIToolbox
+#endif
+
 final class InputMappingTests: XCTestCase {
     private enum RecordedInput: Equatable, Sendable {
         case mousePos(x: Int16, y: Int16, refW: Int16, refH: Int16)
@@ -24,6 +30,14 @@ final class InputMappingTests: XCTestCase {
         var events: [RecordedInput] = []
         var featureFlags: UInt32 = 0
         var touchReturnCode: Int32 = 0
+        private var queueFull = false
+        let releaseAccepted = DispatchSemaphore(value: 0)
+
+        func setQueueFull(_ full: Bool) {
+            lock.lock()
+            queueFull = full
+            lock.unlock()
+        }
         var onSendMousePosition: (@Sendable () -> Void)?
 
         func snapshot() -> [RecordedInput] {
@@ -59,8 +73,10 @@ final class InputMappingTests: XCTestCase {
         @discardableResult
         func sendMouseButton(pressed: Bool, button: RemoteMouseButton) -> Int32 {
             lock.lock()
+            defer { lock.unlock() }
+            guard !queueFull else { return FL_INPUT_QUEUE_FULL }
             events.append(.mouseButton(pressed: pressed, button: button))
-            lock.unlock()
+            if !pressed { releaseAccepted.signal() }
             return 0
         }
 
@@ -103,8 +119,10 @@ final class InputMappingTests: XCTestCase {
         @discardableResult
         func sendKeyboardEvent(keyCode: Int16, pressed: Bool, modifiers: RemoteKeyModifiers, flags: Int8) -> Int32 {
             lock.lock()
+            defer { lock.unlock() }
+            guard !queueFull else { return FL_INPUT_QUEUE_FULL }
             events.append(.key(code: keyCode, pressed: pressed, mods: modifiers))
-            lock.unlock()
+            if !pressed { releaseAccepted.signal() }
             return 0
         }
 
@@ -200,6 +218,213 @@ final class InputMappingTests: XCTestCase {
         let visualBottomRight = try XCTUnwrap(mapper.mapPoint(CGPoint(x: 1280, y: 0), clampToVideoBounds: false))
         XCTAssertEqual(visualBottomRight.referenceX, 1919)
         XCTAssertEqual(visualBottomRight.referenceY, 1079)
+    }
+
+    #if canImport(AppKit)
+    // Exercise key and inactive window paths without taking focus from the user's application.
+    private final class InputTestWindow: NSWindow {
+        var hasFocus = true
+        override var isKeyWindow: Bool { hasFocus }
+    }
+
+    @MainActor
+    private func macWindow(_ input: AppleInputController) -> (InputTestWindow, DisplayLayerHostNSView) {
+        _ = NSApplication.shared
+        let window = InputTestWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled, .resizable], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let view = DisplayLayerHostNSView(displayLayer: AVSampleBufferDisplayLayer(), inputController: input)
+        window.contentView = view
+        input.coordinateMapper.updateVideoSize(CGSize(width: 1920, height: 1080))
+        input.setInputEnabled(true)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(window.makeFirstResponder(view))
+        return (window, view)
+    }
+
+    @MainActor
+    func testMacKeyboardForwardsPhysicalKeysAndBothModifierSidesAndResetsOnFocusLoss() throws {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        let (window, view) = macWindow(input)
+        defer { window.close() }
+        func event(_ type: NSEvent.EventType, _ key: Int, _ flags: NSEvent.ModifierFlags = [],
+                   repeatKey: Bool = false) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "",
+                charactersIgnoringModifiers: "", isARepeat: repeatKey, keyCode: UInt16(key)
+            ))
+        }
+        func key(_ vk: UInt16, _ down: Bool, _ mods: RemoteKeyModifiers) -> RecordedInput {
+            .key(code: Int16(bitPattern: 0x8000 | vk), pressed: down, mods: mods)
+        }
+
+        view.flagsChanged(with: try event(.flagsChanged, kVK_Shift, .shift))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_RightShift, .shift))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_Shift, .shift))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_Control, [.control, .shift]))
+        view.keyDown(with: try event(.keyDown, kVK_ANSI_A, [.control, .shift]))
+        view.keyDown(with: try event(.keyDown, kVK_ANSI_A, [.control, .shift], repeatKey: true))
+        view.keyUp(with: try event(.keyUp, kVK_ANSI_A, [.control, .shift]))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_Control, .shift))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_RightShift))
+        XCTAssertEqual(forwarder.snapshot(), [
+            key(0xA0, true, .shift), key(0xA1, true, .shift), key(0xA0, false, .shift),
+            key(0xA2, true, [.ctrl, .shift]),
+            key(0x41, true, [.ctrl, .shift]), key(0x41, false, [.ctrl, .shift]),
+            key(0xA2, false, .shift), key(0xA1, false, []),
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+
+        forwarder.clear()
+        view.flagsChanged(with: try event(.flagsChanged, kVK_Command, .command))
+        view.keyDown(with: try event(.keyDown, kVK_ANSI_W, .command))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_Command))
+        view.keyUp(with: try event(.keyUp, kVK_ANSI_W))
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+
+        view.flagsChanged(with: try event(.flagsChanged, kVK_RightOption, .option))
+        view.keyDown(with: try event(.keyDown, kVK_LeftArrow, .option))
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        view.keyDown(with: try event(.keyDown, kVK_ANSI_B))
+        view.keyUp(with: try event(.keyUp, kVK_LeftArrow))
+        view.flagsChanged(with: try event(.flagsChanged, kVK_RightOption))
+        XCTAssertEqual(forwarder.snapshot(), [
+            key(0xA5, true, .alt), key(0x25, true, .alt), key(0x25, false, []), key(0xA5, false, []),
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+
+    @MainActor
+    func testMacMouseIgnoresBarsAndRemapsDragsAfterWindowResize() throws {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        let (window, view) = macWindow(input)
+        defer { window.close() }
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+        XCTAssertEqual(input.coordinateMapper.videoDisplayRect, CGRect(x: 0, y: 75, width: 800, height: 450))
+        view.mouseDown(with: try mouse(.leftMouseDown, 400, 580))
+        view.mouseDragged(with: try mouse(.leftMouseDragged, 400, 300))
+        view.mouseUp(with: try mouse(.leftMouseUp, 400, 300))
+        XCTAssertTrue(forwarder.snapshot().isEmpty)
+
+        view.rightMouseDown(with: try mouse(.rightMouseDown, 400, 300))
+        window.setContentSize(CGSize(width: 1000, height: 450))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(input.coordinateMapper.videoDisplayRect, CGRect(x: 100, y: 0, width: 800, height: 450))
+        view.rightMouseDragged(with: try mouse(.rightMouseDragged, 50, 450))
+        view.rightMouseUp(with: try mouse(.rightMouseUp, 900, 0))
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: true, button: .right),
+            .mousePos(x: 0, y: 0, refW: 1920, refH: 1080),
+            .mousePos(x: 1919, y: 1079, refW: 1920, refH: 1080),
+            .mouseButton(pressed: false, button: .right),
+        ])
+    }
+
+    @MainActor
+    func testMacMiddleMouseAndScrollRespectWindowFocus() throws {
+        guard let screen = NSScreen.screens.first else { throw XCTSkip("CGEvent needs a display") }
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        let (window, view) = macWindow(input)
+        defer { window.close() }
+        window.setContentSize(CGSize(width: 1000, height: 450))
+        view.layoutSubtreeIfNeeded()
+        // NSEvent.mouseEvent defaults to button 0 even for .otherMouseDown.
+        // Construct a middle-button event in Core Graphics coordinates without posting it.
+        func middle(_ type: CGEventType) throws -> NSEvent {
+            let event = try XCTUnwrap(CGEvent(
+                mouseEventSource: nil, mouseType: type,
+                mouseCursorPosition: CGPoint(x: 500, y: screen.frame.height - 225), mouseButton: .center
+            ))
+            return try XCTUnwrap(NSEvent(cgEvent: event))
+        }
+        let scroll = try XCTUnwrap(CGEvent(
+            scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: 1, wheel2: 2, wheel3: 0
+        ))
+        scroll.location = CGPoint(x: 500, y: screen.frame.height - 225)
+        let wheel = try XCTUnwrap(NSEvent(cgEvent: scroll))
+        view.scrollWheel(with: wheel)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .scroll(v: 120), .hscroll(h: -240),
+        ])
+
+        forwarder.clear()
+        view.otherMouseDown(with: try middle(.otherMouseDown))
+        window.hasFocus = false
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        view.otherMouseUp(with: try middle(.otherMouseUp))
+        view.scrollWheel(with: wheel)
+        let rightDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: CGPoint(x: 500, y: 225), modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        view.rightMouseDown(with: rightDown)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .mousePos(x: 960, y: 540, refW: 1920, refH: 1080),
+            .mouseButton(pressed: true, button: .middle), .mouseButton(pressed: false, button: .middle),
+        ])
+        XCTAssertFalse(input.hasHeldInputs)
+    }
+    #endif
+
+    func testQueueFullRetriesKeyUpAndFocusLossWithoutMoreInput() {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        input.setInputEnabled(true)
+        input.handleKey(keyCode: 0x41, pressed: true)
+        input.handleMouseButton(.right, pressed: true)
+        forwarder.setQueueFull(true)
+        input.handleKey(keyCode: 0x41, pressed: false)
+        input.releaseAllInputs()
+        XCTAssertTrue(input.hasHeldInputs)
+
+        forwarder.setQueueFull(false)
+        for _ in 0..<2 {
+            XCTAssertEqual(forwarder.releaseAccepted.wait(timeout: .now() + 1), .success)
+        }
+        XCTAssertFalse(input.hasHeldInputs)
+        XCTAssertEqual(forwarder.snapshot(), [
+            .key(code: 0x41, pressed: true, mods: []), .mouseButton(pressed: true, button: .right),
+            .key(code: 0x41, pressed: false, mods: []), .mouseButton(pressed: false, button: .right),
+        ])
+    }
+
+    func testRejectedPressIsNotHeldAndPendingReleaseCannotReachANewSession() {
+        let forwarder = MockInputForwarder()
+        let input = AppleInputController(forwarder: forwarder)
+        input.setInputEnabled(true)
+        forwarder.setQueueFull(true)
+        input.handleKey(keyCode: 0x42, pressed: true)
+        input.handleMouseButton(.left, pressed: true)
+        XCTAssertFalse(input.hasHeldInputs)
+
+        forwarder.setQueueFull(false)
+        input.handleKey(keyCode: 0x41, pressed: true)
+        forwarder.setQueueFull(true)
+        input.handleKey(keyCode: 0x41, pressed: false)
+        XCTAssertTrue(input.hasHeldInputs)
+        input.setInputEnabled(false)
+        XCTAssertFalse(input.hasHeldInputs)
+
+        forwarder.clear()
+        forwarder.setQueueFull(false)
+        input.setInputEnabled(true)
+        input.handleKey(keyCode: 0x41, pressed: true)
+        XCTAssertEqual(forwarder.releaseAccepted.wait(timeout: .now() + 0.05), .timedOut)
+        XCTAssertEqual(forwarder.snapshot(), [.key(code: 0x41, pressed: true, mods: [])])
+        input.setInputEnabled(false)
     }
 
     func testDirectTouchClickDragAndClampAcrossLetterbox() {

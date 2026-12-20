@@ -655,6 +655,7 @@ struct FLAudioRingBufferOpaque {
     _Atomic uint64_t reset_epoch;
     uint64_t consumer_seen_epoch;
     bool consumer_in_underrun;
+    _Atomic uint64_t rendered_frames;
     _Atomic uint64_t underrun_interruptions;
     _Atomic uint64_t overflow_drops;
 };
@@ -689,6 +690,7 @@ FLAudioRingBufferRef fl_audio_ring_create(uint32_t sample_rate,
     atomic_init(&ring->reset_epoch, 0);
     ring->consumer_seen_epoch = 0;
     ring->consumer_in_underrun = false;
+    atomic_init(&ring->rendered_frames, 0);
     atomic_init(&ring->underrun_interruptions, 0);
     atomic_init(&ring->overflow_drops, 0);
     return ring;
@@ -718,6 +720,11 @@ uint32_t fl_audio_ring_queued_frames(FLAudioRingBufferRef ring) {
     uint64_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
     return (w >= r) ? (uint32_t)(w - r) : 0;
+}
+
+uint64_t fl_audio_ring_rendered_frames(FLAudioRingBufferRef ring) {
+    if (!ring) return 0;
+    return atomic_load_explicit(&ring->rendered_frames, memory_order_relaxed);
 }
 
 uint64_t fl_audio_ring_underrun_interruptions(FLAudioRingBufferRef ring) {
@@ -843,6 +850,7 @@ void fl_audio_ring_read_interleaved(FLAudioRingBufferRef ring,
         if (second > 0) {
             memcpy(dst + ((size_t)first * ch), ring->storage, (size_t)second * ch * sizeof(float));
         }
+        atomic_fetch_add_explicit(&ring->rendered_frames, avail, memory_order_relaxed);
         atomic_store_explicit(&ring->read_pos, r + (uint64_t)avail, memory_order_release);
     }
 
@@ -862,8 +870,10 @@ void fl_audio_ring_read_planar(FLAudioRingBufferRef ring,
     uint32_t ch = ring->channel_count;
     uint32_t active_ch = (output_channel_count < ch) ? output_channel_count : ch;
 
+    bool has_output = false;
     for (uint32_t c = 0; c < output_channel_count; ++c) {
         if (channel_ptrs[c]) {
+            if (c < active_ch) has_output = true;
             memset(channel_ptrs[c], 0, (size_t)frame_count * sizeof(float));
         }
     }
@@ -881,6 +891,9 @@ void fl_audio_ring_read_planar(FLAudioRingBufferRef ring,
                     channel_ptrs[c][f] = frame_src[c];
                 }
             }
+        }
+        if (has_output) {
+            atomic_fetch_add_explicit(&ring->rendered_frames, avail, memory_order_relaxed);
         }
         atomic_store_explicit(&ring->read_pos, r + (uint64_t)avail, memory_order_release);
     }

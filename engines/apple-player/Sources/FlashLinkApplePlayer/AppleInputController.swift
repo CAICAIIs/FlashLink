@@ -202,7 +202,12 @@ public final class AppleInputController: @unchecked Sendable {
     // Active pressed state tracked for deterministic release on focus loss or teardown.
     private var pressedMouseButtons: Set<RemoteMouseButton> = []
     private var pressedKeys: Set<Int16> = []
-    private var activeModifiers: RemoteKeyModifiers = []
+    private enum Release {
+        case key(Int16, RemoteKeyModifiers, Int8)
+        case mouse(RemoteMouseButton)
+    }
+    private var pendingReleases: [Release] = []
+    private var retryScheduled = false
     private var activeNativeTouchPointers: Set<UInt32> = []
     private var activeMouseSimulatedTouchPointer: UInt32?
     private var activeGamepads: [Int16: (mask: Int16, state: RemoteGamepadState)] = [:]
@@ -293,18 +298,14 @@ public final class AppleInputController: @unchecked Sendable {
                 return mapped
             }
 
-            forwarder.sendMousePosition(
-                x: mapped.referenceX,
-                y: mapped.referenceY,
-                referenceWidth: mapped.referenceWidth,
-                referenceHeight: mapped.referenceHeight
-            )
-            // Re-check in case a re-entrant stop occurred during sendMousePosition.
-            guard acceptingInput else { return nil }
-
+            guard readyForPressLocked(),
+                  forwarder.sendMousePosition(
+                    x: mapped.referenceX, y: mapped.referenceY,
+                    referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
+                  ) == 0, acceptingInput,
+                  forwarder.sendMouseButton(pressed: true, button: .left) == 0 else { return nil }
             activeMouseSimulatedTouchPointer = pointerId
             pressedMouseButtons.insert(.left)
-            forwarder.sendMouseButton(pressed: true, button: .left)
             return mapped
         }
     }
@@ -389,7 +390,7 @@ public final class AppleInputController: @unchecked Sendable {
                         referenceHeight: mapped.referenceHeight
                     )
                 }
-                forwarder.sendMouseButton(pressed: false, button: .left)
+                sendReleaseLocked(.mouse(.left))
                 return mapped
             }
 
@@ -436,40 +437,29 @@ public final class AppleInputController: @unchecked Sendable {
             guard acceptingInput else { return }
 
             if pressed {
+                guard readyForPressLocked() else { return }
                 if let localPoint {
-                    guard let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: false) else {
-                        // Click started in letterbox/pillarbox black bars — ignore.
-                        return
-                    }
-                    forwarder.sendMousePosition(
-                        x: mapped.referenceX,
-                        y: mapped.referenceY,
-                        referenceWidth: mapped.referenceWidth,
-                        referenceHeight: mapped.referenceHeight
-                    )
-                    guard acceptingInput else { return }
+                    guard let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: false),
+                          forwarder.sendMousePosition(
+                            x: mapped.referenceX, y: mapped.referenceY,
+                            referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
+                          ) == 0, acceptingInput else { return }
                 }
-                pressedMouseButtons.insert(button)
-                forwarder.sendMouseButton(pressed: true, button: button)
+                if forwarder.sendMouseButton(pressed: true, button: button) == 0 {
+                    pressedMouseButtons.insert(button)
+                }
             } else {
+                let wasPressed = pressedMouseButtons.remove(button) != nil
                 if let localPoint {
-                    guard pressedMouseButtons.remove(button) != nil else {
-                        // Press was ignored (e.g. started in black bar) or already released on focus loss.
-                        return
-                    }
+                    guard wasPressed else { return }
                     if let mapped = coordinateMapper.mapPoint(localPoint, clampToVideoBounds: true) {
                         forwarder.sendMousePosition(
-                            x: mapped.referenceX,
-                            y: mapped.referenceY,
-                            referenceWidth: mapped.referenceWidth,
-                            referenceHeight: mapped.referenceHeight
+                            x: mapped.referenceX, y: mapped.referenceY,
+                            referenceWidth: mapped.referenceWidth, referenceHeight: mapped.referenceHeight
                         )
                     }
-                    forwarder.sendMouseButton(pressed: false, button: button)
-                } else {
-                    pressedMouseButtons.remove(button)
-                    forwarder.sendMouseButton(pressed: false, button: button)
                 }
+                sendReleaseLocked(.mouse(button))
             }
         }
     }
@@ -492,12 +482,13 @@ public final class AppleInputController: @unchecked Sendable {
         withSerializedInput {
             guard acceptingInput else { return }
             if pressed {
+                guard readyForPressLocked(),
+                      forwarder.sendKeyboardEvent(keyCode: keyCode, pressed: true, modifiers: modifiers, flags: flags) == 0 else { return }
                 pressedKeys.insert(keyCode)
             } else {
                 pressedKeys.remove(keyCode)
+                sendReleaseLocked(.key(keyCode, modifiers, flags))
             }
-            activeModifiers = modifiers
-            forwarder.sendKeyboardEvent(keyCode: keyCode, pressed: pressed, modifiers: modifiers, flags: flags)
         }
     }
 
@@ -544,11 +535,26 @@ public final class AppleInputController: @unchecked Sendable {
         performReleaseAllInputsLocked()
     }
 
+    // AppKit may deliver a drag or key-up after a focus change, input reset or new session.
+    // Query the existing held state instead of keeping a second copy in the view.
+    func isMouseButtonPressed(_ button: RemoteMouseButton) -> Bool {
+        serialLock.lock()
+        defer { serialLock.unlock() }
+        return pressedMouseButtons.contains(button)
+    }
+
+    func isKeyPressed(_ keyCode: Int16) -> Bool {
+        serialLock.lock()
+        defer { serialLock.unlock() }
+        return pressedKeys.contains(keyCode)
+    }
+
     /// Inspection helper for diagnostics and unit tests.
     public var hasHeldInputs: Bool {
         serialLock.lock()
         defer { serialLock.unlock() }
-        return !pressedMouseButtons.isEmpty ||
+        return !pendingReleases.isEmpty ||
+            !pressedMouseButtons.isEmpty ||
             !pressedKeys.isEmpty ||
             !activeNativeTouchPointers.isEmpty ||
             activeMouseSimulatedTouchPointer != nil ||
@@ -571,6 +577,42 @@ public final class AppleInputController: @unchecked Sendable {
         return body()
     }
 
+    // Never replay a press. Give a rejected release priority over the next press,
+    // even if focus was lost and no further events arrive from the view.
+    private func readyForPressLocked() -> Bool {
+        retryReleasesLocked()
+        return acceptingInput && pendingReleases.isEmpty
+    }
+
+    private func sendReleaseLocked(_ release: Release) {
+        let status: Int32
+        switch release {
+        case let .key(code, modifiers, flags):
+            status = forwarder.sendKeyboardEvent(keyCode: code, pressed: false, modifiers: modifiers, flags: flags)
+        case let .mouse(button):
+            status = forwarder.sendMouseButton(pressed: false, button: button)
+        }
+        guard status == FL_INPUT_QUEUE_FULL, acceptingInput else { return }
+        pendingReleases.append(release)
+        guard !retryScheduled else { return }
+        retryScheduled = true
+        // Capture no packets here. Disabling input drains the session's pending list.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self else { return }
+            self.withSerializedInput {
+                self.retryScheduled = false
+                self.retryReleasesLocked()
+            }
+        }
+    }
+
+    private func retryReleasesLocked() {
+        guard !pendingReleases.isEmpty else { return }
+        let pending = pendingReleases
+        pendingReleases.removeAll()
+        for release in pending { sendReleaseLocked(release) }
+    }
+
     private func performReleaseAllInputsLocked() {
         let buttonsToRelease = Array(pressedMouseButtons).sorted { $0.rawValue < $1.rawValue }
         let keysToRelease = Array(pressedKeys).sorted()
@@ -579,18 +621,18 @@ public final class AppleInputController: @unchecked Sendable {
 
         pressedMouseButtons.removeAll()
         pressedKeys.removeAll()
-        activeModifiers = []
         activeNativeTouchPointers.removeAll()
         activeMouseSimulatedTouchPointer = nil
         for (controller, entry) in gamepadsToNeutralize {
             activeGamepads[controller] = (entry.mask, .neutral)
         }
 
+        retryReleasesLocked()
         for button in buttonsToRelease {
-            forwarder.sendMouseButton(pressed: false, button: button)
+            sendReleaseLocked(.mouse(button))
         }
         for keyCode in keysToRelease {
-            forwarder.sendKeyboardEvent(keyCode: keyCode, pressed: false, modifiers: [], flags: 0)
+            sendReleaseLocked(.key(keyCode, [], 0))
         }
         if hadNativeTouches {
             forwarder.sendTouchEvent(

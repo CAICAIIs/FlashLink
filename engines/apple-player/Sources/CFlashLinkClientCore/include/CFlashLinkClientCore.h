@@ -88,6 +88,8 @@ extern "C" {
 #define FL_TOUCH_EVENT_CANCEL_ALL  0x07
 #define FL_ROT_UNKNOWN             0xFFFF
 
+// InputStream.c returns LBQ_BOUND_EXCEEDED when a packet was not queued.
+#define FL_INPUT_QUEUE_FULL         2
 #define FL_ERR_UNSUPPORTED         (-5501)
 #define FL_FF_PEN_TOUCH_EVENTS     0x01
 #define FL_FF_CONTROLLER_TOUCH     0x02
@@ -221,6 +223,8 @@ FLAudioRingBufferRef fl_audio_ring_create(uint32_t sample_rate,
 void fl_audio_ring_destroy(FLAudioRingBufferRef ring);
 void fl_audio_ring_clear(FLAudioRingBufferRef ring, bool consumer_stopped);
 uint32_t fl_audio_ring_queued_frames(FLAudioRingBufferRef ring);
+// Frames copied to an output buffer, including muted PCM but excluding underrun padding.
+uint64_t fl_audio_ring_rendered_frames(FLAudioRingBufferRef ring);
 uint64_t fl_audio_ring_underrun_interruptions(FLAudioRingBufferRef ring);
 uint64_t fl_audio_ring_overflow_drops(FLAudioRingBufferRef ring);
 bool fl_audio_ring_write_interleaved(FLAudioRingBufferRef ring,

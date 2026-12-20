@@ -24,7 +24,9 @@ final class AudioPipelineTests: XCTestCase {
 
         renderer.decodeAndPlay(packet: packet)
         renderer.decodeAndPlay(packet: packet)
+        XCTAssertEqual(renderer.diagnostics.renderedFrames, 0)
         let fullPCM = renderer.pullDecodedInterleavedPCMForTesting(frameCount: 480)
+        XCTAssertEqual(renderer.diagnostics.renderedFrames, 480)
         let peakFull = fullPCM.map { abs($0) }.max() ?? 0
         XCTAssertGreaterThan(peakFull, 0.05, "Expected audible decoded stereo sine wave")
 
@@ -34,6 +36,7 @@ final class AudioPipelineTests: XCTestCase {
         let peakMuted = mutedPCM.map { abs($0) }.max() ?? 0
         XCTAssertEqual(peakMuted, 0.0, accuracy: 0.0001)
         XCTAssertEqual(renderer.diagnostics.decodedPackets, 3)
+        XCTAssertEqual(renderer.diagnostics.renderedFrames, 720)
 
         renderer.setMuted(false)
         renderer.setVolume(0.5)
@@ -48,7 +51,12 @@ final class AudioPipelineTests: XCTestCase {
         XCTAssertEqual(renderer.diagnostics.decodedPackets, 5)
 
         renderer.cleanup()
+        renderer.cleanup()
         XCTAssertFalse(renderer.diagnostics.isRunning)
+        XCTAssertEqual(renderer.diagnostics.renderedFrames, 960)
+        XCTAssertTrue(renderer.initialize(config: .stereo48k()))
+        XCTAssertEqual(renderer.diagnostics.renderedFrames, 0)
+        renderer.cleanup()
     }
 
     func testRingBufferCapsLatencyAndTracksUnderrunInterruptions() {
@@ -74,6 +82,20 @@ final class AudioPipelineTests: XCTestCase {
         XCTAssertEqual(silence1.map { abs($0) }.max() ?? 1, 0, accuracy: 0.0001)
         XCTAssertEqual(silence2.map { abs($0) }.max() ?? 1, 0, accuracy: 0.0001)
         XCTAssertEqual(buffer.underrunInterruptions, 1)
+        XCTAssertEqual(buffer.renderedFrames, 12 * 240)
+    }
+
+    func testClearingQueuedAudioDoesNotCountAsRendered() {
+        let buffer = AudioPCMBuffer(sampleRate: 48_000, channelCount: 2)
+        let samples = [Float](repeating: 0.3, count: 240 * 2)
+        for stopped in [true, false] {
+            XCTAssertTrue(samples.withUnsafeBufferPointer {
+                buffer.writeInterleaved($0, frameCount: 240, gain: 1.0)
+            })
+            buffer.clear(consumerStopped: stopped)
+            _ = buffer.readInterleaved(frameCount: 240)
+            XCTAssertEqual(buffer.renderedFrames, 0)
+        }
     }
 
     /// Regression test for P2-3: partial underruns (writing 240 frames, reading 256 frames) must
@@ -91,6 +113,8 @@ final class AudioPipelineTests: XCTestCase {
             XCTAssertEqual(out[240 * 2], 0.0, accuracy: 0.0001)
         }
         XCTAssertEqual(buffer.underrunInterruptions, 1)
+
+        XCTAssertEqual(buffer.renderedFrames, 3 * 240)
 
         // Fulfill a full 256-frame read to exit underrun state.
         let write512 = [Float](repeating: 0.6, count: 512 * 2)
@@ -169,6 +193,7 @@ final class AudioPipelineTests: XCTestCase {
         XCTAssertLessThan(elapsedMs, 5.0, "Real-time audio read blocked for \(elapsedMs) ms while writer was paused")
         XCTAssertEqual(leftOut[0], 0.3, accuracy: 0.0001)
         XCTAssertEqual(rightOut[239], 0.3, accuracy: 0.0001)
+        XCTAssertEqual(buffer.renderedFrames, 240)
 
         barrier.allowWriterFinish.signal()
         XCTAssertEqual(writerDone.wait(timeout: .now() + 2), .success)

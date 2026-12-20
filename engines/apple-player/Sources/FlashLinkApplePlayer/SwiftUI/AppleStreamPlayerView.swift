@@ -127,9 +127,10 @@ public struct AppleVideoDisplayView: UIViewRepresentable {
 
 #elseif canImport(AppKit)
 import AppKit
+import Carbon.HIToolbox
 
 /// AppKit host view attaching `AVSampleBufferDisplayLayer`, updating `VideoCoordinateMapper`
-/// on window resize, forwarding pointer/mouse/scroll events, and releasing held inputs on focus loss.
+/// on window resize, forwarding keyboard and mouse events, and releasing held inputs on focus loss.
 public final class DisplayLayerHostNSView: NSView {
     private let displayLayer: AVSampleBufferDisplayLayer
     private let inputController: AppleInputController?
@@ -165,11 +166,18 @@ public final class DisplayLayerHostNSView: NSView {
 
     public override var acceptsFirstResponder: Bool { true }
 
+    public override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        inputController?.releaseAllInputs()
+        return true
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let obs = windowResignObserver {
             NotificationCenter.default.removeObserver(obs)
             windowResignObserver = nil
+            inputController?.releaseAllInputs()
         }
         if let window {
             windowResignObserver = NotificationCenter.default.addObserver(
@@ -206,48 +214,117 @@ public final class DisplayLayerHostNSView: NSView {
         inputController?.coordinateMapper.updateContainerSize(bounds.size, viewportOffset: .zero, originMode: .bottomLeft)
     }
 
+    private var hasKeyboardFocus: Bool {
+        window?.isKeyWindow == true && window?.firstResponder === self
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        guard hasKeyboardFocus else { return }
+        guard let inputController, inputController.isInputEnabled,
+              !event.modifierFlags.contains(.command),
+              let key = MacKeyboard.remoteKey(event.keyCode) else {
+            super.keyDown(with: event)
+            return
+        }
+        // The host repeats held keys. Never restart a held key from a repeat after focus loss.
+        guard !event.isARepeat, !inputController.isKeyPressed(key) else { return }
+        inputController.handleKey(keyCode: key, pressed: true, modifiers: MacKeyboard.modifiers(event.modifierFlags))
+    }
+
+    public override func keyUp(with event: NSEvent) {
+        // Decide ownership on press. Command may have changed while this key was down.
+        guard let inputController, let key = MacKeyboard.remoteKey(event.keyCode),
+              inputController.isKeyPressed(key) else {
+            super.keyUp(with: event)
+            return
+        }
+        inputController.handleKey(keyCode: key, pressed: false, modifiers: MacKeyboard.modifiers(event.modifierFlags))
+    }
+
+    public override func flagsChanged(with event: NSEvent) {
+        guard hasKeyboardFocus, let inputController, inputController.isInputEnabled else { return }
+        if event.modifierFlags.contains(.command) {
+            // AppKit can consume key-up as part of a menu shortcut.
+            inputController.releaseAllInputs()
+            return
+        }
+        guard let key = MacKeyboard.remoteKey(event.keyCode) else { return }
+        let modifiers = MacKeyboard.modifiers(event.modifierFlags)
+        // Caps Lock reports latch transitions instead of separate physical down/up events.
+        if Int(event.keyCode) == kVK_CapsLock {
+            inputController.handleKey(keyCode: key, pressed: true, modifiers: modifiers)
+            inputController.handleKey(keyCode: key, pressed: false, modifiers: modifiers)
+            return
+        }
+        let held = inputController.isKeyPressed(key)
+        guard let pressed = MacKeyboard.modifierPressed(event, wasPressed: held), pressed != held else { return }
+        inputController.handleKey(keyCode: key, pressed: pressed, modifiers: modifiers)
+    }
+
     public override func mouseMoved(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if let mapped = inputController?.handlePointerMoved(to: pt, clampToVideoBounds: true) {
+        guard window?.isKeyWindow == true else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if let mapped = inputController?.handlePointerMoved(to: point, clampToVideoBounds: false) {
             onMappedTouch?(mapped)
         }
     }
 
-    public override func mouseDown(with event: NSEvent) {
-        window?.makeFirstResponder(self)
-        let pt = convert(event.locationInWindow, from: nil)
-        inputController?.handleMouseButton(.left, pressed: true, at: pt)
-        if let mapped = inputController?.coordinateMapper.mapPoint(pt, clampToVideoBounds: true) {
+    public override func mouseDown(with event: NSEvent) { press(.left, event) }
+    public override func mouseDragged(with event: NSEvent) { drag(.left, event) }
+    public override func mouseUp(with event: NSEvent) { release(.left, event) }
+
+    public override func rightMouseDown(with event: NSEvent) { press(.right, event) }
+    public override func rightMouseDragged(with event: NSEvent) { drag(.right, event) }
+    public override func rightMouseUp(with event: NSEvent) { release(.right, event) }
+
+    public override func otherMouseDown(with event: NSEvent) { press(otherButton(event), event) }
+    public override func otherMouseDragged(with event: NSEvent) { drag(otherButton(event), event) }
+    public override func otherMouseUp(with event: NSEvent) { release(otherButton(event), event) }
+
+    private func otherButton(_ event: NSEvent) -> RemoteMouseButton? {
+        switch event.buttonNumber {
+        case 2: return .middle
+        case 3: return .x1
+        case 4: return .x2
+        default: return nil
+        }
+    }
+
+    private func press(_ button: RemoteMouseButton?, _ event: NSEvent) {
+        guard let button, let inputController, let window, window.isKeyWindow,
+              window.makeFirstResponder(self) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        inputController.handleMouseButton(button, pressed: true, at: point)
+        if inputController.isMouseButtonPressed(button),
+           let mapped = inputController.coordinateMapper.mapPoint(point, clampToVideoBounds: false) {
             onMappedTouch?(mapped)
         }
     }
 
-    public override func mouseDragged(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if let mapped = inputController?.handlePointerMoved(to: pt, clampToVideoBounds: true) {
+    private func drag(_ button: RemoteMouseButton?, _ event: NSEvent) {
+        guard let button, let inputController, inputController.isMouseButtonPressed(button) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if let mapped = inputController.handlePointerMoved(to: point, clampToVideoBounds: true) {
             onMappedTouch?(mapped)
         }
     }
 
-    public override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        inputController?.handleMouseButton(.left, pressed: false, at: pt)
-    }
-
-    public override func rightMouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        inputController?.handleMouseButton(.right, pressed: true, at: pt)
-    }
-
-    public override func rightMouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        inputController?.handleMouseButton(.right, pressed: false, at: pt)
+    private func release(_ button: RemoteMouseButton?, _ event: NSEvent) {
+        guard let button else { return }
+        inputController?.handleMouseButton(button, pressed: false, at: convert(event.locationInWindow, from: nil))
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        let v = Int16(clamping: Int((event.scrollingDeltaY * 12).rounded()))
-        let h = Int16(clamping: Int((event.scrollingDeltaX * 12).rounded()))
-        inputController?.handleScroll(vertical: v, horizontal: h)
+        // AppKit also sends scroll events to inactive windows. Do not control a background host.
+        guard window?.isKeyWindow == true, let inputController else { return }
+        let scale: CGFloat = event.hasPreciseScrollingDeltas ? 12 : 120
+        let vertical = Int16(clamping: Int((event.scrollingDeltaY * scale).rounded()))
+        let horizontal = Int16(clamping: Int((-event.scrollingDeltaX * scale).rounded()))
+        let point = convert(event.locationInWindow, from: nil)
+        guard vertical != 0 || horizontal != 0,
+              let mapped = inputController.handlePointerMoved(to: point, clampToVideoBounds: false) else { return }
+        inputController.handleScroll(vertical: vertical, horizontal: horizontal)
+        onMappedTouch?(mapped)
     }
 }
 
@@ -519,8 +596,10 @@ public struct AppleStreamPlayerTestView: View {
                         .font(.caption.bold())
                     Text(metricsSummary)
                         .font(.caption2.monospaced())
-                    Text("audio: \(audioSummary)")
-                        .font(.caption2.monospaced())
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Text("audio: \(audioSummary)")
+                            .font(.caption2.monospaced())
+                    }
                     Text("input: \(model.lastInputSummary)")
                         .font(.caption2.monospaced())
                     if let err = model.lastErrorText {
@@ -534,6 +613,7 @@ public struct AppleStreamPlayerTestView: View {
                 .foregroundStyle(.white)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .padding(8)
+                .allowsHitTesting(false)
             }
 
             if !model.isRunning {
@@ -610,8 +690,9 @@ public struct AppleStreamPlayerTestView: View {
 
     private var audioSummary: String {
         let diag = model.audioDiagnostics
+        guard diag.sampleRate > 0 else { return "—" }
         let muteTag = diag.isMuted ? "muted" : "vol=\(Int((diag.volume * 100).rounded()))%"
-        return "\(diag.sampleRate)Hz/\(diag.channelCount)ch pkt=\(diag.decodedPackets) underrun=\(diag.underrunInterruptions) int=\(diag.systemInterruptions) route=\(diag.routeChanges) \(muteTag)"
+        return "\(diag.sampleRate)Hz/\(diag.channelCount)ch pkt=\(diag.decodedPackets) pcm=\(diag.renderedFrames) underrun=\(diag.underrunInterruptions) int=\(diag.systemInterruptions) route=\(diag.routeChanges) \(muteTag)"
     }
 }
 

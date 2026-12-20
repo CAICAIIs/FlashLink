@@ -179,7 +179,11 @@ sdk_for_target() {
     local target="$1"
     case "$target" in
         macos-*)
-            xcrun --sdk macosx --show-sdk-path 2>/dev/null || xcrun --show-sdk-path
+            # Honor the same explicit Mac SDK as SwiftPM on hosts with multiple SDKs.
+            case "${SDKROOT:-}" in
+                */MacOSX*.sdk) xcrun --show-sdk-path ;;
+                *) xcrun --sdk macosx --show-sdk-path 2>/dev/null || xcrun --show-sdk-path ;;
+            esac
             ;;
         ios-arm64)
             xcrun --sdk iphoneos --show-sdk-path
