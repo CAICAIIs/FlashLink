@@ -1,13 +1,17 @@
-//! JNI adapter for the existing Flutter seat. No JNI references or player
-//! resources survive a call. All times are Android elapsedRealtime millis.
-use crate::session::{Event, Failure, Phase, PlaybackState};
-use crate::transport::{self, Retry, DIRECT, TUNNEL};
+//! JNI transport for the Flutter seat. No JNI references or platform handles
+//! survive a call. Android passes absolute elapsedRealtime milliseconds.
+use crate::lifecycle::{
+    Fallback, Next, PlaybackRoute, Session, SessionAction as Action, SessionEvent as Input,
+    SessionPhase,
+};
+use crate::session::{Event, Failure};
+use crate::transport;
 use crate::CLIENT;
 use std::ffi::c_void;
 use std::time::Duration;
 
-// Keep in sync with FlashLinkSession.java. Positive event results are absolute
-// recovery deadlines. Non-positive results cannot be mistaken for a retry.
+// Keep in sync with FlashLinkSession.java. Positive prepare results are attempt
+// generations. Positive network and release results are absolute deadlines.
 const IGNORED: i64 = 0;
 const ACCEPTED: i64 = -1;
 const EXPIRED: i64 = -2;
@@ -15,85 +19,92 @@ const STOP: i64 = -3;
 const TRY_BRIDGE: i64 = -4;
 const TRY_RELAY: i64 = -5;
 
-const ADDRESS: i32 = 1;
-const PUBLIC: i32 = 2;
-const BRIDGE: i32 = 3;
-
-#[derive(Default)]
-pub(super) struct Players {
-    generation: i64,
-    active: Option<Player>,
+fn with_session<T>(request: i64, attempt: i64, invalid: T, f: impl FnOnce(&mut Session) -> T) -> T {
+    let Ok(mut client) = CLIENT.lock() else {
+        return invalid;
+    };
+    let Some(seat) = client.active.as_mut().filter(|seat| seat.id == request) else {
+        return invalid;
+    };
+    if u64::try_from(attempt) != Ok(seat.session.id().generation()) {
+        return invalid;
+    }
+    f(&mut seat.session)
 }
 
-struct Player {
-    route: i32,
-    deadline: Option<Duration>,
-    state: PlaybackState<Duration>,
+fn timed(
+    request: i64,
+    attempt: i64,
+    now: i64,
+    f: impl FnOnce(&mut Session, Duration) -> i64,
+) -> i64 {
+    let Ok(millis) = u64::try_from(now) else {
+        return IGNORED;
+    };
+    with_session(request, attempt, IGNORED, |s| {
+        f(s, Duration::from_millis(millis))
+    })
 }
 
-impl Player {
-    fn event(&mut self, kind: i32, now: Duration, relay: bool) -> i64 {
-        let event = match kind {
-            1 => Event::Connected,
-            2 => Event::FirstFrame,
-            3 => Event::NetworkError(String::new()),
-            4 => Event::PlayerError(String::new()),
-            5 => Event::UserClosed,
-            _ => return IGNORED,
-        };
-        if !matches!(event, Event::UserClosed | Event::PlayerError(_)) {
-            if self.state.stopping() {
-                return IGNORED;
-            }
-            if self.state.started.is_none() && self.deadline.is_some_and(|end| now >= end) {
-                self.state.event(Event::UserClosed, now);
-                return EXPIRED;
-            }
-        }
-        let network = matches!(event, Event::NetworkError(_));
-        match self.state.event(event, now) {
-            None => return IGNORED,
-            Some(Phase::Stopping) if network => {}
-            Some(_) => return ACCEPTED,
-        }
+fn millis(at: Duration) -> i64 {
+    i64::try_from(at.as_millis()).unwrap_or(i64::MAX)
+}
 
-        let Some(error) = &self.state.error else {
-            return STOP;
-        };
-        match transport::retry(
-            error,
-            self.state.started.is_some(),
-            self.deadline.is_some(),
-            self.route == PUBLIC || relay,
-        ) {
-            Retry::Stop => return STOP,
-            Retry::Fallback => return if relay { TRY_RELAY } else { TRY_BRIDGE },
-            Retry::Recover => {}
-        }
-        let played = self
-            .state
-            .started
-            .map_or(Duration::ZERO, |start| now.saturating_sub(start));
-        let window = if self.route == BRIDGE { TUNNEL } else { DIRECT };
-        let deadline = self
-            .deadline
-            .filter(|_| !transport::renew_window(played))
-            .unwrap_or(now + window);
-        if deadline <= now {
-            return EXPIRED;
-        }
-        i64::try_from(deadline.as_millis()).unwrap_or(STOP)
+fn switch(path: Fallback) -> i64 {
+    match path {
+        Fallback::Address => STOP, // Android probes its address list during preparation.
+        Fallback::Bridge => TRY_BRIDGE,
+        Fallback::Relay => TRY_RELAY,
     }
 }
 
-fn with_players(request: i64, f: impl FnOnce(&mut Players) -> i64) -> i64 {
-    let Ok(mut client) = CLIENT.lock() else {
-        return IGNORED;
-    };
-    let Some(seat) = client.active.as_mut().filter(|seat| seat.id == request) else {
-        return IGNORED;
-    };
-    f(&mut seat.players)
+/// Called only after Java has dropped the channel. A stop hint from Game
+/// cannot start the next player or arm a timer on its own.
+fn released(s: &mut Session, now: Duration, immediate: bool) -> i64 {
+    match s.handle(s.id(), Input::Released { immediate }, now) {
+        Action::Switch(path) => switch(path),
+        Action::ScheduleRetry { deadline, .. } => millis(deadline),
+        Action::Finished(Err(Failure::RecoveryExpired)) => EXPIRED,
+        Action::Finished(_) => STOP,
+        _ => IGNORED,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_prepare(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    previous: i64,
+    mode: i32,
+    now: i64,
+) -> i64 {
+    timed(request, previous, now, |s, now| {
+        let event = match mode {
+            1 => Input::Connect,
+            2 => Input::Retry,
+            3 => Input::RetryDue,
+            4 => Input::Reprepare,
+            _ => return IGNORED,
+        };
+        match s.handle(s.id(), event, now) {
+            Action::Prepare(id) => i64::try_from(id.generation()).unwrap_or(IGNORED),
+            Action::Finished(Err(Failure::RecoveryExpired)) | Action::CloseChannel => EXPIRED,
+            _ => IGNORED,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_authorizing(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    attempt: i64,
+) -> u8 {
+    with_session(request, attempt, false, |s| {
+        s.handle(s.id(), Input::Authorize, Duration::ZERO) == Action::RequestAuthorization
+    }) as u8
 }
 
 #[no_mangle]
@@ -101,32 +112,77 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_open(
     _: *mut c_void,
     _: *mut c_void,
     request: i64,
+    attempt: i64,
     route: i32,
     now: i64,
-    deadline: i64,
 ) -> i64 {
-    with_players(request, |players| {
-        if players.active.is_some()
-            || !matches!(route, ADDRESS | PUBLIC | BRIDGE)
-            || now < 0
-            || deadline < 0
-        {
-            return IGNORED;
-        }
-        if deadline != 0 && now >= deadline {
-            return EXPIRED;
-        }
-        let Some(id) = players.generation.checked_add(1) else {
-            return IGNORED;
+    timed(request, attempt, now, |s, now| {
+        let route = match route {
+            1 => PlaybackRoute::Direct,
+            2 => PlaybackRoute::Public,
+            3 => PlaybackRoute::Bridge,
+            _ => return IGNORED,
         };
-        players.generation = id;
-        players.active = Some(Player {
-            route,
-            deadline: (deadline > 0).then(|| Duration::from_millis(deadline as u64)),
-            state: PlaybackState::default(),
-        });
-        id
+        match s.handle(s.id(), Input::Ready(route), now) {
+            Action::StartPlayer => ACCEPTED,
+            Action::CloseChannel => EXPIRED,
+            _ => IGNORED,
+        }
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_setupFailed(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    attempt: i64,
+    now: i64,
+    network: u8,
+) -> i64 {
+    timed(request, attempt, now, |s, now| {
+        let error = if network != 0 {
+            Failure::Transport(String::new())
+        } else {
+            Failure::Setup(String::new())
+        };
+        let failed = Input::PreparationFailed {
+            error,
+            alternative: None,
+        };
+        if s.handle(s.id(), failed, now) != Action::CloseChannel {
+            return IGNORED;
+        }
+        released(s, now, false)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_cancel(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    attempt: i64,
+    now: i64,
+) {
+    timed(request, attempt, now, |s, now| {
+        // The preparation owner has closed its resources. Game owns an
+        // admitted player and acknowledges teardown separately via finished.
+        match s.phase() {
+            SessionPhase::Preparing
+            | SessionPhase::Authorizing
+            | SessionPhase::Backoff
+            | SessionPhase::Switching(_) => {
+                let _ = s.handle(s.id(), Input::Cancel, now);
+            }
+            SessionPhase::Releasing => {}
+            _ => return IGNORED,
+        }
+        if s.phase() == SessionPhase::Releasing {
+            return released(s, now, false);
+        }
+        STOP
+    });
 }
 
 #[no_mangle]
@@ -139,13 +195,36 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_event(
     now: i64,
     relay: u8,
 ) -> i64 {
-    with_players(request, |players| {
-        if players.generation != attempt || now < 0 {
-            return IGNORED;
+    timed(request, attempt, now, |s, now| {
+        if kind == 6 && matches!(s.phase(), SessionPhase::Player(_)) {
+            return match s.handle(s.id(), Input::Expire, now) {
+                Action::StopPlayer => EXPIRED,
+                _ => IGNORED,
+            };
         }
-        players.active.as_mut().map_or(IGNORED, |player| {
-            player.event(kind, Duration::from_millis(now as u64), relay != 0)
-        })
+        let event = match kind {
+            1 => Event::Connected,
+            2 => Event::FirstFrame,
+            3 => Event::NetworkError(String::new()),
+            4 => Event::PlayerError(String::new()),
+            5 => Event::UserClosed,
+            _ => return IGNORED,
+        };
+        let input = Input::Player {
+            event,
+            alternative: (relay != 0).then_some(Fallback::Relay),
+        };
+        match s.handle(s.id(), input, now) {
+            Action::Ignored => IGNORED,
+            Action::StopPlayer if s.result() == Err(Failure::RecoveryExpired) => EXPIRED,
+            Action::StopPlayer if kind == 3 => match s.next() {
+                Next::Stop => STOP,
+                Next::Switch(path) => switch(path),
+                Next::Recover(end) if now < end => millis(end),
+                Next::Recover(_) => EXPIRED,
+            },
+            _ => ACCEPTED,
+        }
     })
 }
 
@@ -156,21 +235,75 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_active(
     request: i64,
     attempt: i64,
 ) -> u8 {
-    with_players(request, |players| {
-        i64::from(players.generation == attempt && players.active.is_some())
+    with_session(request, attempt, false, |s| {
+        matches!(s.phase(), SessionPhase::Player(_))
     }) as u8
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkSession_release(
+pub extern "system" fn Java_com_limelight_FlashLinkSession_finished(
     _: *mut c_void,
     _: *mut c_void,
     request: i64,
     attempt: i64,
-) -> u8 {
-    with_players(request, |players| {
-        i64::from(players.generation == attempt && players.active.take().is_some())
-    }) as u8
+    now: i64,
+    resume: u8,
+    immediate: u8,
+) -> i64 {
+    timed(request, attempt, now, |s, now| {
+        if !matches!(s.phase(), SessionPhase::Player(_)) {
+            return IGNORED;
+        }
+        if resume == 0 && s.next() != Next::Stop {
+            let _ = s.handle(s.id(), Input::Cancel, now);
+        }
+        if s.handle(s.id(), Input::Stopped(None), now) != Action::CloseChannel {
+            return IGNORED;
+        }
+        released(s, now, immediate != 0)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_deadline(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    attempt: i64,
+) -> i64 {
+    with_session(request, attempt, 0, |s| s.deadline().map_or(0, millis))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_retryIn(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    attempt: i64,
+    now: i64,
+) -> i64 {
+    with_session(request, attempt, -1, |s| {
+        let Ok(now) = u64::try_from(now) else {
+            return -1;
+        };
+        let now = Duration::from_millis(now);
+        match (s.retry_at(), s.deadline()) {
+            (Some(at), Some(end)) if now < end => millis(at.saturating_sub(now)),
+            _ => -1,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_retryCount(
+    _: *mut c_void,
+    _: *mut c_void,
+    request: i64,
+    attempt: i64,
+) -> i32 {
+    with_session(request, attempt, 0, |s| {
+        i32::try_from(s.retry_count()).unwrap_or(i32::MAX)
+    })
 }
 
 #[no_mangle]

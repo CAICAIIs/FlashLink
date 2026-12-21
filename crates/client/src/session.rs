@@ -1,11 +1,14 @@
 //! Paired direct connections. The caller owns I/O, credentials, translated
 //! progress messages and the lifetime of each player. No host service required.
+use crate::lifecycle::{
+    Fallback, PlaybackRoute, Session, SessionAction, SessionEvent, SessionPhase,
+};
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     Cancelled,
     RecoveryExpired,
@@ -90,8 +93,9 @@ pub struct DirectOptions<'a> {
 }
 
 pub struct Request {
-    id: u64,
-    attempt: AtomicU64,
+    pub(crate) started: Instant,
+    session: Mutex<Session>,
+    driving: AtomicBool,
     cancelled: AtomicBool,
     pub(crate) diagnostic: Mutex<Option<String>>,
     pub(crate) deadline: Mutex<Option<Instant>>,
@@ -108,12 +112,23 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// Only the current driver may advance preparation or consume a retry.
+/// Cancellation and player callbacks do not need this permit.
+#[must_use]
+pub(crate) struct Driver<'a>(&'a Request);
+
+impl Drop for Driver<'_> {
+    fn drop(&mut self) {
+        self.0.driving.store(false, Ordering::Release);
+    }
+}
+
 impl Default for Request {
     fn default() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            attempt: AtomicU64::new(0),
+            started: Instant::now(),
+            session: Mutex::new(Session::default()),
+            driving: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             interrupt: Mutex::new(None),
             deadline: Mutex::new(None),
@@ -123,9 +138,21 @@ impl Default for Request {
 }
 
 impl Request {
+    pub(crate) fn driver(&self) -> Result<Driver<'_>, Failure> {
+        self.check()?;
+        self.driving
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Driver(self))
+            .map_err(|_| Failure::Busy)
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.interrupt_pending();
+        let mut session = self.session.lock().unwrap();
+        let id = session.id();
+        // The blocked driver observes the flag and drains its own resources.
+        let _ = session.handle(id, SessionEvent::Cancel, self.started.elapsed());
     }
 
     pub(crate) fn interrupt_pending(&self) {
@@ -185,12 +212,77 @@ impl Request {
         self.check()
     }
 
-    pub fn next_attempt(&self) -> Playback<'_> {
-        Playback {
-            request: self,
-            id: AttemptId(self.id, self.attempt.fetch_add(1, Ordering::AcqRel) + 1),
-            state: PlaybackState::default(),
+    pub(crate) fn prepare(&self) -> Result<Playback<'_>, Failure> {
+        let mut session = self.session.lock().unwrap();
+        self.check()?;
+        let id = session.id();
+        let event = match session.phase() {
+            SessionPhase::Idle => SessionEvent::Connect,
+            SessionPhase::Finished => SessionEvent::Retry,
+            SessionPhase::Switching(_) | SessionPhase::Backoff => SessionEvent::RetryDue,
+            // The driver keeps one ID across authorization, load, discovery and the first probe.
+            SessionPhase::Preparing | SessionPhase::Authorizing => {
+                return Ok(Playback::new(self, id))
+            }
+            _ => return Err(Failure::Busy),
+        };
+        match session.handle(id, event, self.started.elapsed()) {
+            SessionAction::Prepare(id) => Ok(Playback::new(self, id)),
+            SessionAction::Finished(Err(error)) => Err(error),
+            _ => Err(Failure::Busy),
         }
+    }
+
+    /// Preflight failures have no player or retained channel. Finish the
+    /// attempt so a later explicit retry gets a fresh ID, even before probing.
+    pub(crate) fn preflight<T>(
+        &self,
+        run: impl FnOnce(&Playback<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let attempt = self.prepare()?;
+        match run(&attempt) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let _ = attempt.send(SessionEvent::PreparationFailed {
+                    error,
+                    alternative: None,
+                });
+                match attempt.send(SessionEvent::Released { immediate: false }) {
+                    SessionAction::Finished(Err(error)) => Err(error),
+                    _ => Err(Failure::Cancelled),
+                }
+            }
+        }
+    }
+
+    /// Compatibility entry point for standalone event streams. The caller
+    /// owns teardown and signals replacement by asking for the next attempt.
+    pub fn next_attempt(&self) -> Playback<'_> {
+        let inactive = || Playback::new(self, AttemptId(0, 0));
+        let Ok(_driver) = self.driver() else {
+            // The standalone API has no error return. Never issue a live ID
+            // belonging to a different driver.
+            return inactive();
+        };
+        let mut session = self.session.lock().unwrap();
+        let id = session.id();
+        let now = self.started.elapsed();
+        if matches!(session.phase(), SessionPhase::Player(_)) {
+            let _ = session.handle(id, SessionEvent::Stopped(None), now);
+        }
+        if session.phase() == SessionPhase::Releasing {
+            let _ = session.handle(id, SessionEvent::Released { immediate: false }, now);
+        }
+        let event = match session.phase() {
+            SessionPhase::Idle => SessionEvent::Connect,
+            SessionPhase::Finished => SessionEvent::Retry,
+            _ => return inactive(),
+        };
+        let SessionAction::Prepare(id) = session.handle(id, event, now) else {
+            return inactive();
+        };
+        let _ = session.handle(id, SessionEvent::Ready(PlaybackRoute::Once), now);
+        Playback::new(self, id)
     }
 
     pub fn connect<P: Platform>(
@@ -199,6 +291,7 @@ impl Request {
         id: &str,
         options: DirectOptions<'_>,
     ) -> Result<Outcome<P::Device>, Failure> {
+        let _driver = self.driver()?;
         self.direct(platform, id, options, false)
     }
 
@@ -209,11 +302,12 @@ impl Request {
         options: DirectOptions<'_>,
         recover: bool,
     ) -> Result<Outcome<P::Device>, Failure> {
-        self.check()?;
-        let device = platform.load(id)?.ok_or(Failure::MissingPairing)?;
-        self.check()?;
-        let mut reason = None;
-        if !options.bridge_only {
+        let (device, probes) = self.preflight(|_| {
+            let device = platform.load(id)?.ok_or(Failure::MissingPairing)?;
+            self.check()?;
+            if options.bridge_only {
+                return Ok((device, Vec::new()));
+            }
             let found = match options.selected {
                 Some((address, port)) => Some((address.to_owned(), port)),
                 None => platform.discover(id),
@@ -223,20 +317,37 @@ impl Request {
             if options.selected.is_some() {
                 probes[0].timeout = Duration::from_secs(4);
             }
-            for probe in probes {
-                self.check()?;
-                let window = recover.then_some(crate::transport::DIRECT);
-                let result = self.attempts(platform, window, |player, _, _| {
-                    let status = platform.probe(&device.handle, &probe)?;
-                    self.check()?;
-                    crate::pairing::verify_peer(&device.uuid, &status.uuid, status.paired)?;
-                    platform.stream(&device.handle, &probe, status.handle, player)
-                });
-                match result {
-                    Ok(()) => return Ok(Outcome::Finished),
-                    Err(Failure::Transport(error)) => reason = Some(error),
-                    Err(error) => return Err(error),
+            Ok((device, probes))
+        })?;
+        let mut reason = None;
+        let mut probes = probes.into_iter();
+        if let Some(mut probe) = probes.next() {
+            let route = if recover {
+                PlaybackRoute::Direct
+            } else {
+                PlaybackRoute::Once
+            };
+            let result = self.attempts(platform, |player, switch| {
+                // Recovery uses the same endpoint. Only an explicit
+                // address switch may advance the finite candidate list.
+                if switch == Some(Fallback::Address) {
+                    probe = probes.next().expect("advertised address candidate");
                 }
+                player.alternative = if probes.len() > 0 {
+                    Some(Fallback::Address)
+                } else {
+                    recover.then_some(Fallback::Bridge)
+                };
+                let status = platform.probe(&device.handle, &probe)?;
+                self.check()?;
+                crate::pairing::verify_peer(&device.uuid, &status.uuid, status.paired)?;
+                player.ready(route)?;
+                platform.stream(&device.handle, &probe, status.handle, player)
+            });
+            match result {
+                Ok(()) => return Ok(Outcome::Finished),
+                Err(Failure::Transport(error)) => reason = Some(error),
+                Err(error) => return Err(error),
             }
         }
         self.check()?;
@@ -323,7 +434,13 @@ pub fn desktop<'a>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttemptId(u64, u64);
+pub struct AttemptId(pub(crate) u64, pub(crate) u64);
+
+impl AttemptId {
+    pub fn generation(self) -> u64 {
+        self.1
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -333,6 +450,7 @@ pub enum Phase {
     Stopping,
 }
 
+#[derive(Debug)]
 pub enum Event {
     Connected,
     FirstFrame,
@@ -344,112 +462,121 @@ pub enum Event {
 pub struct Playback<'a> {
     request: &'a Request,
     id: AttemptId,
-    pub(crate) state: PlaybackState<Instant>,
+    pub(crate) alternative: Option<Fallback>,
 }
 
-/// Owned by the blocking desktop driver or by the foreground Android seat.
-/// Android reports elapsedRealtime (including suspend) instead of Instant.
-pub(crate) struct PlaybackState<T> {
-    phase: Phase,
-    pub(crate) started: Option<T>,
-    pub(crate) lost: Option<T>,
-    pub(crate) error: Option<Failure>,
-}
-
-impl<T> Default for PlaybackState<T> {
-    fn default() -> Self {
+impl<'a> Playback<'a> {
+    fn new(request: &'a Request, id: AttemptId) -> Self {
         Self {
-            phase: Phase::Starting,
-            started: None,
-            lost: None,
-            error: None,
+            request,
+            id,
+            alternative: None,
         }
-    }
-}
-
-impl Playback<'_> {
-    pub(crate) fn presented(&self) -> bool {
-        self.state.started.is_some()
     }
 
     pub fn id(&self) -> AttemptId {
         self.id
     }
 
-    fn active(&self, id: AttemptId) -> bool {
-        id == self.id
-            && self.request.check().is_ok()
-            && self.request.attempt.load(Ordering::Acquire) == id.1
+    pub(crate) fn send(&self, event: SessionEvent) -> SessionAction {
+        let mut session = self.request.session.lock().unwrap();
+        let action = session.handle(self.id, event, self.request.started.elapsed());
+        match action {
+            SessionAction::ScheduleRetry { deadline, .. } => {
+                *self.request.deadline.lock().unwrap() = Some(self.request.started + deadline);
+            }
+            SessionAction::Finished(_) => *self.request.deadline.lock().unwrap() = None,
+            _ => {}
+        }
+        action
     }
 
-    /// Only a transition to Playing commits the route. Drain errors until
-    /// process exit: explicit user exit wins over errors, decoder over network.
+    pub(crate) fn ready(&self, route: PlaybackRoute) -> Result<(), Failure> {
+        self.request.check()?;
+        if self.send(SessionEvent::Ready(route)) == SessionAction::StartPlayer {
+            Ok(())
+        } else {
+            self.request.check().and(Err(Failure::Cancelled))
+        }
+    }
+
+    pub(crate) fn presented(&self) -> bool {
+        let session = self.request.session.lock().unwrap();
+        session.id() == self.id && session.presented()
+    }
+
+    /// The deadline mutex orders presentation against the blocking I/O watchdog.
+    /// The original recovery budget stays in the session until playback is stable.
     pub fn event(&mut self, id: AttemptId, event: Event) -> Option<Phase> {
-        if !self.active(id) {
+        if id != self.id || self.request.cancelled.load(Ordering::Acquire) {
             return None;
         }
+        let mut session = self.request.session.lock().unwrap();
+        let mut deadline = self.request.deadline.lock().unwrap();
         let now = Instant::now();
-        if matches!(event, Event::FirstFrame) {
-            let mut deadline = self.request.deadline.lock().unwrap();
-            if deadline.is_some_and(|end| now >= end) {
-                return None;
-            }
-            let phase = self.state.event(event, now)?;
-            *deadline = None;
-            return Some(phase);
+        if deadline.is_some_and(|end| now >= end) {
+            return None;
         }
-        self.state.event(event, now)
+        let event = SessionEvent::Player {
+            event,
+            alternative: self.alternative,
+        };
+        match session.handle(id, event, now.duration_since(self.request.started)) {
+            SessionAction::AwaitFirstFrame => Some(Phase::WaitingForFrame),
+            SessionAction::CommitRoute => {
+                *deadline = None;
+                Some(Phase::Playing)
+            }
+            SessionAction::StopPlayer | SessionAction::Updated => Some(Phase::Stopping),
+            _ => None,
+        }
     }
 
     pub fn stopped(&mut self, exit_error: Option<String>) -> Result<(), Failure> {
-        if !self.active(self.id) {
+        self.request.check()?;
+        self.close(exit_error.map_or(Ok(()), |reason| Err(Failure::Player(reason))))
+    }
+
+    /// A platform may return an error directly instead of reporting player
+    /// events. Record that result once, after any queued player events drain.
+    pub(crate) fn close(&self, result: Result<(), Failure>) -> Result<(), Failure> {
+        let mut session = self.request.session.lock().unwrap();
+        if self.id != session.id() {
             return Err(Failure::Cancelled);
         }
-        self.state.stopped(exit_error)
-    }
-}
-
-impl<T> PlaybackState<T> {
-    pub(crate) fn stopping(&self) -> bool {
-        self.phase == Phase::Stopping
-    }
-
-    pub(crate) fn event(&mut self, event: Event, now: T) -> Option<Phase> {
-        match event {
-            Event::Connected if self.phase == Phase::Starting => {
-                self.phase = Phase::WaitingForFrame
+        // An interrupted socket may report a generic cancellation. Let the
+        // core distinguish expiry from a terminal result already draining.
+        if self.request.check() == Err(Failure::RecoveryExpired) {
+            let _ = session.handle(
+                self.id,
+                SessionEvent::Expire,
+                self.request.started.elapsed(),
+            );
+        }
+        let now = self.request.started.elapsed();
+        let event = match session.phase() {
+            SessionPhase::Preparing | SessionPhase::Authorizing => {
+                SessionEvent::PreparationFailed {
+                    error: result.err().ok_or(Failure::Busy)?,
+                    alternative: self.alternative,
+                }
             }
-            Event::FirstFrame if matches!(self.phase, Phase::Starting | Phase::WaitingForFrame) => {
-                self.started = Some(now);
-                self.phase = Phase::Playing
-            }
-            Event::UserClosed => {
-                self.error = None;
-                self.phase = Phase::Stopping;
-            }
-            Event::PlayerError(reason) if !self.stopping() || self.error.is_some() => {
-                self.error = Some(Failure::Player(reason));
-                self.phase = Phase::Stopping;
-            }
-            Event::NetworkError(reason) if !self.stopping() => {
-                self.lost = Some(now);
-                self.error = Some(if self.started.is_some() {
-                    Failure::Interrupted(reason)
+            SessionPhase::Player(_) => {
+                if let Err(Failure::Transport(reason)) = result {
+                    let event = SessionEvent::Player {
+                        event: Event::NetworkError(reason),
+                        alternative: self.alternative,
+                    };
+                    let _ = session.handle(self.id, event, now);
+                    SessionEvent::Stopped(None)
                 } else {
-                    Failure::Transport(reason)
-                });
-                self.phase = Phase::Stopping;
+                    SessionEvent::Stopped(result.err())
+                }
             }
-            _ => return None,
-        }
-        Some(self.phase)
-    }
-
-    fn stopped(&mut self, exit_error: Option<String>) -> Result<(), Failure> {
-        if self.phase != Phase::Stopping {
-            self.error = exit_error.map(Failure::Player);
-        }
-        self.phase = Phase::Stopping;
-        self.error.take().map_or(Ok(()), Err)
+            SessionPhase::Releasing => return session.result(),
+            _ => return Err(Failure::Cancelled),
+        };
+        let _ = session.handle(self.id, event, now);
+        session.result()
     }
 }

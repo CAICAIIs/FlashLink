@@ -125,6 +125,26 @@ fn first_lan_authorization_saves_before_the_final_challenge() {
 }
 
 #[test]
+fn failed_consent_ends_the_attempt_before_an_explicit_retry() {
+    let request = Request::default();
+    let mut refused = Fake {
+        error: Some(Failure::Revoked),
+        ..Fake::default()
+    };
+    assert_eq!(
+        pair(&request, HOST, Channel::Lan, &mut refused),
+        Err(Failure::Revoked)
+    );
+    assert_eq!(refused.steps, ["consent", "waiting", "challenge"]);
+    let mut retried = Fake::default();
+    assert_eq!(
+        pair(&request, HOST, Channel::Lan, &mut retried),
+        Ok(Next::VerifyLan)
+    );
+    assert_eq!(retried.steps.last(), Some(&"confirm"));
+}
+
+#[test]
 fn cancellation_after_commit_still_preserves_the_host_without_launching() {
     let request = Request::default();
     let mut fake = Fake {

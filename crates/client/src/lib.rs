@@ -1,6 +1,7 @@
 //! FlashLink's single local player seat. A foreground player is distinct from a
 //! decoded stream: the Moonlight activity also handles pairing and app selection.
 pub mod discovery;
+pub mod lifecycle;
 pub mod pairing;
 mod resolver;
 pub mod session;
@@ -35,7 +36,7 @@ struct Attempt {
     host: String,
     phase: Phase,
     #[cfg(any(target_os = "android", debug_assertions, test))]
-    players: android_session::Players,
+    session: lifecycle::Session,
 }
 
 #[derive(Default)]
@@ -61,7 +62,7 @@ impl Client {
             host,
             phase: Phase::Launching,
             #[cfg(any(target_os = "android", debug_assertions, test))]
-            players: android_session::Players::default(),
+            session: lifecycle::Session::default(),
         });
         id
     }

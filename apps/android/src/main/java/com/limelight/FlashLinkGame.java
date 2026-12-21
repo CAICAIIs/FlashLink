@@ -38,7 +38,6 @@ import java.util.function.Consumer;
 /** Thin shell around Moonlight's real Activity and its native callbacks. */
 public final class FlashLinkGame extends Game {
     static final String ATTEMPT = "dev.flashlink.playerAttempt";
-    static final String DEADLINE = "dev.flashlink.recoveryDeadline";
     static final String INTERRUPTED_AT = "dev.flashlink.interruptedAt";
     static final String RELAY_REASON = "dev.flashlink.relayReason";
     static final String WAN_BRIDGE = "dev.flashlink.wanBridge";
@@ -56,7 +55,7 @@ public final class FlashLinkGame extends Game {
     private static final String DIRECT_CURSOR = "flashlink_direct_cursor";
     private static final String LOCK_ON_PRIVACY_EXIT = "flashlink_lock_on_privacy_exit";
     private final Handler timer = new Handler();
-    private final Runnable expire = () -> endWith(EXPIRED, 0);
+    private final Runnable expire = this::expirePlayback;
     private final Runnable tunnelCheck = this::checkPlaybackTunnel;
     private boolean manualExit;
     private long requestId, attemptId;
@@ -68,6 +67,7 @@ public final class FlashLinkGame extends Game {
     private boolean degradedDirect;
     private long startedAt;
     private boolean stoppingPlayback;
+    private boolean returningResult;
     private boolean foreground;
     private FlashLinkConnectionScreen connectingScreen;
     private String startupDiagnostic;
@@ -421,13 +421,13 @@ public final class FlashLinkGame extends Game {
     @Override protected void onCreate(Bundle state) {
         requestId = FlashLinkActivity.requestOf(getIntent());
         attemptId = getIntent().getLongExtra(ATTEMPT, 0);
+        recoveryDeadline = FlashLinkSession.deadline(requestId, attemptId);
         FlashLinkDesign.applyAccent(this);
         FlashLinkDisplaySettings.refresh(this);
         super.onCreate(state);
         PreferenceManager.getDefaultSharedPreferences(this)
                 .registerOnSharedPreferenceChangeListener(trackpadPreferenceChanged);
         trackpadMotion.setSensitivity(FlashLinkTrackpadPreferences.read(this));
-        recoveryDeadline = getIntent().getLongExtra(DEADLINE, 0);
         String bridge = getIntent().getStringExtra(WAN_BRIDGE);
         if (!FlashLinkSession.active(requestId, attemptId)
                 || (bridge != null && !FlashLinkWanRoute.ownsPlayback(bridge))) {
@@ -458,7 +458,7 @@ public final class FlashLinkGame extends Game {
     @Override protected void showConnectionProgress() {
         connectingScreen = new FlashLinkConnectionScreen(
                 this,
-                getIntent().getLongExtra(DEADLINE, 0) > 0,
+                recoveryDeadline > 0,
                 getIntent().getStringExtra(FlashLinkWanSettings.ROUTE));
         connectingScreen.show();
     }
@@ -485,9 +485,34 @@ public final class FlashLinkGame extends Game {
         if (startupDiagnostic != null && !detail.contains(startupDiagnostic)) {
             detail += "\n\n" + startupDiagnostic;
         }
-        setResult(STREAM_FAILED, new Intent().putExtra(ATTEMPT, attemptId)
+        finishAfterStop(STREAM_FAILED, new Intent().putExtra(ATTEMPT, attemptId)
                 .putExtra(ERROR_TITLE, title).putExtra(ERROR_DETAIL, detail));
-        finish();
+    }
+
+    private void expirePlayback() {
+        if (isFinishing() || isDestroyed() || manualExit || stoppingPlayback) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now < recoveryDeadline) {
+            timer.postDelayed(expire, recoveryDeadline - now);
+        } else if (FlashLinkSession.event(requestId, attemptId, FlashLinkSession.TIMEOUT, now, false)
+                == FlashLinkSession.EXPIRED) {
+            endWith(EXPIRED);
+        }
+    }
+
+    // A terminal result enables manual retry in the parent. It needs the same
+    // native shutdown barrier as an automatic switch, including on timeout.
+    private void finishAfterStop(int result, Intent outcome) {
+        if (returningResult || manualExit || isFinishing() || isDestroyed()) return;
+        returningResult = true;
+        stoppingPlayback = true;
+        timer.removeCallbacks(expire);
+        timer.removeCallbacks(tunnelCheck);
+        stopConnectionForQuality(() -> {
+            if (manualExit || isFinishing() || isDestroyed()) return;
+            setResult(result, outcome);
+            finish();
+        });
     }
 
     @Override public void connectionStarted() {
@@ -497,7 +522,7 @@ public final class FlashLinkGame extends Game {
             long now = SystemClock.elapsedRealtime();
             long action = FlashLinkSession.event(requestId, attemptId, FlashLinkSession.CONNECTED, now, false);
             if (action == FlashLinkSession.EXPIRED) {
-                expire.run();
+                endWith(EXPIRED);
                 return;
             }
             // A rendered frame can beat the connectionStarted UI task.
@@ -527,7 +552,7 @@ public final class FlashLinkGame extends Game {
                 System.nanoTime(), SystemClock.elapsedRealtimeNanos());
         long action = FlashLinkSession.event(requestId, attemptId, FlashLinkSession.PRESENTED, renderedAt, false);
         if (action == FlashLinkSession.EXPIRED) {
-            expire.run();
+            endWith(EXPIRED);
             return;
         }
         if (action != FlashLinkSession.ACCEPTED) return;
@@ -1008,7 +1033,7 @@ public final class FlashLinkGame extends Game {
         if (action == FlashLinkSession.STOP) return false;
         if (action == FlashLinkSession.IGNORED) return true;
         if (action == FlashLinkSession.EXPIRED) {
-            expire.run();
+            endWith(EXPIRED);
             return true;
         }
         interruptedAt = now;
@@ -1018,13 +1043,14 @@ public final class FlashLinkGame extends Game {
         releaseControls();
         closeLiveSettings();
         closeLease(false);
-        // Never deliver an automatic retry while the old player is stopping.
+        // Report only after native teardown. The parent asks Rust for the final
+        // action after checking the result, including cancellation and PiP.
         stopConnectionForQuality(() -> {
             if (isFinishing() || isDestroyed() || manualExit || privacy.leaving()) return;
             if (action == FlashLinkSession.TRY_BRIDGE || action == FlashLinkSession.TRY_RELAY) {
                 boolean relay = action == FlashLinkSession.TRY_RELAY;
                 Log.i(LOG, relay ? "RELAY_BEFORE_FIRST_FRAME" : "PUBLIC_ROUTE_LOST_BEFORE_FIRST_FRAME");
-                if (foreground) endWith(relay ? RETRY_WITH_RELAY : RETRY_WITH_ICE, 0);
+                if (foreground) endWith(relay ? RETRY_WITH_RELAY : RETRY_WITH_ICE);
                 else finish();
                 return;
             }
@@ -1067,8 +1093,7 @@ public final class FlashLinkGame extends Game {
             case STOP:
                 FlashLinkWanRoute.playbackEvent(room, "quic_transport_ended");
                 terminalFailure();
-                stopConnectionForQuality(() -> showConnectionFailure(
-                        "QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。"));
+                showConnectionFailure("QUIC 连接已终止", "请核对配对身份和电脑端授权后重新连接。");
                 break;
         }
     }
@@ -1083,14 +1108,14 @@ public final class FlashLinkGame extends Game {
     private boolean returnInterruptedPlayback() {
         long deadline = playbackLoss.takeDeadline(foreground);
         if (deadline == 0) return false;
-        endWith(SystemClock.elapsedRealtime() >= deadline ? EXPIRED : NETWORK_LOST, deadline);
+        endWith(SystemClock.elapsedRealtime() >= deadline ? EXPIRED : NETWORK_LOST);
         return true;
     }
 
-    private void endWith(int result, long deadline) {
+    private void endWith(int result) {
         if (isFinishing() || isDestroyed()) return;
         releaseControls();
-        Intent outcome = new Intent().putExtra(ATTEMPT, attemptId).putExtra(DEADLINE, deadline);
+        Intent outcome = new Intent().putExtra(ATTEMPT, attemptId);
         if (result == NETWORK_LOST || result == RETRY_WITH_RELAY) {
             outcome.putExtra(INTERRUPTED_AT, interruptedAt);
             FlashLinkWanRoute.Recovery action = FlashLinkWanRoute.finishForRecovery(
@@ -1102,8 +1127,7 @@ public final class FlashLinkGame extends Game {
             if (action.reason != null)
                 outcome.putExtra(RELAY_REASON, degradedDirect ? "direct_degraded" : action.reason);
         }
-        setResult(result, outcome);
-        finish();
+        finishAfterStop(result, outcome);
     }
 
     @Override protected boolean handleStreamFingerTouch(View source, View video, MotionEvent event,

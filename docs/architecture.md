@@ -47,11 +47,20 @@ flowchart LR
 
 Flutter 呈现手机设备列表及平板的列表／详情双栏。串流打开后由 Android 原生播放器管理覆盖在画面上的鼠标和工具面板。播放器将分时段的接收帧、提交至 Surface 的帧以及丢帧写入诊断计数。[原生播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)
 
-Android 沿用 Dart 通过 C ABI 申请的连接编号。每次启动原生播放器前，[JNI 适配器](../crates/client/src/android_session.rs)在该请求下分配一次播放编号。换路前先停止旧播放器并交还通道，只有匹配的结果能释放当前编号。进程重启后旧编号失效，用户可从设备列表重新连接。Android 继续管理网络绑定、凭据、授权交互、通道和 Activity 生命周期。JNI 只传编号、状态和单调时间，音视频保留在原生管线。
+Windows 的[同步连接循环](../crates/client/src/transport.rs)和 Android 的 [JNI 适配器](../crates/client/src/android_session.rs)都通过 [`Session::handle`](../crates/client/src/lifecycle.rs) 驱动一次连接。平台传入尝试编号、事件与单调时间，执行返回的动作。Rust 保存连接阶段、恢复截止时间和退避次数。网络、凭据、授权交互、播放器和定时器由平台管理，媒体帧留在原生管线。
+
+| 平台上报的事件 | 会话返回的动作 |
+| --- | --- |
+| 首次连接、手动重试、到达重试时间 | `Prepare` 分配新尝试编号。准备、播放、定时器和清理回调沿用这个编号，过期回调被忽略。 |
+| 需要首次确认、目标已核验 | `RequestAuthorization` 允许首次确认。恢复和自动换路期间禁止重新配对。`StartPlayer` 在同一次尝试中只发一次。 |
+| 已建流、首帧已呈现 | `AwaitFirstFrame` 等待视频，只有 `CommitRoute` 允许记录成功地址。 |
+| 播放中断、播放器已停止、通道已释放 | 依次执行 `StopPlayer` 和 `CloseChannel`。收到 `Released` 后才决定换路、安排重试或结束。清理期间的取消、主动退出或解码失败可以阻止网络重试。 |
+
+Android 沿用 Dart 通过 C ABI 申请的连接编号。播放器退出后，父页面核对尝试编号、关闭对应通道，再向 Rust 确认清理完成。首次准备页面重建或用户重试声音检查时分配新尝试编号。已有播放器时，重建的页面只等待它返回。自动恢复期间若没有播放器且页面离开前台，Android 会取消恢复。进程重启后用户从设备列表重新连接。[生命周期测试](../crates/client/tests/lifecycle.rs)覆盖跨请求回调、换路顺序和超时边界。
 
 [C 核心](../engines/client-core/src/Connection.c)派发异步断流通知时保存监听器编号和控制链路中断标记。[Android 播放器](../engines/android-player/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java)只把通知交给匹配的监听器。这样旧连接的错误不会误投给新播放器，也能区分返回相同错误码的 ENet 断开和本地内存分配失败。
 
-Windows 和 Android 共用[播放状态转换](../crates/client/src/session.rs)和[失败处理规则](../crates/client/src/transport.rs)。首次授权成功即保存身份。Android 收到 MediaCodec 首帧呈现通知后，按实际渲染时间判断是否超时。确认成功后才记录路径并解除恢复超时。更新已有配对的地址时，在同一写事务内核对设备、证书和播放编号。首帧前遇到传输故障且有可用的个人中继时，可单独尝试一次中继。主动退出、本地解码错误、身份不符和授权撤销都不会自动换路。
+首次授权成功即保存身份。Android 收到 MediaCodec 首帧呈现通知后，按实际渲染时间判断是否超时。确认成功后才记录路径并解除恢复超时。更新已有配对的地址时，在同一写事务内核对设备、证书和尝试编号。首帧前遇到传输故障且有可用的个人中继时，可单独尝试一次中继。主动退出、本地解码错误、身份不符和授权撤销都不会自动换路。
 
 画面出现后发生网络中断，直接地址的恢复窗口为 15 秒，桥接为 65 秒。Android 用 `elapsedRealtime` 计入播放器退出和后台等待的时间。连续播放满 15 秒后再次断网，才开启新窗口。常规退避为 750 毫秒、1.5 秒、3 秒，之后每次 4 秒。Android 在直连失效或持续丢帧后可立即切换到可用的个人中继。恢复期间若 `locate` 返回 404，客户端最多再查 8 次，不延长截止时间。每次都重新读取配对、身份、信令和路由配置，与原会话核对后签名发起查询。首次连接的 404、明确拒绝、证书或签名失败立即终止。[Android 重连](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java) · [签名查询](../apps/android/src/main/java/com/limelight/FlashLinkWanRoute.java) · [JNI 场景测试](../apps/android/src/test/java/com/limelight/FlashLinkSessionTest.java)
 

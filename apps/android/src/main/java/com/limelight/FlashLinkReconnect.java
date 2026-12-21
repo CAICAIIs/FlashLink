@@ -11,10 +11,10 @@ import java.security.NoSuchAlgorithmException;
 final class FlashLinkReconnect {
     // Allow several 9 s registration polls while leaving time for ICE in the WAN window.
     private static final int MAX_LOCATE_RETRIES = 8;
-    private int locateRetries;
+    int locateRetries;
     private boolean waitingForRegistration;
     private String relayReason;
-    private long interruptedAt;
+    long interruptedAt;
     byte[] playbackScope;
     long deadline;
     int attempts;
@@ -158,13 +158,18 @@ final class FlashLinkReconnect {
     boolean waitingForRegistration() { return waitingForRegistration; }
     void located() { waitingForRegistration = false; }
 
-    long nextDelay(long now) {
+    boolean immediateRelay(String reason) {
         // A new personal TURN room has its own socket. There is no need
         // to wait for the direct endpoint to re-register. Keep backoff for
         // repeated failures and registration misses.
-        boolean immediate = !waitingForRegistration && playbackScope != null
-                && ("direct_lost".equals(relayReason) || "direct_degraded".equals(relayReason));
-        return FlashLinkSession.retryDelay(attempts, deadline - now, immediate);
+        return !waitingForRegistration && playbackScope != null
+                && ("direct_lost".equals(reason) || "direct_degraded".equals(reason));
+    }
+
+    // Only preflight the registration retry budget here. Rust owns the timer
+    // and the next admissible attempt for the actual connection.
+    long nextDelay(long now) {
+        return FlashLinkSession.retryDelay(attempts, deadline - now, immediateRelay(relayReason));
     }
 
     // The core reports a truncated RTSP response as ECONNRESET (104). A generic

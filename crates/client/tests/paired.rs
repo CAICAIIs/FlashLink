@@ -8,6 +8,7 @@ const PORT: u16 = 47989;
 
 #[derive(Default)]
 struct Fake {
+    paired_id: Option<String>,
     opens: RefCell<Vec<Open>>,
     open_results: RefCell<VecDeque<Result<(), Failure>>>,
     recoveries: Cell<usize>,
@@ -15,6 +16,7 @@ struct Fake {
     live: Rc<Cell<bool>>,
     cancel_open: Option<Rc<Request>>,
     discoveries: Cell<usize>,
+    on_probe: Option<Box<dyn Fn()>>,
     probes: RefCell<Vec<Probe>>,
     responses: RefCell<VecDeque<Result<Status<()>, Failure>>>,
     scripts: RefCell<VecDeque<Vec<Event>>>,
@@ -37,14 +39,16 @@ impl Platform for Fake {
     type Peer = ();
 
     fn load(&self, id: &str) -> Result<Option<Device<()>>, Failure> {
-        Ok((id == "pc").then_some(Device {
-            uuid: "paired".into(),
-            local: LOCAL.into(),
-            port: PORT,
-            remote: Some(REMOTE.into()),
-            previous: self.previous,
-            handle: (),
-        }))
+        Ok(
+            (id == self.paired_id.as_deref().unwrap_or("pc")).then_some(Device {
+                uuid: "paired".into(),
+                local: LOCAL.into(),
+                port: PORT,
+                remote: Some(REMOTE.into()),
+                previous: self.previous,
+                handle: (),
+            }),
+        )
     }
 
     fn recovering(&self) {
@@ -62,6 +66,9 @@ impl Platform for Fake {
 
     fn probe(&self, _: &(), probe: &Probe) -> Result<Status<()>, Failure> {
         self.probes.borrow_mut().push(probe.clone());
+        if let Some(on_probe) = &self.on_probe {
+            on_probe();
+        }
         self.responses
             .borrow_mut()
             .pop_front()
@@ -96,6 +103,67 @@ impl Platform for Fake {
         }
         player.stopped(None)
     }
+}
+
+#[test]
+fn selected_lan_host_can_authorize_then_reenter_verified_playback_on_the_same_request() {
+    use flashlink_client::pairing::{self, Consent};
+    use std::time::Duration;
+
+    struct Pairing<'a>(&'a mut Fake);
+    impl pairing::Platform for Pairing<'_> {
+        type Record = String;
+        fn probe(&mut self, _: &[u8], _: Duration) -> Result<Status<String>, Failure> {
+            panic!("unexpected temporary bridge")
+        }
+        fn consent(&mut self) -> Result<Consent, Failure> {
+            Ok(Consent {
+                certificate: b"pc".to_vec(),
+                pin: "1234".into(),
+            })
+        }
+        fn waiting(&mut self, _: String) {}
+        fn authorize(&mut self, cert: &[u8]) -> Result<String, Failure> {
+            Ok(pairing::fingerprint(cert))
+        }
+        fn save(&mut self, record: String) -> Result<(), Failure> {
+            self.0.paired_id = Some(record);
+            Ok(())
+        }
+        fn confirm_lan(&mut self) -> Result<(), Failure> {
+            Ok(())
+        }
+    }
+
+    let mut fake = Fake::default();
+    let request = Request::default();
+    let host = pairing::fingerprint(b"pc");
+    let run = |platform: &Fake| {
+        let direct = DirectOptions {
+            selected: Some((LOCAL, PORT)),
+            ..Default::default()
+        };
+        request.run(platform, &host, direct, Open::default())
+    };
+    assert_eq!(run(&fake), Err(Failure::MissingPairing));
+    assert_eq!(
+        pairing::pair(
+            &request,
+            &host,
+            pairing::Channel::Lan,
+            &mut Pairing(&mut fake)
+        ),
+        Ok(pairing::Next::VerifyLan)
+    );
+    fake.scripts
+        .borrow_mut()
+        .push_back(vec![Event::FirstFrame, Event::UserClosed]);
+    assert_eq!(run(&fake), Ok(()));
+    // The initial lookup failed. Authorization and the first verified probe
+    // share the next attempt instead of allocating a third one for playback.
+    assert_eq!(fake.attempts.borrow()[0].generation(), 2);
+    assert_eq!(fake.probes.borrow().len(), 1);
+    assert_eq!(*fake.saved.borrow(), [LOCAL]);
 }
 
 #[test]
@@ -150,7 +218,6 @@ fn missing_pairing_or_forced_bridge_never_probes() {
         fake.connect(DirectOptions {
             bridge_only: true,
             selected: Some((LOCAL, PORT)),
-            ..Default::default()
         }),
         Ok(Outcome::Fallback { reason: None, .. })
     ));
@@ -223,6 +290,37 @@ fn decoder_exit_and_interruption_are_terminal() {
 }
 
 #[test]
+fn a_second_driver_cannot_take_over_a_probe_or_its_player() {
+    let request = std::sync::Arc::new(Request::default());
+    let other = request.clone();
+    let fake = Fake {
+        on_probe: Some(Box::new(move || {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let busy = other.run(
+                        &Fake::default(),
+                        "pc",
+                        DirectOptions::default(),
+                        Open::default(),
+                    );
+                    assert_eq!(busy, Err(Failure::Busy));
+                    let mut stale = other.next_attempt();
+                    assert_eq!(stale.event(stale.id(), Event::FirstFrame), None);
+                });
+            });
+        })),
+        ..Fake::default()
+    };
+    fake.scripts
+        .borrow_mut()
+        .push_back(vec![Event::FirstFrame, Event::UserClosed]);
+    request
+        .connect(&fake, "pc", DirectOptions::default())
+        .unwrap();
+    assert_eq!(*fake.saved.borrow(), [LOCAL]);
+}
+
+#[test]
 fn cancelled_or_superseded_attempts_cannot_change_the_next_player() {
     let a = Request::default();
     let mut old = a.next_attempt();
@@ -241,6 +339,7 @@ fn cancelled_or_superseded_attempts_cannot_change_the_next_player() {
         Some(Phase::WaitingForFrame)
     );
     let mut next = b.next_attempt();
+    assert_eq!(next.id().generation(), player.id().generation() + 1);
     assert_eq!(player.event(player.id(), Event::FirstFrame), None);
     assert_eq!(next.event(player.id(), Event::FirstFrame), None);
     assert_eq!(

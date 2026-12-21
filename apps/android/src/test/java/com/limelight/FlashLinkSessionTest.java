@@ -9,62 +9,129 @@ public final class FlashLinkSessionTest {
     private static native long begin();
     private static native boolean returned(long request);
 
+    private static long start(long request, int route, long now) {
+        long attempt = prepare(request, 0, FIRST, now);
+        assert request > 0 && attempt > 0;
+        assert authorizing(request, attempt);
+        assert deadline(request, attempt) == 0 && retryCount(request, attempt) == 0;
+        assert open(request, attempt, route, now) == ACCEPTED;
+        return attempt;
+    }
+
+    private static long next(long request, long previous, long now) {
+        long attempt = prepare(request, previous, NEXT, now);
+        assert attempt > previous && !authorizing(request, attempt);
+        return attempt;
+    }
+
     private static void cancelAndReconnect() {
         long a = begin();
-        long first = open(a, ADDRESS, 0, 0);
+        long first = prepare(a, 0, FIRST, 0);
         assert a > 0 && first > 0 && begin() == -2;
+        assert prepare(a, 0, FIRST, 1) == IGNORED;
+        assert prepare(a, first, MANUAL, 2) == IGNORED;
+        assert open(a, first + 1, ADDRESS, 3) == IGNORED;
+        assert open(a, first, ADDRESS, 4) == ACCEPTED;
         assert active(a, first) && !active(a, first + 1);
-        assert open(a, BRIDGE, 10, 0) == IGNORED;
+        assert open(a, first, BRIDGE, 10) == IGNORED;
+        assert prepare(a, first, RECREATE, 11) == IGNORED;
+        assert setupFailed(a, first, 12, true) == IGNORED;
         assert event(a, first, CLOSED, 20, false) == ACCEPTED;
         assert event(a, first, NETWORK, 21, false) == IGNORED;
         assert returned(a);
 
+        // A late result from the cancelled request cannot stop the new player.
+        // Long uptimes exercise jlong timestamps and deadlines on both JVM and ART.
+        long now = 10_000_000_000L;
         long b = begin();
-        long second = open(b, ADDRESS, 30, 0);
-        assert b > a && second > 0;
-        assert !active(a, first) && active(b, second);
-        assert event(a, first, PRESENTED, 40, false) == IGNORED;
-        assert event(a, first, FAILED, 41, false) == IGNORED;
-        assert !release(a, first) && !returned(a);
-        assert event(b, second, PRESENTED, 50, false) == ACCEPTED;
-        assert event(b, second, CONNECTED, 51, false) == IGNORED;
-        assert release(b, second) && !release(b, second);
+        long second = start(b, ADDRESS, now);
+        assert b > a && !active(a, first) && active(b, second);
+        assert !active(b + 1, second);
+        assert event(a, first, PRESENTED, now + 1, false) == IGNORED;
+        assert event(a, first, FAILED, now + 2, false) == IGNORED;
+        assert finished(a, first, now + 3, false, false) == IGNORED && !returned(a);
+        assert event(b, second, PRESENTED, now + 4, false) == ACCEPTED;
+        assert event(b, second, CONNECTED, now + 5, false) == IGNORED;
+        long limit = now + 6 + 15_000;
+        assert event(b, second, NETWORK, now + 6, false) == limit;
+        assert finished(b, second, now + 7, true, false) == limit;
+        assert !active(b, second) && deadline(b, second) == limit;
+        assert finished(b, second, now + 8, true, false) == IGNORED;
         assert returned(b);
+    }
+
+    private static void cancelPreparationAndBackoff() {
+        for (boolean awaitingConsent : new boolean[]{false, true}) {
+            long request = begin();
+            long first = prepare(request, 0, FIRST, 10);
+            assert first > 0;
+            if (awaitingConsent) assert authorizing(request, first);
+            cancel(request, first, 20);
+            assert open(request, first, ADDRESS, 21) == IGNORED;
+            assert setupFailed(request, first, 22, true) == IGNORED;
+            long manual = prepare(request, first, MANUAL, 30);
+            assert manual > first;
+            cancel(request, first, 31); // Old Activity finishes after the new one starts.
+            assert open(request, manual, ADDRESS, 32) == ACCEPTED;
+            cancel(request, manual, 33); // Game now owns the teardown.
+            assert active(request, manual);
+            assert finished(request, manual, 34, false, false) == STOP;
+            assert returned(request);
+        }
+
+        long request = begin();
+        long first = interrupt(request, ADDRESS, false);
+        cancel(request, first, 1_100);
+        assert deadline(request, first) == 0 && retryIn(request, first, 1_101) == -1;
+        assert prepare(request, first, NEXT, 1_750) == IGNORED;
+        long manual = prepare(request, first, MANUAL, 1_751);
+        assert manual > first && authorizing(request, manual);
+        cancel(request, manual, 1_752);
+        assert returned(request);
     }
 
     private static void switchBeforeFirstFrame() {
         assert tryAddresses(false, false);
         assert !tryAddresses(true, false) && !tryAddresses(false, true);
         long request = begin();
-        long direct = open(request, PUBLIC, 0, 0);
+        long direct = start(request, PUBLIC, 0);
         assert event(request, direct, CONNECTED, 10, false) == ACCEPTED;
         assert event(request, direct, NETWORK, 20, false) == TRY_BRIDGE;
-        assert open(request, BRIDGE, 30, 0) == IGNORED;
-        assert release(request, direct);
+        // A stop hint is not permission to open another tunnel or player.
+        assert prepare(request, direct, NEXT, 21) == IGNORED;
+        assert open(request, direct, BRIDGE, 30) == IGNORED;
+        assert finished(request, direct, 35, true, false) == TRY_BRIDGE;
 
-        long bridge = open(request, BRIDGE, 40, 0);
-        assert bridge > direct;
+        long preparing = next(request, direct, 40);
+        long bridge = prepare(request, preparing, RECREATE, 41);
+        assert bridge > preparing && !authorizing(request, bridge);
+        assert open(request, preparing, BRIDGE, 42) == IGNORED;
+        assert open(request, bridge, BRIDGE, 43) == ACCEPTED;
         assert event(request, direct, PRESENTED, 50, false) == IGNORED;
-        assert !release(request, direct);
+        assert finished(request, direct, 51, true, false) == IGNORED;
         assert event(request, bridge, NETWORK, 60, true) == TRY_RELAY;
-        assert release(request, bridge);
+        assert finished(request, bridge, 65, true, false) == TRY_RELAY;
 
-        long relay = open(request, BRIDGE, 70, 0);
+        long relay = next(request, bridge, 70);
+        assert open(request, relay, BRIDGE, 71) == ACCEPTED;
         assert event(request, relay, NETWORK, 80, false) == STOP;
-        assert release(request, relay);
+        assert finished(request, relay, 81, true, false) == STOP;
         assert returned(request);
 
         for (int route : new int[]{ADDRESS, BRIDGE}) {
             request = begin();
-            long player = open(request, route, 0, 0);
+            long player = start(request, route, 0);
             assert event(request, player, NETWORK, 10, false) == STOP;
+            assert finished(request, player, 11, true, false) == STOP;
             assert returned(request);
         }
         for (int route : new int[]{ADDRESS, PUBLIC}) {
             request = begin();
-            long player = open(request, route, 0, 0);
+            long player = start(request, route, 0);
             assert event(request, player, NETWORK, 10, true) == TRY_RELAY;
             assert event(request, player, PRESENTED, 11, false) == IGNORED;
+            assert finished(request, player, 12, false, false) == STOP;
+            assert prepare(request, player, NEXT, 13) == IGNORED;
             assert returned(request);
         }
     }
@@ -72,79 +139,240 @@ public final class FlashLinkSessionTest {
     private static void terminalFailure() {
         for (int reason : new int[]{FAILED, CLOSED}) {
             long request = begin();
-            long player = open(request, PUBLIC, 50, 100);
+            long player = start(request, PUBLIC, 50);
             assert event(request, player, reason, 90, true) == ACCEPTED;
             assert event(request, player, NETWORK, 91, true) == IGNORED;
             assert event(request, player, PRESENTED, 100, false) == IGNORED;
+            assert finished(request, player, 101, true, false) == STOP;
+            assert returned(request);
+
+            // A decoder failure or close during teardown overrides a pending retry.
+            request = begin();
+            player = start(request, PUBLIC, 50);
+            assert event(request, player, NETWORK, 90, false) == TRY_BRIDGE;
+            assert event(request, player, reason, 91, false) == ACCEPTED;
+            assert finished(request, player, 100, true, false) == STOP;
             assert returned(request);
         }
     }
 
+    // Losing video at t = 1,000 sets an absolute limit of 16,000 or 66,000.
+    private static long interrupt(long request, int route, boolean immediate) {
+        long player = start(request, route, 0);
+        assert event(request, player, PRESENTED, 100, false) == ACCEPTED;
+        assert event(request, player, PRESENTED, 200, false) == IGNORED;
+        long limit = route == BRIDGE ? 66_000 : 16_000;
+        assert event(request, player, NETWORK, 1_000, false) == limit;
+        assert prepare(request, player, NEXT, 1_000) == IGNORED;
+        assert finished(request, player, 1_000, true, immediate) == limit;
+        assert deadline(request, player) == limit && retryCount(request, player) == 0;
+        assert retryIn(request, player, 1_000) == (immediate ? 0 : 750);
+        return player;
+    }
+
     private static void delayedPresentation() {
-        // The clocks differ by 5 seconds. A frame rendered at 14,960 ms
-        // reaches the UI at 15,020 ms, after the 15,000 ms deadline.
-        long now = 10_020_000_000L, elapsed = 15_020_000_000L;
+        // The clocks differ by 6 seconds. A frame rendered at 15,960 ms
+        // reaches the UI at 16,020 ms, after the 16,000 ms deadline.
+        long now = 10_020_000_000L, elapsed = 16_020_000_000L;
         long rendered = presentationMillis(9_960_000_000L, now, elapsed);
-        assert rendered == 14_960;
+        assert rendered == 15_960;
         for (long invalid : new long[]{0, Long.MIN_VALUE, now + 1, Long.MAX_VALUE})
-            assert presentationMillis(invalid, now, elapsed) == 15_020;
+            assert presentationMillis(invalid, now, elapsed) == 16_020;
         assert presentationMillis(1, now, 5_000_000L) == 5;
 
-        long request = begin();
-        long player = open(request, ADDRESS, 14_900, 15_000);
-        assert event(request, player, PRESENTED, rendered, false) == ACCEPTED;
-        assert release(request, player);
-        long next = open(request, ADDRESS, 14_900, 15_000);
-        assert event(request, player, PRESENTED, rendered, false) == IGNORED;
         long boundary = presentationMillis(10_000_000_000L, now, elapsed);
-        assert event(request, next, PRESENTED, boundary, false) == EXPIRED;
-        assert event(request, next, PRESENTED, rendered, false) == IGNORED;
+        assert boundary == 16_000;
+        for (long frame : new long[]{rendered, boundary}) {
+            long request = begin();
+            long first = interrupt(request, ADDRESS, false);
+            long player = next(request, first, 15_900);
+            assert open(request, player, ADDRESS, 15_900) == ACCEPTED;
+            assert event(request, first, PRESENTED, rendered, false) == IGNORED;
+            assert event(request, player, PRESENTED, frame, false) == (frame < boundary ? ACCEPTED : EXPIRED);
+            assert event(request, player, PRESENTED, rendered, false) == IGNORED;
+            assert returned(request);
+        }
+    }
+
+    private static void setupAndManualRetry() {
+        for (boolean network : new boolean[]{true, false}) {
+            long request = begin();
+            long first = prepare(request, 0, FIRST, 0);
+            assert first > 0 && authorizing(request, first);
+            assert setupFailed(request, first, 10, network) == STOP;
+            assert prepare(request, first, NEXT, 11) == IGNORED;
+            assert returned(request);
+        }
+
+        long request = begin();
+        long first = interrupt(request, ADDRESS, false);
+        assert prepare(request, first, MANUAL, 1_100) == IGNORED;
+        assert retryIn(request, first, 1_749) == 1;
+        assert prepare(request, first, NEXT, 1_749) == IGNORED;
+        assert retryIn(request, first, 1_750) == 0;
+        long preparing = next(request, first, 1_750);
+        assert retryCount(request, preparing) == 1;
+        long recreated = prepare(request, preparing, RECREATE, 1_780);
+        assert recreated > preparing && !authorizing(request, recreated);
+        assert deadline(request, recreated) == 16_000 && retryCount(request, recreated) == 1;
+        assert setupFailed(request, preparing, 1_790, false) == IGNORED;
+        assert setupFailed(request, recreated, 1_800, true) == 16_000;
+        assert setupFailed(request, recreated, 1_801, true) == IGNORED;
+        assert setupFailed(request, recreated, 1_802, false) == IGNORED;
+        assert open(request, recreated, ADDRESS, 1_803) == IGNORED;
+        assert retryIn(request, recreated, 1_803) == 1_497;
+        assert prepare(request, recreated, NEXT, 3_299) == IGNORED;
+        long retry = next(request, recreated, 3_300);
+        assert retryCount(request, retry) == 2;
+        assert setupFailed(request, retry, 3_310, false) == STOP;
+        assert prepare(request, retry, NEXT, 3_311) == IGNORED;
+
+        long manual = prepare(request, retry, MANUAL, 3_320);
+        assert manual > retry && deadline(request, manual) == 0 && retryCount(request, manual) == 0;
+        assert prepare(request, retry, MANUAL, 3_321) == IGNORED;
+        assert setupFailed(request, retry, 3_322, true) == IGNORED;
+        assert open(request, manual, ADDRESS, 16_001) == ACCEPTED;
+        assert event(request, manual, CLOSED, 16_002, false) == ACCEPTED;
+        assert finished(request, manual, 16_003, false, false) == STOP;
+        assert returned(request);
+    }
+
+    private static void recoveryBoundaries() {
+        long request = begin();
+        long player = start(request, ADDRESS, 0);
+        assert event(request, player, PRESENTED, 100, false) == ACCEPTED;
+        assert event(request, player, NETWORK, 1_000, false) == 16_000;
+        // The player consumed the entire budget while shutting down.
+        assert finished(request, player, 16_000, true, false) == EXPIRED;
+        assert returned(request);
+
+        for (boolean presented : new boolean[]{false, true}) {
+            request = begin();
+            long prior = interrupt(request, ADDRESS, false);
+            long current = next(request, prior, 1_750);
+            assert open(request, current, ADDRESS, 1_750) == ACCEPTED;
+            assert event(request, current, TIMEOUT, 15_999, false) == IGNORED;
+            if (presented) assert event(request, current, PRESENTED, 15_999, false) == ACCEPTED;
+            assert event(request, prior, TIMEOUT, 16_000, false) == IGNORED;
+            assert event(request, current, TIMEOUT, 16_000, false) == (presented ? IGNORED : EXPIRED);
+            assert event(request, current, TIMEOUT, 16_001, false) == IGNORED;
+            assert prepare(request, current, MANUAL, 16_002) == IGNORED;
+            assert finished(request, current, 16_003, false, false) == (presented ? STOP : EXPIRED);
+            assert prepare(request, current, MANUAL, 16_004) > current;
+            assert returned(request);
+        }
+
+        request = begin();
+        long first = interrupt(request, ADDRESS, true);
+        player = next(request, first, 1_000);
+        assert open(request, player, ADDRESS, 1_000) == ACCEPTED;
+        assert event(request, player, NETWORK, 1_100, true) == 16_000;
+        assert finished(request, player, 1_100, true, true) == 16_000;
+        assert retryIn(request, player, 1_100) == 1_500; // Only the first relay can skip backoff.
+        long preparing = next(request, player, 13_000);
+        assert setupFailed(request, preparing, 13_000, true) == 16_000;
+        assert retryIn(request, preparing, 13_000) == -1; // 3 s left, 3 s delay.
+        assert prepare(request, preparing, NEXT, 15_999) == IGNORED;
+        assert prepare(request, preparing, NEXT, 16_000) == EXPIRED;
+        assert returned(request);
+
+        for (boolean networkFailure : new boolean[]{false, true}) {
+            request = begin();
+            first = interrupt(request, ADDRESS, false);
+            preparing = next(request, first, 15_900);
+            assert deadline(request, preparing) == 16_000;
+            if (networkFailure) {
+                assert setupFailed(request, preparing, 16_000, true) == EXPIRED;
+            } else {
+                assert open(request, preparing, BRIDGE, 16_000) == EXPIRED;
+                // Until Java closes the prepared channel, a manual retry must wait.
+                assert prepare(request, preparing, MANUAL, 16_001) == IGNORED;
+                cancel(request, preparing, 16_002);
+            }
+            long manual = prepare(request, preparing, MANUAL, 16_003);
+            assert manual > preparing && deadline(request, manual) == 0;
+            assert open(request, manual, ADDRESS, 16_004) == ACCEPTED;
+            assert finished(request, manual, 16_005, false, false) == STOP;
+            assert returned(request);
+        }
+    }
+
+    private static void briefPlaybackAfterSwitch() {
+        // Switching players 14.9 s into direct recovery cannot buy a 65 s window.
+        long request = begin();
+        long first = interrupt(request, ADDRESS, false);
+        long preparing = next(request, first, 1_750);
+        long bridge = prepare(request, preparing, RECREATE, 15_900);
+        assert bridge > preparing && !authorizing(request, bridge);
+        assert open(request, preparing, ADDRESS, 15_910) == IGNORED;
+        assert open(request, bridge, BRIDGE, 15_920) == ACCEPTED;
+        assert deadline(request, bridge) == 16_000;
+        assert event(request, bridge, PRESENTED, 15_950, false) == ACCEPTED;
+        assert event(request, bridge, NETWORK, 16_001, false) == EXPIRED;
+        assert returned(request);
+
+        // 14.9 s of actual video is also just short of the renewal threshold.
+        request = begin();
+        first = interrupt(request, BRIDGE, false);
+        long direct = next(request, first, 1_750);
+        assert open(request, direct, ADDRESS, 1_750) == ACCEPTED;
+        assert event(request, direct, PRESENTED, 2_000, false) == ACCEPTED;
+        assert event(request, direct, NETWORK, 16_900, false) == 66_000;
+        assert finished(request, direct, 17_100, true, false) == 66_000;
+        assert retryIn(request, direct, 17_100) == 1_500;
         assert returned(request);
     }
 
     private static void recovery(int route, long window) {
         long request = begin();
-        long player = open(request, route, 0, 0);
-        assert event(request, player, PRESENTED, 100, false) == ACCEPTED;
-        assert event(request, player, PRESENTED, 200, false) == IGNORED;
-        long deadline = event(request, player, NETWORK, 1_000, false);
-        assert deadline == 1_000 + window;
-        assert release(request, player);
-
-        player = open(request, route, 1_750, deadline);
-        assert event(request, player, NETWORK, 1_800, true) == deadline;
-        assert release(request, player);
+        long first = interrupt(request, route, false);
+        long limit = 1_000 + window;
+        long player = next(request, first, 1_750);
+        assert open(request, player, route, 1_750) == ACCEPTED;
+        assert event(request, player, NETWORK, 1_800, true) == limit;
+        assert finished(request, player, 1_800, true, false) == limit;
 
         // Only sustained playback renews the budget. Setup time does not count.
-        player = open(request, route, 2_000, deadline);
-        assert event(request, player, CONNECTED, 2_100, false) == ACCEPTED;
-        assert event(request, player, PRESENTED, deadline - 5_000, false) == ACCEPTED;
-        assert event(request, player, NETWORK, deadline - 4_000, false) == deadline;
-        assert release(request, player);
+        player = next(request, player, 3_300);
+        assert open(request, player, route, 3_300) == ACCEPTED;
+        assert event(request, player, CONNECTED, 3_400, false) == ACCEPTED;
+        assert event(request, player, PRESENTED, limit - 8_000, false) == ACCEPTED;
+        assert event(request, player, NETWORK, limit - 7_000, false) == limit;
+        assert finished(request, player, limit - 7_000, true, false) == limit;
 
-        player = open(request, route, deadline - 2_000, deadline);
-        long frame = deadline - 1_000;
+        player = next(request, player, limit - 4_000);
+        assert open(request, player, route, limit - 4_000) == ACCEPTED;
+        long frame = limit - 1_000;
         assert event(request, player, PRESENTED, frame, false) == ACCEPTED;
-        deadline = event(request, player, NETWORK, frame + 15_000, false);
-        assert deadline == frame + 15_000 + window;
-        assert release(request, player);
+        long lostAt = frame + 15_000;
+        limit = lostAt + window;
+        assert event(request, player, NETWORK, lostAt, false) == limit;
+        assert finished(request, player, lostAt, true, false) == limit;
+        assert retryCount(request, player) == 0 && retryIn(request, player, lostAt) == 750;
 
-        player = open(request, route, deadline - 100, deadline);
-        assert event(request, player, CONNECTED, deadline - 1, false) == ACCEPTED;
-        assert event(request, player, PRESENTED, deadline, false) == EXPIRED;
-        assert release(request, player);
-        assert open(request, route, deadline, deadline) == EXPIRED;
+        player = next(request, player, limit - 100);
+        assert open(request, player, route, limit - 100) == ACCEPTED;
+        assert event(request, player, CONNECTED, limit - 1, false) == ACCEPTED;
+        assert event(request, player, PRESENTED, limit, false) == EXPIRED;
+        assert finished(request, player, limit, true, false) == EXPIRED;
         assert returned(request);
     }
 
     public static void main(String[] args) {
+        boolean enabled = false;
+        assert (enabled = true);
+        if (!enabled) throw new AssertionError("Session tests require assertions");
         assert peerStatus(true, true) == VERIFIED;
         assert peerStatus(false, true) == IDENTITY_ERROR;
         assert peerStatus(true, false) == REVOKED;
         cancelAndReconnect();
+        cancelPreparationAndBackoff();
         terminalFailure();
         delayedPresentation();
         switchBeforeFirstFrame();
+        setupAndManualRetry();
+        recoveryBoundaries();
+        briefPlaybackAfterSwitch();
         recovery(ADDRESS, 15_000);
         recovery(BRIDGE, 65_000);
         long[] delays = {750, 1500, 3000, 4000, 4000};

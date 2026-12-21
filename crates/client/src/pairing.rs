@@ -1,6 +1,7 @@
 //! Authorization policy for a selected host. Credentials, TLS, the signed
 //! GameStream exchange and durable storage belong to the platform.
-use crate::session::{Failure, Request, Status};
+use crate::lifecycle::{SessionAction, SessionEvent};
+use crate::session::{Failure, Playback, Request, Status};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -122,7 +123,17 @@ pub fn pair(
     channel: Channel<'_>,
     platform: &mut impl Platform,
 ) -> Result<Next, Failure> {
-    request.check()?;
+    let _driver = request.driver()?;
+    request.preflight(|attempt| pair_selected(request, attempt, id, channel, platform))
+}
+
+fn pair_selected(
+    request: &Request,
+    attempt: &Playback<'_>,
+    id: &str,
+    channel: Channel<'_>,
+    platform: &mut impl Platform,
+) -> Result<Next, Failure> {
     if let Channel::TemporaryBridge {
         certificate: cert,
         saved_uuid,
@@ -152,6 +163,9 @@ pub fn pair(
         }
     }
 
+    if attempt.send(SessionEvent::Authorize) != SessionAction::RequestAuthorization {
+        return request.check().and(Err(Failure::Busy));
+    }
     let consent = platform.consent()?;
     request.check()?;
     verify_certificate(id, &consent.certificate)?;

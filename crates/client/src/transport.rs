@@ -1,5 +1,6 @@
 //! Paired transport policy. The adapter owns sockets, credentials and process
 //! handles. Only a successfully opened channel reports its actual path.
+use crate::lifecycle::{Fallback, PlaybackRoute, SessionAction, SessionEvent};
 use crate::session::{DirectOptions, Failure, Outcome, Platform, Playback, Request, Status};
 use std::time::{Duration, Instant};
 
@@ -130,27 +131,6 @@ pub(crate) fn retry_delay(step: usize, remaining: Duration) -> Option<Duration> 
     (delay < remaining).then_some(delay)
 }
 
-#[derive(Default)]
-struct Recovery {
-    deadline: Option<Instant>,
-    step: usize,
-}
-
-impl Recovery {
-    fn lost(&mut self, now: Instant, started: Instant, window: Duration) {
-        if self.deadline.is_none() || renew_window(now.duration_since(started)) {
-            self.deadline = Some(now + window);
-            self.step = 0;
-        }
-    }
-
-    fn next(&mut self, now: Instant) -> Option<Duration> {
-        let delay = retry_delay(self.step, self.deadline?.saturating_duration_since(now))?;
-        self.step += 1;
-        Some(delay)
-    }
-}
-
 impl Request {
     pub fn take_diagnostic(&self) -> Option<String> {
         self.diagnostic.lock().unwrap().take()
@@ -165,17 +145,21 @@ impl Request {
         mut direct: DirectOptions<'_>,
         mut open: Open,
     ) -> Result<(), Failure> {
+        let _driver = self.driver()?;
         *self.diagnostic.lock().unwrap() = None;
         direct.bridge_only = !try_addresses(direct.bridge_only, open.relay_only);
-        let Outcome::Fallback { device, uuid, reason } =
-            self.direct(platform, id, direct, true)?
+        let Outcome::Fallback {
+            device,
+            uuid,
+            reason,
+        } = self.direct(platform, id, direct, true)?
         else {
             return Ok(());
         };
         let mut diagnostics: Vec<String> = reason.into_iter().collect();
-        let result = self.attempts(platform, Some(TUNNEL), |player, fallback, alternative| {
+        let result = self.attempts(platform, |player, switch| {
             let options = Open {
-                relay_only: open.relay_only || fallback,
+                relay_only: open.relay_only || switch == Some(Fallback::Relay),
                 ..open
             };
             let channel = platform.open(&device, options)?;
@@ -185,11 +169,15 @@ impl Request {
             if options.relay_only && !relay {
                 return Err(Failure::Protocol("relay required".into()));
             }
+            player.alternative =
+                (!options.relay_only && !relay && channel.unused_relay).then_some(Fallback::Relay);
             let result = platform.status(&device, &channel).and_then(|status| {
                 self.check()?;
                 crate::pairing::verify_peer(&uuid, &status.uuid, status.paired)?;
+                player.ready(PlaybackRoute::Bridge)?;
                 platform.play(&device, &channel, status.handle, player)
             });
+            let result = player.close(result);
             if player.presented() {
                 diagnostics.clear();
             }
@@ -206,8 +194,6 @@ impl Request {
                     diagnostics.remove(1);
                 }
                 diagnostics.push(detail);
-                // The driver decides whether another attempt is permitted.
-                *alternative = !options.relay_only && !relay && channel.unused_relay;
             }
             result
         });
@@ -243,49 +229,35 @@ impl Request {
     pub(crate) fn attempts(
         &self,
         platform: &impl Platform,
-        window: Option<Duration>,
-        mut attempt: impl FnMut(&mut Playback<'_>, bool, &mut bool) -> Result<(), Failure>,
+        mut attempt: impl FnMut(&mut Playback<'_>, Option<Fallback>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let mut recovery = Recovery::default();
-        let mut fallback = false;
+        let mut switch = None;
         loop {
+            let mut player = self.prepare()?;
+            let result = self.with_deadline(|| attempt(&mut player, switch.take()));
+            // The closure owns the channel. All handles and diagnostics have
+            // been finalized before a switch or another open is permitted.
+            let result = player.close(result);
+            let action = player.send(SessionEvent::Released { immediate: false });
             self.check()?;
-            let mut player = self.next_attempt();
-            let mut alternative = false;
-            let result = self.with_deadline(|| attempt(&mut player, fallback, &mut alternative));
-            self.check()?;
-            let Err(error) = &result else { return result };
-            match retry(
-                error,
-                player.presented(),
-                recovery.deadline.is_some(),
-                alternative,
-            ) {
-                Retry::Stop => return result,
-                Retry::Fallback => {
-                    fallback = true;
-                    continue;
+            match action {
+                SessionAction::Finished(result) => return result,
+                SessionAction::Switch(Fallback::Bridge) => return result,
+                SessionAction::Switch(next) => switch = Some(next),
+                SessionAction::ScheduleRetry { at, deadline } => {
+                    platform.recovering();
+                    let delay = at
+                        .unwrap_or(deadline)
+                        .saturating_sub(self.started.elapsed());
+                    if let Err(error) = self.wait(delay) {
+                        if error == Failure::RecoveryExpired {
+                            let _ = player.send(SessionEvent::Expire);
+                        }
+                        return Err(error);
+                    }
                 }
-                Retry::Recover if player.presented() => {
-                    let Some(window) = window else {
-                        return result.map_err(|e| match e {
-                            Failure::Transport(reason) => Failure::Interrupted(reason),
-                            other => other,
-                        });
-                    };
-                    recovery.lost(
-                        player.state.lost.unwrap_or_else(Instant::now),
-                        player.state.started.unwrap(),
-                        window,
-                    );
-                    *self.deadline.lock().unwrap() = recovery.deadline;
-                }
-                Retry::Recover => {}
+                _ => return Err(Failure::Cancelled),
             }
-            fallback = false;
-            platform.recovering();
-            let delay = recovery.next(Instant::now()).ok_or(Failure::RecoveryExpired)?;
-            self.wait(delay)?;
         }
     }
 }
@@ -302,7 +274,7 @@ pub enum ChannelErrorKind {
     PairCodeInvalid,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelError {
     pub kind: ChannelErrorKind,
     pub message: String,
@@ -360,21 +332,30 @@ mod tests {
     }
 
     #[test]
-    fn recovery_keeps_the_original_budget_until_video_is_stable() {
-        let start = Instant::now();
-        for (window, seconds) in [(DIRECT, 15), (TUNNEL, 65)] {
-            let mut recovery = Recovery::default();
-            recovery.lost(start, start, window);
-            let end = start + Duration::from_secs(seconds);
-            assert_eq!(recovery.deadline, Some(end));
-            assert_eq!(recovery.next(start), Some(Duration::from_millis(750)));
-            recovery.lost(start + Duration::from_secs(5), start, window);
-            assert_eq!(recovery.deadline, Some(end));
-            assert_eq!(recovery.next(end - Duration::from_millis(1500)), None);
-            recovery.lost(end, start, window);
-            assert_eq!(recovery.deadline, Some(end + window));
-            assert_eq!(recovery.next(end), Some(Duration::from_millis(750)));
-        }
+    fn recovery_arms_the_watchdog_until_the_next_first_frame() {
+        use crate::session::{Event, Phase};
+        let request = Request::default();
+        let mut first = request.prepare().unwrap();
+        first.ready(PlaybackRoute::Direct).unwrap();
+        first.event(first.id(), Event::FirstFrame);
+        first.event(first.id(), Event::NetworkError("lost".into()));
+        assert!(matches!(first.stopped(None), Err(Failure::Interrupted(_))));
+        let SessionAction::ScheduleRetry { deadline, .. } =
+            first.send(SessionEvent::Released { immediate: true })
+        else {
+            panic!("expected immediate recovery");
+        };
+        let end = Some(request.started + deadline);
+        assert_eq!(*request.deadline.lock().unwrap(), end);
+        let mut next = request.prepare().unwrap();
+        next.ready(PlaybackRoute::Direct).unwrap();
+        next.event(next.id(), Event::Connected);
+        assert_eq!(*request.deadline.lock().unwrap(), end);
+        assert_eq!(
+            next.event(next.id(), Event::FirstFrame),
+            Some(Phase::Playing)
+        );
+        assert_eq!(*request.deadline.lock().unwrap(), None);
     }
 
     #[test]
