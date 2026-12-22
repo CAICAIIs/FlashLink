@@ -231,8 +231,12 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 name = "flashlink-client"
 version = "0.1.0"
 dependencies = [
+ "flashlink-wan-signaling",
  "flashlink-wan-tunnel",
  "jni",
+ "rcgen",
+ "rsa",
+ "rustls",
  "serde_json",
  "sha2",
  "tokio",
