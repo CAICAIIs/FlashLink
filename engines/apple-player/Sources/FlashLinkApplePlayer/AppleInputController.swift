@@ -429,6 +429,15 @@ public final class AppleInputController: @unchecked Sendable {
         }
     }
 
+    /// Sends an already-scaled integer relative mouse delta (used by trackpad motion accumulators
+    /// that track fractional sub-pixel remainders across touch samples).
+    public func handleRawRelativeMouseMove(deltaX: Int16, deltaY: Int16) {
+        withSerializedInput {
+            guard acceptingInput, deltaX != 0 || deltaY != 0 else { return }
+            forwarder.sendMouseMove(deltaX: deltaX, deltaY: deltaY)
+        }
+    }
+
     /// Forwards mouse press/release. Positioned presses falling inside letterbox/pillarbox black bars
     /// are ignored (matching direct-touch behavior), and releases for ignored presses are skipped,
     /// while drags that started inside the video rectangle still release cleanly if dragged out.

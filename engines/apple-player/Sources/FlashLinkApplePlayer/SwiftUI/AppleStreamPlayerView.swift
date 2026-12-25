@@ -8,26 +8,59 @@ import SwiftUI
 import UIKit
 
 /// UIKit host view hosting `AVSampleBufferDisplayLayer`, updating `VideoCoordinateMapper`
-/// on every layout/rotation change, and forwarding direct touch input to `AppleInputController`.
+/// on every layout/rotation change, recognizing direct-touch / trackpad / pinch-zoom / scroll
+/// gestures via `MobileTouchGestureEngine`, and hosting an IME-safe hidden on-screen keyboard
+/// input bridge (`VirtualKeyboardBridge`).
 public final class DisplayLayerHostUIView: UIView {
     private let displayLayer: AVSampleBufferDisplayLayer
     private let inputController: AppleInputController?
+    private let gestureEngine: MobileTouchGestureEngine?
+    private let keyboardBridge: VirtualKeyboardBridge?
     private let onMappedTouch: ((MappedVideoPoint) -> Void)?
+    private let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
+    private let feedbackProxy = GestureFeedbackProxy()
+
     private var touchPointerIds: [ObjectIdentifier: UInt32] = [:]
     private var nextPointerId: UInt32 = 1
+    private var lastBoundsSize: CGSize = .zero
+    private var longPressTask: Task<Void, Never>?
+    private var keyboardField: RemoteKeyboardInputField?
+    private var accessoryBar: RemoteKeyboardAccessoryBar?
 
     public init(
         displayLayer: AVSampleBufferDisplayLayer,
         inputController: AppleInputController? = nil,
-        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil
+        interactionMode: ApplePointerInteractionMode = .directTouch,
+        gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration(),
+        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil,
+        onViewportTransformChanged: ((VideoViewportTransform) -> Void)? = nil
     ) {
         self.displayLayer = displayLayer
         self.inputController = inputController
         self.onMappedTouch = onMappedTouch
+        self.onViewportTransformChanged = onViewportTransformChanged
+        if let inputController {
+            let engine = MobileTouchGestureEngine(
+                inputController: inputController,
+                interactionMode: interactionMode,
+                configuration: gestureConfiguration
+            )
+            self.gestureEngine = engine
+            self.keyboardBridge = VirtualKeyboardBridge(inputController: inputController)
+        } else {
+            self.gestureEngine = nil
+            self.keyboardBridge = nil
+        }
+
         super.init(frame: .zero)
         backgroundColor = .black
+        clipsToBounds = true
         isMultipleTouchEnabled = true
         layer.addSublayer(displayLayer)
+
+        feedbackProxy.owner = self
+        gestureEngine?.feedbackDelegate = feedbackProxy
+        setupKeyboardInputIfNeeded()
     }
 
     @available(*, unavailable)
@@ -35,17 +68,79 @@ public final class DisplayLayerHostUIView: UIView {
         fatalError("init(coder:) is not supported")
     }
 
+    public var interactionMode: ApplePointerInteractionMode {
+        get { gestureEngine?.interactionMode ?? .directTouch }
+        set {
+            gestureEngine?.interactionMode = newValue
+            syncLongPressTimer()
+        }
+    }
+
+    public var gestureConfiguration: MobileGestureConfiguration {
+        get { gestureEngine?.configuration ?? MobileGestureConfiguration() }
+        set { gestureEngine?.configuration = newValue }
+    }
+
+    public var viewportTransform: VideoViewportTransform {
+        inputController?.coordinateMapper.currentLayout.zoomTransform ?? .identity
+    }
+
+    public var isOnScreenKeyboardActive: Bool {
+        keyboardField?.isFirstResponder ?? false
+    }
+
+    @discardableResult
+    public func showOnScreenKeyboard() -> Bool {
+        guard let keyboardField else { return false }
+        return keyboardField.becomeFirstResponder()
+    }
+
+    public func hideOnScreenKeyboard() {
+        keyboardField?.resignFirstResponder()
+        keyboardBridge?.releaseLatchedModifiers()
+    }
+
+    @discardableResult
+    public func resetZoom() -> VideoViewportTransform {
+        guard let engine = gestureEngine else { return .identity }
+        let reset = engine.resetZoom()
+        applyDisplayLayerFrame()
+        return reset
+    }
+
+    /// Cancels all active touch gestures, releases any sticky keyboard modifiers,
+    /// and resets held mouse/key/gamepad inputs on the player.
+    public func cancelActiveInputs() {
+        cancelLongPressTimer()
+        touchPointerIds.removeAll()
+        gestureEngine?.cancelAllGestures()
+        keyboardBridge?.releaseLatchedModifiers()
+        inputController?.releaseAllInputs()
+    }
+
+    public override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            hideOnScreenKeyboard()
+            cancelActiveInputs()
+        }
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
-        CATransaction.commit()
+        let sizeChanged = bounds.size != lastBoundsSize
+        lastBoundsSize = bounds.size
+        let wasZoomed = viewportTransform.isZoomed
         inputController?.coordinateMapper.updateContainerSize(bounds.size, viewportOffset: .zero, originMode: .topLeft)
+        if sizeChanged && wasZoomed {
+            onViewportTransformChanged?(.identity)
+        }
+        applyDisplayLayerFrame()
     }
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let inputController else { return }
+        guard let gestureEngine else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let key = ObjectIdentifier(touch)
             let pointerId = nextPointerId
@@ -54,28 +149,23 @@ public final class DisplayLayerHostUIView: UIView {
             touchPointerIds[key] = pointerId
 
             let loc = touch.location(in: self)
-            let pressure = touch.maximumPossibleForce > 0
-                ? Float(touch.force / touch.maximumPossibleForce)
-                : 0.0
-            if let mapped = inputController.handleTouchBegan(pointerId: pointerId, at: loc, pressure: pressure) {
-                onMappedTouch?(mapped)
-            }
+            gestureEngine.touchBegan(id: pointerId, at: loc, timestamp: now)
         }
+        syncLongPressTimer()
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let inputController else { return }
+        guard let gestureEngine else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var updates: [(id: UInt32, point: CGPoint)] = []
+        updates.reserveCapacity(touches.count)
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pointerId = touchPointerIds[key] else { continue }
-            let loc = touch.location(in: self)
-            let pressure = touch.maximumPossibleForce > 0
-                ? Float(touch.force / touch.maximumPossibleForce)
-                : 0.0
-            if let mapped = inputController.handleTouchMoved(pointerId: pointerId, to: loc, pressure: pressure) {
-                onMappedTouch?(mapped)
-            }
+            updates.append((id: pointerId, point: touch.location(in: self)))
         }
+        gestureEngine.touchesMoved(updates, timestamp: now)
+        syncLongPressTimer()
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -87,12 +177,112 @@ public final class DisplayLayerHostUIView: UIView {
     }
 
     private func finishTouches(_ touches: Set<UITouch>, cancelled: Bool) {
-        guard let inputController else { return }
+        guard let gestureEngine else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let key = ObjectIdentifier(touch)
             guard let pointerId = touchPointerIds.removeValue(forKey: key) else { continue }
             let loc = touch.location(in: self)
-            _ = inputController.handleTouchEnded(pointerId: pointerId, at: loc, cancelled: cancelled)
+            if cancelled {
+                gestureEngine.touchCancelled(id: pointerId, at: loc, timestamp: now)
+            } else {
+                gestureEngine.touchEnded(id: pointerId, at: loc, timestamp: now)
+            }
+        }
+        syncLongPressTimer()
+    }
+
+    private func setupKeyboardInputIfNeeded() {
+        guard let keyboardBridge else { return }
+        let field = RemoteKeyboardInputField(bridge: keyboardBridge)
+        let bar = RemoteKeyboardAccessoryBar(
+            bridge: keyboardBridge,
+            onDismiss: { [weak self] in
+                self?.hideOnScreenKeyboard()
+            }
+        )
+        field.inputAccessoryView = bar
+        keyboardBridge.setModifierChangeHandler { [weak bar] modifiers in
+            Task { @MainActor [weak bar] in
+                bar?.updateLatchedModifiers(modifiers)
+            }
+        }
+        addSubview(field)
+        self.keyboardField = field
+        self.accessoryBar = bar
+    }
+
+    private func applyDisplayLayerFrame() {
+        let targetFrame: CGRect
+        if let mapper = inputController?.coordinateMapper,
+           mapper.currentLayout.zoomTransform.isZoomed,
+           mapper.videoDisplayRect.width > 0,
+           mapper.videoDisplayRect.height > 0 {
+            targetFrame = mapper.videoDisplayRect
+        } else {
+            targetFrame = bounds
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = targetFrame
+        CATransaction.commit()
+    }
+
+    private func syncLongPressTimer() {
+        cancelLongPressTimer()
+        guard let deadline = gestureEngine?.pendingLongPressDeadline else { return }
+        let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        longPressTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64((delay * 1_000_000_000).rounded()))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.gestureEngine?.checkLongPress(at: ProcessInfo.processInfo.systemUptime)
+            self.syncLongPressTimer()
+        }
+    }
+
+    private func cancelLongPressTimer() {
+        longPressTask?.cancel()
+        longPressTask = nil
+    }
+
+    fileprivate func handleViewportUpdate(_ transform: VideoViewportTransform) {
+        applyDisplayLayerFrame()
+        onViewportTransformChanged?(transform)
+    }
+
+    fileprivate func handleLongPressFeedback() {
+        let generator = UIImpactFeedbackGenerator(style: .medium)
+        generator.impactOccurred()
+    }
+
+    fileprivate func handleMappedPoint(_ point: MappedVideoPoint) {
+        onMappedTouch?(point)
+    }
+
+    private final class GestureFeedbackProxy: MobileGestureFeedbackDelegate {
+        weak var owner: DisplayLayerHostUIView?
+
+        func mobileGestureDidUpdateViewport(_ transform: VideoViewportTransform) {
+            let target = owner
+            MainActor.assumeIsolated {
+                target?.handleViewportUpdate(transform)
+            }
+        }
+
+        func mobileGestureDidTriggerLongPressFeedback() {
+            let target = owner
+            MainActor.assumeIsolated {
+                target?.handleLongPressFeedback()
+            }
+        }
+
+        func mobileGestureDidMapPoint(_ point: MappedVideoPoint) {
+            let target = owner
+            MainActor.assumeIsolated {
+                target?.handleMappedPoint(point)
+            }
         }
     }
 }
@@ -100,27 +290,45 @@ public final class DisplayLayerHostUIView: UIView {
 public struct AppleVideoDisplayView: UIViewRepresentable {
     public let presenter: AVSampleBufferDisplayLayerPresenter
     public let inputController: AppleInputController?
+    public let interactionMode: ApplePointerInteractionMode
+    public let gestureConfiguration: MobileGestureConfiguration
     public let onMappedTouch: ((MappedVideoPoint) -> Void)?
+    public let onViewportTransformChanged: ((VideoViewportTransform) -> Void)?
 
     public init(
         presenter: AVSampleBufferDisplayLayerPresenter,
         inputController: AppleInputController? = nil,
-        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil
+        interactionMode: ApplePointerInteractionMode = .directTouch,
+        gestureConfiguration: MobileGestureConfiguration = MobileGestureConfiguration(),
+        onMappedTouch: ((MappedVideoPoint) -> Void)? = nil,
+        onViewportTransformChanged: ((VideoViewportTransform) -> Void)? = nil
     ) {
         self.presenter = presenter
         self.inputController = inputController
+        self.interactionMode = interactionMode
+        self.gestureConfiguration = gestureConfiguration
         self.onMappedTouch = onMappedTouch
+        self.onViewportTransformChanged = onViewportTransformChanged
     }
 
     public func makeUIView(context: Context) -> DisplayLayerHostUIView {
         DisplayLayerHostUIView(
             displayLayer: presenter.displayLayer,
             inputController: inputController,
-            onMappedTouch: onMappedTouch
+            interactionMode: interactionMode,
+            gestureConfiguration: gestureConfiguration,
+            onMappedTouch: onMappedTouch,
+            onViewportTransformChanged: onViewportTransformChanged
         )
     }
 
     public func updateUIView(_ uiView: DisplayLayerHostUIView, context: Context) {
+        if uiView.interactionMode != interactionMode {
+            uiView.interactionMode = interactionMode
+        }
+        if uiView.gestureConfiguration != gestureConfiguration {
+            uiView.gestureConfiguration = gestureConfiguration
+        }
         uiView.setNeedsLayout()
     }
 }
