@@ -123,6 +123,41 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             )));
   }
 
+  Future<void> _connectByPairCode() async {
+    var code = '';
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('通过配对码跨网连接'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('输入被控电脑显示的 8 位一次性跨网配对码（例如 ABCD-EFGH）。配对成功后手机将记住这台电脑。'),
+            const SizedBox(height: 12),
+            TextField(
+              autofocus: true,
+              textCapitalization: TextCapitalization.characters,
+              decoration: const InputDecoration(
+                labelText: '8 位跨网配对码',
+                hintText: 'ABCD-EFGH',
+              ),
+              onChanged: (value) => code = value.trim(),
+              onSubmitted: (value) => Navigator.pop(context, value.trim()),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          TextButton(onPressed: () => Navigator.pop(context, code), child: const Text('连接')),
+        ],
+      ),
+    );
+    if (result != null && result.isNotEmpty && mounted) {
+      await _showResult(controller.connectPairCode(result));
+    }
+  }
+
   Future<void> _connectByAddress() async {
     var address = '';
     final result = await showDialog<String>(
@@ -443,7 +478,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             color: p.blue,
             onPressed: controller.scanning ? null : controller.discover),
       ]),
-      const SizedBox(height: 4),
+      Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          onPressed: controller.phase == SessionPhase.idle && !controller.locating
+              ? _connectByPairCode
+              : null,
+          style: TextButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            visualDensity: VisualDensity.compact,
+          ),
+          icon: const Icon(Icons.vpn_key_outlined, size: 17),
+          label: const Text('使用跨网配对码'),
+        ),
+      ),
+      const SizedBox(height: 2),
       if (pairedAll.isNotEmpty) ...[
         _Group(
             label: '已配对电脑',
@@ -884,7 +933,7 @@ class _Empty extends StatelessWidget {
           : failure != null
               ? '无法查找电脑'
               : '暂未发现电脑',
-      message: failure ?? '在电脑上打开 FlashLink，并让两端连接同一局域网。',
+      message: failure ?? '在电脑上打开 FlashLink，可连接同一局域网，或输入电脑端生成的跨网配对码。',
       action: TextButton(onPressed: onHelp, child: const Text('首次连接')));
 }
 

@@ -115,4 +115,32 @@ void main() {
     await launch;
     expect(returned, isTrue);
   });
+
+  test('forwards one-time WAN pair code launch and tracks opened callback',
+      () async {
+    final exit = Completer<void>();
+    final received = Completer<MethodCall>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      received.complete(call);
+      await exit.future;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    var opened = 0;
+    final player = AndroidPlayer(channel);
+    final run = player.launchPairCode('ABCD2345', 9, () => opened++);
+    final call = await received.future;
+    expect(call.method, 'launchPairCode');
+    expect(call.arguments, {'pairCode': 'ABCD2345', 'attemptId': 9});
+    final ack = Completer<void>();
+    await messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(const MethodCall('opened', {'attemptId': 9})),
+      (_) => ack.complete(),
+    );
+    await ack.future;
+    expect(opened, 1);
+    exit.complete();
+    await run;
+  });
 }

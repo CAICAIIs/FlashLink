@@ -2,6 +2,9 @@
 //! GameStream exchange and durable storage belong to the platform.
 use crate::lifecycle::{SessionAction, SessionEvent};
 use crate::session::{Failure, Playback, Request, Status};
+pub use flashlink_wan_signaling::{
+    format_pair_code as format_code, normalize_pair_code as normalize_code, UNPAIRED_HOST_SENTINEL,
+};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -137,6 +140,52 @@ pub trait Platform {
     fn confirm_lan(&mut self) -> Result<(), Failure>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeProbe {
+    Restore,
+    Authorize,
+}
+
+/// Decide how to proceed after probing a temporary WAN pairing bridge.
+/// Never silently reauthorize a previously paired record or downgrade an
+/// identity/signature error into fresh authorization.
+pub fn decide_bridge_probe(
+    saved_uuid: Option<&str>,
+    status: Result<(&str, bool), Failure>,
+) -> Result<BridgeProbe, Failure> {
+    match status {
+        Ok((actual_uuid, true)) => {
+            verify_peer(saved_uuid.unwrap_or(actual_uuid), actual_uuid, true)?;
+            Ok(BridgeProbe::Restore)
+        }
+        Ok((_, false)) if saved_uuid.is_some() => Err(Failure::Revoked),
+        Err(error) if saved_uuid.is_some() => Err(error),
+        Ok((_, false)) | Err(Failure::Revoked | Failure::Transport(_)) => {
+            Ok(BridgeProbe::Authorize)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Bounded retry delay while waiting for a newly paired host to publish its
+/// updated grant on the signaling coordinator. Only applies to HTTP 404.
+pub fn registration_retry_delay(
+    just_paired: bool,
+    status: Option<u16>,
+    elapsed: Duration,
+) -> Option<Duration> {
+    let remaining = Duration::from_secs(30).checked_sub(elapsed)?;
+    if !just_paired || status != Some(404) || remaining.is_zero() {
+        return None;
+    }
+    let delay = if elapsed < Duration::from_secs(2) {
+        Duration::from_millis(400)
+    } else {
+        Duration::from_millis(1500)
+    };
+    Some(delay.min(remaining))
+}
+
 pub fn pair(
     request: &Request,
     id: &str,
@@ -168,18 +217,19 @@ fn pair_selected(
             status = platform.probe(cert, Duration::from_secs(8));
             request.check()?;
         }
-        match status {
-            Ok(peer) if peer.paired => {
-                verify_peer(saved_uuid.unwrap_or(&peer.uuid), &peer.uuid, peer.paired)?;
-                platform.save(peer.handle)?;
-                return Ok(Next::OpenPairedBridge);
+        let mut handle = None;
+        let decision = match status {
+            Ok(peer) => {
+                let uuid = peer.uuid;
+                let paired = peer.paired;
+                handle = Some(peer.handle);
+                decide_bridge_probe(saved_uuid, Ok((&uuid, paired)))
             }
-            Ok(_) if saved_uuid.is_some() => return Err(Failure::Revoked),
-            Err(error) if saved_uuid.is_some() => return Err(error),
-            // Only an explicit new code can initiate this consent flow. Never
-            // downgrade a pin/signature failure to a fresh authorization.
-            Ok(_) | Err(Failure::Revoked | Failure::Transport(_)) => {}
-            Err(error) => return Err(error),
+            Err(error) => decide_bridge_probe(saved_uuid, Err(error)),
+        }?;
+        if decision == BridgeProbe::Restore {
+            platform.save(handle.expect("restored peer handle"))?;
+            return Ok(Next::OpenPairedBridge);
         }
     }
 

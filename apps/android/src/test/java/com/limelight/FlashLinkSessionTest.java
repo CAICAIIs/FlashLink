@@ -535,11 +535,89 @@ public final class FlashLinkSessionTest {
         assert nullInput != null && nullInput.state == DESKTOP_MISSING;
     }
 
+    private static void wanOneTimePairCodeLifecycle() {
+        String hostId = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert "ABCD2345".equals(normalizePairCode(" abcd-2345 "));
+        assert normalizePairCode("ABCD-0001") == null;
+        assert normalizePairCode("ABC") == null;
+        assert normalizePairCode(null) == null;
+
+        assert registrationRetryDelay(false, 404, 0) == -1;
+        assert registrationRetryDelay(true, 403, 0) == -1;
+        assert registrationRetryDelay(true, 404, 500) == 400;
+        assert registrationRetryDelay(true, 404, 2_000) == 1_500;
+        assert registrationRetryDelay(true, 404, 29_500) == 500;
+        assert registrationRetryDelay(true, 404, 30_000) == -1;
+        assert registrationRetryDelay(true, 404, -1) == -1;
+
+        assert bridgeProbeDecision(null, "u1", true, 0) == BRIDGE_RESTORE;
+        assert bridgeProbeDecision("u1", "u1", true, 0) == BRIDGE_RESTORE;
+        assert bridgeProbeDecision("old", "u1", true, 0) == BRIDGE_IDENTITY_ERROR;
+        assert bridgeProbeDecision("u1", "u1", false, 0) == BRIDGE_REVOKED;
+        assert bridgeProbeDecision("u1", null, false, AUTH_REVOKED) == BRIDGE_REVOKED;
+        assert bridgeProbeDecision("u1", null, false, NETWORK_ERROR) == BRIDGE_FAILED;
+        assert bridgeProbeDecision(null, "u1", false, 0) == BRIDGE_AUTHORIZE;
+        assert bridgeProbeDecision(null, null, false, AUTH_REVOKED) == BRIDGE_AUTHORIZE;
+        assert bridgeProbeDecision(null, null, false, NETWORK_ERROR) == BRIDGE_AUTHORIZE;
+        assert bridgeProbeDecision(null, null, false, IDENTITY_CHANGED) == BRIDGE_IDENTITY_ERROR;
+
+        // 1. Failure BEFORE commit consumes the one-time code and blocks manual retry.
+        long reqFail = begin();
+        assert !stagePairCode(reqFail, "bad-0001");
+        assert stagePairCode(reqFail, "abcd-2345");
+        assert !stagePairCode(reqFail, "efgh-6789"); // Cannot overwrite staged code.
+        long first = prepare(reqFail, 0, FIRST, 10);
+        assert first > 0;
+        assert "ABCD2345".equals(redeemPairCode(reqFail, first));
+        assert redeemPairCode(reqFail, first) == null; // Strictly single-use.
+        assert authorizing(reqFail, first);
+        assert preparationFailed(reqFail, first, 20, SETUP_ERROR) == STOP;
+        Snapshot failed = snapshot(reqFail, first);
+        assert failed != null && failed.needsPairCode && !failed.canRetry;
+        assert prepare(reqFail, first, MANUAL, 30) == IGNORED;
+        assert committedHostId(reqFail) == null;
+        assert returned(reqFail);
+
+        // 2. Failure AFTER commit clears needsPairCode and retries as the paired host.
+        long reqCommit = begin();
+        assert stagePairCode(reqCommit, "wxyz-7892");
+        long attempt = prepare(reqCommit, 0, FIRST, 100);
+        assert "WXYZ7892".equals(redeemPairCode(reqCommit, attempt));
+        assert authorizing(reqCommit, attempt);
+        assert !commitPairing(reqCommit, attempt + 1, hostId, "Studio PC");
+        assert !commitPairing(reqCommit, attempt, "not-a-digest", "Studio PC");
+        assert commitPairing(reqCommit, attempt, hostId, "Studio PC");
+        assert hostId.equals(committedHostId(reqCommit));
+        assert "Studio PC".equals(committedHostName(reqCommit));
+        assert preparationFailed(reqCommit, attempt, 120, NETWORK_ERROR) == STOP;
+        Snapshot postCommit = snapshot(reqCommit, attempt);
+        assert postCommit != null && !postCommit.needsPairCode && postCommit.canRetry;
+        long retried = prepare(reqCommit, attempt, MANUAL, 130);
+        assert retried > attempt;
+        assert redeemPairCode(reqCommit, retried) == null;
+        assert openLink(reqCommit, retried, BRIDGE, 140, "direct") == ACCEPTED;
+        assert event(reqCommit, retried, PRESENTED, 150, false) == ACCEPTED;
+        long deadline = event(reqCommit, retried, NETWORK, 1_000, false);
+        assert deadline == 66_000;
+        assert finished(reqCommit, retried, 1_000, true, false) == 66_000;
+        long recovered = prepare(reqCommit, retried, NEXT, 1_750);
+        assert recovered > retried;
+        assert hostId.equals(committedHostId(reqCommit));
+        assert "Studio PC".equals(committedHostName(reqCommit));
+        assert redeemPairCode(reqCommit, recovered) == null;
+        long recreated = prepare(reqCommit, recovered, RECREATE, 1_760);
+        assert recreated > recovered && hostId.equals(committedHostId(reqCommit));
+        assert openLink(reqCommit, recreated, BRIDGE, 1_770, "direct") == ACCEPTED;
+        assert finished(reqCommit, recreated, 1_780, false, false) == STOP;
+        assert returned(reqCommit);
+    }
+
     public static void main(String[] args) {
         boolean enabled = false;
         assert (enabled = true);
         if (!enabled) throw new AssertionError("Session tests require assertions");
         discoveryCertificatesAndDesktop();
+        wanOneTimePairCodeLifecycle();
         snapshots();
         long timed = begin();
         long stale = interrupt(timed, ADDRESS, false);

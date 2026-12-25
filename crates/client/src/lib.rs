@@ -38,6 +38,8 @@ struct Attempt {
     phase: Phase,
     #[cfg(any(target_os = "android", debug_assertions, test))]
     session: lifecycle::Session,
+    #[cfg(any(target_os = "android", debug_assertions, test))]
+    pairing: android_session::PairingState,
 }
 
 #[derive(Default)]
@@ -64,6 +66,8 @@ impl Client {
             phase: Phase::Launching,
             #[cfg(any(target_os = "android", debug_assertions, test))]
             session: lifecycle::Session::default(),
+            #[cfg(any(target_os = "android", debug_assertions, test))]
+            pairing: android_session::PairingState::default(),
         });
         id
     }

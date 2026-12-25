@@ -151,6 +151,69 @@ final class ConnectionController extends ChangeNotifier {
     }
   }
 
+  static const _pairCodeAlphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+  static String? normalizePairCode(String input) {
+    final buffer = StringBuffer();
+    for (final unit in input.toUpperCase().codeUnits) {
+      final ch = String.fromCharCode(unit);
+      if (ch == ' ' || ch == '-' || ch == '\t' || ch == '\r' || ch == '\n') {
+        continue;
+      }
+      if (!_pairCodeAlphabet.contains(ch)) return null;
+      buffer.write(ch);
+    }
+    final normalized = buffer.toString();
+    return normalized.length == 8 ? normalized : null;
+  }
+
+  Future<String?> connectPairCode(String rawCode) async {
+    if (_disposed || _locating || phase != SessionPhase.idle) return null;
+    final code = normalizePairCode(rawCode);
+    if (code == null) {
+      return '配对码格式无效，请输入电脑端显示的 8 位配对码。';
+    }
+    final SessionCore core;
+    final int attemptId;
+    try {
+      core = _core ??= _loadCore();
+      // Reserve the single local player seat without placing the one-time code in the seat target.
+      attemptId = core.begin('wan-pair.invalid');
+    } catch (_) {
+      return '连接组件不可用，请重新安装 FlashLink。';
+    }
+    if (attemptId <= 0) {
+      return attemptId == -2 ? '已有连接正在进行，请先返回设备页。' : '暂时无法发起跨网配对，请稍后重试。';
+    }
+    activeDevice = null;
+    phase = core.phase;
+    _refresh();
+    try {
+      await _player.launchPairCode(code, attemptId, () {
+        if (core.event(attemptId, PlayerEvent.opened)) {
+          phase = core.phase;
+          _refresh();
+        }
+      });
+      core.event(attemptId, PlayerEvent.returned);
+    } on PlatformException catch (error) {
+      core.event(attemptId, PlayerEvent.launchFailed);
+      return error.message?.trim().isNotEmpty == true
+          ? error.message
+          : '跨网配对未完成，请重试。';
+    } catch (_) {
+      core.event(attemptId, PlayerEvent.launchFailed);
+      return '跨网配对未能开始，请重试。';
+    } finally {
+      phase = core.phase;
+      activeDevice = null;
+      _refresh();
+      // Pairing may have committed a new host in the native activity that just returned.
+      unawaited(_syncCovers(_discovery ?? Future<void>.value()));
+    }
+    return null;
+  }
+
   Future<String?> connect(NearbyDevice device) async {
     if (_locating) return null;
     final target = _visible.contains(device.id)

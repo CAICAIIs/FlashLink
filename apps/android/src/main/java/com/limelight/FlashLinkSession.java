@@ -14,6 +14,8 @@ final class FlashLinkSession {
     static final long IGNORED = 0, ACCEPTED = -1, EXPIRED = -2, STOP = -3, TRY_BRIDGE = -4, TRY_RELAY = -5;
     static final int MAX_DISCOVERED_HOSTS = 64;
     static final int DESKTOP_MISSING = 0, DESKTOP_LAUNCH = 1, DESKTOP_RESUME = 2, DESKTOP_BUSY = 3;
+    static final int BRIDGE_FAILED = 0, BRIDGE_RESTORE = 1, BRIDGE_AUTHORIZE = 2,
+            BRIDGE_IDENTITY_ERROR = 3, BRIDGE_REVOKED = 4;
 
     static final class DiscoveredHost {
         final String id, name, host;
@@ -61,10 +63,10 @@ final class FlashLinkSession {
         final String phase, path, transport, failure;
         final long deadline, retryAt;
         final int retryCount;
-        final boolean canRetry, canCancel;
+        final boolean canRetry, canCancel, needsPairCode;
 
         Snapshot(String phase, String path, String transport, String failure, long deadline,
-                int retryCount, long retryAt, boolean canRetry, boolean canCancel) {
+                int retryCount, long retryAt, boolean canRetry, boolean canCancel, boolean needsPairCode) {
             this.phase = phase;
             this.path = path;
             this.transport = transport;
@@ -74,6 +76,7 @@ final class FlashLinkSession {
             this.retryAt = retryAt;
             this.canRetry = canRetry;
             this.canCancel = canCancel;
+            this.needsPairCode = needsPairCode;
         }
 
         long retryIn(long now) {
@@ -87,6 +90,14 @@ final class FlashLinkSession {
     static native boolean verifyCertificate(String expectedId, byte[] der);
     static native String confirmationCode(String hostId, String pin);
     static native DesktopChoice selectDesktop(int runningAppId, int[] appIds, String[] appNames);
+    static native String normalizePairCode(String raw);
+    static native boolean stagePairCode(long request, String raw);
+    static native String redeemPairCode(long request, long attempt);
+    static native int bridgeProbeDecision(String savedUuid, String actualUuid, boolean paired, int failureKind);
+    static native boolean commitPairing(long request, long attempt, String hostId, String hostName);
+    static native String committedHostId(long request);
+    static native String committedHostName(long request);
+    static native long registrationRetryDelay(boolean justPaired, int httpStatus, long elapsedMs);
     static native int addressPriority(boolean local, boolean recent, boolean manual, boolean privateV4);
     static native boolean tryAddresses(boolean bridgeOnly, boolean relayOnly);
     static native long retryDelay(int attempts, long remaining, boolean immediateRelay);

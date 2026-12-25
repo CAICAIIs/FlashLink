@@ -168,22 +168,7 @@ fn exchange<T>(cancel: &Request, mut send: impl FnMut() -> io::Result<T>) -> io:
 // A new authorization may miss an in-flight host poll and its first retry.
 // Leave room for two 9 s poll intervals and a slow response. Space out lookups
 // because the coordinator charges a higher rate-limit cost for each locate.
-fn registration_retry_delay(
-    just_paired: bool,
-    status: Option<u16>,
-    elapsed: Duration,
-) -> Option<Duration> {
-    let remaining = Duration::from_secs(30).checked_sub(elapsed)?;
-    if !just_paired || status != Some(404) || remaining.is_zero() {
-        return None;
-    }
-    let delay = if elapsed < Duration::from_secs(2) {
-        Duration::from_millis(400)
-    } else {
-        Duration::from_millis(1500)
-    };
-    Some(delay.min(remaining))
-}
+use flashlink_client::pairing::registration_retry_delay;
 
 fn locate(
     coordinator: &Coordinator,

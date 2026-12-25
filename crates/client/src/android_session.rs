@@ -5,16 +5,37 @@ use crate::lifecycle::{
     Fallback, Next, PlaybackRoute, Session, SessionAction as Action, SessionEvent as Input,
     SessionPhase,
 };
+use crate::pairing::{self, BridgeProbe, OneTimeCode, Retry, Target};
 use crate::session::{desktop, Desktop, Event, Failure, Phase, Route};
 use crate::transport::{Carrier, Link, Path};
 use crate::transport;
 use crate::CLIENT;
 use jni::objects::{JByteArray, JClass, JIntArray, JObjectArray, JString, JValue};
-use jni::sys::{jint, jobject, jstring};
+use jni::sys::{jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::time::Duration;
+
+#[derive(Default)]
+pub(crate) struct PairingState {
+    code: Option<OneTimeCode>,
+    retry: Option<Retry>,
+    committed_name: Option<String>,
+}
+
+impl PairingState {
+    fn needs_pair_code(&self) -> bool {
+        matches!(self.retry, Some(Retry::EnterNewCode))
+    }
+
+    fn committed_id(&self) -> Option<&str> {
+        match &self.retry {
+            Some(Retry::Connect(Target::Paired { id })) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+}
 
 // Keep in sync with FlashLinkSession.java. Positive prepare results are attempt
 // generations. Positive network and release results are absolute deadlines.
@@ -85,20 +106,36 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_prepare(
     mode: i32,
     now: i64,
 ) -> i64 {
-    timed(request, previous, now, |s, now| {
-        let event = match mode {
-            1 => Input::Connect,
-            2 => Input::Retry,
-            3 => Input::RetryDue,
-            4 => Input::Reprepare,
-            _ => return IGNORED,
-        };
-        match s.handle(s.id(), event, now) {
-            Action::Prepare(id) => i64::try_from(id.generation()).unwrap_or(IGNORED),
-            Action::Finished(Err(Failure::RecoveryExpired)) | Action::CloseChannel => EXPIRED,
-            _ => IGNORED,
-        }
-    })
+    let Ok(millis) = u64::try_from(now) else {
+        return IGNORED;
+    };
+    let Ok(mut client) = CLIENT.lock() else {
+        return IGNORED;
+    };
+    let Some(seat) = client.active.as_mut().filter(|seat| seat.id == request) else {
+        return IGNORED;
+    };
+    if u64::try_from(previous) != Ok(seat.session.id().generation()) {
+        return IGNORED;
+    }
+    if mode == 2 && seat.pairing.needs_pair_code() {
+        return IGNORED;
+    }
+    let event = match mode {
+        1 => Input::Connect,
+        2 => Input::Retry,
+        3 => Input::RetryDue,
+        4 => Input::Reprepare,
+        _ => return IGNORED,
+    };
+    match seat
+        .session
+        .handle(seat.session.id(), event, Duration::from_millis(millis))
+    {
+        Action::Prepare(id) => i64::try_from(id.generation()).unwrap_or(IGNORED),
+        Action::Finished(Err(Failure::RecoveryExpired)) | Action::CloseChannel => EXPIRED,
+        _ => IGNORED,
+    }
 }
 
 #[no_mangle]
@@ -298,7 +335,18 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
     request: i64,
     attempt: i64,
 ) -> jni::sys::jobject {
-    let Some(view) = with_session(request, attempt, None, |s| Some(s.snapshot())) else {
+    let Some((view, needs_code)) = (|| {
+        let Ok(client) = CLIENT.lock() else {
+            return None;
+        };
+        let seat = client.active.as_ref().filter(|seat| seat.id == request)?;
+        if u64::try_from(attempt) != Ok(seat.session.id().generation()) {
+            return None;
+        }
+        let view = seat.session.snapshot();
+        let needs_code = view.can_retry() && seat.pairing.needs_pair_code();
+        Some((view, needs_code))
+    })() else {
         return std::ptr::null_mut();
     };
     let phase = match view.phase {
@@ -329,6 +377,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
         Some(FailureKind::Identity) => "identity",
         Some(_) => "setup",
     };
+    let can_retry = view.can_retry() && !needs_code;
     let result = (|| -> jni::errors::Result<_> {
         let phase = env.new_string(phase)?;
         let path = env.new_string(path)?;
@@ -336,7 +385,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
         let failure = env.new_string(failure)?;
         env.new_object(
             "com/limelight/FlashLinkSession$Snapshot",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JIJZZ)V",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JIJZZZ)V",
             &[
                 JValue::Object(&phase),
                 JValue::Object(&path),
@@ -345,8 +394,9 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
                 JValue::Long(view.deadline.map_or(0, millis)),
                 JValue::Int(i32::try_from(view.retry_count).unwrap_or(i32::MAX)),
                 JValue::Long(view.retry_at.map_or(-1, millis)),
-                JValue::Bool(view.can_retry().into()),
+                JValue::Bool(can_retry.into()),
                 JValue::Bool(view.can_cancel().into()),
+                JValue::Bool(needs_code.into()),
             ],
         )
     })();
@@ -573,6 +623,253 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_selectDesktop(
         &[JValue::Int(state), JValue::Int(app_id)],
     )
     .map_or(std::ptr::null_mut(), |choice| choice.into_raw())
+}
+
+const BRIDGE_FAILED: i32 = 0;
+const BRIDGE_RESTORE: i32 = 1;
+const BRIDGE_AUTHORIZE: i32 = 2;
+const BRIDGE_IDENTITY_ERROR: i32 = 3;
+const BRIDGE_REVOKED: i32 = 4;
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_normalizePairCode(
+    mut env: JNIEnv,
+    _: JClass,
+    raw: JString,
+) -> jstring {
+    let result = (|| -> Option<jstring> {
+        if raw.is_null() {
+            return None;
+        }
+        let raw: String = env.get_string(&raw).ok()?.into();
+        let code = pairing::normalize_code(&raw)?;
+        Some(env.new_string(code).ok()?.into_raw())
+    })();
+    if result.is_none() {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_stagePairCode(
+    mut env: JNIEnv,
+    _: JClass,
+    request: i64,
+    raw: JString,
+) -> u8 {
+    let ok = (|| -> Option<bool> {
+        if raw.is_null() {
+            return Some(false);
+        }
+        let raw: String = env.get_string(&raw).ok()?.into();
+        let Some(code) = pairing::normalize_code(&raw) else {
+            return Some(false);
+        };
+        let Ok(mut client) = CLIENT.lock() else {
+            return Some(false);
+        };
+        let Some(seat) = client.active.as_mut().filter(|seat| seat.id == request) else {
+            return Some(false);
+        };
+        if seat.session.phase() != SessionPhase::Idle || seat.pairing.retry.is_some() {
+            return Some(false);
+        }
+        seat.pairing.code = Some(OneTimeCode::new(code));
+        seat.pairing.retry = Some(Retry::EnterNewCode);
+        Some(true)
+    })()
+    .unwrap_or(false);
+    let _ = env.exception_clear();
+    u8::from(ok)
+}
+
+/// Consumes the staged one-time pair code exactly once for the active attempt.
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_redeemPairCode(
+    env: JNIEnv,
+    _: JClass,
+    request: i64,
+    attempt: i64,
+) -> jstring {
+    let code = (|| {
+        let Ok(mut client) = CLIENT.lock() else {
+            return None;
+        };
+        let seat = client.active.as_mut().filter(|seat| seat.id == request)?;
+        if u64::try_from(attempt) != Ok(seat.session.id().generation()) {
+            return None;
+        }
+        if seat.session.phase() != SessionPhase::Preparing {
+            return None;
+        }
+        seat.pairing.code.take()?.redeem(|value| Some(value.to_owned()))
+    })();
+    let Some(code) = code else {
+        return std::ptr::null_mut();
+    };
+    let out = env.new_string(code).ok().map(|s| s.into_raw());
+    if out.is_none() {
+        let _ = env.exception_clear();
+    }
+    out.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_bridgeProbeDecision(
+    mut env: JNIEnv,
+    _: JClass,
+    saved_uuid: JString,
+    actual_uuid: JString,
+    paired: u8,
+    failure_kind: jint,
+) -> jint {
+    let decision = (|| -> Option<i32> {
+        let saved: Option<String> = if saved_uuid.is_null() {
+            None
+        } else {
+            let value: String = env.get_string(&saved_uuid).ok()?.into();
+            (!value.is_empty()).then_some(value)
+        };
+        let actual: String = if actual_uuid.is_null() {
+            String::new()
+        } else {
+            env.get_string(&actual_uuid).ok()?.into()
+        };
+        let status = match failure_kind {
+            0 => Ok((actual.as_str(), paired != 0)),
+            1 => Err(Failure::Setup(String::new())),
+            2 => Err(Failure::Transport(String::new())),
+            3 => Err(Failure::Identity),
+            4 => Err(Failure::Revoked),
+            _ => return Some(BRIDGE_FAILED),
+        };
+        Some(match pairing::decide_bridge_probe(saved.as_deref(), status) {
+            Ok(BridgeProbe::Restore) => BRIDGE_RESTORE,
+            Ok(BridgeProbe::Authorize) => BRIDGE_AUTHORIZE,
+            Err(Failure::Identity) => BRIDGE_IDENTITY_ERROR,
+            Err(Failure::Revoked) => BRIDGE_REVOKED,
+            Err(_) => BRIDGE_FAILED,
+        })
+    })()
+    .unwrap_or(BRIDGE_FAILED);
+    let _ = env.exception_clear();
+    decision
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_commitPairing(
+    mut env: JNIEnv,
+    _: JClass,
+    request: i64,
+    attempt: i64,
+    host_id: JString,
+    host_name: JString,
+) -> u8 {
+    let ok = (|| -> Option<bool> {
+        if host_id.is_null() {
+            return Some(false);
+        }
+        let id: String = env.get_string(&host_id).ok()?.into();
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Some(false);
+        }
+        let name: Option<String> = if host_name.is_null() {
+            None
+        } else {
+            let value: String = env.get_string(&host_name).ok()?.into();
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let Ok(mut client) = CLIENT.lock() else {
+            return Some(false);
+        };
+        let Some(seat) = client.active.as_mut().filter(|seat| seat.id == request) else {
+            return Some(false);
+        };
+        if u64::try_from(attempt) != Ok(seat.session.id().generation()) {
+            return Some(false);
+        }
+        seat.pairing.code = None;
+        seat.pairing.retry = Some(Retry::after_commit(id));
+        seat.pairing.committed_name = name;
+        Some(true)
+    })()
+    .unwrap_or(false);
+    let _ = env.exception_clear();
+    u8::from(ok)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_committedHostId(
+    env: JNIEnv,
+    _: JClass,
+    request: i64,
+) -> jstring {
+    let id = CLIENT.lock().ok().and_then(|client| {
+        client
+            .active
+            .as_ref()
+            .filter(|seat| seat.id == request)
+            .and_then(|seat| seat.pairing.committed_id().map(str::to_owned))
+    });
+    let Some(id) = id else {
+        return std::ptr::null_mut();
+    };
+    let out = env.new_string(id).ok().map(|s| s.into_raw());
+    if out.is_none() {
+        let _ = env.exception_clear();
+    }
+    out.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_committedHostName(
+    env: JNIEnv,
+    _: JClass,
+    request: i64,
+) -> jstring {
+    let name = CLIENT.lock().ok().and_then(|client| {
+        client
+            .active
+            .as_ref()
+            .filter(|seat| seat.id == request)
+            .and_then(|seat| seat.pairing.committed_name.clone())
+    });
+    let Some(name) = name else {
+        return std::ptr::null_mut();
+    };
+    let out = env.new_string(name).ok().map(|s| s.into_raw());
+    if out.is_none() {
+        let _ = env.exception_clear();
+    }
+    out.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_registrationRetryDelay(
+    _: *mut c_void,
+    _: *mut c_void,
+    just_paired: u8,
+    http_status: jint,
+    elapsed_ms: jlong,
+) -> jlong {
+    let Ok(elapsed) = u64::try_from(elapsed_ms) else {
+        return -1;
+    };
+    let status = u16::try_from(http_status).ok();
+    match pairing::registration_retry_delay(
+        just_paired != 0,
+        status,
+        Duration::from_millis(elapsed),
+    ) {
+        Some(delay) => i64::try_from(delay.as_millis()).unwrap_or(-1),
+        None => -1,
+    }
 }
 
 #[no_mangle]

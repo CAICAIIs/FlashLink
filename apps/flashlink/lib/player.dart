@@ -41,6 +41,8 @@ abstract interface class Player {
   Future<PairedDeviceCover?> refreshDeviceCover(NearbyDevice device);
   Future<void> launch(String host, String name, String deviceId, int attemptId,
       VoidCallback onOpened);
+  Future<void> launchPairCode(
+      String pairCode, int attemptId, VoidCallback onOpened);
   Future<void> openSettings();
   Future<void> openWanSettings(String deviceId);
 }
@@ -94,6 +96,25 @@ final class AndroidPlayer implements Player {
     try {
       await channel.invokeMethod<void>('launch',
           {'host': host, 'name': name, 'id': deviceId, 'attemptId': attemptId});
+    } finally {
+      channel.setMethodCallHandler(null);
+    }
+  }
+
+  @override
+  Future<void> launchPairCode(
+      String pairCode, int attemptId, VoidCallback onOpened) async {
+    channel.setMethodCallHandler((call) async {
+      final arguments = call.arguments;
+      if (call.method == 'opened' &&
+          arguments is Map &&
+          arguments['attemptId'] == attemptId) {
+        onOpened();
+      }
+    });
+    try {
+      await channel.invokeMethod<void>(
+          'launchPairCode', {'pairCode': pairCode, 'attemptId': attemptId});
     } finally {
       channel.setMethodCallHandler(null);
     }

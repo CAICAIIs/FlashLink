@@ -43,6 +43,7 @@ class FakeCore implements SessionCore {
 class FakePlayer implements Player {
   final exit = Completer<void>();
   final launched = <Object>[];
+  final launchedPairCodes = <Object>[];
   late VoidCallback opened;
   int scans = 0;
   String? lastAddress;
@@ -82,6 +83,14 @@ class FakePlayer implements Player {
   Future<void> launch(String host, String name, String deviceId, int attemptId,
       VoidCallback onOpened) {
     launched.addAll([host, name, deviceId, attemptId]);
+    opened = onOpened;
+    return exit.future;
+  }
+
+  @override
+  Future<void> launchPairCode(
+      String pairCode, int attemptId, VoidCallback onOpened) {
+    launchedPairCodes.addAll([pairCode, attemptId]);
     opened = onOpened;
     return exit.future;
   }
@@ -502,6 +511,51 @@ void main() {
     await tester.tap(find.text(device.name).first);
     await tester.pump();
     expect(player.launched[2], device.id);
+    player.exit.complete();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  test('validates one-time WAN pair code and keeps it out of the seat target',
+      () async {
+    final core = FakeCore();
+    final player = FakePlayer()..devices = [];
+    final controller = ConnectionController(() => core, player);
+    addTearDown(controller.dispose);
+
+    expect(ConnectionController.normalizePairCode(' abcd-2345 '), 'ABCD2345');
+    expect(ConnectionController.normalizePairCode('ABCD-0001'), isNull);
+    expect(await controller.connectPairCode('bad-code'), isNotNull);
+    expect(core.requested, isNull);
+    expect(player.launchedPairCodes, isEmpty);
+
+    final run = controller.connectPairCode('abcd-2345');
+    await pumpEventQueue();
+    expect(core.requested, 'wan-pair.invalid');
+    expect(player.launchedPairCodes, ['ABCD2345', 7]);
+    player.opened();
+    expect(controller.phase, SessionPhase.playerOpen);
+    player.exit.complete();
+    expect(await run, isNull);
+    expect(core.events, [PlayerEvent.opened, PlayerEvent.returned]);
+    expect(controller.phase, SessionPhase.idle);
+  });
+
+  testWidgets('enters a WAN pair code from the device page toolbar',
+      (tester) async {
+    final core = FakeCore();
+    final player = FakePlayer()..devices = [];
+    final controller = ConnectionController(() => core, player);
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(FlashLinkApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('使用跨网配对码'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'abcd-2345');
+    await tester.tap(find.widgetWithText(TextButton, '连接'));
+    await tester.pump();
+    expect(player.launchedPairCodes, ['ABCD2345', 7]);
     player.exit.complete();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

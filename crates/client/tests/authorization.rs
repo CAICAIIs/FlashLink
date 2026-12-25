@@ -86,6 +86,75 @@ fn confirmation_code_requires_valid_host_fingerprint_and_four_digit_pin() {
     }
 }
 
+#[test]
+fn bridge_probe_and_registration_retry_rules_match_across_platforms() {
+    assert_eq!(normalize_code(" abcd-2345 ").as_deref(), Some("ABCD2345"));
+    assert_eq!(format_code("ABCD2345"), "ABCD-2345");
+    assert_eq!(normalize_code("ABCD-0001"), None);
+
+    assert_eq!(
+        decide_bridge_probe(None, Ok(("host-uuid", true))),
+        Ok(BridgeProbe::Restore)
+    );
+    assert_eq!(
+        decide_bridge_probe(Some("host-uuid"), Ok(("host-uuid", true))),
+        Ok(BridgeProbe::Restore)
+    );
+    assert_eq!(
+        decide_bridge_probe(Some("old-uuid"), Ok(("host-uuid", true))),
+        Err(Failure::Identity)
+    );
+    assert_eq!(
+        decide_bridge_probe(Some("host-uuid"), Ok(("host-uuid", false))),
+        Err(Failure::Revoked)
+    );
+    assert_eq!(
+        decide_bridge_probe(Some("host-uuid"), Err(Failure::Transport("lost".into()))),
+        Err(Failure::Transport("lost".into()))
+    );
+    assert_eq!(
+        decide_bridge_probe(None, Ok(("host-uuid", false))),
+        Ok(BridgeProbe::Authorize)
+    );
+    assert_eq!(
+        decide_bridge_probe(None, Err(Failure::Revoked)),
+        Ok(BridgeProbe::Authorize)
+    );
+    assert_eq!(
+        decide_bridge_probe(None, Err(Failure::Transport("lost".into()))),
+        Ok(BridgeProbe::Authorize)
+    );
+    assert_eq!(
+        decide_bridge_probe(None, Err(Failure::Identity)),
+        Err(Failure::Identity)
+    );
+
+    assert_eq!(
+        registration_retry_delay(false, Some(404), Duration::ZERO),
+        None
+    );
+    assert_eq!(
+        registration_retry_delay(true, Some(403), Duration::ZERO),
+        None
+    );
+    assert_eq!(
+        registration_retry_delay(true, Some(404), Duration::from_millis(500)),
+        Some(Duration::from_millis(400))
+    );
+    assert_eq!(
+        registration_retry_delay(true, Some(404), Duration::from_secs(2)),
+        Some(Duration::from_millis(1500))
+    );
+    assert_eq!(
+        registration_retry_delay(true, Some(404), Duration::from_millis(29_500)),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(
+        registration_retry_delay(true, Some(404), Duration::from_secs(30)),
+        None
+    );
+}
+
 #[derive(Default)]
 struct Fake<'a> {
     responses: VecDeque<Result<bool, Failure>>,

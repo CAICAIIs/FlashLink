@@ -23,6 +23,7 @@ public final class FlashLinkActivity extends FlutterActivity {
     static final String PORT = "dev.flashlink.port";
     static final String ID = "dev.flashlink.peerId";
     static final String NAME = "dev.flashlink.peerName";
+    static final String PAIR_CODE_MODE = "dev.flashlink.pairCodeMode";
     static final String ROUTE_INTERFACE = "dev.flashlink.routeInterface";
     static final String ROUTE_LOCAL = "dev.flashlink.routeLocal";
     static final String ROUTE_HOTSPOT = "dev.flashlink.routeHotspot";
@@ -177,6 +178,33 @@ public final class FlashLinkActivity extends FlutterActivity {
                 } catch (ActivityNotFoundException e) {
                     result.error("settings_failed", e.getMessage(), null);
                 }
+                return;
+            }
+            if (call.method.equals("launchPairCode")) {
+                if (attemptId != 0) {
+                    result.error("busy", "A Moonlight session is already open.", null);
+                    return;
+                }
+                String pairCode = call.argument("pairCode");
+                Number attempt = call.argument("attemptId");
+                try {
+                    if (attempt == null || attempt.longValue() <= 0 || pairCode == null
+                            || !FlashLinkSession.stagePairCode(attempt.longValue(), pairCode)) {
+                        throw new IllegalArgumentException("配对码格式无效，请输入电脑端显示的 8 位配对码。");
+                    }
+                    Intent intent = new Intent(this, FlashLinkSessionActivity.class);
+                    intent.putExtra(PAIR_CODE_MODE, true);
+                    pendingLaunch = result;
+                    attemptId = attempt.longValue();
+                    putRequest(intent, attemptId);
+                    startActivityForResult(intent, PLAYER_REQUEST);
+                } catch (IllegalArgumentException | ActivityNotFoundException e) {
+                    pendingLaunch = null;
+                    attemptId = 0;
+                    result.error("launch_failed", e.getMessage(), null);
+                    return;
+                }
+                channel.invokeMethod("opened", Collections.singletonMap("attemptId", attempt));
                 return;
             }
             if (!call.method.equals("launch")) {

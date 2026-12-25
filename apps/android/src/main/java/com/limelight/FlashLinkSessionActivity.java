@@ -56,13 +56,14 @@ import java.util.Set;
 
 public final class FlashLinkSessionActivity extends Activity {
     private static final String REAUTHORIZE = "dev.flashlink.reauthorize";
+    private static final String EXPECT_NEW_REGISTRATION = "dev.flashlink.expectNewRegistration";
     private static final String DIRECT_PATH = "dev.flashlink.directPath";
     private static final String PREVIOUS = "dev.flashlink.previousAttempt";
     private static final String REVOKED = "此电脑已取消授权。请回到同一局域网后重新配对。";
 
     private enum Phase { CONNECTING, PAIRING, ERROR }
 
-    private TextView status, detail, pinText, closeButton, retryButton, diagnosticButton;
+    private TextView hostLabel, status, detail, pinText, closeButton, retryButton, diagnosticButton;
     private View phaseDot, pinCard;
     private FlashLinkConnectionScreen.Progress progress;
     private ScrollView scroll;
@@ -85,18 +86,37 @@ public final class FlashLinkSessionActivity extends Activity {
     private volatile FlashLinkConsent consent;
     private FlashLinkWanRoute wan;
     private volatile boolean attemptedWan;
+    private volatile boolean pendingRegistration;
+    private volatile String resolvedHostId;
+    private volatile String resolvedHostName;
 
     @Override protected void onCreate(Bundle state) {
         FlashLinkDesign.applyAccent(this);
         super.onCreate(state);
-        buildInterface();
-        setContentView(root);
-        applyChrome();
         requestId = FlashLinkActivity.requestOf(getIntent());
         if (requestId == 0) {
             finish();
             return;
         }
+        if (state != null) {
+            attemptedWan = state.getBoolean("attemptedWan");
+            pendingRegistration = state.getBoolean("pendingRegistration");
+            resolvedHostId = state.getString("resolvedHostId");
+            resolvedHostName = state.getString("resolvedHostName");
+        } else {
+            pendingRegistration = getIntent().getBooleanExtra(EXPECT_NEW_REGISTRATION, false);
+        }
+        if (resolvedHostId == null || resolvedHostId.isEmpty()) {
+            String committedId = FlashLinkSession.committedHostId(requestId);
+            if (committedId != null && !committedId.isEmpty()) resolvedHostId = committedId;
+        }
+        if (resolvedHostName == null || resolvedHostName.isEmpty()) {
+            String committedName = FlashLinkSession.committedHostName(requestId);
+            if (committedName != null && !committedName.isEmpty()) resolvedHostName = committedName;
+        }
+        buildInterface();
+        setContentView(root);
+        applyChrome();
         if (state == null) {
             generation = getIntent().getLongExtra(PREVIOUS, 0);
             prepare(generation == 0 ? FlashLinkSession.FIRST : FlashLinkSession.MANUAL);
@@ -239,13 +259,16 @@ public final class FlashLinkSessionActivity extends Activity {
         wordParams.topMargin = dp(14);
         brand.addView(wordmark, wordParams);
 
-        String name = getIntent().getStringExtra(FlashLinkActivity.NAME);
-        TextView host = text(name == null || name.isEmpty() ? "这台电脑" : "连接到 " + name,
+        String name = resolvedHostName != null && !resolvedHostName.isEmpty()
+                ? resolvedHostName : getIntent().getStringExtra(FlashLinkActivity.NAME);
+        boolean pairCodeMode = getIntent().getBooleanExtra(FlashLinkActivity.PAIR_CODE_MODE, false);
+        hostLabel = text(name != null && !name.isEmpty() ? "连接到 " + name
+                : pairCodeMode ? "通过跨网配对码连接" : "这台电脑",
                 15, palette.muted, Typeface.NORMAL);
-        host.setGravity(Gravity.CENTER);
+        hostLabel.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams hostParams = new LinearLayout.LayoutParams(-2, -2);
         hostParams.topMargin = dp(6);
-        brand.addView(host, hostParams);
+        brand.addView(hostLabel, hostParams);
 
         column.addView(brand, new LinearLayout.LayoutParams(-1, -2));
     }
@@ -338,8 +361,13 @@ public final class FlashLinkSessionActivity extends Activity {
         actionParams.topMargin = dp(22);
         column.addView(actions, actionParams);
         diagnosticButton = action("复制连接诊断", false, palette);
-        diagnosticButton.setOnClickListener(v -> FlashLinkWanSettings.copyDiagnostic(this,
-                getIntent().getStringExtra(FlashLinkActivity.ID)));
+        diagnosticButton.setOnClickListener(v -> {
+            String diagnosticId = resolvedHostId != null ? resolvedHostId
+                    : getIntent().getStringExtra(FlashLinkActivity.ID);
+            if (diagnosticId != null && !diagnosticId.isEmpty()) {
+                FlashLinkWanSettings.copyDiagnostic(this, diagnosticId);
+            }
+        });
         diagnosticButton.setVisibility(View.GONE);
         LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(-1, dp(48));
         copyParams.topMargin = dp(8);
@@ -347,7 +375,7 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void buildFooter(FlashLinkDesign.Palette palette) {
-        TextView footer = text("首次配对请连接同一局域网 · 已配对的电脑可跨网连接",
+        TextView footer = text("支持局域网首次配对或使用跨网配对码 · 已配对电脑可跨网连接",
                 12, palette.muted, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
@@ -491,8 +519,15 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void showRetry() {
-        if (retryButton != null) retryButton.setVisibility(View.VISIBLE);
-        if (attemptedWan) diagnosticButton.setVisibility(View.VISIBLE);
+        FlashLinkSession.Snapshot view = FlashLinkSession.snapshot(requestId, generation);
+        boolean allowRetry = view == null ? !getIntent().getBooleanExtra(FlashLinkActivity.PAIR_CODE_MODE, false)
+                : view.canRetry && !view.needsPairCode;
+        if (retryButton != null) retryButton.setVisibility(allowRetry ? View.VISIBLE : View.GONE);
+        String diagnosticId = resolvedHostId != null ? resolvedHostId
+                : getIntent().getStringExtra(FlashLinkActivity.ID);
+        if (attemptedWan && diagnosticId != null && !diagnosticId.isEmpty()) {
+            diagnosticButton.setVisibility(View.VISIBLE);
+        }
     }
 
     private void hideRetry() {
@@ -547,13 +582,31 @@ public final class FlashLinkSessionActivity extends Activity {
     private void retryConnect() {
         if (!resumed || isFinishing() || isDestroyed()) return;
         FlashLinkSession.Snapshot view = FlashLinkSession.snapshot(requestId, generation);
-        if (view == null || !view.canRetry) {
+        if (view == null || !view.canRetry || view.needsPairCode) {
             finish();
             return;
         }
         // Keep Flutter's activity-result recipient and isolate callbacks still
         // unwinding from the failed attempt, including its expired deadline.
         Intent retry = new Intent(getIntent()).addFlags(Intent.FLAG_ACTIVITY_FORWARD_RESULT);
+        if (retry.getBooleanExtra(FlashLinkActivity.PAIR_CODE_MODE, false)) {
+            String committedId = FlashLinkSession.committedHostId(requestId);
+            if (committedId == null || committedId.isEmpty()) {
+                finish();
+                return;
+            }
+            String committedName = FlashLinkSession.committedHostName(requestId);
+            retry.putExtra(FlashLinkActivity.PAIR_CODE_MODE, false);
+            retry.putExtra(FlashLinkActivity.ID, committedId);
+            retry.putExtra(FlashLinkActivity.HOST, "0.0.0.0");
+            retry.putExtra(FlashLinkActivity.PORT, NvHTTP.DEFAULT_HTTP_PORT);
+            retry.putExtra(EXPECT_NEW_REGISTRATION, pendingRegistration);
+            if (committedName != null && !committedName.isEmpty()) {
+                retry.putExtra(FlashLinkActivity.NAME, committedName);
+            }
+        } else if (pendingRegistration) {
+            retry.putExtra(EXPECT_NEW_REGISTRATION, true);
+        }
         retry.putExtra(PREVIOUS, generation);
         retry.putExtra(REAUTHORIZE, offerPairing);
         startActivity(retry);
@@ -625,6 +678,60 @@ public final class FlashLinkSessionActivity extends Activity {
         return wan;
     }
 
+    private synchronized FlashLinkWanRoute newPairingRoute(LimelightCryptoProvider identity)
+            throws Exception {
+        if (stopped) throw new IOException("Session closed");
+        closeWan();
+        wan = new FlashLinkWanRoute(this, identity, recovery);
+        attemptedWan = true;
+        return wan;
+    }
+
+    private static boolean isPlaceholderAddress(ComputerDetails.AddressTuple candidate) {
+        return candidate == null || candidate.address == null
+                || "0.0.0.0".equals(candidate.address) || "::".equals(candidate.address);
+    }
+
+    private static boolean isRealAddress(ComputerDetails.AddressTuple candidate) {
+        return !isPlaceholderAddress(candidate) && !"127.0.0.1".equals(candidate.address);
+    }
+
+    private static void preserveSavedAddresses(ComputerDetails target, ComputerDetails saved) {
+        if (saved == null) return;
+        if (!isRealAddress(target.localAddress) && isRealAddress(saved.localAddress)) {
+            target.localAddress = saved.localAddress;
+        }
+        if (!isRealAddress(target.manualAddress) && isRealAddress(saved.manualAddress)) {
+            target.manualAddress = saved.manualAddress;
+        }
+        if (!isRealAddress(target.remoteAddress) && isRealAddress(saved.remoteAddress)) {
+            target.remoteAddress = saved.remoteAddress;
+        }
+        if (!isRealAddress(target.ipv6Address) && isRealAddress(saved.ipv6Address)) {
+            target.ipv6Address = saved.ipv6Address;
+        }
+        if ((target.macAddress == null || target.macAddress.isEmpty())
+                && saved.macAddress != null && !saved.macAddress.isEmpty()) {
+            target.macAddress = saved.macAddress;
+        }
+    }
+
+    private static void normalizePersistedAddresses(ComputerDetails details, int remoteBase) {
+        if (details.localAddress != null && "127.0.0.1".equals(details.localAddress.address)) {
+            details.localAddress = null;
+        }
+        if (details.manualAddress != null && "127.0.0.1".equals(details.manualAddress.address)) {
+            details.manualAddress = null;
+        }
+        if (details.localAddress == null && details.manualAddress == null) {
+            if (details.remoteAddress != null && !"127.0.0.1".equals(details.remoteAddress.address)) {
+                details.manualAddress = details.remoteAddress;
+            } else {
+                details.localAddress = new ComputerDetails.AddressTuple("0.0.0.0", remoteBase);
+            }
+        }
+    }
+
     // The first room has closed. Re-read trust and preferences before signing anything else.
     private FlashLinkWanRoute newFallbackRoute(FlashLinkWanRoute first, ComputerDatabaseManager pairedDevices,
             X509Certificate paired, String digest, String uuid, byte[] scope, String path) throws Exception {
@@ -660,11 +767,11 @@ public final class FlashLinkSessionActivity extends Activity {
             ComputerDetails.AddressTuple address, FlashLinkHotspot.LocalRoute discoveredRoute,
             ComputerDetails.AddressTuple manual) {
         Set<ComputerDetails.AddressTuple> known = new LinkedHashSet<>();
-        known.add(address);
-        if (saved.localAddress != null) known.add(saved.localAddress);
-        if (manual != null) known.add(manual);
-        if (saved.ipv6Address != null) known.add(saved.ipv6Address);
-        if (saved.remoteAddress != null) known.add(saved.remoteAddress);
+        if (!isPlaceholderAddress(address)) known.add(address);
+        if (!isPlaceholderAddress(saved.localAddress)) known.add(saved.localAddress);
+        if (!isPlaceholderAddress(manual)) known.add(manual);
+        if (!isPlaceholderAddress(saved.ipv6Address)) known.add(saved.ipv6Address);
+        if (!isPlaceholderAddress(saved.remoteAddress)) known.add(saved.remoteAddress);
 
         String previous = FlashLinkWanSettings.lastEndpoint(this, digest);
         Map<ComputerDetails.AddressTuple, Integer> priority = new HashMap<>();
@@ -693,17 +800,207 @@ public final class FlashLinkSessionActivity extends Activity {
         Runnable completion = null;
         String stage = "打开本机证书库";
         try {
+            boolean pairCodeMode = getIntent().getBooleanExtra(FlashLinkActivity.PAIR_CODE_MODE, false);
+            String committedId = pairCodeMode ? FlashLinkSession.committedHostId(requestId) : null;
+            boolean usingPairCode = pairCodeMode && (committedId == null || committedId.isEmpty());
+            boolean justPairedOverWan = pendingRegistration;
             String digest = getIntent().getStringExtra(FlashLinkActivity.ID);
             String host = getIntent().getStringExtra(FlashLinkActivity.HOST);
             int port = getIntent().getIntExtra(FlashLinkActivity.PORT, NvHTTP.DEFAULT_HTTP_PORT);
-            FlashLinkHotspot.LocalRoute discoveredRoute = FlashLinkHotspot.parseRoute(
+            String displayName = getIntent().getStringExtra(FlashLinkActivity.NAME);
+            if (pairCodeMode && !usingPairCode) {
+                digest = committedId;
+                resolvedHostId = digest;
+                host = "0.0.0.0";
+                port = NvHTTP.DEFAULT_HTTP_PORT;
+                String committedName = FlashLinkSession.committedHostName(requestId);
+                if (committedName != null && !committedName.isEmpty()) {
+                    displayName = committedName;
+                    resolvedHostName = displayName;
+                    final String restoredLabel = displayName;
+                    runOnUiThread(() -> {
+                        if (ownsPreparation(id) && hostLabel != null) {
+                            hostLabel.setText("连接到 " + restoredLabel);
+                        }
+                    });
+                }
+            }
+            FlashLinkHotspot.LocalRoute discoveredRoute = pairCodeMode ? null : FlashLinkHotspot.parseRoute(
                     getIntent().getStringExtra(FlashLinkActivity.ROUTE_INTERFACE),
                     getIntent().getStringExtra(FlashLinkActivity.ROUTE_LOCAL),
                     getIntent().getBooleanExtra(FlashLinkActivity.ROUTE_HOTSPOT, false));
-            if (discoveredRoute == null) {
+            if (!pairCodeMode && discoveredRoute == null) {
                 discoveredRoute = FlashLinkDiscovery.routeFor(digest, host);
             }
             setStage(id, stage);
+            String uid = new IdentityManager(this).getUniqueId();
+            LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(this);
+            String clientId = FlashLinkConsent.fingerprint(identity.getClientCertificate());
+            database = new ComputerDatabaseManager(this);
+            X509Certificate trusted = null;
+            ComputerDetails saved = null;
+            if (usingPairCode) {
+                String oneTimeCode = FlashLinkSession.redeemPairCode(requestId, id);
+                if (oneTimeCode == null) {
+                    throw new UserVisibleError("此配对码已使用或已失效，请返回设备列表重新输入新的跨网配对码。");
+                }
+                FlashLinkSignalProfile pairSignal;
+                try {
+                    pairSignal = FlashLinkSignalStore.active(this, "");
+                } catch (Exception invalid) {
+                    throw new UserVisibleError("无法读取跨网信令配置，请检查应用安装后重试。");
+                }
+                stage = "使用配对码查找电脑";
+                setStage(id, stage);
+                FlashLinkWanRoute pairingBridge = newPairingRoute(identity);
+                attempt = pairingBridge;
+                FlashLinkWanRoute.LocatedPair located = pairingBridge.openPairing(
+                        oneTimeCode, pairSignal, message -> setProgressDetail(id, message));
+                oneTimeCode = null;
+                digest = located.hostId;
+                resolvedHostId = digest;
+                displayName = located.hostName;
+                resolvedHostName = displayName;
+                trusted = located.hostCert;
+                port = located.remoteBase;
+                host = "0.0.0.0";
+                final String targetLabel = displayName;
+                runOnUiThread(() -> {
+                    if (ownsPreparation(id) && hostLabel != null) {
+                        hostLabel.setText("连接到 " + targetLabel);
+                    }
+                });
+                for (ComputerDetails known : database.getAllComputers()) {
+                    if (known.serverCert != null && FlashLinkConsent.matches(digest, known.serverCert)) {
+                        saved = known;
+                        break;
+                    }
+                }
+                stage = "检查电脑配对状态";
+                setStage(id, stage);
+                ComputerDetails.AddressTuple tempAddress = located.address;
+                NvHTTP tempHttp = client(tempAddress, uid, trusted, identity);
+                ComputerDetails probed = null;
+                int probeFailure = 0;
+                Exception probeException = null;
+                for (int probeTry = 0; probeTry < 2; probeTry++) {
+                    try {
+                        probed = tempHttp.getComputerDetails(
+                                tempHttp.getAuthenticatedServerInfo(probeTry == 0 ? 4000 : 8000));
+                        probeFailure = 0;
+                        probeException = null;
+                        break;
+                    } catch (HostHttpResponseException e) {
+                        probeException = e;
+                        probeFailure = FlashLinkWanProbe.authorizationRejected(e.getErrorCode())
+                                ? FlashLinkSession.AUTH_REVOKED : FlashLinkSession.SETUP_ERROR;
+                        break;
+                    } catch (IOException e) {
+                        if (stopped) return;
+                        probeException = e;
+                        if (FlashLinkWanProbe.identityFailure(e)) {
+                            probeFailure = FlashLinkSession.IDENTITY_CHANGED;
+                            break;
+                        }
+                        probeFailure = FlashLinkSession.NETWORK_ERROR;
+                    }
+                }
+                int decision = FlashLinkSession.bridgeProbeDecision(
+                        saved == null ? null : saved.uuid,
+                        probed == null ? null : probed.uuid,
+                        probed != null && probed.pairState == PairingManager.PairState.PAIRED,
+                        probeFailure);
+                if (decision == FlashLinkSession.BRIDGE_IDENTITY_ERROR) {
+                    throw new CertificateException("Unexpected paired computer");
+                }
+                if (decision == FlashLinkSession.BRIDGE_REVOKED) {
+                    throw new FlashLinkWanProbe.PeerRejected(FlashLinkSession.AUTH_REVOKED);
+                }
+                if (decision == FlashLinkSession.BRIDGE_FAILED) {
+                    if (probeException != null) throw probeException;
+                    throw new UserVisibleError("无法核验电脑配对状态，请重新获取配对码后重试。");
+                }
+                if (decision == FlashLinkSession.BRIDGE_RESTORE && probed != null) {
+                    probed.serverCert = trusted;
+                    probed.name = displayName;
+                    preserveSavedAddresses(probed, saved);
+                    normalizePersistedAddresses(probed, port);
+                    if (stopped) return;
+                    if (!database.updateComputer(probed)) {
+                        throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
+                    }
+                    FlashLinkSession.commitPairing(requestId, id, digest, displayName);
+                    saved = probed;
+                } else {
+                    if (!FlashLinkSession.authorizing(requestId, id)) {
+                        throw new UserVisibleError("当前会话无法发起配对，请重新连接。");
+                    }
+                    consent = new FlashLinkConsent(digest);
+                    if (stopped) return;
+                    handler.postDelayed(timeout, 90000);
+                    stage = "发送加密授权请求";
+                    setStage(id, stage);
+                    X509Certificate leaf = consent.queue(null, tempAddress.address, tempAddress.port, null);
+                    if (!java.security.MessageDigest.isEqual(leaf.getEncoded(), trusted.getEncoded())) {
+                        throw new CertificateException("Pairing certificate mismatch");
+                    }
+                    tempHttp = client(tempAddress, uid, null, identity);
+                    stage = "读取电脑串流信息";
+                    setStage(id, stage);
+                    String metadata = tempHttp.getServerInfo(false);
+                    tempHttp.setFlashLinkPairing(consent.token, leaf);
+                    runOnUiThread(() -> {
+                        if (ownsPreparation(id)) {
+                            setStatus("请核对电脑上的验证码");
+                            setDetail("在电脑上点击允许 · 本机设备：" + FlashLinkConsent.deviceName());
+                            showPin(consent.verificationCode());
+                        }
+                    });
+                    PairingManager manager = tempHttp.getPairingManager();
+                    stage = "完成配对挑战";
+                    setStage(id, stage);
+                    PairingManager.PairState paired = manager.pair(metadata, consent.pin);
+                    if (stopped) return;
+                    if (paired != PairingManager.PairState.PAIRED) {
+                        throw new UserVisibleError("电脑未授权此连接，或验证码已失效。请重新获取跨网配对码。");
+                    }
+                    X509Certificate pairedCert = manager.getPairedCert();
+                    if (!leaf.equals(pairedCert) || !FlashLinkConsent.matches(digest, pairedCert)) {
+                        throw new CertificateException("Pairing certificate mismatch");
+                    }
+                    tempHttp = client(tempAddress, uid, trusted, identity);
+                    stage = "验证配对结果";
+                    setStage(id, stage);
+                    ComputerDetails verified = tempHttp.getComputerDetails(tempHttp.getAuthenticatedServerInfo());
+                    if (!authorized(saved, verified)) {
+                        throw new UserVisibleError("电脑没有确认配对，请重新获取跨网配对码。");
+                    }
+                    handler.removeCallbacks(timeout);
+                    verified.serverCert = trusted;
+                    verified.name = displayName;
+                    normalizePersistedAddresses(verified, port);
+                    if (stopped) return;
+                    if (!database.updateComputer(verified)) {
+                        throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
+                    }
+                    FlashLinkSession.commitPairing(requestId, id, digest, displayName);
+                    saved = verified;
+                }
+                // Drop the temporary --allow-pair bridge before opening a normal paired session.
+                closeWan();
+                attempt = null;
+                justPairedOverWan = true;
+                pendingRegistration = true;
+                runOnUiThread(() -> {
+                    if (ownsPreparation(id)) {
+                        hidePin();
+                        hideRetry();
+                        updatePhase(Phase.CONNECTING);
+                        setStatus("配对成功，正在准备远程桌面…");
+                        setDetail("已保存配对身份，正在建立加密跨网通道…");
+                    }
+                });
+            }
             // Read credentials and route preference together before attempting any LAN or public address.
             FlashLinkTurn turn;
             try {
@@ -711,9 +1008,6 @@ public final class FlashLinkSessionActivity extends Activity {
             } catch (Exception unreadable) {
                 throw new UserVisibleError("无法读取此电脑的自建中继设置。请在高级连接设置中重新保存凭据或移除中继。");
             }
-            String uid = new IdentityManager(this).getUniqueId();
-            LimelightCryptoProvider identity = PlatformBinding.getCryptoProvider(this);
-            String clientId = FlashLinkConsent.fingerprint(identity.getClientCertificate());
             String configuredAddress = FlashLinkWanSettings.address(this, digest);
             FlashLinkSignalProfile signal = null;
             try {
@@ -721,14 +1015,13 @@ public final class FlashLinkSessionActivity extends Activity {
             } catch (Exception invalid) {
                 // Offline LAN connections remain independent of coordinator settings.
             }
-            database = new ComputerDatabaseManager(this);
-            X509Certificate trusted = null;
-            ComputerDetails saved = null;
-            for (ComputerDetails known : database.getAllComputers()) {
-                if (known.serverCert != null && FlashLinkConsent.matches(digest, known.serverCert)) {
-                    trusted = known.serverCert;
-                    saved = known;
-                    break;
+            if (saved == null) {
+                for (ComputerDetails known : database.getAllComputers()) {
+                    if (known.serverCert != null && FlashLinkConsent.matches(digest, known.serverCert)) {
+                        trusted = known.serverCert;
+                        saved = known;
+                        break;
+                    }
                 }
             }
             FlashLinkQuicExperiment experiment;
@@ -762,7 +1055,7 @@ public final class FlashLinkSessionActivity extends Activity {
             // A locate miss only retries that lookup, without repeating discovery or trying
             // another route. Reload the pairing and settings even on those retries.
             boolean forcedTest = experiment != null && !experiment.automatic;
-            boolean tryKnownAddresses = !forcedTest && recovery.relayReason() == null
+            boolean tryKnownAddresses = !justPairedOverWan && !forcedTest && recovery.relayReason() == null
                     && !recovery.waitingForRegistration()
                     && FlashLinkWanProbe.tryKnownAddresses(useIce, turn);
             if (recovery.attempts > 1 && tryKnownAddresses) {
@@ -869,6 +1162,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     setProgressDetail(id, "正在查找电脑…");
                     X509Certificate paired = trusted;
                     FlashLinkWanRoute first = newWanRoute(paired, identity, requestedAt);
+                    if (justPairedOverWan) first.expectNewRegistration();
                     attempt = first;
                     // Use the verified settings above unchanged for future recoveries.
                     // A legacy bridge has no QUIC recovery hint. Keep its
@@ -886,13 +1180,14 @@ public final class FlashLinkSessionActivity extends Activity {
                     if (recovery.relayReason() == null) first.diagnostic.mark(path);
                     String prior = experiment != null && experiment.mixed(turn) ? "previous_" + path : path;
                     String uuid = saved.uuid;
+                    String peerDigest = digest;
                     ComputerDatabaseManager pairedDevices = database;
                     byte[] scope = experiment != null && experiment.automatic
-                            ? FlashLinkReconnect.scope(digest, uuid, clientId, uid, signal, turn,
+                            ? FlashLinkReconnect.scope(peerDigest, uuid, clientId, uid, signal, turn,
                                     configuredAddress, experiment) : null;
                     FlashLinkWanRoute.Opened opened = first.openPreferred(experiment, turn, signal,
                             message -> setProgressDetail(id, message), () -> newFallbackRoute(first, pairedDevices, paired,
-                                    digest, uuid, scope, prior));
+                                    peerDigest, uuid, scope, prior));
                     attempt = opened.route;
                     address = opened.address;
                     bridged = true;
@@ -908,6 +1203,8 @@ public final class FlashLinkSessionActivity extends Activity {
                     }
                     if (!authorized(saved, details))
                         throw new FlashLinkWanProbe.PeerRejected(FlashLinkSession.AUTH_REVOKED);
+                    pendingRegistration = false;
+                    getIntent().removeExtra(EXPECT_NEW_REGISTRATION);
                 }
                 if (bridged) {
                     synchronized (this) {
@@ -985,14 +1282,16 @@ public final class FlashLinkSessionActivity extends Activity {
                         signal, turn, configuredAddress, experiment);
             }
             details.activeAddress = address;
-            details.manualAddress = address;
-            String displayName = getIntent().getStringExtra(FlashLinkActivity.NAME);
+            if (!bridged) details.manualAddress = address;
             if (displayName != null && !displayName.trim().isEmpty()) details.name = displayName;
             if (stopped) return;
             // Commit a newly approved identity now, even if playback fails.
             // An existing record keeps its old addresses until presentation.
-            if (newPairing && !database.updateComputer(details)) {
-                throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
+            if (newPairing) {
+                if (!database.updateComputer(details)) {
+                    throw new UserVisibleError("无法保存配对凭证，请检查设备存储。");
+                }
+                FlashLinkSession.commitPairing(requestId, id, digest, details.name);
             }
             runOnUiThread(() -> {
                 if (ownsPreparation(id)) {
@@ -1293,6 +1592,10 @@ public final class FlashLinkSessionActivity extends Activity {
         state.putString(FlashLinkGame.WAN_BRIDGE, playbackId);
         state.putBoolean("useIce", useIce);
         state.putBoolean("startupRelay", startupRelay);
+        state.putBoolean("attemptedWan", attemptedWan);
+        state.putBoolean("pendingRegistration", pendingRegistration);
+        if (resolvedHostId != null) state.putString("resolvedHostId", resolvedHostId);
+        if (resolvedHostName != null) state.putString("resolvedHostName", resolvedHostName);
         state.putByteArray("playbackScope", recovery.playbackScope);
         state.putBoolean("recovering", recovery.deadline > 0);
         if (player != 0 && recovery.deadline > 0) {

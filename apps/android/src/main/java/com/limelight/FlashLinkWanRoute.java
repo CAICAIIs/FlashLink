@@ -14,6 +14,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -28,6 +29,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,6 +57,29 @@ final class FlashLinkWanRoute implements AutoCloseable {
         Rejected(String message, Throwable cause) { super(message, cause); }
     }
 
+    private static final class RegistrationPending extends Exception { }
+
+    static final String UNPAIRED_HOST =
+            "0000000000000000000000000000000000000000000000000000000000000000";
+
+    static final class LocatedPair {
+        final String hostId, hostName;
+        final X509Certificate hostCert;
+        final int remoteBase;
+        final FlashLinkWanRoute route;
+        final ComputerDetails.AddressTuple address;
+
+        LocatedPair(String hostId, String hostName, X509Certificate hostCert, int remoteBase,
+                    FlashLinkWanRoute route, ComputerDetails.AddressTuple address) {
+            this.hostId = hostId;
+            this.hostName = hostName;
+            this.hostCert = hostCert;
+            this.remoteBase = remoteBase;
+            this.route = route;
+            this.address = address;
+        }
+    }
+
     private enum Wait {
         OFFER(35000, "收集手机的连接地址"), ANSWER(60000, "从协调服务取回电脑应答"),
         CHANNEL(125000, "与电脑建立加密串流通道");
@@ -65,18 +90,20 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
     private static final int MAX_SDP = FlashLinkWanTransport.MAX_SDP;
     private final Context app;
-    private final X509Certificate hostCert;
+    private X509Certificate hostCert;
     private final LimelightCryptoProvider identity;
     private final FlashLinkReconnect recovery;
     final long requestedAt;
     private long wanStartedAt;
-    private final String host, client;
+    private String host;
+    private final String client;
     private final String session = UUID.randomUUID().toString().replace("-", "");
     private final File directory;
-    final FlashLinkWanDiagnostics diagnostic;
+    FlashLinkWanDiagnostics diagnostic;
     private URL endpoint;
     private SSLSocketFactory tls;
     private boolean strictJson;
+    private boolean waitForRegistration;
     private long setupDeadline = Long.MAX_VALUE;
     private volatile long quicHandle;
     private int quicBase;
@@ -251,6 +278,183 @@ final class FlashLinkWanRoute implements AutoCloseable {
         diagnostic = new FlashLinkWanDiagnostics(app, host, session);
     }
 
+    FlashLinkWanRoute(Context context, LimelightCryptoProvider identity,
+                      FlashLinkReconnect recovery) throws Exception {
+        app = context.getApplicationContext();
+        this.requestedAt = SystemClock.elapsedRealtime();
+        cleanupAbandoned(app);
+        this.hostCert = null;
+        this.identity = identity;
+        this.recovery = recovery;
+        this.host = UNPAIRED_HOST;
+        this.client = FlashLinkConsent.fingerprint(identity.getClientCertificate());
+        this.directory = new File(app.getCacheDir(), "wan-" + session);
+        this.diagnostic = new FlashLinkWanDiagnostics(app, "pair", session);
+    }
+
+    void expectNewRegistration() {
+        waitForRegistration = true;
+    }
+
+    LocatedPair openPairing(String oneTimeCode, FlashLinkSignalProfile config,
+                            Consumer<String> onProgress) throws Exception {
+        if (oneTimeCode == null || oneTimeCode.isEmpty()) {
+            throw new Rejected("配对码无效或已使用，请重新输入电脑端的 8 位跨网配对码。", null);
+        }
+        configure(config, true);
+        FlashLinkConnectionProgress progress = new FlashLinkConnectionProgress(false);
+        Consumer<String> emitProgress = detail -> {
+            if (!closed) onProgress.accept(detail);
+        };
+        emitProgress.accept("正在使用配对码查找电脑…");
+        JSONObject location = exchange("pair-locate", oneTimeCode);
+        if (location == null) {
+            throw new Rejected("配对码无效或已过期，请在电脑端重新获取 8 位跨网配对码。", null);
+        }
+        String hostId = location.optString("host", "");
+        String certB64 = location.optString("cert", "");
+        int base = location.optInt("base", 0);
+        if (!hostId.matches("[0-9a-f]{64}") || certB64.isEmpty() || base < 1032 || base > 65514) {
+            throw new Rejected("信令返回的电脑信息无效，请重新获取配对码后重试。", null);
+        }
+        byte[] certDer;
+        X509Certificate parsedCert;
+        try {
+            certDer = Base64.decode(certB64, Base64.DEFAULT);
+            if (!FlashLinkSession.verifyCertificate(hostId, certDer)) {
+                throw new CertificateException("Host certificate fingerprint mismatch");
+            }
+            parsedCert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(certDer));
+            if (!MessageDigest.isEqual(certDer, parsedCert.getEncoded())
+                    || !FlashLinkConsent.matches(hostId, parsedCert)) {
+                throw new CertificateException("Host certificate verification failed");
+            }
+        } catch (Exception e) {
+            throw new Rejected("信令返回的电脑证书与指纹不一致，已停止配对。", e);
+        }
+        String hostName = sanitizeHostName(location.optString("name", ""));
+        this.host = hostId;
+        this.hostCert = parsedCert;
+        this.diagnostic = new FlashLinkWanDiagnostics(app, hostId, session);
+        if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
+        diagnostic.mark("pair_host_located");
+        FlashLinkTurn savedTurn = null;
+        try {
+            savedTurn = FlashLinkTurnStore.active(app, hostId);
+        } catch (Exception ignored) {
+            // An unreadable optional relay config must not block first-time pairing.
+        }
+        FlashLinkTurn turn = personalTurn(location, savedTurn);
+        progress.onMilestone("host_online");
+        emitProgress.accept(progress.detailText());
+        Future<?> previous = pendingShutdown;
+        if (previous != null) previous.get();
+        checkOpen();
+        startBridge(config.stun, config.alternate, base, turn, true, progress, emitProgress);
+        String offer = FlashLinkWanProbe.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
+        diagnostic.mark("pair_offer_collected");
+        exchange("pair-offer", oneTimeCode + "\n" + offer);
+        diagnostic.mark("pair_offer_accepted");
+        progress.onMilestone("offer_accepted");
+        emitProgress.accept(progress.detailText());
+        long deadline = Wait.ANSWER.deadline();
+        JSONObject answer;
+        while ((answer = exchange("pair-read", "")) == null) {
+            diagnostic.mark("pair_answer_pending");
+            pause(Wait.ANSWER, deadline, 1150);
+        }
+        diagnostic.mark("pair_answer_received");
+        String description;
+        try {
+            description = verifiedAnswer(answer, "pair-answer");
+        } catch (Exception e) {
+            diagnostic.mark("pair_answer_verification_failed");
+            throw new Rejected("已收到电脑应答，但配对身份、签名或有效时间验证失败。", e);
+        }
+        diagnostic.mark("pair_answer_verified");
+        if (FlashLinkWanProbe.hasRelayCandidate(description)) {
+            diagnostic.mark("unexpected_host_relay");
+            throw new Rejected("电脑提供了旧版中转线路。请更新 Windows 端后重试。", null);
+        }
+        synchronized (this) {
+            checkOpen();
+            File pending = new File(directory, "answer.tmp");
+            try (OutputStream out = new FileOutputStream(pending)) {
+                out.write(description.getBytes(StandardCharsets.UTF_8));
+            }
+            if (!pending.renameTo(new File(directory, "remote.sdp"))) {
+                throw new IOException("ICE handoff failed");
+            }
+        }
+        diagnostic.mark("pair_answer_handed_to_bridge");
+        progress.onMilestone("answer_handed_to_bridge");
+        emitProgress.accept(progress.detailText());
+        if (!("127.0.0.1:" + base).equals(waitFile("ready", Wait.CHANNEL, 128).trim())) {
+            throw new IOException("Unexpected bridge endpoint");
+        }
+        String selected;
+        try (InputStream in = new FileInputStream(new File(directory, "route"))) {
+            selected = read(in, 32).trim();
+        }
+        if (!FlashLinkWanProbe.allowsRoute(selected, turn)) {
+            diagnostic.mark("unexpected_route");
+            throw new Rejected("实际连接路径与中继设置不符。请检查自建中继并重试。", null);
+        }
+        checkOpen();
+        bridgePath = selected;
+        selectedRoute = FlashLinkWanProbe.routeLabel(selected);
+        unusedRelay = turn != null && !turn.relayOnly && !"relay".equals(selected);
+        progress.onRouteSelected(selected);
+        emitProgress.accept(progress.detailText());
+        diagnostic.mark("pair_bridge_ready path=" + selected);
+        return new LocatedPair(hostId, hostName, parsedCert, base, this,
+                new ComputerDetails.AddressTuple("127.0.0.1", base));
+    }
+
+    private static String sanitizeHostName(String raw) {
+        if (raw == null) return "Windows 电脑";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 100
+                || trimmed.codePoints().anyMatch(c -> Character.isISOControl(c)
+                || Character.getType(c) == Character.FORMAT || c == 0xfffd)) {
+            return "Windows 电脑";
+        }
+        return trimmed;
+    }
+
+    private JSONObject locatePaired(Consumer<String> onProgress) throws Exception {
+        long started = SystemClock.elapsedRealtime();
+        while (true) {
+            try {
+                JSONObject location = locate();
+                waitForRegistration = false;
+                return location;
+            } catch (RegistrationPending pending) {
+                long delay = FlashLinkSession.registrationRetryDelay(
+                        waitForRegistration, 404, SystemClock.elapsedRealtime() - started);
+                if (delay < 0) {
+                    waitForRegistration = false;
+                    throw new Rejected("当前信令服务器找不到这台已配对电脑。请确认电脑在线、两端选择了同一信令服务，并检查手机授权。", null);
+                }
+                if (onProgress != null && !closed) {
+                    onProgress.accept("配对已完成，正在等待电脑更新授权信息…");
+                }
+                sleepInterruptibly(delay);
+            }
+        }
+    }
+
+    private void sleepInterruptibly(long millis) throws Exception {
+        long end = SystemClock.elapsedRealtime() + Math.max(0, millis);
+        while (true) {
+            checkOpen();
+            long left = end - SystemClock.elapsedRealtime();
+            if (left <= 0) break;
+            Thread.sleep(Math.min(150, left));
+        }
+    }
+
     private synchronized void configure(FlashLinkSignalProfile config, boolean strictJson) throws Exception {
         if (endpoint != null) throw new Rejected("本次连接请求已发送。", null);
         if (config == null) {
@@ -335,7 +539,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         configure(config, true);
         progress.accept("正在查找电脑…");
-        JSONObject location = locate();
+        JSONObject location = locatePaired(progress);
         String unsupported = availability(location, policy.wire, policy.mixed(turn));
         if (unsupported != null) {
             diagnostic.mark(unsupported);
@@ -385,7 +589,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         checkOpen();
         configure(config, true);
         progress.accept("正在通过个人 TURN 重新连接…");
-        JSONObject location = locate();
+        JSONObject location = locatePaired(progress);
         String unsupported = availability(location, relay.wire, false);
         if (unsupported != null) {
             diagnostic.mark(unsupported);
@@ -600,7 +804,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
         progress.onMilestone("locating");
         emitProgress.accept(progress.detailText());
-        if (location == null) location = locate();
+        if (location == null) location = locatePaired(emitProgress);
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         recovery.located();
@@ -613,7 +817,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (previous != null) previous.get();
         checkOpen();
         long gather = SystemClock.elapsedRealtime();
-        startBridge(config.stun, config.alternate, base, turn, progress, emitProgress);
+        startBridge(config.stun, config.alternate, base, turn, false, progress, emitProgress);
         String offer = FlashLinkWanTransport.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
         elapsed("gather_ms", gather);
         diagnostic.mark("offer_collected");
@@ -693,7 +897,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     private synchronized void startBridge(String stun, String alternateStun, int base, FlashLinkTurn turn,
-                                          FlashLinkConnectionProgress progress, Consumer<String> emitProgress)
+                                          boolean allowPair, FlashLinkConnectionProgress progress,
+                                          Consumer<String> emitProgress)
             throws Exception {
         checkOpen();
         if (!directory.mkdir()) throw new IOException("Cannot create private session directory");
@@ -709,6 +914,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (!alternateStun.isEmpty()) {
             command.add("--stun-alternate");
             command.add(alternateStun);
+        }
+        if (allowPair) {
+            command.add("--allow-pair");
+            command.add("1");
         }
         child = new ProcessBuilder(command).redirectErrorStream(true).start();
         final Process process = child;
@@ -794,6 +1003,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
     }
 
+    private JSONObject exchange(String op, String data) throws Exception {
+        return request(op, signedRequest(op, data), false);
+    }
+
     private JSONObject locate() throws Exception {
         long started = SystemClock.elapsedRealtime();
         JSONObject location = request("locate", signedRequest("locate", ""), false);
@@ -866,8 +1079,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
             int status = connection.getResponseCode();
             checkOpen();
             if (capabilities && status == 404) return null;
-            if (status == 204 && (op.equals("offer") || op.equals("read"))) return null;
-            if (status == 200 && (capabilities || op.equals("read") || op.equals("locate"))) {
+            boolean pairingOp = op.startsWith("pair-");
+            if (status == 204 && (op.equals("offer") || op.equals("read")
+                    || op.equals("pair-offer") || op.equals("pair-read"))) return null;
+            if (status == 200 && (capabilities || op.equals("read") || op.equals("locate")
+                    || op.equals("pair-read") || op.equals("pair-locate"))) {
                 try (InputStream in = connection.getInputStream()) {
                     String body = read(in, capabilities ? 8192 : 96 * 1024);
                     if (strictJson) requireUniqueFields(body);
@@ -878,6 +1094,24 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 }
             }
             diagnostic.mark(op + "_http_" + status);
+            if (pairingOp) {
+                if (status == 404 || status == 410 || status == 204) {
+                    throw new Rejected("配对码无效或已过期，请在电脑端重新获取 8 位跨网配对码。", null);
+                }
+                if (status == 429) {
+                    throw new Rejected("配对请求过于频繁，请稍后再试。", null);
+                }
+                if (status == 400 || status == 409) {
+                    throw new Rejected("信令服务器拒绝了本次配对请求，请核对配对码和信令设置。", null);
+                }
+                if (status == 401 || status == 403) {
+                    throw new Rejected("配对请求验证失败，请检查两端的系统时间。", null);
+                }
+                throw new IOException("Coordinator returned " + status);
+            }
+            if ("locate".equals(op) && status == 404 && waitForRegistration) {
+                throw new RegistrationPending();
+            }
             // A restarted coordinator cannot distinguish an unregistered host from an
             // unauthorized client. Each retry uses a newly signed locate, never an old answer.
             if (recovery.retryLocate(op, status, SystemClock.elapsedRealtime(), closed)) {
@@ -893,6 +1127,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 throw new Rejected("连接请求验证失败。请检查两端的系统时间，并确认配对仍有效。", null);
             }
             throw new IOException("Coordinator returned " + status);
+        } catch (RegistrationPending pending) {
+            throw pending;
         } catch (Failure retry) {
             throw retry;
         } catch (IOException e) {
@@ -909,11 +1145,15 @@ final class FlashLinkWanRoute implements AutoCloseable {
     }
 
     private String verifiedAnswer(JSONObject answer) throws Exception {
+        return verifiedAnswer(answer, "answer");
+    }
+
+    private String verifiedAnswer(JSONObject answer, String expectedOp) throws Exception {
         long now = System.currentTimeMillis() / 1000;
         long time = answer.getLong("time");
         String data = answer.getString("data");
         byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
-        if (!"answer".equals(answer.getString("op")) || !host.equals(answer.getString("host"))
+        if (!expectedOp.equals(answer.getString("op")) || !host.equals(answer.getString("host"))
                 || !client.equals(answer.getString("client")) || !session.equals(answer.getString("session"))
                 || time < now - 90 || time > now + 90 || bytes.length == 0 || bytes.length > MAX_SDP
                 || !MessageDigest.isEqual(hostCert.getEncoded(), Base64.decode(answer.getString("cert"), Base64.DEFAULT))) {
@@ -921,7 +1161,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         Signature verifier = Signature.getInstance("SHA256withRSA");
         verifier.initVerify(hostCert);
-        verifier.update(signedBytes("answer", time, data));
+        verifier.update(signedBytes(expectedOp, time, data));
         if (!verifier.verify(Base64.decode(answer.getString("sig"), Base64.DEFAULT))) {
             throw new CertificateException("Invalid host signature");
         }

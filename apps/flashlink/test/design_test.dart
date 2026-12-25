@@ -26,6 +26,10 @@ class _Player implements Player {
   Future<void> launch(String host, String name, String deviceId,
           int attemptId, VoidCallback onOpened) =>
       Future.value();
+  @override
+  Future<void> launchPairCode(
+          String pairCode, int attemptId, VoidCallback onOpened) =>
+      Future.value();
 }
 
 class _Core implements SessionCore {
