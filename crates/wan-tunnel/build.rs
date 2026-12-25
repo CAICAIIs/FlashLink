@@ -8,14 +8,31 @@ fn main() {
         env::var_os("FLASHLINK_ICE_NATIVE_DIR")
             .expect("Set FLASHLINK_ICE_NATIVE_DIR to the CMake build containing ice_lab and juice"),
     );
-    let windows = env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows";
-    for (path, name) in [
+    let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let windows = target == "windows";
+    println!("cargo:rustc-check-cfg=cfg(flashlink_router)");
+    // Keep Android and pre-existing ICE builds independent of desktop libplum.
+    let mut libraries = vec![
         (root.clone(), "ice_lab"),
         (
             root.join("_deps/libdatachannel-build/deps/libjuice"),
             "juice",
         ),
-    ] {
+    ];
+    let lease = if windows {
+        root.join("Release/router_lease.lib").is_file() || root.join("router_lease.lib").is_file()
+    } else {
+        target == "macos" && root.join("librouter_lease.a").is_file()
+    };
+    if lease {
+        println!("cargo:rustc-cfg=flashlink_router");
+        libraries.push((root.clone(), "router_lease"));
+        libraries.push((root.join("_deps/libplum-build"), "plum-static"));
+        if windows {
+            println!("cargo:rustc-link-lib=iphlpapi");
+        }
+    }
+    for (path, name) in libraries {
         let dir = if windows && path.join("Release").is_dir() {
             path.join("Release")
         } else {
@@ -38,4 +55,6 @@ fn main() {
 }
 
 #[cfg(not(feature = "native-ice"))]
-fn main() {}
+fn main() {
+    println!("cargo:rustc-check-cfg=cfg(flashlink_router)");
+}

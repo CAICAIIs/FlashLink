@@ -68,6 +68,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private final X509Certificate hostCert;
     private final LimelightCryptoProvider identity;
     private final FlashLinkReconnect recovery;
+    final long requestedAt;
+    private long wanStartedAt;
     private final String host, client;
     private final String session = UUID.randomUUID().toString().replace("-", "");
     private final File directory;
@@ -124,7 +126,6 @@ final class FlashLinkWanRoute implements AutoCloseable {
     static synchronized void playbackEvent(String id, String event) {
         if (!ownsPlayback(id)) return;
         playing.diagnostic.mark(event);
-        if ("first_frame_presented".equals(event)) playing.markRecovery("recovery_first_frame_ms");
         if (playing.usingQuic()) {
             playing.diagnostic.mark("quic_stats " + playing.quicStats());
             String metrics = FlashLinkQuicExperiment.safeMetrics(FlashLinkQuicTunnel.metrics(playing.quicHandle));
@@ -136,9 +137,31 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return ownsPlayback(id) ? playing.quicPath : null;
     }
 
-    private void markRecovery(String metric) {
-        long elapsed = recovery.recoveryElapsed(SystemClock.elapsedRealtime());
+    static synchronized void firstFrame(String id, long presentedAt) {
+        if (!ownsPlayback(id) || presentedAt < playing.requestedAt) return;
+        playbackEvent(id, "first_frame_presented");
+        // Use the frame's presentation timestamp, not the UI callback time.
+        playing.diagnostic.mark("first_frame_ms=" + (presentedAt - playing.requestedAt));
+        playing.markRecovery("recovery_first_frame_ms", presentedAt);
+    }
+
+    private void markRecovery(String metric, long at) {
+        long elapsed = recovery.recoveryElapsed(at);
         if (elapsed >= 0) diagnostic.mark(metric + "=" + elapsed);
+    }
+
+    private void elapsed(String metric, long startedAt) {
+        diagnostic.mark(metric + "=" + (SystemClock.elapsedRealtime() - startedAt));
+    }
+
+    private void tunnelReady() {
+        // The request includes known-address probes. Both clocks span any
+        // authorized handoff. Per-stage timings refer to the final room.
+        long readyAt = SystemClock.elapsedRealtime();
+        diagnostic.mark("tunnel_ready_ms=" + (readyAt - wanStartedAt));
+        diagnostic.mark("request_to_tunnel_ms=" + (readyAt - requestedAt));
+        markRecovery("recovery_to_attempt_ms", requestedAt);
+        markRecovery("recovery_tunnel_ms", readyAt);
     }
 
     static synchronized boolean ownsQuicChannel(String id, int base) {
@@ -211,7 +234,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     FlashLinkWanRoute(Context context, X509Certificate hostCert, LimelightCryptoProvider identity,
                       FlashLinkReconnect recovery) throws Exception {
+        this(context, hostCert, identity, recovery, SystemClock.elapsedRealtime());
+    }
+
+    FlashLinkWanRoute(Context context, X509Certificate hostCert, LimelightCryptoProvider identity,
+                      FlashLinkReconnect recovery, long requestedAt) throws Exception {
         app = context.getApplicationContext();
+        this.requestedAt = requestedAt;
         cleanupAbandoned(app);
         this.hostCert = hostCert;
         this.identity = identity;
@@ -264,6 +293,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     Opened openPreferred(FlashLinkQuicExperiment policy, FlashLinkTurn turn,
                          FlashLinkSignalProfile config, Consumer<String> progress,
                          NewRoom fresh) throws Exception {
+        wanStartedAt = SystemClock.elapsedRealtime();
         diagnostic.mark("transport_preference=" + FlashLinkQuicExperiment.preference(policy));
         String recovering = recovery.relayReason();
         if (recovering != null && (policy == null || !policy.mixed(turn)))
@@ -305,7 +335,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         configure(config, true);
         progress.accept("正在查找电脑…");
-        JSONObject location = exchange("locate", "");
+        JSONObject location = locate();
         String unsupported = availability(location, policy.wire, policy.mixed(turn));
         if (unsupported != null) {
             diagnostic.mark(unsupported);
@@ -327,6 +357,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
         close();
         progress.accept("直连没有响应，正在尝试其他跨网线路…");
         FlashLinkWanRoute next = fresh.create();
+        next.wanStartedAt = wanStartedAt;
+        next.elapsed("previous_attempt_ms", wanStartedAt);
         next.setupDeadline = setupDeadline;
         next.checkOpen();
         next.diagnostic.mark("transport_preference=" + FlashLinkQuicExperiment.preference(policy));
@@ -353,7 +385,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         checkOpen();
         configure(config, true);
         progress.accept("正在通过个人 TURN 重新连接…");
-        JSONObject location = exchange("locate", "");
+        JSONObject location = locate();
         String unsupported = availability(location, relay.wire, false);
         if (unsupported != null) {
             diagnostic.mark(unsupported);
@@ -379,7 +411,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     location.opt("clientTurnSupported"), location.opt("relaySupported"));
             if (!host || !turnHost || !relay)
                 return "quic_description_host_unavailable";
-            JSONObject service = request("capabilities", null);
+            long started = SystemClock.elapsedRealtime();
+            JSONObject service = request("capabilities", null, false);
+            elapsed("capabilities_ms", started);
             return service == null || !supportsQuicDescriptions(service, wire)
                     || (mixed && !supportsQuicDescriptions(service, turn))
                     ? "quic_description_service_unavailable" : null;
@@ -391,11 +425,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private QuicTranscript negotiateQuic(JSONObject location, String trusted, String description,
                                           FlashLinkQuicDescription.Wire wire) throws Exception {
         try {
-            JSONObject offer = signedRequest("offer", description);
-            request("offer", offer);
-            long deadline = Wait.ANSWER.deadline();
-            JSONObject answer;
-            while ((answer = exchange("read", "")) == null) waitForResponse(Wait.ANSWER, deadline, 1150);
+            JSONObject offer = postOffer(description);
+            JSONObject answer = readAnswer();
             Object time = answer.opt("time");
             if (answer.length() != 8 || !(time instanceof Integer || time instanceof Long)
                     || answer.getString("cert").length() > 8192 || answer.getString("sig").length() > 1400)
@@ -431,6 +462,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             onProgress.accept("正在验证已配对电脑的 QUIC 连接信息…");
             boolean relay = policy.wire == FlashLinkQuicDescription.Wire.TURN;
             String description;
+            long gather = SystemClock.elapsedRealtime();
             if (relay) {
                 diagnostic.mark("relay_required");
                 description = FlashLinkQuicTunnel.turnOffer(quicHandle, "turn:" + turn.address(),
@@ -444,6 +476,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     diagnostic.mark("ice_mapping=" + iceMapping);
                 }
             }
+            if (policy.ice) elapsed("gather_ms", gather);
             checkOpen();
             if (description == null) {
                 if (relay) {
@@ -466,8 +499,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
             QuicTranscript pair = negotiateQuic(location, trusted, description, policy.wire);
             onProgress.accept(relay ? "正在通过个人中继建立 QUIC 连接…" : "正在建立 QUIC 直连…");
             String error = policy.ice
-                    ? FlashLinkQuicTunnel.connectIce(quicHandle, pair.offer, pair.answer, pair.session, host,
-                            pair.base, cert.getEncoded(), signer)
+                    ? FlashLinkQuicTunnel.connectIceForSession(quicHandle, pair.offer, pair.answer, pair.session,
+                            host, pair.base, cert.getEncoded(), signer, policy.mixed(turn))
                     : FlashLinkQuicTunnel.connect(quicHandle, pair.offer, pair.answer, pair.session, host,
                             trusted, pair.base, cert.getEncoded(), signer, policy.automatic);
             checkOpen();
@@ -491,6 +524,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 if (policy.ice) {
                     int elapsed = FlashLinkQuicTunnel.iceNominationMillis(quicHandle);
                     if (elapsed >= 0) diagnostic.mark("ice_nomination_ms=" + elapsed);
+                    int handshake = FlashLinkQuicTunnel.quicHandshakeMillis(quicHandle);
+                    if (handshake >= 0) diagnostic.mark("quic_handshake_ms=" + handshake);
                 }
                 quicBase = pair.base;
                 optionalRelay = policy.recoverOnPersonalRelay(turn);
@@ -500,7 +535,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 unusedRelay = optionalRelay && FlashLinkQuicDescription.Wire.ICE.path.equals(quicPath);
                 selectedRoute = "personal_turn".equals(quicPath) ? "QUIC 个人中继" : "QUIC 直连";
                 diagnostic.mark("quic_ready path=" + quicPath + " transport=quic-v2 fallback=" + fallback);
-                markRecovery("recovery_tunnel_ms");
+                tunnelReady();
                 return new ComputerDetails.AddressTuple("127.0.0.1", pair.base);
             }
         } catch (LinkageError missing) {
@@ -565,7 +600,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         if (!config.alternate.isEmpty()) diagnostic.mark("stun_alternate_configured");
         progress.onMilestone("locating");
         emitProgress.accept(progress.detailText());
-        if (location == null) location = exchange("locate", "");
+        if (location == null) location = locate();
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         recovery.located();
@@ -577,19 +612,16 @@ final class FlashLinkWanRoute implements AutoCloseable {
         Future<?> previous = pendingShutdown;
         if (previous != null) previous.get();
         checkOpen();
+        long gather = SystemClock.elapsedRealtime();
         startBridge(config.stun, config.alternate, base, turn, progress, emitProgress);
         String offer = FlashLinkWanTransport.offer(waitFile("local.sdp", Wait.OFFER, MAX_SDP), turn != null);
+        elapsed("gather_ms", gather);
         diagnostic.mark("offer_collected");
-        exchange("offer", offer);
+        postOffer(offer);
         diagnostic.mark("offer_accepted");
         progress.onMilestone("offer_accepted");
         emitProgress.accept(progress.detailText());
-        long deadline = Wait.ANSWER.deadline();
-        JSONObject answer;
-        while ((answer = exchange("read", "")) == null) {
-            diagnostic.mark("answer_pending");
-            pause(Wait.ANSWER, deadline, 1150);
-        }
+        JSONObject answer = readAnswer();
         diagnostic.mark("answer_received");
         String description;
         try {
@@ -638,7 +670,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         progress.onRouteSelected(selected);
         emitProgress.accept(progress.detailText());
         diagnostic.mark(selection.readyEvent(selected, fallback));
-        markRecovery("recovery_tunnel_ms");
+        tunnelReady();
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
@@ -762,8 +794,36 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
     }
 
-    private JSONObject exchange(String op, String data) throws Exception {
-        return request(op, signedRequest(op, data));
+    private JSONObject locate() throws Exception {
+        long started = SystemClock.elapsedRealtime();
+        JSONObject location = request("locate", signedRequest("locate", ""), false);
+        elapsed("locate_ms", started);
+        return location;
+    }
+
+    private JSONObject postOffer(String data) throws Exception {
+        long started = SystemClock.elapsedRealtime();
+        JSONObject offer = signedRequest("offer", data);
+        request("offer", offer, false);
+        elapsed("offer_ms", started);
+        return offer;
+    }
+
+    private JSONObject readAnswer() throws Exception {
+        long started = SystemClock.elapsedRealtime();
+        long deadline = Wait.ANSWER.deadline();
+        for (int reads = 1; ; reads++) {
+            JSONObject answer = request("read", signedRequest("read", ""), reads == 1);
+            if (answer != null) {
+                elapsed("answer_ms", started);
+                diagnostic.mark("answer_reads=" + reads);
+                return answer;
+            }
+            diagnostic.mark("answer_pending");
+            int pauseMs = FlashLinkWanTransport.answerPauseMillis(reads);
+            if (child == null) waitForResponse(Wait.ANSWER, deadline, pauseMs);
+            else pause(Wait.ANSWER, deadline, pauseMs);
+        }
     }
 
     private JSONObject signedRequest(String op, String data) throws Exception {
@@ -778,7 +838,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 .put("sig", Base64.encodeToString(signature.sign(), Base64.NO_WRAP));
     }
 
-    private JSONObject request(String op, JSONObject request) throws Exception {
+    private JSONObject request(String op, JSONObject request, boolean waitForAnswer) throws Exception {
         boolean capabilities = "capabilities".equals(op);
         URL url = capabilities ? new URL(endpoint, "/v2/capabilities") : endpoint;
         HttpsURLConnection connection = (HttpsURLConnection) url.openConnection();
@@ -796,6 +856,8 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 connection.setRequestMethod("POST");
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
+                if ("read".equals(op) && waitForAnswer)
+                    connection.setRequestProperty("FlashLink-Answer-Wait", "1");
                 byte[] bytes = request.toString().getBytes(StandardCharsets.UTF_8);
                 connection.setFixedLengthStreamingMode(bytes.length);
                 checkOpen();

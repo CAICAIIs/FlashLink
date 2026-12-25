@@ -577,7 +577,8 @@ public final class FlashLinkSessionActivity extends Activity {
         if (stopped || isFinishing() || player != 0) return;
         // An audio preflight retry can reuse this Activity, but not its old room.
         if (mode == FlashLinkSession.RECREATE) closeSetupResources();
-        long next = FlashLinkSession.prepare(requestId, generation, mode, SystemClock.elapsedRealtime());
+        long requestedAt = SystemClock.elapsedRealtime();
+        long next = FlashLinkSession.prepare(requestId, generation, mode, requestedAt);
         if (next <= 0) {
             setupPending = next == FlashLinkSession.EXPIRED;
             if (next == FlashLinkSession.EXPIRED) expireRecovery();
@@ -588,7 +589,7 @@ public final class FlashLinkSessionActivity extends Activity {
         setupPending = true;
         if (readRecovery() == null) return;
         armRecoveryTimeout();
-        new Thread(() -> connect(next), "FlashLink Desktop").start();
+        new Thread(() -> connect(next, requestedAt), "FlashLink Desktop").start();
     }
 
     private static boolean authorized(ComputerDetails saved, ComputerDetails peer) throws CertificateException {
@@ -614,11 +615,12 @@ public final class FlashLinkSessionActivity extends Activity {
         }
     }
 
-    private synchronized FlashLinkWanRoute newWanRoute(X509Certificate cert, LimelightCryptoProvider identity)
+    private synchronized FlashLinkWanRoute newWanRoute(X509Certificate cert, LimelightCryptoProvider identity,
+                                                      long requestedAt)
             throws Exception {
         if (stopped) throw new IOException("Session closed");
         closeWan();
-        wan = new FlashLinkWanRoute(this, cert, identity, recovery);
+        wan = new FlashLinkWanRoute(this, cert, identity, recovery, requestedAt);
         attemptedWan = true;
         return wan;
     }
@@ -648,7 +650,7 @@ public final class FlashLinkSessionActivity extends Activity {
             if (wan != first || scope == null
                     || !java.security.MessageDigest.isEqual(scope, currentScope))
                 throw new UserVisibleError("连接设置已变更，请重新连接。");
-            FlashLinkWanRoute next = newWanRoute(paired, currentIdentity);
+            FlashLinkWanRoute next = newWanRoute(paired, currentIdentity, first.requestedAt);
             next.diagnostic.mark(path);
             return next;
         }
@@ -679,7 +681,7 @@ public final class FlashLinkSessionActivity extends Activity {
         return ordered;
     }
 
-    private void connect(long id) {
+    private void connect(long id, long requestedAt) {
         if (stopped) return;
         Runnable timeout = () -> {
             if (ownsPreparation(id)) {
@@ -866,7 +868,7 @@ public final class FlashLinkSessionActivity extends Activity {
                     stage = "协商跨网连接";
                     setProgressDetail(id, "正在查找电脑…");
                     X509Certificate paired = trusted;
-                    FlashLinkWanRoute first = newWanRoute(paired, identity);
+                    FlashLinkWanRoute first = newWanRoute(paired, identity, requestedAt);
                     attempt = first;
                     // Use the verified settings above unchanged for future recoveries.
                     // A legacy bridge has no QUIC recovery hint. Keep its

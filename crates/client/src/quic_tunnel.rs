@@ -134,6 +134,8 @@ pub struct QuicTunnel {
     #[cfg(feature = "native-ice")]
     nomination_ms: AtomicI32,
     #[cfg(feature = "native-ice")]
+    handshake_ms: AtomicI32,
+    #[cfg(feature = "native-ice")]
     mapping: OnceLock<&'static str>,
 }
 
@@ -151,6 +153,8 @@ impl QuicTunnel {
             phase: Mutex::new(Phase::Reserved),
             #[cfg(feature = "native-ice")]
             nomination_ms: AtomicI32::new(-1),
+            #[cfg(feature = "native-ice")]
+            handshake_ms: AtomicI32::new(-1),
             #[cfg(feature = "native-ice")]
             mapping: OnceLock::new(),
         })
@@ -317,6 +321,18 @@ impl QuicTunnel {
         params: IceConnect<'_>,
         identity: Identity,
     ) -> Result<Link, TunnelError> {
+        self.connect_ice_for_session(params, identity, false)
+    }
+
+    /// A backup only affects failure detection. It cannot authorize a route
+    /// change, a retry, or a different signed transport.
+    #[cfg(feature = "native-ice")]
+    pub fn connect_ice_for_session(
+        &self,
+        params: IceConnect<'_>,
+        identity: Identity,
+        backup: bool,
+    ) -> Result<Link, TunnelError> {
         let offer = params.offer.clone();
         let answer = params.answer.clone();
         let nonce = params.nonce.to_owned();
@@ -324,6 +340,7 @@ impl QuicTunnel {
         let remote_base = params.remote_base;
         let local_base = params.local_base;
         let nomination_ms = &self.nomination_ms;
+        let handshake_ms = &self.handshake_ms;
         self.run(|phase| async move {
             let Phase::Gathered(agent) = phase else {
                 return Err(TunnelError::Closed);
@@ -354,9 +371,18 @@ impl QuicTunnel {
                 bind_addr: path.local_addr().map_err(|_| TunnelError::Local)?,
                 remote_addr: path.peer_addr().map_err(|_| TunnelError::Network)?,
                 expected_host_fingerprint: host,
-                tuning: TransportTuning::paired_streaming(),
+                tuning: if backup && !relay {
+                    TransportTuning::direct_with_backup()
+                } else {
+                    TransportTuning::paired_streaming()
+                },
             };
+            let started = std::time::Instant::now();
             let bridge = ClientBridge::connect_ice(&identity, config, path, session).await?;
+            handshake_ms.store(
+                started.elapsed().as_millis().try_into().unwrap_or(i32::MAX),
+                Ordering::Relaxed,
+            );
             Ok((bridge, if relay { Path::Relay } else { Path::IceDirect }))
         })
     }
@@ -471,6 +497,13 @@ impl QuicTunnel {
         {
             "unknown"
         }
+    }
+
+    /// ICE path ready to authenticated BIND/READY and loopback admission.
+    /// A failed or incomplete handshake has no duration to report.
+    #[cfg(feature = "native-ice")]
+    pub fn quic_handshake_ms(&self) -> i32 {
+        self.handshake_ms.load(Ordering::Relaxed)
     }
 
     pub fn ice_nomination_ms(&self) -> i32 {

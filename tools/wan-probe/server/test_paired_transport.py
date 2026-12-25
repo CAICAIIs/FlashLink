@@ -90,12 +90,12 @@ class Exchange:
         return dict(op=op, host=self.host[0], client=peer, session=session, time=stamp, data=data,
                     cert=signer[1], sig=base64.b64encode(sig).decode())
 
-    def request(self, method, path, expected, message=None):
+    def request(self, method, path, expected, message=None, headers=None):
         timeout = 12 if message and message["op"] == "wait-offer" else 5
         conn = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=timeout)
         try:
             body = json.dumps(message) if message else None
-            conn.request(method, path, body, {"Content-Type": "application/json"})
+            conn.request(method, path, body, {"Content-Type": "application/json", **(headers or {})})
             res = conn.getresponse()
             if res.status not in expected:
                 raise AssertionError((message["op"] if message else path, res.status, expected))
@@ -233,6 +233,37 @@ def boundaries(service, require_current):
         raise AssertionError("built coordinator did not advertise signed offer waits")
     else:
         print("No wait support advertised, periodic polls only")
+    answer_wait_boundaries(service, require_current)
+
+
+def answer_wait_boundaries(service, require_current):
+    service.poll("poll-turn")
+    signed, post = service.signed, service.post
+    session = secrets.token_hex(16)
+    post(signed("offer", SDP, session), 204)
+    read = signed("read", "", session)
+    reply = signed("answer", SDP, session)
+    hint = {"FlashLink-Answer-Wait": "1"}
+    service.request("POST", "/v2/exchange", (401,), dict(read, cert=service.host[1]), hint)
+    post(read, 204)
+    if require_current:
+        # Race two signed requests. The replay stays a normal empty read
+        # while the subscriber receives the eventual unmodified answer.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(service.request, "POST", "/v2/exchange", (200, 204), read, hint)
+                    for _ in range(2)]
+            done, pending = wait(jobs, return_when=FIRST_COMPLETED)
+            if len(done) != 1 or done.pop().result() != (204, None):
+                raise AssertionError("expected one pending read and one ordinary read")
+            post(reply, 204)
+            if pending.pop().result() != (200, reply):
+                raise AssertionError("pending read did not return the signed answer")
+    else:
+        service.request("POST", "/v2/exchange", (204,), read, hint)
+        post(reply, 204)
+    if service.request("POST", "/v2/exchange", (200,), read, hint) != (200, reply):
+        raise AssertionError("answer wait hint changed a completed read")
+    print("Signed HTTPS answer read, optional wait hint and replay OK")
 
 
 def offer_wait_boundaries(service):

@@ -23,22 +23,27 @@ pub(in crate::client) struct PairedTunnel {
     pub port_offset: i32,
     backend: Backend,
     pub selection: String,
+    first_frame: std::sync::OnceLock<String>,
 }
 
 impl PairedTunnel {
+    pub fn mark_first_frame(&self, timing: String) {
+        let _ = self.first_frame.set(timing);
+    }
+
     pub fn diagnostic_summary(&self) -> String {
         let trace = match &self.backend {
             Backend::Bridge(session) => session.diagnostic_summary(),
             #[cfg(feature = "native-ice")]
             Backend::Quic(tunnel) => format!(
-                "{} ice_mapping={} ice_nomination_ms={} {}",
+                "{} ice_mapping={} {}",
                 tunnel.stats(),
                 tunnel.ice_mapping(),
-                tunnel.ice_nomination_ms(),
                 tunnel.path_metrics().unwrap_or_default()
             ),
         };
-        format!("{} {trace}", self.selection)
+        let frame = self.first_frame.get().map_or("", String::as_str);
+        format!("{} {trace} {frame}", self.selection).trim_end().to_owned()
     }
 
     // A player or loopback HTTPS failure may be a consequence of a terminal
@@ -170,6 +175,7 @@ pub(in crate::client) fn open_paired_session(
     req: PairedRequest<'_>,
     bridge_exe: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Channel<PairedTunnel>, Failure> {
+    let started = Instant::now();
     req.cancel.check()?;
     let coordinator = Coordinator::load(req.signal_config_dir).map_err(|e| {
         Failure::Channel(WanError::new(
@@ -179,7 +185,47 @@ pub(in crate::client) fn open_paired_session(
         ))
     })?;
     let wan_id = req.identity.wan_identity().map_err(|_| Failure::Identity)?;
-    open_room(&req, &coordinator, &wan_id, bridge_exe, false)
+    let mut result = open_room(&req, &coordinator, &wan_id, bridge_exe, false)?;
+    result.handle.selection.push_str(&format!(
+        " tunnel_ready_ms={}", started.elapsed().as_millis()
+    ));
+    Ok(result)
+}
+
+// One record per signed room. Keep the previous direct duration separate
+// from the winning room's stages when a silent path needs a fresh offer.
+#[derive(Default)]
+struct RoomTimes {
+    locate_ms: u128,
+    capabilities_ms: Option<u128>,
+    #[cfg(feature = "native-ice")]
+    gather_ms: Option<u128>,
+    #[cfg(feature = "native-ice")]
+    exchange: Option<(u128, u128)>,
+}
+
+impl RoomTimes {
+    fn record(self, mut channel: Channel<PairedTunnel>) -> Channel<PairedTunnel> {
+        let trace = &mut channel.handle.selection;
+        trace.push_str(&format!(" locate_ms={}", self.locate_ms));
+        if let Some(ms) = self.capabilities_ms {
+            trace.push_str(&format!(" capabilities_ms={ms}"));
+        }
+        #[cfg(feature = "native-ice")]
+        if let Backend::Quic(tunnel) = &channel.handle.backend {
+            if let Some(ms) = self.gather_ms {
+                trace.push_str(&format!(" gather_ms={ms}"));
+            }
+            if let Some((offer, answer)) = self.exchange {
+                trace.push_str(&format!(" offer_ms={offer} answer_ms={answer}"));
+            }
+            trace.push_str(&format!(
+                " ice_nomination_ms={} quic_handshake_ms={}",
+                tunnel.ice_nomination_ms(), tunnel.quic_handshake_ms()
+            ));
+        }
+        channel
+    }
 }
 
 // The second room can only use TURN or the legacy bridge, never direct QUIC.
@@ -192,6 +238,7 @@ fn open_room(
 ) -> Result<Channel<PairedTunnel>, Failure> {
     let turn = req.turn.filter(|t| t.enabled);
     req.cancel.check()?;
+    let started = Instant::now();
     let nonce = crate::client::gamestream::random_hex(16)
         .map_err(|_| Failure::Setup("无法创建连接请求，请重试。".into()))?;
     let (location, base) = locate(
@@ -204,6 +251,10 @@ fn open_room(
         req.progress,
     )
     .map_err(Failure::Channel)?;
+    let mut times = RoomTimes {
+        locate_ms: started.elapsed().as_millis(),
+        ..Default::default()
+    };
     req.cancel.check()?;
     let active_turn = resolve_personal_turn(&location, turn).map_err(Failure::Channel)?;
     let policy = plan(
@@ -212,7 +263,12 @@ fn open_room(
         req.compatibility,
         flashlink_client::quic_tunnel::ice_available(),
         handoff,
-        || capabilities(coordinator, req.cancel),
+        || {
+            let start = Instant::now();
+            let caps = capabilities(coordinator, req.cancel)?;
+            times.capabilities_ms = Some(start.elapsed().as_millis());
+            Ok(caps)
+        },
     )?;
     let preference = if req.compatibility {
         "compatibility"
@@ -232,11 +288,11 @@ fn open_room(
                 nonce: &nonce,
                 base,
             };
-            match req.quic(room, if handoff { Plan::Relay } else { policy })? {
+            match req.quic(room, if handoff { Plan::Relay } else { policy }, &mut times)? {
                 Attempt::Ready(tunnel, link, local_base) => {
                     req.cancel.check()?;
                     let reason = if handoff { "ice_no_response" } else { "none" };
-                    return Ok(channel(
+                    return Ok(times.record(channel(
                         Backend::Quic(tunnel),
                         link,
                         local_base,
@@ -244,13 +300,16 @@ fn open_room(
                         !handoff && matches!(policy, Plan::Direct { backup: true }),
                         preference,
                         reason,
-                    ));
+                    )));
                 }
                 Attempt::Silent => {
                     if handoff {
                         return Err(Failure::Protocol("重复的跨网切换请求。".into()));
                     }
-                    return open_room(req, coordinator, wan_id, bridge_exe, true);
+                    let elapsed = started.elapsed().as_millis();
+                    let mut next = open_room(req, coordinator, wan_id, bridge_exe, true)?;
+                    next.handle.selection.push_str(&format!(" direct_attempt_ms={elapsed}"));
+                    return Ok(next);
                 }
                 Attempt::GatherFailed => "quic_ice_gather_failed",
             }
@@ -280,7 +339,7 @@ fn open_room(
         carrier: Carrier::BridgeV1,
     };
     let unused = bridge.has_unused_relay();
-    Ok(channel(
+    Ok(times.record(channel(
         Backend::Bridge(bridge),
         link,
         local,
@@ -288,7 +347,7 @@ fn open_room(
         unused,
         preference,
         fallback,
-    ))
+    )))
 }
 
 fn channel(
@@ -311,6 +370,7 @@ fn channel(
             port_offset: i32::from(local_base) - i32::from(remote_base),
             backend,
             selection,
+            first_frame: std::sync::OnceLock::new(),
         },
         link,
         unused_relay,
@@ -334,7 +394,7 @@ enum Attempt {
 
 #[cfg(feature = "native-ice")]
 impl PairedRequest<'_> {
-    fn quic(&self, room: Room<'_>, plan: Plan) -> Result<Attempt, Failure> {
+    fn quic(&self, room: Room<'_>, plan: Plan, times: &mut RoomTimes) -> Result<Attempt, Failure> {
         let relay = plan == Plan::Relay;
         let identity = self
             .identity
@@ -347,6 +407,7 @@ impl PairedRequest<'_> {
         };
         let local_base = select_local_bridge_base(room.base, false)
             .map_err(|e| Failure::Setup(e.to_string()))?;
+        let gathering = Instant::now();
         let offer_data = {
             let _guard = interrupt()?;
             if relay {
@@ -381,6 +442,7 @@ impl PairedRequest<'_> {
                 }
             }
         };
+        times.gather_ms = Some(gathering.elapsed().as_millis());
         self.cancel.check()?;
         let offer = room
             .wan_id
@@ -410,18 +472,20 @@ impl PairedRequest<'_> {
             },
         )
         .map_err(Failure::Channel)?;
+        times.exchange = Some((answer.offer_ms, answer.answer_ms));
         (self.progress)("正在验证已配对的 QUIC 通道…");
         let _guard = interrupt()?;
-        let result = tunnel.connect_ice(
+        let result = tunnel.connect_ice_for_session(
             IceConnect {
                 offer: &offer,
-                answer: &answer,
+                answer: &answer.envelope,
                 nonce: room.nonce,
                 host_pin: self.host_id,
                 remote_base: room.base,
                 local_base,
             },
             identity,
+            matches!(plan, Plan::Direct { backup: true }),
         );
         self.cancel.check()?;
         match result {

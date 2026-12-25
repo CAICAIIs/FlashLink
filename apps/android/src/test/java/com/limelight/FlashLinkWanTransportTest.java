@@ -24,6 +24,11 @@ public final class FlashLinkWanTransportTest {
     }
 
     public static void main(String[] args) throws Exception {
+        assert FlashLinkWanTransport.answerPauseMillis(1) == 150;
+        assert FlashLinkWanTransport.answerPauseMillis(2) == 350;
+        assert FlashLinkWanTransport.answerPauseMillis(3) == 650;
+        assert FlashLinkWanTransport.answerPauseMillis(4) == 1150;
+        assert FlashLinkWanTransport.answerPauseMillis(50) == 1150;
         // Same offer and byte-exact answer vector as the Rust transport tests.
         String offer = FlashLinkWanTransport.offer(BASE, false);
         assert offer.equals(session(OFFER));

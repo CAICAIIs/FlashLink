@@ -49,5 +49,5 @@ struct Channels {
 enum class IceMode { DirectProbe, Paired, RelayRequired };
 void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &channels,
                const std::string &prefix = {}, std::function<void(Channel)> on_extra = {},
-               std::function<void(rtc::Description &)> prepare_local = {}, IceMode mode = IceMode::DirectProbe);
+               std::function<void(rtc::Description &, bool)> prepare_local = {}, IceMode mode = IceMode::DirectProbe);
 void measure(const Options &options, const Channels &channels);

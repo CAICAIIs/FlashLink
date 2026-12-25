@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 const MAX_LOG_SIZE: u64 = 64 * 1024;
 static LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -13,6 +14,7 @@ static LOG_LOCK: Mutex<()> = Mutex::new(());
 pub(super) struct Trace {
     path: PathBuf,
     id: String,
+    started: Instant,
 }
 
 impl Trace {
@@ -20,13 +22,16 @@ impl Trace {
         lower_hex(session, 32).then(|| Self {
             path: dir.join("wan-diagnostics.log"),
             id: session[..12].into(),
+            started: Instant::now(),
         })
     }
 
     pub(super) fn record(&self, event: &str) {
+        // Measure from local offer verification, not from a remote wall clock.
+        let elapsed = self.started.elapsed().as_millis();
         let Ok(_lock) = LOG_LOCK.lock() else { return };
         let line = format!(
-            "wan_trace unix={} id={} event={}\n",
+            "wan_trace unix={} elapsed_ms={elapsed} id={} event={}\n",
             unix_time(),
             self.id,
             event

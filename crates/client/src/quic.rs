@@ -217,7 +217,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_turnOffer(
 
 #[cfg(feature = "native-ice")]
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIceForSession(
     mut env: JNIEnv,
     _: JClass,
     id: jlong,
@@ -228,6 +228,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
     base: jint,
     cert: JByteArray,
     signer: JObject,
+    backup: jboolean,
 ) -> jstring {
     let result = (|| {
         let attempt = SHARED_SEAT.lookup(id).ok_or(TunnelError::Cancelled)?;
@@ -242,7 +243,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
         let host = read(&host_pin)?;
         let base = u16::try_from(base).map_err(|_| TunnelError::Local)?;
         let identity = identity(&mut env, cert, signer)?;
-        attempt.connect_ice(
+        attempt.connect_ice_for_session(
             IceConnect {
                 offer: &offer,
                 answer: &answer,
@@ -252,6 +253,7 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_connectIce(
                 local_base: base,
             },
             identity,
+            backup == JNI_TRUE,
         )
     })();
     match result {
@@ -270,6 +272,18 @@ pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_iceNominationMilli
     SHARED_SEAT
         .lookup(id)
         .map_or(-1, |attempt| attempt.ice_nomination_ms())
+}
+
+#[cfg(feature = "native-ice")]
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkQuicTunnel_quicHandshakeMillis(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jint {
+    SHARED_SEAT
+        .lookup(id)
+        .map_or(-1, |attempt| attempt.quic_handshake_ms())
 }
 
 fn java_string(env: &mut JNIEnv, value: &str) -> jstring {

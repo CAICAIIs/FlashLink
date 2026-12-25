@@ -98,6 +98,17 @@ impl TransportTuning {
         }
     }
 
+    /// The client has a separate, configured backup path. Keep enough time
+    /// for a brief outage on the primary and avoid waking idle peers faster
+    /// on connections where a handoff would not be possible.
+    pub fn direct_with_backup() -> Self {
+        Self {
+            max_idle_timeout: Duration::from_secs(4),
+            keep_alive_interval: Duration::from_millis(750),
+            ..Self::paired_streaming()
+        }
+    }
+
     pub fn build_quinn_transport(&self) -> io::Result<Arc<TransportConfig>> {
         self.quinn_transport().map(Arc::new)
     }

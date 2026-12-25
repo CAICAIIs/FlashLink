@@ -14,6 +14,17 @@ final class FlashLinkWanTransport {
 
     private FlashLinkWanTransport() {}
 
+    // Older coordinators answer immediately with 204. Check early while the
+    // host is likely preparing its answer, then return to the old interval.
+    static int answerPauseMillis(int emptyReads) {
+        switch (emptyReads) {
+            case 1: return 150;
+            case 2: return 350;
+            case 3: return 650;
+            default: return 1150;
+        }
+    }
+
     enum Selection {
         NEGOTIATED("none"), LEGACY("legacy_peer"), LOCAL_BRIDGE_ONLY("quic_unavailable");
 

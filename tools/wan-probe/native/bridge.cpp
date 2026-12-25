@@ -374,14 +374,14 @@ void run(const Settings &s) {
     auto incoming = std::make_shared<Incoming>();
     rtc::PeerConnection peer(config);
     Channels channels;
-    std::function<void(rtc::Description &)> prepare_local;
+    std::function<void(rtc::Description &, bool)> prepare_local;
 #ifdef FLASHLINK_HAS_ROUTER_MAPPING
     RouterMapping router(s.directory);
     if (use_stun) {
         // Local STUN fixtures must not create mappings on a physical gateway.
         const auto host = rtc::IceServer(s.stun).hostname;
         if (host != "127.0.0.1" && host != "::1" && host != "localhost") {
-            prepare_local = [&router](rtc::Description &desc) { router.add_candidate(desc); };
+            prepare_local = [&router](rtc::Description &desc, bool complete) { router.prepare(desc, complete); };
         }
     }
 #endif

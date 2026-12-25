@@ -180,6 +180,19 @@ impl Request {
             let result = player.close(result);
             if player.presented() {
                 diagnostics.clear();
+                // A verified ICE stream with a configured backup has a different
+                // path to try. Drop the old room first and keep recovery on the
+                // relay only for this run. A later reconnect starts from prefs.
+                if matches!(result, Err(Failure::Interrupted(_)))
+                    && channel.link.carrier == Carrier::QuicV2
+                {
+                    // The initial open may already have selected TURN after
+                    // proven ICE silence. Don't probe the dead path again.
+                    let handoff = channel.link.path == Path::IceDirect
+                        && player.alternative == Some(Fallback::Relay);
+                    open.relay_only |= relay || handoff;
+                    player.immediate_handoff = handoff;
+                }
             }
             if let Err(error) = &result {
                 let trace = platform.diagnostic(&channel);
@@ -238,7 +251,9 @@ impl Request {
             // The closure owns the channel. All handles and diagnostics have
             // been finalized before a switch or another open is permitted.
             let result = player.close(result);
-            let action = player.send(SessionEvent::Released { immediate: false });
+            let action = player.send(SessionEvent::Released {
+                immediate: player.immediate_handoff,
+            });
             self.check()?;
             match action {
                 SessionAction::Finished(result) => return result,

@@ -49,7 +49,7 @@ pub(super) struct Endpoint {
 }
 
 pub(super) struct Pending {
-    pub data: oneshot::Receiver<String>,
+    pub data: oneshot::Receiver<(String, &'static str)>,
     pub signed: Option<oneshot::Sender<Envelope>>,
     pub task: tokio::task::JoinHandle<Result<HostBridge, TunnelError>>,
 }
@@ -88,6 +88,7 @@ impl Endpoint {
         mode: Mode,
         controls: &SessionControls,
         trace: Trace,
+        wake: std::sync::mpsc::Sender<super::WanCommand>,
     ) -> Result<Session, TunnelError> {
         let identity = self.identity.clone();
         let verify_offer = match mode {
@@ -144,8 +145,10 @@ impl Endpoint {
                     .map_err(|_| TunnelError::Cancelled)?
                     .map_err(|_| TunnelError::Network)?;
                 let local = agent.description().map_err(|_| TunnelError::Local)?;
+                let mapping = agent.router_mapping();
                 if mode == Mode::Direct {
                     diagnostics.record(&format!("ice_mapping={}", agent.mapping()));
+                    diagnostics.record(&format!("router_mapping={mapping}"));
                 }
                 let payload = match mode {
                     Mode::Direct => ice::answer_data(&offer.data, &local, base),
@@ -153,8 +156,9 @@ impl Endpoint {
                 }
                 .map_err(|_| TunnelError::Protocol)?;
                 generated
-                    .send(payload)
+                    .send((payload, mapping))
                     .map_err(|_| TunnelError::Cancelled)?;
+                let _ = wake.send(super::WanCommand::Wake);
                 let answer = answer.await.map_err(|_| TunnelError::Cancelled)?;
                 let verify = match mode {
                     Mode::Direct => NetworkIce::verify,
@@ -169,6 +173,7 @@ impl Endpoint {
                     base,
                 )?;
                 let (binding, path) = pair.nominate(agent, &identity).await?;
+                diagnostics.record("ice_nominated");
                 let config = HostBridgeConfig {
                     base_port: base,
                     sidecar_port,

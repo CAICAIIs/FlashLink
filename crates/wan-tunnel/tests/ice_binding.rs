@@ -389,7 +389,7 @@ async fn same_pins_and_ports_but_different_signed_ice_credentials_fail_bind() {
 
 // Exercise both directions of the upgrade with real TLS, signed BIND/READY
 // and a loss switch below QUIC. Local UDP sends keep succeeding throughout.
-async fn check_idle_loss(new_host: bool, new_client: bool, first_port: u16) {
+async fn check_idle_loss(new_host: bool, new_client: bool, backup: bool, first_port: u16) {
     let (h, c) = paths();
     let (_permit, authorized) = watch::channel(true);
     let sidecar = TcpListener::bind((IP, 0)).await.unwrap();
@@ -401,7 +401,9 @@ async fn check_idle_loss(new_host: bool, new_client: bool, first_port: u16) {
         };
     }
     let mut client_cfg = client_config(&c);
-    if new_client {
+    if backup {
+        client_cfg.tuning = TransportTuning::direct_with_backup();
+    } else if new_client {
         client_cfg.tuning = TransportTuning::paired_streaming();
     }
     let base = (first_port..first_port + 500)
@@ -459,7 +461,7 @@ async fn check_idle_loss(new_host: bool, new_client: bool, first_port: u16) {
     assert_eq!(viewer.close_reason(), Some(TunnelError::Timeout));
     let elapsed = start.elapsed();
     eprintln!(
-        "new_host={new_host} new_client={new_client} failure_ms={}",
+        "new_host={new_host} new_client={new_client} backup={backup} failure_ms={}",
         elapsed.as_millis()
     );
     assert!(elapsed >= Duration::from_secs(4));
@@ -470,9 +472,10 @@ async fn check_idle_loss(new_host: bool, new_client: bool, first_port: u16) {
 #[tokio::test]
 async fn paired_idle_survives_short_loss_and_detects_a_dead_path_with_either_peer_upgraded() {
     tokio::join!(
-        check_idle_loss(true, true, 21600),
-        check_idle_loss(true, false, 22200),
-        check_idle_loss(false, true, 22800)
+        check_idle_loss(true, true, false, 21600),
+        check_idle_loss(true, false, false, 22200),
+        check_idle_loss(false, true, false, 22800),
+        check_idle_loss(true, true, true, 23400)
     );
 }
 

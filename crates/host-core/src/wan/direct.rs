@@ -179,6 +179,7 @@ impl Endpoint {
             backend: Backend::Quic(Box::new(Bridge {
                 state: State::Listening(host),
                 path: QuicPath::Fixed,
+                mapping: Some("unneeded"),
                 permit,
                 runtime: reserved.runtime,
                 reported: false,
@@ -242,14 +243,15 @@ impl QuicPath {
         }
     }
 
-    fn add_status(self, status: &mut super::Status, ready: bool) {
-        status.add_session(ready, self.details().1, Some("unneeded"));
+    fn add_status(self, status: &mut super::Status, ready: bool, mapping: Option<&str>) {
+        status.add_session(ready, self.details().1, mapping);
     }
 }
 
 pub(super) struct Bridge {
     state: State,
     path: QuicPath,
+    mapping: Option<&'static str>,
     permit: watch::Sender<bool>,
     runtime: Runtime,
     reported: bool,
@@ -268,6 +270,7 @@ impl Bridge {
             permit,
             state: State::Gathering(pending),
             path: QuicPath::Ice(mode),
+            mapping: (mode == super::ice::Mode::PersonalTurn).then_some("unneeded"),
             reported: false,
         }
     }
@@ -275,7 +278,9 @@ impl Bridge {
     pub(super) fn take_answer(&mut self) -> Option<String> {
         #[cfg(feature = "native-ice")]
         if let State::Gathering(pending) = &mut self.state {
-            return pending.data.try_recv().ok();
+            let (payload, mapping) = pending.data.try_recv().ok()?;
+            self.mapping = Some(mapping);
+            return Some(payload);
         }
         None
     }
@@ -302,7 +307,7 @@ impl Bridge {
     }
 
     pub(super) fn add_status(&self, status: &mut super::Status, ready: bool) {
-        self.path.add_status(status, ready);
+        self.path.add_status(status, ready, self.mapping);
     }
 
     fn report_ready(&mut self, trace: &Trace) {
@@ -438,14 +443,15 @@ mod tests {
         let mut status = Status::new(Registration::Registered);
         let relay = QuicPath::Ice(Mode::PersonalTurn);
         assert_eq!(relay.details().0, "personal_turn");
-        relay.add_status(&mut status, false);
-        QuicPath::Fixed.add_status(&mut status, true);
-        QuicPath::Ice(Mode::Direct).add_status(&mut status, true);
+        relay.add_status(&mut status, false, Some("unneeded"));
+        QuicPath::Fixed.add_status(&mut status, true, Some("unneeded"));
+        QuicPath::Ice(Mode::Direct).add_status(&mut status, true, Some("mapped"));
+        assert_eq!(status.mapping, super::super::Mapping::Mapped);
         assert_eq!(
             (status.connecting, status.connected, status.relayed),
             (1, 2, 0)
         );
-        relay.add_status(&mut status, true);
+        relay.add_status(&mut status, true, Some("unneeded"));
         assert_eq!((status.connected, status.relayed), (3, 1));
     }
 

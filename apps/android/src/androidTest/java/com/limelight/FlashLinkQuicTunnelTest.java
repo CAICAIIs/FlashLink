@@ -181,7 +181,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     FlashLinkWanRoute.Opened opened = initial.openPreferred(test, turn, profile, ignored -> {}, () -> {
                         check(mixed.equals("ice_no_response") && replacement[0] == null && !initial.usingQuic());
                         retried[0] = SystemClock.elapsedRealtime();
-                        return replacement[0] = new FlashLinkWanRoute(getTargetContext(), host, identity, recovery);
+                        return replacement[0] = new FlashLinkWanRoute(getTargetContext(), host, identity, recovery,
+                                initial.requestedAt);
                     });
                     if (mixed.equals("ice_no_response")) {
                         check(opened.route == replacement[0] && retried[0] > started);
@@ -229,6 +230,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             : ice ? "ice_direct" : "direct_udp";
                     check(path.equals(FlashLinkWanRoute.quicPlaybackPath(id)) && FlashLinkQuicTunnel.create() == 0);
                     FlashLinkWanRoute.rejectLiveChannel("stale");
+                    FlashLinkWanRoute.firstFrame("stale", SystemClock.elapsedRealtime());
+                    if (ice) check(FlashLinkQuicTunnel.quicHandshakeMillis(stale) == -1);
                     check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT);
                     check(FlashLinkWanRoute.maySwitchLive(id) == mixed.equals("direct"));
                     check(FlashLinkWanRoute.quicPlaybackPath("stale") == null);
@@ -258,13 +261,14 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             + " path=" + path + " transport=quic-v2"));
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
-                    check(!diagnostic.contains("recovery_first_frame_ms="));
+                    check(!diagnostic.contains("first_frame_ms="));
                     Matcher recovered = Pattern.compile("(?m) recovery_tunnel_ms=([0-9]+)$").matcher(diagnostic);
                     boolean recovering = mixed.equals("direct_lost") || mixed.equals("direct_degraded");
                     check(recovered.find() == recovering);
                     if (recovering) {
                         check(Long.parseLong(recovered.group(1)) > 0);
-                        samples += " recovery_tunnel_ms=" + recovered.group(1);
+                        samples += " recovery_tunnel_ms=" + recovered.group(1)
+                                + " recovery_to_attempt_ms=" + metric(diagnostic, "recovery_to_attempt_ms");
                     }
                     if (turn != null) check(diagnostic.contains("relay_required") == path.equals("personal_turn")
                             && !diagnostic.contains(turn.username) && !diagnostic.contains(turn.password)
@@ -286,9 +290,9 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             && !diagnostic.contains("bridge_ready") && !diagnostic.contains("ice-pwd")
                             && diagnostic.contains(stats) && !diagnostic.contains("127.0.0.1"));
                     if (ice) {
-                        Matcher nomination = Pattern.compile("(?m) ice_nomination_ms=([0-9]+)$").matcher(diagnostic);
-                        check(nomination.find());
-                        samples += " ice_nomination_ms=" + nomination.group(1);
+                        samples += " gather_ms=" + metric(diagnostic, "gather_ms")
+                                + " ice_nomination_ms=" + metric(diagnostic, "ice_nomination_ms")
+                                + " quic_handshake_ms=" + metric(diagnostic, "quic_handshake_ms");
                     }
                     if (auto) {
                         stage = "metrics";
@@ -401,6 +405,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         stage = "first-room";
         String id = FlashLinkWanRoute.beginPlayback(route);
         long interrupted;
+        long detected = -1;
         try {
             check("ice_direct".equals(FlashLinkWanRoute.quicPlaybackPath(id)));
             check(FlashLinkWanRoute.maySwitchLive(id));
@@ -416,6 +421,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         && SystemClock.elapsedRealtime() - interrupted < 12000)
                     SystemClock.sleep(50);
                 check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.LOST);
+                detected = SystemClock.elapsedRealtime();
             } else {
                 FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
                 FlashLinkStreamMetrics.VideoWindow sample = new FlashLinkStreamMetrics.VideoWindow(
@@ -435,7 +441,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         recovery.interrupted(now, now + 65_000);
         recovery.requestRelay(reason);
         check(reason.equals(recovery.relayReason()));
-        return " handoff_ms=" + (now - interrupted);
+        return " handoff_ms=" + (now - interrupted)
+                + (detected < 0 ? "" : " loss_detection_ms=" + (detected - interrupted));
     }
 
     private String heartbeats(FlashLinkPairedConnection.LiveChannel live) throws Exception {
@@ -483,7 +490,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     sink.receive(packet);
                     check(packet.getLength() >= 1200);
                 }
-                return second[0] = new FlashLinkWanRoute(getTargetContext(), host, identity, new FlashLinkReconnect());
+                return second[0] = new FlashLinkWanRoute(getTargetContext(), host, identity, new FlashLinkReconnect(),
+                        route.requestedAt);
             });
             check((legacy ? route : second[0]) == opened.route && !opened.route.usingQuic() && opened.address.port == base);
             long ready = SystemClock.elapsedRealtime();
@@ -540,10 +548,25 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         return Long.parseLong(entry.group(1));
     }
 
+    private static long metric(String report, String key) {
+        Matcher value = Pattern.compile("(?m) " + key + "=([0-9]+)$").matcher(report);
+        check(value.find());
+        return Long.parseLong(value.group(1));
+    }
+
     private static String afterAnswer(String report, boolean quic) {
         long verified = elapsed(report, quic ? "quic_description_verified" : "answer_verified");
         long ready = elapsed(report, quic ? "quic_ready" : "bridge_ready");
-        return " after_answer_ms=" + (ready - verified);
+        long tunnel = metric(report, "tunnel_ready_ms");
+        check(metric(report, "request_to_tunnel_ms") >= tunnel && metric(report, "answer_reads") > 0);
+        if (report.contains("previous_attempt_ms=")) check(metric(report, "previous_attempt_ms") <= tunnel);
+        return " after_answer_ms=" + (ready - verified) + " tunnel_ready_ms=" + tunnel
+                + " locate_ms=" + metric(report, "locate_ms") + " offer_ms=" + metric(report, "offer_ms")
+                + " answer_ms=" + metric(report, "answer_ms") + " answer_reads=" + metric(report, "answer_reads")
+                + (quic ? " capabilities_ms=" + metric(report, "capabilities_ms")
+                        : " gather_ms=" + metric(report, "gather_ms"))
+                + (report.contains("previous_attempt_ms=")
+                        ? " previous_attempt_ms=" + metric(report, "previous_attempt_ms") : "");
     }
 
     // Stop-and-wait probes on the emulator clock. In packet comparison mode

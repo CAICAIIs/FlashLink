@@ -25,6 +25,24 @@ from server import test_paired_transport as wire
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps" / "android"))
 from test_quic_tunnel import count_turn, local_ports, local_stun, process, silent_answer
 
+STAGES = ("locate_ms", "capabilities_ms", "gather_ms", "offer_ms", "answer_ms",
+          "ice_nomination_ms", "quic_handshake_ms", "direct_attempt_ms")
+
+
+def stage_times(fields, ready_ms, silent):
+    """Only successful paired QUIC rooms expose ICE and handshake timings."""
+    expected = set(STAGES[:-1]) if fields["transport"] == "quic-v2" else {"locate_ms"}
+    if silent:
+        expected.add("direct_attempt_ms")
+    elapsed = int(fields["tunnel_ready_ms"])
+    if not expected.issubset(fields) or not 0 <= elapsed <= int(ready_ms):
+        raise AssertionError(fields)
+    if any(not fields[key].isdecimal() for key in STAGES if key in fields):
+        raise AssertionError(fields)
+    if sum(int(fields.get(key, 0)) for key in STAGES) > elapsed:
+        raise AssertionError("overlapping tunnel stages")
+    return [fields.get(key, "") for key in STAGES]
+
 
 def send(child, command):
     child.stdin.write(command + "\n")
@@ -146,9 +164,9 @@ def trial(args, case, folder):
         if host.wait(timeout=12):
             raise RuntimeError("host shutdown failed")
         if reject:
-            return ["rejected", "", "", counts["requests"], counts["allocations"], "", "", "", "", ""]
+            return ["rejected", "", "", counts["requests"], counts["allocations"]] + [""] * (5 + len(STAGES))
         return [fields["transport"], fields["path"], reason, counts["requests"], counts["allocations"],
-                ready, tcp, video, control, audio]
+                ready, tcp, video, control, audio, *stage_times(fields, ready, silent)]
 
 
 def main():
@@ -169,7 +187,7 @@ def main():
         test.bind((args.ip, 0))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "case", "transport", "path", "fallback", "turn_requests", "allocations",
-                     "ready_ms", "tcp_p95_us", "video_p95_us", "control_p95_us", "audio_p95_us"])
+                     "ready_ms", "tcp_p95_us", "video_p95_us", "control_p95_us", "audio_p95_us", *STAGES])
     for i in range(args.rounds):
         for case in args.cases if i % 2 == 0 else reversed(args.cases):
             with tempfile.TemporaryDirectory() as tmp:

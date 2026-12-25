@@ -489,6 +489,7 @@ pub struct Playback<'a> {
     request: &'a Request,
     id: AttemptId,
     pub(crate) alternative: Option<Fallback>,
+    pub(crate) immediate_handoff: bool,
 }
 
 impl<'a> Playback<'a> {
@@ -497,6 +498,7 @@ impl<'a> Playback<'a> {
             request,
             id,
             alternative: None,
+            immediate_handoff: false,
         }
     }
 

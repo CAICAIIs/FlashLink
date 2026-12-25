@@ -262,7 +262,7 @@ impl Transport for SessionContext {
             })?;
             config.relay_only = true;
         }
-        let channel = wan_client::open_paired_session(
+        let mut channel = wan_client::open_paired_session(
             wan_client::PairedRequest {
                 state_dir: &self.client_dir,
                 signal_config_dir: &self.host_dir,
@@ -277,6 +277,15 @@ impl Transport for SessionContext {
             },
             || self.resolve_bridge(),
         )?;
+        if let Some((since, previous)) = self.interrupted.get() {
+            let reason = match previous.path {
+                NetworkPath::Relay => "relay_reconnect",
+                _ => "direct_lost",
+            };
+            channel.handle.selection.push_str(&format!(
+                " recovery_reason={reason} recovery_tunnel_ms={}", since.elapsed().as_millis()
+            ));
+        }
         self.update_session(|s| s.diagnostic = Some(channel.handle.selection.clone()));
         Ok(channel)
     }

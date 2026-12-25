@@ -55,7 +55,7 @@ static void validate_candidates(const rtc::Description &description, IceMode mod
 
 void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &directory, Channels &result,
                const std::string &prefix, std::function<void(Channel)> on_extra,
-               std::function<void(rtc::Description &)> prepare_local, IceMode mode) {
+               std::function<void(rtc::Description &, bool)> prepare_local, IceMode mode) {
     struct Incoming {
         std::mutex mutex;
         Channels channels;
@@ -110,7 +110,7 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
         if (!published && peer.gatheringState() == rtc::PeerConnection::GatheringState::Complete) {
             auto desc = peer.localDescription().value();
             validate_candidates(desc, mode);
-            if (prepare_local) prepare_local(desc);
+            if (prepare_local) prepare_local(desc, true);
             trace_candidates("local_candidate", desc);
             auto temp = directory / "local.sdp.tmp";
             std::ofstream stream(temp, std::ios::binary);
@@ -120,6 +120,8 @@ void negotiate(rtc::PeerConnection &peer, bool offerer, const fs::path &director
             fs::rename(temp, directory / "local.sdp");
             published = true;
             trace("local_published");
+        } else if (!published && prepare_local) {
+            if (auto desc = peer.localDescription()) prepare_local(*desc, false);
         }
         if (!offerer) {
             std::lock_guard<std::mutex> lock(incoming->mutex);

@@ -503,6 +503,7 @@ mod native_ice_tests {
         let (sidecar_port, echo_tasks) = spawn_echo_services(host_base).await;
         let tunnel = QuicTunnel::new().unwrap();
         let offer_data = tunnel.offer_ice_observed("stun:127.0.0.1:1", "", false).unwrap();
+        assert_eq!(tunnel.quic_handshake_ms(), -1);
         assert!(ice_wire::parse_offer(&offer_data).is_ok());
         assert!(ice_wire::parse_turn_offer(&offer_data).is_err());
 
@@ -524,6 +525,7 @@ mod native_ice_tests {
             }
         );
         assert!(tunnel.ice_nomination_ms() >= 0);
+        assert!(tunnel.quic_handshake_ms() >= 0);
         verify_loopback_forwarding(client_base).await;
         assert!(tunnel.stats().contains("path=ice_direct"));
 

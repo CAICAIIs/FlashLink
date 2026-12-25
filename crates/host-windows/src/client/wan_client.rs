@@ -242,6 +242,24 @@ fn locate(
     Ok((locate_body, remote_base))
 }
 
+// Older coordinators ignore the answer wait header. Front-load a few reads
+// for them, then return to the original cadence. Pairing codes are unchanged.
+fn answer_delay(pairing: bool, empty_reads: usize) -> Duration {
+    let ms = match (pairing, empty_reads) {
+        (false, 0) => 150,
+        (false, 1) => 350,
+        (false, 2) => 650,
+        _ => 1000,
+    };
+    Duration::from_millis(ms)
+}
+
+struct SignedAnswer {
+    envelope: Envelope,
+    offer_ms: u128,
+    answer_ms: u128,
+}
+
 fn signed_answer(
     coordinator: &Coordinator,
     wan_id: &flashlink_wan_signaling::Identity,
@@ -250,17 +268,20 @@ fn signed_answer(
     cancel: &Request,
     progress: &dyn Fn(&str),
     mut check: impl FnMut() -> Result<(), WanError>,
-) -> Result<Envelope, WanError> {
+) -> Result<SignedAnswer, WanError> {
     let allow_pair = offer_env.op == "pair-offer";
     let (read_op, answer_op) = if allow_pair { ("pair-read", "pair-answer") } else { ("read", "answer") };
     let host_id = offer_env.host.as_str();
     let session_id = offer_env.session.as_str();
+    let submitted = Instant::now();
     signal(cancel, coordinator, offer_env)
         .map_err(|e| classify_signaling_error(&e, allow_pair))?;
+    let accepted = Instant::now();
 
     progress("已发送连接请求，正在等待被控电脑响应…");
     // Poll for host answer.
-    let answer_deadline = Instant::now() + Duration::from_secs(60);
+    let answer_deadline = accepted + Duration::from_secs(60);
+    let mut empty_reads = 0;
     let answer_env: Envelope = loop {
         check()?;
         let read_env = wan_id
@@ -288,7 +309,8 @@ fn signed_answer(
             ));
         }
         // The guard checks cancellation or expiry before the next poll.
-        let _ = cancel.wait(Duration::from_secs(1));
+        let _ = cancel.wait(answer_delay(allow_pair, empty_reads));
+        empty_reads += 1;
     };
 
     // Cryptographically verify the host's answer against the pinned host certificate.
@@ -314,7 +336,11 @@ fn signed_answer(
             "answer cert mismatch",
         ));
     }
-    Ok(answer_env)
+    Ok(SignedAnswer {
+        envelope: answer_env,
+        offer_ms: accepted.duration_since(submitted).as_millis(),
+        answer_ms: accepted.elapsed().as_millis(),
+    })
 }
 
 /// Locate an unpaired host by its 8-character temporary pairing code, and open a temporary pairing bridge.
@@ -705,10 +731,14 @@ fn negotiate_bridge(
     let offer_env = wan_id
         .sign(offer_op, host_id, wan_id.id(), session_id, &offer_data)
         .map_err(signing_failure)?;
-    let answer_env = signed_answer(
+    let answer = signed_answer(
         coordinator, wan_id, host_cert_der, &offer_env, cancel, progress,
         || check_alive(&mut session, cancel, BridgeStage::Answer),
     )?;
+    if let Ok(mut events) = session.trace.lock() {
+        events.push(format!("offer_ms={} answer_ms={}", answer.offer_ms, answer.answer_ms));
+    }
+    let answer_env = answer.envelope;
     if !valid_sdp(answer_env.data.as_bytes(), false) {
         return Err(WanError::new(
             WanErrorKind::ConnectionSetupFailed,
@@ -958,6 +988,17 @@ fn classify_signaling_error(err: &io::Error, is_pair: bool) -> WanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_reads_back_off_and_pairing_keeps_its_cadence() {
+        assert_eq!(
+            [0, 1, 2, 3, 60].map(|n| answer_delay(false, n).as_millis()),
+            [150, 350, 650, 1000, 1000]
+        );
+        for n in 0..5 {
+            assert_eq!(answer_delay(true, n), Duration::from_secs(1));
+        }
+    }
 
     #[test]
     fn forced_relay_after_lan_consent_waits_for_the_new_grant() {

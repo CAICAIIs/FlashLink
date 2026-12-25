@@ -21,8 +21,8 @@ struct Host {
     wait: Wait,
 }
 
-// A registration gives its owner one wait. Replacing the Host drops the
-// sender, cancelling that wait even when a revoked client is later re-added.
+// One offer wait per host registration and one answer wait per signed room.
+// Dropping a sender cancels its subscription, including on revocation.
 enum Wait {
     Available,
     Pending(oneshot::Sender<()>),
@@ -115,6 +115,7 @@ struct Session {
     answer: Option<Envelope>,
     created: Instant,
     last_delivery: Option<Delivery>,
+    answer_wait: Wait,
     answer_served: bool,
     revoked: bool,
 }
@@ -170,6 +171,21 @@ pub(crate) fn json<T: serde::Serialize>(value: &T) -> Reply {
 pub(crate) fn trace_session(session: &str, unix: u64, event: &'static str) {
     if lower_hex(session, 32) {
         eprintln!("wan_trace unix={unix} id={} event={event}", &session[..12]);
+    }
+}
+
+impl Session {
+    // Keep the existing one-shot events and measure from offer admission on
+    // this coordinator. Host and client clocks need not be synchronized.
+    fn trace(&self, now: Instant, unix: u64, event: &'static str) {
+        let session = &self.offer.session;
+        if lower_hex(session, 32) {
+            let elapsed = now.duration_since(self.created).as_millis();
+            eprintln!(
+                "wan_trace unix={unix} elapsed_ms={elapsed} id={} event={event}",
+                &session[..12]
+            );
+        }
     }
 }
 
@@ -284,8 +300,13 @@ impl Directory {
                             &message.data,
                             host.base,
                         )?;
-                        trace_session(&message.session, unix, "answer_accepted");
+                        room.trace(now, unix, "answer_accepted");
                         room.answer = Some(message);
+                        if let Wait::Pending(tx) =
+                            std::mem::replace(&mut room.answer_wait, Wait::Used)
+                        {
+                            let _ = tx.send(());
+                        }
                     }
                     Ok(None)
                 }
@@ -293,7 +314,7 @@ impl Directory {
                     Some(answer) => {
                         let reply = json(answer)?;
                         if !room.answer_served {
-                            trace_session(&message.session, unix, "answer_in_read_response");
+                            room.trace(now, unix, "answer_in_read_response");
                             room.answer_served = true;
                         }
                         Ok(reply)
@@ -331,6 +352,7 @@ impl Directory {
                 answer: None,
                 created: now,
                 last_delivery: None,
+                answer_wait: Wait::Available,
                 answer_served: false,
                 revoked: false,
             },
@@ -343,6 +365,23 @@ impl Directory {
             }
         }
         Ok(None)
+    }
+
+    // The caller holds the directory lock from the authorized empty read
+    // through subscription. Replays and concurrent reads keep normal 204s.
+    pub(crate) fn subscribe_answer(&mut self, request: &Envelope) -> Option<oneshot::Receiver<()>> {
+        let key = (
+            request.host.clone(),
+            request.client.clone(),
+            request.session.clone(),
+        );
+        let room = self.sessions.get_mut(&key)?;
+        if room.revoked || room.answer.is_some() || !matches!(room.answer_wait, Wait::Available) {
+            return None;
+        }
+        let (sender, receiver) = oneshot::channel();
+        room.answer_wait = Wait::Pending(sender);
+        Some(receiver)
     }
 
     fn poll(&mut self, op: Operation, message: Envelope, now: Instant, unix: u64) -> Reply {
@@ -373,6 +412,7 @@ impl Directory {
                 || !s.description.supported_by(op)
             {
                 s.revoked = true;
+                s.answer_wait = Wait::Used;
             }
         }
         self.hosts.insert(
@@ -461,7 +501,7 @@ impl Directory {
                     Delivery::Poll(_) => "offer_in_poll_response",
                     Delivery::Wait(_) => "offer_in_wait_response",
                 };
-                trace_session(&s.offer.session, unix, event);
+                s.trace(now, unix, event);
             }
             s.last_delivery = Some(delivery);
             return Ok(reply);

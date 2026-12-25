@@ -454,7 +454,13 @@ impl Coordinator {
         };
         if let Some(request) = request {
             let body = serde_json::to_vec(request)?;
-            write!(conn, "POST /v2/exchange HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.port, body.len())?;
+            // A legacy coordinator can ignore this hint and reply 204 immediately.
+            let wait_hint = if request.operation() == Some(Operation::Read) {
+                "FlashLink-Answer-Wait: 1\r\n"
+            } else {
+                ""
+            };
+            write!(conn, "POST /v2/exchange HTTP/1.1\r\nHost: {host}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{wait_hint}Connection: close\r\n\r\n", self.port, body.len())?;
             conn.write_all(&body)?;
         } else {
             write!(

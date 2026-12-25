@@ -122,6 +122,7 @@ impl WanPairInfo {
 enum WanCommand {
     OpenPairCode,
     ClosePairCode,
+    Wake,
     Stop,
 }
 
@@ -173,11 +174,13 @@ impl Host {
     {
         let dir = dir.to_owned();
         let (commands, recv) = mpsc::channel();
+        let wake = commands.clone();
         let worker = thread::Builder::new()
             .name("FlashLink WAN".into())
             .spawn(move || {
                 if let Err(e) = supervise(
-                    &dir, bridge, base, &host_name, controls, spawner, recv, &on_status, &on_pair,
+                    &dir, bridge, base, &host_name, controls, spawner, recv, wake, &on_status,
+                    &on_pair,
                 ) {
                     note(
                         &dir,
@@ -506,6 +509,22 @@ enum Event {
     Reply(Reply),
 }
 
+// A network completion must wake the same receiver as UI commands. Keep the
+// existing reply drain after roster refresh so a wake never grants permission.
+#[derive(Clone)]
+struct SignalOutput {
+    replies: mpsc::Sender<Event>,
+    wake: mpsc::Sender<WanCommand>,
+}
+
+impl SignalOutput {
+    fn send(&self, event: Event) {
+        if self.replies.send(event).is_ok() {
+            let _ = self.wake.send(WanCommand::Wake);
+        }
+    }
+}
+
 /// None requests one asynchronous capability check before signing anything.
 /// Reevaluate readiness after discovery, as the socket or roster can change.
 fn presence(
@@ -572,7 +591,7 @@ impl OfferWait {
 
     fn start(
         server: &Arc<Coordinator>,
-        output: &mpsc::Sender<Event>,
+        output: &SignalOutput,
         id: &Identity,
         registration: Operation,
         signed_at: u64,
@@ -595,7 +614,7 @@ impl OfferWait {
                     .host_exchange(&request, Some(&reader))
                     .map(|(response, _)| response.map(Box::new));
                 reader.cancel();
-                let _ = output.send(Event::Reply(Reply {
+                output.send(Event::Reply(Reply {
                     source: Source::Waited(reader),
                     op: Some(registration),
                     session: String::new(),
@@ -706,7 +725,7 @@ fn generate_pair_code() -> io::Result<String> {
 
 fn exchange(
     server: &Arc<Coordinator>,
-    output: &mpsc::Sender<Event>,
+    output: &SignalOutput,
     request: Envelope,
     pair_seq: Option<u64>,
 ) -> io::Result<()> {
@@ -723,7 +742,7 @@ fn exchange(
                     }
                     response.map(Box::new)
                 });
-            let _ = output.send(Event::Reply(Reply {
+            output.send(Event::Reply(Reply {
                 source,
                 op: request.operation(),
                 session: request.session,
@@ -736,7 +755,7 @@ fn exchange(
 
 // The GET cannot stall revocation or sign a stale roster after host shutdown.
 // Only the supervisor holds the identity and decides which poll to submit.
-fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>) -> io::Result<()> {
+fn discover(server: &Arc<Coordinator>, output: &SignalOutput) -> io::Result<()> {
     let (server, output) = (server.clone(), output.clone());
     thread::Builder::new()
         .name("FlashLink WAN capabilities".into())
@@ -751,7 +770,7 @@ fn discover(server: &Arc<Coordinator>, output: &mpsc::Sender<Event>) -> io::Resu
                     result: Err(error),
                 }),
             };
-            let _ = output.send(event);
+            output.send(event);
         })?;
     Ok(())
 }
@@ -765,6 +784,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     controls: SessionControls,
     spawner: S,
     commands: mpsc::Receiver<WanCommand>,
+    wake: mpsc::Sender<WanCommand>,
     on_status: &F,
     on_pair: &P,
 ) -> io::Result<()> {
@@ -797,6 +817,10 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let ice_enabled = false;
     let clients = controls.paired_clients();
     let (send, replies) = mpsc::channel::<Event>();
+    let send = SignalOutput {
+        replies: send,
+        wake,
+    };
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut seen = HashMap::new();
     let mut allowed = BTreeSet::new();
@@ -1185,7 +1209,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     .as_ref()
                     .filter(|_| ice_enabled && event.op.is_some_and(|op| mode.supported_by(op)))
                 {
-                    match endpoint.start(offer, mode, &controls, trace.clone()) {
+                    match endpoint.start(offer, mode, &controls, trace.clone(), send.wake.clone()) {
                         Ok(session) => {
                             sessions.insert(offer.session.clone(), session);
                         }
@@ -1400,7 +1424,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 on_pair(None);
                 return Ok(());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(WanCommand::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -1408,6 +1432,19 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_completion_wakes_command_receiver_only_after_publication() {
+        let (wake, commands) = mpsc::channel();
+        let (replies, incoming) = mpsc::channel();
+        let output = SignalOutput { wake, replies };
+        output.send(Event::Discovered(PairedCapabilities::default()));
+        assert!(matches!(commands.try_recv(), Ok(WanCommand::Wake)));
+        assert!(matches!(incoming.try_recv(), Ok(Event::Discovered(_))));
+        drop(incoming);
+        output.send(Event::Discovered(PairedCapabilities::default()));
+        assert!(commands.try_recv().is_err());
+    }
 
     #[test]
     fn late_wait_result_cannot_disarm_a_replacement_or_run_twice() {

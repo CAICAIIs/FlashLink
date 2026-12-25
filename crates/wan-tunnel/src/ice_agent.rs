@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! One agent owns the UDP socket from gathering through QUIC teardown.
 //! Call setup on a blocking worker. Only pass authenticated, authorized SDP.
+#[cfg(flashlink_router)]
+mod router;
 mod socket;
 pub use socket::Nominated;
 
@@ -17,6 +19,8 @@ pub struct Agent {
     sdp: String,
     hosts: Vec<SocketAddr>,
     route: Route,
+    #[cfg(flashlink_router)]
+    router_mapping: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +189,14 @@ impl Agent {
         self.pending.mapping()
     }
 
+    /// A router lease is separate from the STUN observers' mapping comparison.
+    pub fn router_mapping(&self) -> &'static str {
+        #[cfg(flashlink_router)]
+        return self.router_mapping;
+        #[cfg(not(flashlink_router))]
+        "unneeded"
+    }
+
     fn observed(offer: Option<&str>, stun: &str, alternate: &str) -> io::Result<Self> {
         // Resolve both in parallel. Give an optional observer at most the
         // first 100 ms, or use its completed lookup after a slower primary.
@@ -200,6 +212,12 @@ impl Agent {
             .and_then(|query| query.until(start + Duration::from_millis(100)))
             .filter(|a| a.is_ipv4() && Some(*a) != primary);
         let pending = Pending::start_observed(offer, false, primary, other)?;
+        #[cfg(flashlink_router)]
+        if offer.is_some() && primary.is_some_and(router::eligible) {
+            // The offer has already been verified by the host. Never enter this
+            // path on relay answers, initiating clients or local STUN fixtures.
+            return router::answer(pending);
+        }
         Self::from_host_candidates(pending, Route::Direct)
     }
 
@@ -230,6 +248,8 @@ impl Agent {
             sdp,
             hosts,
             route: Route::LocalRelay(relay),
+            #[cfg(flashlink_router)]
+            router_mapping: "unneeded",
         })
     }
 
@@ -257,6 +277,8 @@ impl Agent {
             sdp,
             hosts,
             route,
+            #[cfg(flashlink_router)]
+            router_mapping: "unneeded",
         })
     }
 
@@ -438,6 +460,35 @@ mod tests {
         assert_eq!(buf, [0xc0; 1200]);
         assert_eq!(meta[0].addr, host.peer_addr()?);
         Ok(host)
+    }
+
+    #[cfg(flashlink_router)]
+    #[tokio::test]
+    async fn mapped_socket_cancels_once_after_final_owner_or_early_exit() -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut host = Agent::start(None, None)?;
+        let count = drops.clone();
+        host.pending.on_close(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        drop(host);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let client = Agent::start(None, None)?;
+        let offer = client.description()?;
+        let mut host = Agent::start(Some(&offer), None)?;
+        let count = drops.clone();
+        host.pending.on_close(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        let _client = client.nominate(&host.description()?).await?;
+        let path = host.nominate(&offer).await?;
+        let peer = path.clone();
+        drop(path);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(peer);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        Ok(())
     }
 
     #[tokio::test]

@@ -559,7 +559,7 @@ public final class FlashLinkGame extends Game {
         if (action != FlashLinkSession.ACCEPTED) return;
         presentedAt = renderedAt;
         timer.removeCallbacks(expire);
-        FlashLinkWanRoute.playbackEvent(getIntent().getStringExtra(WAN_BRIDGE), "first_frame_presented");
+        FlashLinkWanRoute.firstFrame(getIntent().getStringExtra(WAN_BRIDGE), renderedAt);
         FlashLinkWanSettings.record(this, getIntent());
     }
 

@@ -416,6 +416,8 @@ impl ClientManager {
         }
 
         let ctx = SessionContext {
+            connection_started: std::cell::Cell::new(Instant::now()),
+            interrupted: std::cell::Cell::new(None),
             stream_sizes,
             state: self.state.clone(),
             on_change: self.on_change.clone(),
@@ -446,6 +448,9 @@ impl ConnectionPlan {
 }
 
 struct SessionContext {
+    // Owned by the session thread. A retry does not restart the outage clock.
+    connection_started: std::cell::Cell<Instant>,
+    interrupted: std::cell::Cell<Option<(Instant, Link)>>,
     stream_sizes: Option<ClientStreamSizes>,
     state: Arc<Mutex<ClientInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
@@ -668,6 +673,8 @@ impl SessionContext {
         after_pairing: Option<pairing::Next>,
         selected: Option<(&str, u16)>,
     ) -> bool {
+        self.connection_started.set(Instant::now());
+        self.interrupted.set(None);
         let turn_cfg = self.turn_config();
         let force_relay = turn_cfg.as_ref().is_some_and(|t| t.enabled && t.relay_only);
         let plan = ConnectionPlan::new(after_pairing, force_relay);
@@ -888,6 +895,7 @@ impl SessionContext {
         });
 
         let attempt = player.id();
+        let presented = std::cell::Cell::new(false);
         let mut handle_event = |ev: PlayerEvent| {
             use session::{Event, Phase};
             let event = match ev.event.as_str() {
@@ -902,18 +910,32 @@ impl SessionContext {
                 }
                 _ => return,
             };
+            let lost = matches!(event, Event::NetworkError(_));
             match player.event(attempt, event) {
                 Some(Phase::WaitingForFrame) => {
                     self.update_session(|s| s.stage = "已连接，正在等待桌面画面…".into())
                 }
                 Some(Phase::Playing) => {
+                    presented.set(true);
+                    let timing = if let Some((since, _)) = self.interrupted.take() {
+                        format!("recovery_first_frame_ms={}", since.elapsed().as_millis())
+                    } else {
+                        format!("first_frame_ms={}", self.connection_started.get().elapsed().as_millis())
+                    };
+                    if let Some(tunnel) = tunnel {
+                        tunnel.mark_first_frame(timing);
+                    }
                     self.remember_route(record, link);
                     self.update_session(|s| {
+                        if let Some(tunnel) = tunnel {
+                            s.diagnostic = Some(tunnel.diagnostic_summary());
+                        }
                         s.phase = ClientSessionPhase::Streaming;
                         paired::report(s, link);
                         s.stage = "点击串流画面使用键盘，移到顶部「操控」切换输入法。按 Alt + Enter 切换全屏。".into();
                     });
                 }
+                Some(Phase::Stopping) if lost && presented.get() => self.mark_interruption(link),
                 _ => {}
             }
         };
@@ -933,6 +955,9 @@ impl SessionContext {
                 handle_event(ev);
             }
             if let Some(error) = tunnel.and_then(wan_client::PairedTunnel::failure) {
+                if presented.get() && matches!(error, Failure::Transport(_)) {
+                    self.mark_interruption(link);
+                }
                 tunnel_failure = Some(error);
                 let _ = child.kill();
                 break;
@@ -977,6 +1002,9 @@ impl SessionContext {
         }
 
         if let Some(error) = tunnel_failure {
+            if presented.get() && matches!(error, Failure::Transport(_)) {
+                self.mark_interruption(link);
+            }
             // The common driver records the transport result after teardown.
             // Killing the child because of a lost tunnel is not a decoder error.
             return Err(error);
@@ -984,6 +1012,12 @@ impl SessionContext {
         player.stopped(exit_error)?;
         self.update_session(|s| *s = ClientSessionInfo::default());
         Ok(())
+    }
+
+    fn mark_interruption(&self, link: Link) {
+        if self.interrupted.get().is_none() {
+            self.interrupted.set(Some((Instant::now(), link)));
+        }
     }
 }
 

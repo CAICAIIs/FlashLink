@@ -108,6 +108,10 @@ unsafe extern "C" fn receive(_: *mut c_void, data: *const c_char, size: usize, c
 struct RawAgent {
     ptr: *mut c_void,
     _ingress: Arc<Ingress>,
+    // The loopback benchmark includes this socket without the desktop adapter.
+    // Hold the optional lease until cancellation or final QUIC socket teardown.
+    #[cfg(flashlink_router)]
+    release_mapping: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 // SAFETY: setup consumes the sole owner. Only libjuice's thread-safe send
@@ -117,6 +121,10 @@ unsafe impl Sync for RawAgent {}
 
 impl Drop for RawAgent {
     fn drop(&mut self) {
+        #[cfg(flashlink_router)]
+        if let Some(release) = self.release_mapping.take() {
+            release();
+        }
         // SAFETY: the shim uses JUICE_CONCURRENCY_MODE_THREAD. Destruction
         // stops and joins that thread before we release the callback context.
         unsafe { juice_destroy(self.ptr) };
@@ -168,6 +176,11 @@ impl RawAgent {
 }
 
 impl Pending {
+    #[cfg(flashlink_router)]
+    pub(super) fn on_close(&mut self, release: impl FnOnce() + Send + Sync + 'static) {
+        self.raw.release_mapping = Some(Box::new(release));
+    }
+
     pub(super) fn start(
         offer: Option<&str>,
         loopback: bool,
@@ -267,6 +280,8 @@ impl Pending {
             raw: RawAgent {
                 ptr,
                 _ingress: ingress,
+                #[cfg(flashlink_router)]
+                release_mapping: None,
             },
             offer,
             #[cfg(feature = "native-ice")]
