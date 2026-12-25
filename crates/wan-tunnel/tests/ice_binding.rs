@@ -403,6 +403,9 @@ async fn check_idle_loss(new_host: bool, new_client: bool, backup: bool, first_p
     let mut client_cfg = client_config(&c);
     if backup {
         client_cfg.tuning = TransportTuning::direct_with_backup();
+        let tuning = &client_cfg.tuning;
+        // Assert the configured budget, independent of scheduling on shared runners.
+        assert!(tuning.max_idle_timeout + tuning.keep_alive_interval <= Duration::from_secs(4));
     } else if new_client {
         client_cfg.tuning = TransportTuning::paired_streaming();
     }
@@ -464,7 +467,7 @@ async fn check_idle_loss(new_host: bool, new_client: bool, backup: bool, first_p
         "new_host={new_host} new_client={new_client} backup={backup} failure_ms={}",
         elapsed.as_millis()
     );
-    assert!(elapsed >= Duration::from_secs(4));
+    assert!(elapsed >= Duration::from_secs(if backup { 3 } else { 4 }));
     viewer.shutdown().await;
     server.shutdown().await;
 }
@@ -475,7 +478,8 @@ async fn paired_idle_survives_short_loss_and_detects_a_dead_path_with_either_pee
         check_idle_loss(true, true, false, 21600),
         check_idle_loss(true, false, false, 22200),
         check_idle_loss(false, true, false, 22800),
-        check_idle_loss(true, true, true, 23400)
+        check_idle_loss(true, true, true, 23400),
+        check_idle_loss(false, true, true, 24000)
     );
 }
 

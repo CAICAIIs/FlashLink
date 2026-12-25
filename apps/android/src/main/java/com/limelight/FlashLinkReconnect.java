@@ -41,10 +41,32 @@ final class FlashLinkReconnect {
     // just a stale "poor" edge, a slow local decoder or a short IDR burst.
     static final class RelayHealth {
         static final long MIN_PLAYBACK_MS = 15_000;
-        private int windows;
-        private long lastAt, since;
+        private int windows, recommended;
+        private long lastAt, since, settledAt;
 
         void reset() { windows = 0; }
+
+        int recommended() { return recommended; }
+
+        void automaticResult(long now) { settledAt = now; }
+
+        // Keep observing loss while an automatic bitrate cut is in flight.
+        // A user change or a capability query still breaks the streak. UNKNOWN
+        // retains pending() for late verification, but has no outstanding I/O.
+        boolean onWindow(long now, FlashLinkStreamMetrics.VideoWindow sample, int fps, boolean poor,
+                         boolean busy, boolean eligible, FlashLinkLiveSetting live,
+                         FlashLinkAdaptiveBitrate adaptive) {
+            boolean waiting = live.waiting();
+            boolean observe = eligible && !busy && (!waiting || adaptive.pending() != 0);
+            // Wait for a complete window after the reply or bounded timeout.
+            // Decide before scheduling another SET on the same bad window.
+            if (degraded(now, sample, fps, poor, observe) && !waiting && now - sample.durationMs >= settledAt) {
+                recommended = 0;
+                return true;
+            }
+            recommended = adaptive.onWindow(now, sample, fps, poor, busy || waiting);
+            return false;
+        }
 
         boolean degraded(long now, FlashLinkStreamMetrics.VideoWindow sample,
                          int fps, boolean poor, boolean eligible) {

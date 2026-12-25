@@ -72,7 +72,7 @@ def echo(port, stream, size, count):
     return sorted(times)[(95 * count - 1) // 100]
 
 
-def trial(args, case, folder):
+def trial(args, case, folder, media=None):
     server = wire.identity(folder, "server")[0]
     peer = wire.Exchange(folder, 0)
     base, endpoint = local_ports()
@@ -148,6 +148,7 @@ def trial(args, case, folder):
             video = echo(local + 9, False, 1024, 100)
             control = echo(local + 10, False, 80, 100)
             audio = echo(local + 11, False, 80, 100)
+            loaded = media.run(local) if media else []
             if fields["transport"] == "quic-v2":
                 send(host, "revoke")
                 send(child, "revoked")
@@ -164,9 +165,10 @@ def trial(args, case, folder):
         if host.wait(timeout=12):
             raise RuntimeError("host shutdown failed")
         if reject:
-            return ["rejected", "", "", counts["requests"], counts["allocations"]] + [""] * (5 + len(STAGES))
+            blanks = 5 + len(STAGES) + (len(media.columns) if media else 0)
+            return ["rejected", "", "", counts["requests"], counts["allocations"]] + [""] * blanks
         return [fields["transport"], fields["path"], reason, counts["requests"], counts["allocations"],
-                ready, tcp, video, control, audio, *stage_times(fields, ready, silent)]
+                ready, tcp, video, control, audio, *stage_times(fields, ready, silent), *loaded]
 
 
 def main():
@@ -175,6 +177,8 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("ip", help="local private IPv4 for the disposable TURN server")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--media-seconds", type=int, default=0,
+                        help="also replay synthetic H.264, Opus and control concurrently (requires PyAV)")
     cases = ["direct", "compat", "legacy", "backup", "relay", "compat_relay",
              "silent", "silent_relay", "badpin", "badcert", "badturn"]
     # Pass a v1.3 coordinator as the regular coordinator argument for legacy_signal.
@@ -185,14 +189,23 @@ def main():
         parser.error("expected a private interface on this machine")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as test:
         test.bind((args.ip, 0))
+    media = None
+    if args.media_seconds:
+        if not 1 <= args.media_seconds <= 60:
+            parser.error("expected 1-60 seconds for the in-memory clip")
+        from media_probe import MediaProbe
+        media = MediaProbe(args.media_seconds)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "case", "transport", "path", "fallback", "turn_requests", "allocations",
-                     "ready_ms", "tcp_p95_us", "video_p95_us", "control_p95_us", "audio_p95_us", *STAGES])
+                     "ready_ms", "tcp_p95_us", "video_p95_us", "control_p95_us", "audio_p95_us",
+                     *STAGES, *(media.columns if media else [])])
     for i in range(args.rounds):
         for case in args.cases if i % 2 == 0 else reversed(args.cases):
             with tempfile.TemporaryDirectory() as tmp:
-                writer.writerow([i + 1, case, *trial(args, case, Path(tmp))])
+                writer.writerow([i + 1, case, *trial(args, case, Path(tmp), media)])
                 sys.stdout.flush()
+    if media and media.incomplete:
+        raise SystemExit("incomplete media replay, see CSV for affected trials")
 
 
 if __name__ == "__main__":

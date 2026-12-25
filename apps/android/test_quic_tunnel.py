@@ -24,7 +24,8 @@ Add --check-live to --ice, --compare-turn or --compare-mixed on API 29+
 to verify the persistent stream in the final QUIC room, including after recovery.
 For --compare-mixed give the same three arguments as --compare-turn. Compare
 direct routes with an optional TURN, then drop ICE checks and interrupt a
-live tunnel. The quality trigger is injected separately at the recovery API.
+live tunnel. Inject decoder windows and encoder acknowledgements into the
+production adaptation logic. Check the actual signed path after recovery.
 """
 import argparse
 import base64
@@ -354,6 +355,16 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                                 "INSTRUMENTATION_CODE: -1" not in seen or probe.wait(timeout=5):
                             raise AssertionError((mode, seen))
                         print(mode, result, flush=True)
+                        if mode == "mixed" and args.mixed in ("direct", "direct_degraded"):
+                            # A successful bitrate correction keeps the original
+                            # room. Continued loss should lead to one TURN room.
+                            echo, = (s for s in seen if s.startswith("INSTRUMENTATION_STATUS: echo="))
+                            fields = dict(part.split("=", 1) for part in echo.split() if "=" in part)
+                            direct = args.mixed == "direct"
+                            if (fields.get("adaptive_action") != ("stay" if direct else "relay")
+                                    or fields.get("adaptive_sets") != ("1" if direct else "2")
+                                    or fields.get("path") != ("ice_direct" if direct else "personal_turn")):
+                                raise AssertionError("adaptive decision did not match the final path")
                         if mode == "badpin" and counts["requests"]:
                             raise AssertionError("rejected coordinator contacted TURN")
                 windows.stdin.write("quit\n")
@@ -374,8 +385,8 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                         raise AssertionError("direct QUIC contacted TURN")
                     if switched:
                         path = "personal_turn"
-                        if not counts["allocations"]:
-                            raise AssertionError("missing TURN allocation")
+                        if counts["allocations"] != 1:
+                            raise AssertionError("expected one TURN allocation after handoff")
                     if silent:
                         print(f"outage_ms=2000 drop_up={counts['drop_up']} drop_down={counts['drop_down']}", flush=True)
                         if not counts["drop_up"] or not counts["drop_down"] or counts["allocations"] != 1:

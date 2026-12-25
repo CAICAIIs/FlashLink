@@ -8,6 +8,7 @@ public final class FlashLinkAdaptiveBitrateTest {
     private static final class Session implements FlashLinkLiveSetting.Listener {
         final FlashLinkLiveSetting live = new FlashLinkLiveSetting(FlashLinkLiveSetting.Kind.BITRATE, this);
         final FlashLinkAdaptiveBitrate auto = new FlashLinkAdaptiveBitrate(live);
+        final FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
         int id, target, sets, saved;
         long now;
 
@@ -25,6 +26,7 @@ public final class FlashLinkAdaptiveBitrateTest {
 
         @Override public void result(FlashLinkLiveSetting.Result result, int value) {
             boolean temporary = auto.onResult(now, result, value);
+            if (temporary) health.automaticResult(now);
             if (result == FlashLinkLiveSetting.Result.APPLIED && !temporary) saved = value;
         }
 
@@ -41,6 +43,92 @@ public final class FlashLinkAdaptiveBitrateTest {
 
         int loss() { return window(30, 10, false); }
         int good() { return window(30, 0, false); }
+
+        boolean direct(int second, int lost, boolean busy, boolean eligible) {
+            now = second * 1000L;
+            VideoWindow video = new VideoWindow(1000, 60 - lost, 59 - lost, lost, 120, 200000);
+            return health.onWindow(now, video, 60, true, busy, eligible, live, auto);
+        }
+
+        boolean severe(int second) { return direct(second, 12, false, true); }
+    }
+
+    private static void adaptBeforeRelay() {
+        // First try two real bitrate SETs. A reply just after a window
+        // boundary leaves the following window partly at the previous rate.
+        for (int delay : new int[]{0, 50}) {
+            Session s = new Session(20000, true);
+            s.confirm(20000);
+            int secondCut = delay == 0 ? 6 : 7;
+            for (int second = 1; second <= secondCut + 2; second++) {
+                assert s.severe(second) == (second == secondCut + 2);
+                if (second == 2 || second == secondCut) {
+                    assert s.auto.pending() == (second == 2 ? 12000 : 7200);
+                    s.now += delay;
+                    s.confirm(s.target);
+                }
+            }
+            assert s.sets == 2 && s.auto.confirmed() == 7200 && s.saved == 20000;
+        }
+
+        Session recovered = new Session(20000, true);
+        recovered.confirm(20000);
+        for (int i = 1; i <= 7; i++) {
+            assert !recovered.severe(i);
+            if (recovered.live.waiting()) recovered.confirm(recovered.target);
+        }
+        // Even a latched POOR edge cannot override recovery after a cut.
+        assert !recovered.direct(8, 0, false, true);
+        for (int i = 9; i <= 15; i++) {
+            assert !recovered.severe(i);
+            if (recovered.live.waiting()) recovered.confirm(recovered.target);
+        }
+    }
+
+    private static void settleBeforeRelay() {
+        for (boolean timedOut : new boolean[]{false, true}) {
+            Session s = new Session(20000, true);
+            s.confirm(20000);
+            for (int i = 1; i <= 8; i++) {
+                assert !s.severe(i);
+                if (i == 2) s.confirm(12000);
+            }
+            assert s.auto.pending() == 7200 && s.live.state() == FlashLinkLiveSetting.State.SETTING;
+            s.live.timeout(s.id);
+            assert s.live.state() == FlashLinkLiveSetting.State.VERIFYING;
+            assert !s.severe(9);
+            s.now += 500;
+            if (timedOut) {
+                s.live.timeout(s.id);
+                assert s.live.state() == FlashLinkLiveSetting.State.UNKNOWN && s.auto.pending() == 7200;
+            } else s.confirm(7200);
+            assert !s.severe(10);
+            assert s.severe(11);
+            assert s.sets == 2 && s.saved == 20000;
+        }
+    }
+
+    private static void relayGuards() {
+        Session fixed = new Session(20000, false);
+        fixed.confirm(20000);
+        for (int i = 1; i <= 7; i++) assert !fixed.severe(i);
+        assert fixed.live.set(10000);
+        assert !fixed.severe(8);
+        fixed.confirm(10000);
+        for (int i = 9; i <= 15; i++) assert !fixed.severe(i);
+        assert !fixed.direct(16, 12, true, true); // Busy with a non-bitrate setting.
+        for (int i = 17; i <= 23; i++) assert !fixed.severe(i);
+        assert !fixed.direct(24, 12, false, false); // No longer eligible.
+        for (int i = 25; i <= 32; i++) assert fixed.severe(i) == (i == 32);
+        assert fixed.sets == 1 && fixed.saved == 10000;
+
+        Session local = new Session(20000, true);
+        local.confirm(20000);
+        for (int i = 1; i <= 10; i++) {
+            assert !local.direct(i, 12, false, false);
+            if (local.live.waiting()) local.confirm(local.target);
+        }
+        assert local.sets == 3; // Unchanged adaptation without personal TURN.
     }
 
     private static void sustainedOverloadAndRecovery() {
@@ -304,6 +392,9 @@ public final class FlashLinkAdaptiveBitrateTest {
     }
 
     public static void main(String[] args) {
+        adaptBeforeRelay();
+        settleBeforeRelay();
+        relayGuards();
         sustainedOverloadAndRecovery();
         stablePathChange();
         lossOnSlowerPath();

@@ -236,6 +236,11 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     if (ice) check(FlashLinkQuicTunnel.quicHandshakeMillis(stale) == -1);
                     check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT);
                     check(FlashLinkWanRoute.maySwitchLive(id) == mixed.equals("direct"));
+                    if (mixed.equals("direct")) {
+                        stage = "adaptive-direct";
+                        timing += new AdaptiveProbe().exercise(id, false);
+                        check(FlashLinkWanRoute.ownsPlayback(id) && FlashLinkWanRoute.maySwitchLive(id));
+                    }
                     check(FlashLinkWanRoute.quicPlaybackPath("stale") == null);
                     check(FlashLinkWanRoute.playbackRecovery("stale") == FlashLinkWanRoute.Recovery.STOP);
                     stage = "packetSize";
@@ -404,23 +409,72 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         }
     }
 
-    // Exercise the handoff at the player's recovery boundary. For direct_lost
-    // the old host actually disappears. For direct_degraded inject eight
-    // synthetic video windows into the actual detector, without decoding.
+    // Use the same setting, bitrate and handoff controllers as FlashLinkGame.
+    // Decoder windows and encoder acknowledgements are simulated. Eligibility,
+    // actual transport, room ownership and any subsequent handoff are real.
+    private static final class AdaptiveProbe implements FlashLinkLiveSetting.Listener {
+        private final FlashLinkLiveSetting live = new FlashLinkLiveSetting(FlashLinkLiveSetting.Kind.BITRATE, this);
+        private final FlashLinkAdaptiveBitrate adaptive = new FlashLinkAdaptiveBitrate(live);
+        private final FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
+        private int sequence, target, changes;
+        private long now;
+
+        @Override public void send(int id, int value) {
+            sequence = id;
+            target = value;
+            if (value != 0) changes++;
+        }
+
+        @Override public void result(FlashLinkLiveSetting.Result result, int value) {
+            if (adaptive.onResult(now, result, value)) health.automaticResult(now);
+        }
+
+        String exercise(String room, boolean sustained) {
+            adaptive.configure(true, 40_000);
+            live.probe();
+            live.response(sequence, 0, 40_000);
+            for (int i = 1; i <= 9; i++) {
+                now = FlashLinkReconnect.RelayHealth.MIN_PLAYBACK_MS + i * 1000L;
+                boolean poor = sustained || i <= 2;
+                int lost = poor ? 12 : 0;
+                FlashLinkStreamMetrics.VideoWindow window = new FlashLinkStreamMetrics.VideoWindow(
+                        1000, 60 - lost, 59 - lost, lost, 120, adaptive.confirmed() * 1000L / 16);
+                adaptive.updateRtt(now, 30L << 32);
+                boolean switchRoom = health.onWindow(now, window, 60, poor, false,
+                        FlashLinkWanRoute.maySwitchLive(room), live, adaptive);
+                // The second SET settles 50 ms into window 8. Only window 9
+                // is completely after its reply and can justify a switch.
+                check(switchRoom == (sustained && i == 9));
+                check(live.waiting() == (i == 2 || (sustained && i == 7)));
+                if (live.waiting()) {
+                    check(target == adaptive.pending() && target < adaptive.confirmed());
+                    now += 50;
+                    live.response(sequence, 0, target);
+                    check(adaptive.pending() == 0 && adaptive.confirmed() == target);
+                }
+            }
+            check(changes == (sustained ? 2 : 1) && adaptive.ceiling() == 40_000);
+            return " adaptive_windows=9 adaptive_sets=" + changes + " adaptive_kbps=" + adaptive.confirmed()
+                    + " adaptive_action=" + (sustained ? "relay" : "stay");
+        }
+    }
+
+    // Start the recovery clock at loss injection or the handoff decision.
     private String transfer(FlashLinkWanRoute route, String reason, int base, FlashLinkReconnect recovery)
             throws Exception {
         stage = "first-room";
         String id = FlashLinkWanRoute.beginPlayback(route);
         long interrupted;
         long detected = -1;
+        String adaptation = "";
         try {
             check("ice_direct".equals(FlashLinkWanRoute.quicPlaybackPath(id)));
             check(FlashLinkWanRoute.maySwitchLive(id));
             traffic(base, 1100, 1);
             check(route.quicStats().startsWith("state=ready video_rx=100 audio_rx=100"));
-            interrupted = SystemClock.elapsedRealtime();
             if (reason.equals("direct_lost")) {
                 stage = "direct-loss";
+                interrupted = SystemClock.elapsedRealtime();
                 Bundle cut = new Bundle();
                 cut.putString("cut", "direct");
                 sendStatus(1, cut);
@@ -430,12 +484,9 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.LOST);
                 detected = SystemClock.elapsedRealtime();
             } else {
-                FlashLinkReconnect.RelayHealth health = new FlashLinkReconnect.RelayHealth();
-                FlashLinkStreamMetrics.VideoWindow sample = new FlashLinkStreamMetrics.VideoWindow(
-                        1000, 48, 47, 12, 120, 200000);
-                for (int i = 1; i <= 8; ++i)
-                    check(health.degraded(i * 1000L, sample, 60, true,
-                            FlashLinkWanRoute.maySwitchLive(id)) == (i == 8));
+                stage = "adaptive-handoff";
+                adaptation = new AdaptiveProbe().exercise(id, true);
+                interrupted = SystemClock.elapsedRealtime();
             }
             check("direct_lost".equals(FlashLinkWanRoute.playbackRecovery(id).reason));
             check(FlashLinkWanRoute.finishForRecovery(id) == FlashLinkWanRoute.Recovery.PERSONAL);
@@ -448,7 +499,7 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         recovery.interrupted(now, now + 65_000);
         recovery.requestRelay(reason);
         check(reason.equals(recovery.relayReason()));
-        return " handoff_ms=" + (now - interrupted)
+        return adaptation + " handoff_ms=" + (now - interrupted)
                 + (detected < 0 ? "" : " loss_detection_ms=" + (detected - interrupted));
     }
 

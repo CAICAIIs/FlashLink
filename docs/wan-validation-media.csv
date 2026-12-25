@@ -1,0 +1,13 @@
+round,case,transport,path,fallback,turn_requests,allocations,ready_ms,tcp_p95_us,video_p95_us,control_p95_us,audio_p95_us,locate_ms,capabilities_ms,gather_ms,offer_ms,answer_ms,ice_nomination_ms,quic_handshake_ms,direct_attempt_ms,media_seconds,h264_bytes,opus_bytes,video_packets_sent,video_packets_back,complete_frames,decoded_frames,decoded_opus,loaded_controls,frame_p95_us,opus_p95_us,loaded_control_p95_us,send_late_p95_us
+1,direct,quic-v2,ice_direct,none,0,0,754,633,658,616,709,25,4,15,5,280,387,25,,5,3801604,72453,3895,3895,300,300,250,500,3241,1716,1530,1404
+1,compat,bridge-v1,ipv4,compatibility,0,0,904,8444,8577,9943,8742,17,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,7133,8602,8639,839
+1,relay,quic-v2,personal_turn,none,6945,1,294,667,656,741,729,13,2,11,3,24,229,6,,5,3801604,72453,3895,3895,300,300,250,500,2360,1758,1700,835
+1,compat_relay,bridge-v1,personal_turn,compatibility,7165,1,2425,8520,8117,8537,8521,12,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,6667,8057,8094,714
+2,compat_relay,bridge-v1,personal_turn,compatibility,7183,1,2274,8691,8722,8538,8701,10,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,6760,8497,8575,616
+2,relay,quic-v2,personal_turn,none,6917,1,297,604,598,595,581,11,3,15,2,22,223,12,,5,3801604,72453,3895,3895,300,300,250,500,1891,1364,1292,703
+2,compat,bridge-v1,ipv4,compatibility,0,0,568,8549,8547,8571,8539,10,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,7123,8326,8493,711
+2,direct,quic-v2,ice_direct,none,0,0,777,410,378,398,362,11,2,17,3,270,378,83,,5,3801604,72453,3895,3895,300,300,250,500,1456,1021,928,637
+3,direct,quic-v2,ice_direct,none,0,0,251,411,394,373,416,10,2,12,3,22,190,6,,5,3801604,72453,3895,3895,300,300,250,500,1388,1032,925,661
+3,compat,bridge-v1,ipv4,compatibility,0,0,573,8470,8288,8492,8485,11,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,6888,7969,8145,737
+3,relay,quic-v2,personal_turn,none,6945,1,312,733,727,711,718,11,2,12,3,24,244,9,,5,3801604,72453,3895,3895,300,300,250,500,2503,1633,1571,837
+3,compat_relay,bridge-v1,personal_turn,compatibility,7169,1,2342,8330,8514,8506,8039,11,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,6948,7860,7898,681

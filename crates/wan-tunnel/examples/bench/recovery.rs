@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 pub(super) struct Report {
     before: Phase,
     dip: Phase,
+    // Subset of 'dip', starting with the first frame at the requested rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dip_after_step: Option<Phase>,
     after: Phase,
     // A subset of 'after', so a long healthy tail can't hide a slow start.
     first_second_after: Phase,
@@ -70,20 +73,26 @@ pub(super) fn measure(
     control: &[Option<Reply>],
     audio: &[Option<Reply>],
 ) -> Report {
-    let plan = video::Plan::new(args.packets_per_frame(), args.burst_factor);
+    let plan = args.video_plan();
     let deadline = Duration::from_millis(args.frame_deadline_ms);
     let rate = args.bandwidth_kbps.unwrap();
     let third = args.seconds as usize / 3;
     let phase = |start: usize, end: usize, bandwidth_kbps| {
         let range = |per_second: usize| start * per_second..end * per_second;
-        let packets = &arrivals[range((FPS * args.packets_per_frame()) as usize)];
+        let offset = |sec| plan.packets_before(sec as u32) as usize;
+        let packets = &arrivals[offset(start)..offset(end)];
         Phase {
             start_secs: start,
             duration_secs: end - start,
             bandwidth_kbps,
             video_expected_packets: packets.len(),
             video_received_packets: packets.iter().flatten().count(),
-            video: plan.measure(&generated[range(FPS as usize)], packets, deadline),
+            video: plan.measure(
+                start as u32,
+                &generated[range(FPS as usize)],
+                packets,
+                deadline,
+            ),
             control: probes(&control[range(50)], args.probe_diagnostics),
             audio: probes(&audio[range(50)], args.probe_diagnostics),
         }
@@ -91,6 +100,9 @@ pub(super) fn measure(
     Report {
         before: phase(0, third, rate),
         dip: phase(third, third * 2, dip),
+        dip_after_step: args
+            .video_step
+            .map(|step| phase(step.at_secs as usize, third * 2, dip)),
         after: phase(third * 2, third * 3, rate),
         first_second_after: phase(third * 2, third * 2 + 1, rate),
     }
@@ -119,6 +131,7 @@ fn late_arrivals_remain_in_their_original_phase_and_losses_are_counted() {
         bridge_bin: None,
         cc: super::CongestionControl::Bbr,
         video_mbps: 1.0,
+        video_step: None,
         video_packet_bytes: 1152,
         burst_factor: 3,
         frame_deadline_ms: 50,
@@ -135,7 +148,7 @@ fn late_arrivals_remain_in_their_original_phase_and_losses_are_counted() {
     };
     let origin = Instant::now();
     let generated = vec![origin; 6 * FPS as usize];
-    let packets = (args.packets_per_frame() * FPS) as usize;
+    let packets = (args.packets_per_frame(args.video_mbps) * FPS) as usize;
     let mut received = vec![None; 6 * packets];
     received[2 * packets - 1] = Some(origin + Duration::from_secs(3));
     received[2 * packets] = Some(origin);
@@ -154,4 +167,26 @@ fn late_arrivals_remain_in_their_original_phase_and_losses_are_counted() {
     assert_eq!(result.first_second_after.control.received, 0);
     assert_eq!(result.first_second_after.video_received_packets, 0);
     assert_eq!(result.after.video_received_packets, 1);
+    assert!(result.dip_after_step.is_none());
+
+    let stepped = Args {
+        video_step: Some(super::VideoStep {
+            at_secs: 3,
+            mbps: 2.0,
+        }),
+        ..args
+    };
+    let next = (stepped.packets_per_frame(2.0) * FPS) as usize;
+    let mut received = vec![Some(origin); 3 * (packets + next)];
+    received[3 * packets - 1] = None;
+    received[3 * packets + next] = None;
+    let result = measure(&stepped, 28_000, &generated, &received, &samples, &samples);
+    assert_eq!(result.dip.video_expected_packets, packets + next);
+    assert_eq!(result.dip.video_received_packets, packets + next - 1);
+    let tail = result.dip_after_step.unwrap();
+    assert_eq!(tail.video_received_packets, next);
+    assert_eq!(tail.control.sent, 50);
+    assert_eq!(tail.control.received, 1);
+    assert_eq!(result.first_second_after.video_received_packets, next - 1);
+    assert_eq!(result.after.video_received_packets, 2 * next - 1);
 }

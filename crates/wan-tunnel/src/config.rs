@@ -103,7 +103,10 @@ impl TransportTuning {
     /// on connections where a handoff would not be possible.
     pub fn direct_with_backup() -> Self {
         Self {
-            max_idle_timeout: Duration::from_secs(4),
+            // Budget one unanswered ping plus idle detection for ~4 s,
+            // leaving ~1 s for the player check and a fresh TURN room.
+            // Keep the ping cadence and allow a 2 s outage plus a ping.
+            max_idle_timeout: Duration::from_millis(3250),
             keep_alive_interval: Duration::from_millis(750),
             ..Self::paired_streaming()
         }

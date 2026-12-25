@@ -7,6 +7,7 @@
 //! `--burst-factor N` multiplies the first frame each second at constant total bytes.
 //! `--frame-deadline-ms` measures complete frame delivery from source generation.
 //! `--dip-kbps N` lowers the rate in the middle third for wan-tunnel or legacy-bridge.
+//! `--video-step SEC:MBPS` replays a source rate change during the dip until the run ends.
 //! `--probe-diagnostics` adds scheduling delays and QUIC route counters.
 //! `--workers N` fixes the benchmark worker count for scheduler comparisons.
 
@@ -55,6 +56,8 @@ struct BenchReport {
     burst_factor: u32,
     frame_deadline_ms: u64,
     target_video_mbps: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_step: Option<VideoStep>,
     duration_secs: u64,
     video_packet_bytes: usize,
     video_expected_packets: u32,
@@ -92,11 +95,18 @@ struct BenchReport {
     ice: Option<ice_lab::Measurements>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+struct VideoStep {
+    at_secs: u32,
+    mbps: f64,
+}
+
 struct Args {
     target: String,
     bridge_bin: Option<PathBuf>,
     cc: CongestionControl,
     video_mbps: f64,
+    video_step: Option<VideoStep>,
     video_packet_bytes: usize,
     burst_factor: u32,
     frame_deadline_ms: u64,
@@ -127,9 +137,17 @@ impl Args {
         })
     }
 
-    fn packets_per_frame(&self) -> u32 {
-        let bytes = self.video_mbps * 1_000_000.0 / (8.0 * FPS as f64);
+    fn packets_per_frame(&self, mbps: f64) -> u32 {
+        let bytes = mbps * 1_000_000.0 / (8.0 * FPS as f64);
         ((bytes / self.video_packet_bytes as f64).round() as u32).max(1)
+    }
+
+    fn video_plan(&self) -> video::Plan {
+        let plan = video::Plan::new(self.packets_per_frame(self.video_mbps), self.burst_factor);
+        match self.video_step {
+            Some(step) => plan.with_step(step.at_secs, self.packets_per_frame(step.mbps)),
+            None => plan,
+        }
     }
 }
 
@@ -139,6 +157,7 @@ fn parse_args() -> Args {
         bridge_bin: None,
         cc: CongestionControl::Bbr,
         video_mbps: 25.0,
+        video_step: None,
         video_packet_bytes: 1120,
         burst_factor: 1,
         frame_deadline_ms: 50,
@@ -168,6 +187,14 @@ fn parse_args() -> Args {
                 }
             }
             "--video-mbps" => args.video_mbps = val().parse().unwrap(),
+            "--video-step" => {
+                let value = val();
+                let (at, mbps) = value.split_once(':').expect("--video-step SEC:MBPS");
+                args.video_step = Some(VideoStep {
+                    at_secs: at.parse().unwrap(),
+                    mbps: mbps.parse().unwrap(),
+                });
+            }
             "--packet-bytes" => args.video_packet_bytes = val().parse().unwrap(),
             "--burst-factor" => args.burst_factor = val().parse().unwrap(),
             "--frame-deadline-ms" => args.frame_deadline_ms = val().parse().unwrap(),
@@ -187,20 +214,28 @@ fn parse_args() -> Args {
         (4..=MAX_UDP_DATAGRAM).contains(&args.video_packet_bytes),
         "--packet-bytes must be in 4..={MAX_UDP_DATAGRAM}"
     );
-    assert!(
-        args.video_mbps.is_finite() && args.video_mbps > 0.0,
-        "--video-mbps must be finite and positive"
-    );
-    assert!(
-        args.seconds > 0
-            && args.seconds <= u32::MAX as u64 / FPS as u64 / args.packets_per_frame() as u64,
-        "--seconds must be positive and the video packet count must fit in u32"
-    );
-    assert!(
-        (1..FPS).contains(&args.burst_factor)
-            && args.packets_per_frame() * (FPS - args.burst_factor) >= FPS - 1,
-        "--burst-factor must be positive and leave at least one packet per other frame"
-    );
+    for rate in [Some(args.video_mbps), args.video_step.map(|s| s.mbps)]
+        .into_iter()
+        .flatten()
+    {
+        assert!(rate.is_finite() && rate > 0.0, "invalid video rate");
+        let packets = args.packets_per_frame(rate);
+        assert!(
+            args.seconds > 0 && args.seconds <= u32::MAX as u64 / FPS as u64 / packets as u64,
+            "--seconds must be positive and the video packet count must fit in u32"
+        );
+        assert!(
+            (1..FPS).contains(&args.burst_factor) && packets * (FPS - args.burst_factor) >= FPS - 1,
+            "--burst-factor must be positive and leave at least one packet per other frame"
+        );
+    }
+    if let Some(step) = args.video_step {
+        let third = args.seconds / 3;
+        assert!(
+            args.dip_kbps.is_some() && (third..2 * third).contains(&u64::from(step.at_secs)),
+            "--video-step SEC:MBPS requires a change during --dip-kbps"
+        );
+    }
     assert!(
         (1..=2000).contains(&args.frame_deadline_ms),
         "--frame-deadline-ms must be positive and fit within the two-second drain interval"
@@ -439,8 +474,8 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     #[cfg(windows)]
     let _timer = impairment::timer::TimerPeriod::request();
     let total_frames = FPS * args.seconds as u32;
-    let plan = video::Plan::new(args.packets_per_frame(), args.burst_factor);
-    let expected_video = total_frames * args.packets_per_frame();
+    let plan = args.video_plan();
+    let expected_video = plan.packets_before(args.seconds as u32);
     let pkt_bytes = args.video_packet_bytes;
 
     let host_video =
@@ -543,6 +578,7 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         burst_factor: args.burst_factor,
         frame_deadline_ms: args.frame_deadline_ms,
         target_video_mbps: args.video_mbps,
+        video_step: args.video_step,
         duration_secs: args.seconds,
         video_packet_bytes: pkt_bytes,
         video_expected_packets: expected_video,
@@ -552,6 +588,7 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
         video_goodput_mbps: received as f64 * pkt_bytes as f64 * 8.0 / (elapsed * 1_000_000.0),
         video_max_gap_ms: max_gap.as_secs_f64() * 1000.0,
         video: plan.measure(
+            0,
             &generated,
             &arrivals,
             Duration::from_millis(args.frame_deadline_ms),

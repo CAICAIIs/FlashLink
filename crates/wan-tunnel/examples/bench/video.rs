@@ -21,27 +21,47 @@ pub(super) struct Measurements {
 
 #[derive(Clone, Copy)]
 pub(super) struct Plan {
-    first: u32,
-    rest: u32,
+    nominal: u32,
+    factor: u32,
+    step: Option<(u32, u32)>,
 }
 
 impl Plan {
     pub(super) fn new(nominal: u32, factor: u32) -> Self {
         Self {
-            first: nominal * factor,
-            rest: nominal * (FPS - factor),
+            nominal,
+            factor,
+            step: None,
         }
     }
 
+    pub(super) fn with_step(mut self, second: u32, nominal: u32) -> Self {
+        self.step = Some((second, nominal));
+        self
+    }
+
+    // Steps and phase boundaries are on whole seconds. Each burst redistributes
+    // exactly one second of packets, so sequence offsets need no rounding.
+    pub(super) fn packets_before(self, second: u32) -> u32 {
+        let (at, next) = self.step.unwrap_or((second, self.nominal));
+        (second.min(at) * self.nominal + second.saturating_sub(at) * next) * FPS
+    }
+
     pub(super) fn packets(self, frame: u32) -> u32 {
+        let nominal = match self.step {
+            Some((at, next)) if frame / FPS >= at => next,
+            _ => self.nominal,
+        };
+        let rest = nominal * (FPS - self.factor);
         match frame % FPS {
-            0 => self.first,
-            i => self.rest / (FPS - 1) + u32::from(i <= self.rest % (FPS - 1)),
+            0 => nominal * self.factor,
+            i => rest / (FPS - 1) + u32::from(i <= rest % (FPS - 1)),
         }
     }
 
     pub(super) fn measure(
         self,
+        start_second: u32,
         generated: &[Instant],
         mut arrivals: &[Option<Instant>],
         deadline: Duration,
@@ -51,7 +71,8 @@ impl Plan {
         let mut timely_frames = 0;
         let mut timely_packets = 0;
         for (index, &start) in generated.iter().enumerate() {
-            let (frame, rest) = arrivals.split_at(self.packets(index as u32) as usize);
+            let number = start_second * FPS + index as u32;
+            let (frame, rest) = arrivals.split_at(self.packets(number) as usize);
             arrivals = rest;
             let mut last = Duration::ZERO;
             let mut complete = true;
@@ -108,12 +129,31 @@ mod tests {
     }
 
     #[test]
+    fn stepping_down_keeps_bursts_and_absolute_packet_offsets() {
+        let plan = Plan::new(72, 3).with_step(7, 43);
+        let mut offset = 0;
+        for second in 0..15 {
+            assert_eq!(plan.packets_before(second), offset);
+            assert_eq!(
+                plan.packets(second * FPS),
+                3 * if second < 7 { 72 } else { 43 }
+            );
+            offset += (0..FPS)
+                .map(|i| plan.packets(second * FPS + i))
+                .sum::<u32>();
+        }
+        assert_eq!(offset, (7 * 72 + 8 * 43) * FPS);
+        assert_eq!(plan.packets_before(15), offset);
+    }
+
+    #[test]
     fn frame_loss_reordering_and_deadlines_use_the_full_generated_load() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let deadline = Duration::from_millis(50);
         let plan = Plan::new(2, 1);
         let m = plan.measure(
+            0,
             &[start, at(20), at(40), at(60)],
             &[
                 Some(at(50)),
@@ -135,7 +175,7 @@ mod tests {
             m.video_frame_p95_ms,
             Some(Duration::from_millis(51).as_secs_f64() * 1000.0)
         );
-        let lost = plan.measure(&[start], &[None, None], deadline);
+        let lost = plan.measure(0, &[start], &[None, None], deadline);
         assert_eq!(lost.video_frame_p95_ms, None);
         assert_eq!(lost.video_packet_p95_ms, None);
         assert_eq!(lost.video_ontime_pct, 0.0);

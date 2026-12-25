@@ -249,7 +249,9 @@ public final class FlashLinkGame extends Game {
     private void onSettingResult(boolean fps, FlashLinkLiveSetting.Result result, int value) {
         String label = fps ? "帧率" : "画质";
         boolean applied = result == FlashLinkLiveSetting.Result.APPLIED;
-        boolean temporary = !fps && adaptiveBitrate.onResult(SystemClock.uptimeMillis(), result, value);
+        long now = SystemClock.uptimeMillis();
+        boolean temporary = !fps && adaptiveBitrate.onResult(now, result, value);
+        if (temporary) relayHealth.automaticResult(now);
         if (value > 0 && activeQuality != null) {
             if (fps) {
                 // An initial query often reports 59 while the user's saved target is 60.
@@ -288,8 +290,11 @@ public final class FlashLinkGame extends Game {
     }
 
     private boolean waitingForSetting() {
-        return liveBitrate.waiting() || liveFps.waiting() || liveSize.waiting() || resolution.pending()
-                || virtualMatchTask != null;
+        return liveBitrate.waiting() || waitingForOtherSetting();
+    }
+
+    private boolean waitingForOtherSetting() {
+        return liveFps.waiting() || liveSize.waiting() || resolution.pending() || virtualMatchTask != null;
     }
 
     private void probeQuality() {
@@ -352,6 +357,7 @@ public final class FlashLinkGame extends Game {
 
     void showQualitySettings() {
         ++fitGeneration;
+        relayHealth.reset();
         adaptiveBitrate.resetWindows();
         if (qualityOpen || liveBitrate.state() == FlashLinkLiveSetting.State.CLOSED) return;
         if (virtualMatchTask != null) {
@@ -804,21 +810,21 @@ public final class FlashLinkGame extends Game {
             if (streamStatus != null) streamStatus.onSample(window.renderedFps(), sampledAt);
             boolean busy = !foreground || isFinishing() || isDestroyed() || stoppingPlayback || manualExit || desktopRestricted
                     || privacy.leaving() || privacy.state() == FlashLinkPrivacyControl.State.PREPARING
-                    || displays.pending() || qualityOpen || requestedQuality != null || waitingForSetting()
+                    || displays.pending() || qualityOpen || requestedQuality != null || waitingForOtherSetting()
                     || SystemClock.uptimeMillis() - sampledAt >= 1000;
-            int recommended = adaptiveBitrate.onWindow(sampledAt, window, activeQuality.fps, poorConnection, busy);
-            Log.d(LOG, "STREAM_BITRATE video_rx_kbps=" + window.videoKbps
-                    + " auto=" + adaptiveBitrate.enabled() + " ceiling=" + adaptiveBitrate.ceiling()
-                    + " confirmed=" + adaptiveBitrate.confirmed() + " recommended=" + recommended
-                    + " pending=" + adaptiveBitrate.pending());
             String room = getIntent().getStringExtra(WAN_BRIDGE);
-            boolean eligible = !busy && !isInPictureInPictureMode() && hasWindowFocus()
+            boolean eligible = !isInPictureInPictureMode() && hasWindowFocus()
                     && keyRecording == null && privacy.state() == FlashLinkPrivacyControl.State.OFF
-                    && privacy.notice() == FlashLinkPrivacyControl.Notice.NONE
-                    && adaptiveBitrate.pending() == 0 && presentedAt > 0
+                    && privacy.notice() == FlashLinkPrivacyControl.Notice.NONE && presentedAt > 0
                     && SystemClock.elapsedRealtime() - presentedAt >= FlashLinkReconnect.RelayHealth.MIN_PLAYBACK_MS
                     && FlashLinkWanRoute.maySwitchLive(room);
-            if (relayHealth.degraded(sampledAt, window, activeQuality.fps, poorConnection, eligible))
+            boolean handoff = relayHealth.onWindow(sampledAt, window, activeQuality.fps, poorConnection,
+                    busy, eligible, liveBitrate, adaptiveBitrate);
+            Log.d(LOG, "STREAM_BITRATE video_rx_kbps=" + window.videoKbps
+                    + " auto=" + adaptiveBitrate.enabled() + " ceiling=" + adaptiveBitrate.ceiling()
+                    + " confirmed=" + adaptiveBitrate.confirmed() + " recommended=" + relayHealth.recommended()
+                    + " pending=" + adaptiveBitrate.pending());
+            if (handoff)
                 switchToPersonalRelay(room);
         });
     }
@@ -840,6 +846,7 @@ public final class FlashLinkGame extends Game {
         // This notification is edge-triggered. Only fresh video windows drive adjustments.
         runOnUiThread(() -> {
             poorConnection = connectionStatus == MoonBridge.CONN_STATUS_POOR;
+            if (!poorConnection) relayHealth.reset();
             if (streamStatus != null) streamStatus.setPoorConnection(poorConnection);
         });
     }
@@ -1473,6 +1480,7 @@ public final class FlashLinkGame extends Game {
         // USB gamepads report from their own thread, so they need an explicit pause.
         setUsbGamepadForwarding(focus);
         if (!focus) {
+            relayHealth.reset();
             releasePhysicalKeys();
             releaseControls();
         } else if (keyRecording == null) {
