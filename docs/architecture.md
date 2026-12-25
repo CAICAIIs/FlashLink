@@ -56,6 +56,8 @@ Windows 的[同步连接循环](../crates/client/src/transport.rs)和 Android �
 | 已建流、首帧已呈现 | `AwaitFirstFrame` 等待视频，只有 `CommitRoute` 允许记录成功地址。 |
 | 播放中断、播放器已停止、通道已释放 | 依次执行 `StopPlayer` 和 `CloseChannel`。收到 `Released` 后才决定换路、安排重试或结束。清理期间的取消、主动退出或解码失败可以阻止网络重试。 |
 
+界面通过 `Session::snapshot` 一次读取当前尝试的阶段、实际路径与承载、错误类别、恢复截止时间、下次重试时刻、次数及可用操作。设备名称和界面文案由平台按请求补充，快照不包含配对码、凭据或原始错误。通道准入时报告链路，释放时清除；终止后仅保留错误类别，手动重试时清除。Android 读取过期请求或尝试的快照会得到空值。Windows 在显示重试操作前还会检查目标，已消费的配对码不能重用。
+
 Android 沿用 Dart 通过 C ABI 申请的连接编号。播放器退出后，父页面核对尝试编号、关闭对应通道，再向 Rust 确认清理完成。首次准备页面重建或用户重试声音检查时分配新尝试编号。已有播放器时，重建的页面只等待它返回。自动恢复期间若没有播放器且页面离开前台，Android 会取消恢复。进程重启后用户从设备列表重新连接。[生命周期测试](../crates/client/tests/lifecycle.rs)覆盖跨请求回调、换路顺序和超时边界。
 
 [C 核心](../engines/client-core/src/Connection.c)派发异步断流通知时保存监听器编号和控制链路中断标记。[Android 播放器](../engines/android-player/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java)只把通知交给匹配的监听器。这样旧连接的错误不会误投给新播放器，也能区分返回相同错误码的 ENet 断开和本地内存分配失败。
@@ -64,7 +66,7 @@ Android 沿用 Dart 通过 C ABI 申请的连接编号。播放器退出后，�
 
 画面出现后发生网络中断，直接地址的恢复窗口为 15 秒，桥接为 65 秒。Android 用 `elapsedRealtime` 计入播放器退出和后台等待的时间。连续播放满 15 秒后再次断网，才开启新窗口。常规退避为 750 毫秒、1.5 秒、3 秒，之后每次 4 秒。Android 在直连失效或持续丢帧后可立即切换到可用的个人中继。恢复期间若 `locate` 返回 404，客户端最多再查 8 次，不延长截止时间。每次都重新读取配对、身份、信令和路由配置，与原会话核对后签名发起查询。首次连接的 404、明确拒绝、证书或签名失败立即终止。[Android 重连](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java) · [签名查询](../apps/android/src/main/java/com/limelight/FlashLinkWanRoute.java) · [JNI 场景测试](../apps/android/src/test/java/com/limelight/FlashLinkSessionTest.java)
 
-Windows 与 Android 会优先尝试当前网络可达性较高的地址，最近成功显示首帧的地址只参与已有候选排序。Windows 针对已配对电脑的发现请求收到匹配回复后立即开始验证。两端仍需核验主机证书、设备标识和配对状态。视频接收线程从开始轮询起给首个完整关键帧 10 秒，零散分片不会重新计时。[视频接收](../engines/client-core/src/VideoStream.c)
+Windows 与 Android 使用[同一套已知地址优先级](../crates/client/src/session.rs)。先试当前链路（含热点），再试最近成功的非旧私网地址、手动指定地址和其他公网地址。离开原局域网后，未手动指定的私网及链路本地 IPv4 仍保留在末尾，供 VPN 等路由使用。同组优先最近成功显示首帧的地址，历史记录不会把已删除的地址重新加入。Windows 当前选择或刚发现的局域网地址优先于缓存。Windows 针对已配对电脑的发现请求收到匹配回复后立即开始验证。两端仍需核验主机证书、设备标识和配对状态。视频接收线程从开始轮询起给首个完整关键帧 10 秒，零散分片不会重新计时。[视频接收](../engines/client-core/src/VideoStream.c)
 
 Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 都嵌入了 MttVDD 驱动、签名目录和默认配置。安装向导预先部署防窥组件，便携版和需要补装的主机可在开启防窥时请求管理员授权。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
 

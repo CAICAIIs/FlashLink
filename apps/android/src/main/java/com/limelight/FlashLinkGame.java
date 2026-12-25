@@ -421,7 +421,8 @@ public final class FlashLinkGame extends Game {
     @Override protected void onCreate(Bundle state) {
         requestId = FlashLinkActivity.requestOf(getIntent());
         attemptId = getIntent().getLongExtra(ATTEMPT, 0);
-        recoveryDeadline = FlashLinkSession.deadline(requestId, attemptId);
+        FlashLinkSession.Snapshot view = FlashLinkSession.snapshot(requestId, attemptId);
+        recoveryDeadline = view == null || "playing".equals(view.phase) ? 0 : view.deadline;
         FlashLinkDesign.applyAccent(this);
         FlashLinkDisplaySettings.refresh(this);
         super.onCreate(state);

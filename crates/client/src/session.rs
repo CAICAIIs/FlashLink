@@ -3,6 +3,7 @@
 use crate::lifecycle::{
     Fallback, PlaybackRoute, Session, SessionAction, SessionEvent, SessionPhase,
 };
+use crate::transport::{Carrier, Link, Path};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 pub enum Failure {
     Cancelled,
     RecoveryExpired,
+    PairingTimeout,
     Channel(crate::transport::ChannelError),
     MissingPairing,
     Identity,
@@ -144,6 +146,10 @@ impl Request {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map(|_| Driver(self))
             .map_err(|_| Failure::Busy)
+    }
+
+    pub fn snapshot(&self) -> crate::lifecycle::SessionSnapshot {
+        self.session.lock().unwrap().snapshot()
     }
 
     pub fn cancel(&self) {
@@ -341,7 +347,10 @@ impl Request {
                 let status = platform.probe(&device.handle, &probe)?;
                 self.check()?;
                 crate::pairing::verify_peer(&device.uuid, &status.uuid, status.paired)?;
-                player.ready(route)?;
+                player.ready(route, Link {
+                    path: Path::Address(probe.route),
+                    carrier: Carrier::Native,
+                })?;
                 platform.stream(&device.handle, &probe, status.handle, player)
             });
             match result {
@@ -359,6 +368,21 @@ impl Request {
     }
 }
 
+/// Rank only endpoints still in the current candidate set. A remembered
+/// private address from another LAN is not evidence that a VPN is active.
+/// Keep it as a last resort unless the user explicitly configured it.
+pub(crate) fn address_priority(on_link: bool, recent: bool, manual: bool, private_v4: bool) -> u8 {
+    match (on_link, recent, manual, private_v4) {
+        (true, true, _, _) => 0,
+        (true, false, _, _) => 1,
+        (false, true, false, true) => 5,
+        (false, false, false, true) => 6,
+        (false, true, _, _) => 2,
+        (false, false, true, _) => 3,
+        (false, false, false, _) => 4,
+    }
+}
+
 fn candidates<T>(
     device: &Device<T>,
     found: Option<(String, u16)>,
@@ -373,7 +397,7 @@ fn candidates<T>(
             timeout: Duration::from_secs(3),
         });
     }
-    // Keep off-link VPN addresses, but prefer this subnet and the last working path.
+    // An explicitly selected or freshly discovered endpoint precedes the cache.
     let local = device.local.as_str();
     let remote = device.remote.as_deref().unwrap_or_default();
     let previous = match device.previous {
@@ -382,9 +406,11 @@ fn candidates<T>(
         None => "",
     };
     let mut cached = [local, remote].map(|address| {
-        let nearby = address.parse().is_ok_and(&on_link);
+        let ip = address.parse::<Ipv4Addr>().ok();
+        let nearby = ip.is_some_and(&on_link);
+        let private = ip.is_some_and(|ip| ip.is_private() || ip.is_link_local());
         let last = previous == address;
-        let priority = (!nearby, !last, address == local);
+        let priority = address_priority(nearby, last, false, private);
         let probe = Probe {
             address: address.to_owned(),
             port: device.port,
@@ -491,9 +517,10 @@ impl<'a> Playback<'a> {
         action
     }
 
-    pub(crate) fn ready(&self, route: PlaybackRoute) -> Result<(), Failure> {
+    pub(crate) fn ready(&self, route: PlaybackRoute, link: Link) -> Result<(), Failure> {
         self.request.check()?;
-        if self.send(SessionEvent::Ready(route)) == SessionAction::StartPlayer {
+        let mut session = self.request.session.lock().unwrap();
+        if session.open(self.id, route, link, self.request.started.elapsed()) == SessionAction::StartPlayer {
             Ok(())
         } else {
             self.request.check().and(Err(Failure::Cancelled))

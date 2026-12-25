@@ -21,7 +21,7 @@
 //! assert!(matches!(session.handle(id, Released { immediate: false }, now), Finished(_)));
 //! ```
 use crate::session::{AttemptId, Event, Failure, Phase};
-use crate::transport::{self, Retry, DIRECT, TUNNEL};
+use crate::transport::{self, ChannelErrorKind, Link, Retry, DIRECT, TUNNEL};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -53,6 +53,68 @@ pub enum SessionPhase {
     Switching(Fallback),
     Backoff,
     Finished,
+}
+
+/// A read-only view of one generation. No device names, credentials, raw
+/// platform errors or diagnostics cross this boundary. The adapter supplies
+/// the device label from the request it owns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSnapshot {
+    pub id: AttemptId,
+    pub phase: SessionPhase,
+    pub link: Option<Link>,
+    pub failure: Option<FailureKind>,
+    pub deadline: Option<Duration>,
+    pub retry_at: Option<Duration>,
+    pub retry_count: usize,
+}
+
+impl SessionSnapshot {
+    /// The owning UI may further restrict retry (e.g. a consumed pairing code).
+    pub fn can_retry(&self) -> bool {
+        self.phase == SessionPhase::Finished && self.failure.is_some()
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        !matches!(self.phase, SessionPhase::Idle | SessionPhase::Finished)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    Cancelled,
+    Expired,
+    PairingTimeout,
+    Identity,
+    Revoked,
+    MissingPairing,
+    DesktopMissing,
+    Busy,
+    Setup,
+    Protocol,
+    Player,
+    Network,
+    Channel(ChannelErrorKind),
+}
+
+impl From<&Failure> for FailureKind {
+    fn from(error: &Failure) -> Self {
+        match error {
+            Failure::Cancelled => Self::Cancelled,
+            Failure::RecoveryExpired => Self::Expired,
+            Failure::PairingTimeout => Self::PairingTimeout,
+            Failure::MissingPairing => Self::MissingPairing,
+            Failure::Identity => Self::Identity,
+            Failure::Revoked => Self::Revoked,
+            Failure::DesktopMissing => Self::DesktopMissing,
+            Failure::Busy => Self::Busy,
+            Failure::Setup(_) => Self::Setup,
+            Failure::Protocol(_) => Self::Protocol,
+            Failure::Player(_) => Self::Player,
+            Failure::Interrupted(_) | Failure::Transport(_) => Self::Network,
+            Failure::Channel(error) => Self::Channel(error.kind),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -138,6 +200,8 @@ pub struct Session {
     id: AttemptId,
     phase: SessionPhase,
     route: PlaybackRoute,
+    link: Option<Link>,
+    terminal: Option<FailureKind>,
     presented: Option<Duration>,
     lost: Option<Duration>,
     error: Option<Failure>,
@@ -153,6 +217,8 @@ impl Default for Session {
             id: AttemptId(NEXT.fetch_add(1, Ordering::Relaxed), 0),
             phase: SessionPhase::Idle,
             route: PlaybackRoute::Once,
+            link: None,
+            terminal: None,
             presented: None,
             lost: None,
             error: None,
@@ -187,10 +253,40 @@ impl Session {
         self.error.clone().map_or(Ok(()), Err)
     }
 
+    pub fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            id: self.id,
+            phase: self.phase,
+            link: self.link,
+            failure: self.terminal.or_else(|| self.error.as_ref().map(FailureKind::from)),
+            deadline: self.deadline(),
+            retry_at: self.retry_at(),
+            retry_count: self.retry_count(),
+        }
+    }
+
+    /// Attach the verified link only when this exact attempt wins admission.
+    /// Admission does not commit it to storage: only CommitRoute does that.
+    pub fn open(
+        &mut self,
+        id: AttemptId,
+        route: PlaybackRoute,
+        link: Link,
+        now: Duration,
+    ) -> SessionAction {
+        let action = self.handle(id, SessionEvent::Ready(route), now);
+        if action == SessionAction::StartPlayer {
+            self.link = Some(link);
+        }
+        action
+    }
+
     fn prepare(&mut self) -> SessionAction {
         self.id.1 += 1;
         self.phase = SessionPhase::Preparing;
         self.route = PlaybackRoute::Once;
+        self.link = None;
+        self.terminal = None;
         self.presented = None;
         self.lost = None;
         self.error = None;
@@ -201,6 +297,8 @@ impl Session {
 
     fn finish(&mut self, result: Result<(), Failure>) -> SessionAction {
         self.phase = SessionPhase::Finished;
+        self.terminal = result.as_ref().err().map(FailureKind::from);
+        self.link = None;
         self.recovery = Recovery::default();
         self.error = None;
         SessionAction::Finished(result)
@@ -279,6 +377,7 @@ impl Session {
     }
 
     fn released(&mut self, now: Duration, immediate: bool) -> SessionAction {
+        self.link = None;
         match self.next() {
             Next::Stop => {
                 let result = self.error.take().map_or(Ok(()), Err);

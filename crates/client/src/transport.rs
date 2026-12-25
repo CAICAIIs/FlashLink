@@ -174,7 +174,7 @@ impl Request {
             let result = platform.status(&device, &channel).and_then(|status| {
                 self.check()?;
                 crate::pairing::verify_peer(&uuid, &status.uuid, status.paired)?;
-                player.ready(PlaybackRoute::Bridge)?;
+                player.ready(PlaybackRoute::Bridge, channel.link)?;
                 platform.play(&device, &channel, status.handle, player)
             });
             let result = player.close(result);
@@ -336,7 +336,12 @@ mod tests {
         use crate::session::{Event, Phase};
         let request = Request::default();
         let mut first = request.prepare().unwrap();
-        first.ready(PlaybackRoute::Direct).unwrap();
+        let link = Link {
+            path: Path::Address(crate::session::Route::Lan),
+            carrier: Carrier::Native,
+        };
+        first.ready(PlaybackRoute::Direct, link).unwrap();
+        assert_eq!(request.snapshot().link, Some(link));
         first.event(first.id(), Event::FirstFrame);
         first.event(first.id(), Event::NetworkError("lost".into()));
         assert!(matches!(first.stopped(None), Err(Failure::Interrupted(_))));
@@ -348,7 +353,8 @@ mod tests {
         let end = Some(request.started + deadline);
         assert_eq!(*request.deadline.lock().unwrap(), end);
         let mut next = request.prepare().unwrap();
-        next.ready(PlaybackRoute::Direct).unwrap();
+        assert_eq!(request.snapshot().link, None);
+        next.ready(PlaybackRoute::Direct, link).unwrap();
         next.event(next.id(), Event::Connected);
         assert_eq!(*request.deadline.lock().unwrap(), end);
         assert_eq!(

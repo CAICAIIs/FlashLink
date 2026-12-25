@@ -359,10 +359,12 @@ fn desktop_selection_never_replaces_another_running_app() {
 }
 
 #[test]
-fn cached_routes_prefer_the_current_link_then_last_success_and_keep_vpn_addresses() {
+fn cached_routes_prefer_the_current_link_and_keep_off_link_vpn_addresses_as_fallback() {
     for (previous, on_link, first, second, local_ms) in [
         (None, false, Route::Public, Route::Ip, 750),
-        (Some(Route::Lan), false, Route::Ip, Route::Public, 1200),
+        // A successful LAN address before a network change is now off-link.
+        (Some(Route::Lan), false, Route::Public, Route::Ip, 1200),
+        (Some(Route::Ip), false, Route::Public, Route::Ip, 1200),
         (Some(Route::Public), true, Route::Lan, Route::Public, 1200),
     ] {
         let fake = Fake {

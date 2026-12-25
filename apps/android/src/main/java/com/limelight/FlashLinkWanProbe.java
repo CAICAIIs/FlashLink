@@ -26,12 +26,9 @@ final class FlashLinkWanProbe {
     // A previous endpoint only ranks current candidates. Never resurrect a deleted override.
     static int addressPriority(String host, int port, boolean local, String previous, boolean manual) {
         boolean recent = (host + ":" + port).equals(previous);
-        if (local) return recent ? 0 : 1;
         java.net.Inet4Address v4 = FlashLinkHotspot.parseIpv4(host);
-        if (!manual && v4 != null && (v4.isSiteLocalAddress() || v4.isLinkLocalAddress())) {
-            return recent ? 5 : 6; // Still try routed subnets, including VPNs.
-        }
-        return recent ? 2 : manual ? 3 : 4;
+        boolean privateV4 = v4 != null && (v4.isSiteLocalAddress() || v4.isLinkLocalAddress());
+        return FlashLinkSession.addressPriority(local, recent, manual, privateV4);
     }
 
     // The HTTP client and control socket may wrap a failed TLS handshake in an IOException.
@@ -41,6 +38,50 @@ final class FlashLinkWanProbe {
                     || cause instanceof java.security.SignatureException) return true;
         }
         return false;
+    }
+
+    static boolean authorizationRejected(int status) {
+        return status == 401 || status == 403;
+    }
+
+    // Read the status before tearing down the tunnel: close() loses the peer's reason.
+    static int quicFailure(String stats) {
+        String state = FlashLinkQuicExperiment.safeStats(stats).split(" ", 2)[0];
+        switch (state) {
+            case "state=revoked": return FlashLinkSession.AUTH_REVOKED;
+            case "state=identity": return FlashLinkSession.IDENTITY_CHANGED;
+            case "state=ready": return 0;
+            case "state=network":
+            case "state=timeout": return FlashLinkSession.NETWORK_ERROR;
+            default: return FlashLinkSession.SETUP_ERROR;
+        }
+    }
+
+    // A paired host response is distinct from a coordinator or pairing-code rejection.
+    static void checkPairedHttp(int status) throws PeerRejected {
+        if (authorizationRejected(status)) throw new PeerRejected(FlashLinkSession.AUTH_REVOKED);
+    }
+
+    static int preparationKind(Throwable failure, boolean httpError, int tunnelFailure) {
+        if (identityFailure(failure)) return FlashLinkSession.IDENTITY_CHANGED;
+        if (failure instanceof PeerRejected) return ((PeerRejected) failure).kind;
+        if (tunnelFailure == FlashLinkSession.IDENTITY_CHANGED || tunnelFailure == FlashLinkSession.AUTH_REVOKED)
+            return tunnelFailure;
+        if (failure instanceof java.io.IOException && !httpError
+                && tunnelFailure != FlashLinkSession.SETUP_ERROR)
+            return FlashLinkSession.NETWORK_ERROR;
+        return FlashLinkSession.SETUP_ERROR;
+    }
+
+    static void checkQuicPeer(String status) throws PeerRejected {
+        int kind = quicFailure(status);
+        if (kind == FlashLinkSession.AUTH_REVOKED || kind == FlashLinkSession.IDENTITY_CHANGED)
+            throw new PeerRejected(kind);
+    }
+
+    static final class PeerRejected extends Exception {
+        final int kind;
+        PeerRejected(int kind) { this.kind = kind; }
     }
 
     static String pathFallback(boolean retryWithIce, FlashLinkTurn turn) {

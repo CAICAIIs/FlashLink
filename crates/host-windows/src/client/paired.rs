@@ -22,6 +22,12 @@ pub(super) fn label(path: NetworkPath) -> &'static str {
     }
 }
 
+pub(super) fn clear_link(session: &mut ClientSessionInfo) {
+    session.route = None;
+    session.actual_path = None;
+    session.transport = None;
+}
+
 pub(super) fn report(session: &mut ClientSessionInfo, link: Link) {
     session.route = Some(label(link.path).into());
     session.actual_path = Some(link.path.name().into());
@@ -55,9 +61,7 @@ impl session::Platform for SessionContext {
     fn load(&self, id: &str) -> Result<Option<Device<Saved>>, Failure> {
         self.update_session(|s| {
             s.host_id = Some(id.to_owned());
-            s.route = None;
-            s.actual_path = None;
-            s.transport = None;
+            clear_link(s);
             s.stage = "正在读取配对记录…".into();
         });
         let Some(host) = PairedHostStore::new(&self.client_dir)
@@ -97,6 +101,7 @@ impl session::Platform for SessionContext {
     fn recovering(&self) {
         self.update_session(|s| {
             s.phase = ClientSessionPhase::Connecting;
+            clear_link(s);
             s.stage = "网络中断，正在恢复连接…".into();
         });
     }
@@ -116,6 +121,7 @@ impl session::Platform for SessionContext {
     fn probe(&self, device: &Saved, probe: &Probe) -> Result<Status<Self::Peer>, Failure> {
         let route = label(NetworkPath::Address(probe.route));
         self.update_session(|s| {
+            clear_link(s);
             s.route = Some(route.into());
             s.stage = format!("正在尝试{route}（{}）…", probe.address);
         });
@@ -173,6 +179,18 @@ impl Saved {
 }
 
 impl SessionContext {
+    pub(super) fn verify_bridge<T>(
+        &self,
+        link: Link,
+        verify: impl FnOnce() -> Result<T, GameStreamError>,
+    ) -> Result<T, Failure> {
+        self.update_session(|s| {
+            report(s, link);
+            s.stage = format!("已建立{}，正在验证主机身份…", label(link.path));
+        });
+        verify().map_err(Failure::from)
+    }
+
     pub(super) fn session_failed(&self, error: Failure) {
         use FailureCategory::{
             AuthRevoked, ConnectionSetupFailed, PlayerFailed, StreamConnectionFailed,
@@ -180,6 +198,10 @@ impl SessionContext {
         let diagnostic = self.request.take_diagnostic();
         let (category, message) = match error {
             Failure::Cancelled => return,
+            Failure::PairingTimeout => (
+                FailureCategory::PairingFailed,
+                "配对已超时，请在两端重新发起连接。".into(),
+            ),
             Failure::RecoveryExpired => (
                 StreamConnectionFailed,
                 "未能及时恢复连接。请检查网络后重试。".into(),
@@ -225,6 +247,14 @@ impl Transport for SessionContext {
     type Handle = WanBridgeSession;
 
     fn open(&self, device: &Saved, options: Open) -> Result<Channel<Self::Handle>, Failure> {
+        self.update_session(|s| {
+            clear_link(s);
+            s.stage = if options.relay_only {
+                "正在通过个人中继连接…".into()
+            } else {
+                "正在通过信令服务器查找被控电脑…".into()
+            };
+        });
         let exe = self.resolve_bridge().map_err(Failure::Setup)?;
         let mut turn = self.turn_config().filter(|t| t.enabled);
         if options.relay_only {
@@ -233,16 +263,6 @@ impl Transport for SessionContext {
             })?;
             config.relay_only = true;
         }
-        self.update_session(|s| {
-            s.route = None;
-            s.actual_path = None;
-            s.transport = None;
-            s.stage = if options.relay_only {
-                "正在通过个人中继连接…".into()
-            } else {
-                "正在通过信令服务器查找被控电脑…".into()
-            };
-        });
         let bridge = wan_client::open_paired_session(
             &self.client_dir,
             &self.host_dir,
@@ -271,13 +291,11 @@ impl Transport for SessionContext {
     }
 
     fn status(&self, device: &Saved, channel: &Channel<Self::Handle>) -> Result<Status<Self::Peer>, Failure> {
-        self.update_session(|s| {
-            report(s, channel.link);
-            s.stage = format!("已建立{}，正在验证主机身份…", label(channel.link.path));
-        });
-        let info = device
-            .tunneled(&channel.handle, &self.request)
-            .server_info_https(Duration::from_secs(8))?;
+        let info = self.verify_bridge(channel.link, || {
+            device
+                .tunneled(&channel.handle, &self.request)
+                .server_info_https(Duration::from_secs(8))
+        })?;
         Ok(Status {
             uuid: info.unique_id.clone(),
             paired: info.paired,

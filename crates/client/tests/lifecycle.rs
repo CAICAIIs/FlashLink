@@ -230,3 +230,38 @@ fn public_fallback_cannot_restart_an_address_or_commit_twice() {
     assert_eq!(send(&mut s, 12, Stopped(None)), CloseChannel);
     assert_eq!(release(&mut s, 13), Finished(Ok(())));
 }
+
+#[test]
+fn snapshots_isolate_generations_and_never_copy_platform_error_text() {
+    use flashlink_client::lifecycle::{FailureKind, SessionPhase};
+    use flashlink_client::transport::{Carrier, Link, Path};
+
+    let mut s = Session::default();
+    let first = prepare(&mut s, 0, Connect);
+    let link = Link { path: Path::Relay, carrier: Carrier::QuicV2 };
+    assert_eq!(s.open(first, PlaybackRoute::Bridge, link, ms(1)), StartPlayer);
+    let initial = s.snapshot();
+    assert_eq!(initial.link, Some(link));
+    assert!(initial.can_cancel() && !initial.can_retry());
+    assert_eq!(send(&mut s, 2, Event::FirstFrame), CommitRoute);
+    disconnect(&mut s, 100, 850, 65_100);
+    let backoff = s.snapshot();
+    assert_eq!(backoff.phase, SessionPhase::Backoff);
+    assert_eq!(backoff.link, None);
+    assert_eq!(backoff.retry_at, Some(ms(850)));
+    assert!(!backoff.can_retry());
+    let next = prepare(&mut s, 850, RetryDue);
+    assert_eq!(s.open(first, PlaybackRoute::Bridge, link, ms(851)), Ignored);
+    assert_eq!(s.snapshot().id, next);
+    assert_eq!(s.snapshot().link, None);
+    let error = Failure::Setup("sensitive detail".into());
+    assert_eq!(send(&mut s, 852, PreparationFailed { error, alternative: None }), CloseChannel);
+    assert!(matches!(release(&mut s, 853), Finished(Err(Failure::Setup(_)))));
+    let done = s.snapshot();
+    assert_eq!(done.failure, Some(FailureKind::Setup));
+    assert!(!format!("{done:?}").contains("sensitive detail"));
+    assert!(done.can_retry() && !done.can_cancel());
+    prepare(&mut s, 854, Retry);
+    assert_eq!(s.snapshot().failure, None);
+    assert_eq!(s.snapshot().deadline, None);
+}

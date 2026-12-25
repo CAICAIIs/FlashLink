@@ -87,6 +87,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private Thread bridgeOutput;
     private volatile HttpsURLConnection activeHttp;
     private volatile boolean closed;
+    private String bridgePath;
     private String selectedRoute = "P2P 直连";
     // SessionCore admits one foreground player. Its bridge must outlive a stopped
     // connection Activity that Android may reclaim while the Game remains visible.
@@ -473,6 +474,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                         || policy.mayRelay(error, turn, closed, now, setupDeadline)) return null;
                 if ("ice_no_response".equals(error))
                     throw new Rejected("跨网直连无响应，请检查网络或配置个人 TURN。", null);
+                FlashLinkWanProbe.checkQuicPeer(status);
                 if (FlashLinkQuicExperiment.terminal(status))
                     throw new Rejected("QUIC 连接已拒绝。请核对配对身份、端点和电脑端授权。", null);
                 if (policy.automatic || policy.ice)
@@ -514,8 +516,13 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return usingQuic() && FlashLinkQuicExperiment.terminal(quicStats());
     }
 
+    int playbackFailure() {
+        int kind = usingQuic() ? FlashLinkWanProbe.quicFailure(quicStats()) : 0;
+        return kind == 0 && closed ? FlashLinkSession.NETWORK_ERROR : kind;
+    }
+
     boolean canStartPlayback() {
-        return !closed && (!usingQuic() || quicStats().startsWith("state=ready"));
+        return playbackFailure() == 0;
     }
 
     private static boolean supportsQuicDescriptions(JSONObject service, FlashLinkQuicDescription.Wire wire)
@@ -620,6 +627,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
             throw new Rejected("实际连接路径与此电脑的中继设置不符。请检查自建中继并重试。", null);
         }
         checkOpen();
+        bridgePath = selected;
         selectedRoute = FlashLinkWanProbe.routeLabel(selected);
         unusedRelay = turn != null && !turn.relayOnly && !"relay".equals(selected);
         progress.onRouteSelected(selected);
@@ -629,6 +637,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
         return new ComputerDetails.AddressTuple("127.0.0.1", base);
     }
 
+    String selectedPath() { return usingQuic() ? quicPath : bridgePath; }
     String selectedRoute() { return selectedRoute; }
     boolean hasUnusedRelay() { return unusedRelay; }
 

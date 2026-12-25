@@ -12,6 +12,8 @@ native-ice = ["flashlink-wan-tunnel/native-ice"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Also used by the host JVM session adapter in debug builds.
+jni = { version = "0.21.1", default-features = false }
 flashlink-wan-signaling = { path = "../wan-signaling" }
 flashlink-wan-tunnel = { path = "../wan-tunnel" }
 sha2 = "0.10.9"
@@ -23,5 +25,4 @@ rsa = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = { version = "0.21.1", default-features = false }
 serde_json = "1"

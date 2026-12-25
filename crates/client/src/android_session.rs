@@ -4,7 +4,10 @@ use crate::lifecycle::{
     Fallback, Next, PlaybackRoute, Session, SessionAction as Action, SessionEvent as Input,
     SessionPhase,
 };
-use crate::session::{Event, Failure};
+use crate::session::{Event, Failure, Phase, Route};
+use crate::transport::{Carrier, Link, Path};
+use jni::objects::{JClass, JString, JValue};
+use jni::JNIEnv;
 use crate::transport;
 use crate::CLIENT;
 use std::ffi::c_void;
@@ -108,22 +111,35 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_authorizing(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkSession_open(
-    _: *mut c_void,
-    _: *mut c_void,
+pub extern "system" fn Java_com_limelight_FlashLinkSession_openLink(
+    mut env: JNIEnv,
+    _: JClass,
     request: i64,
     attempt: i64,
     route: i32,
     now: i64,
+    selected: JString,
 ) -> i64 {
+    // Never infer a negotiated path from a display label or from retry policy.
+    let Ok(selected) = env.get_string(&selected) else {
+        return IGNORED;
+    };
+    let selected: String = selected.into();
+    let (route, path, carrier) = match (route, selected.as_str()) {
+        (1, "lan") => (PlaybackRoute::Direct, Path::Address(Route::Lan), Carrier::Native),
+        (2, "public") => (PlaybackRoute::Public, Path::Address(Route::Public), Carrier::Native),
+        (2, "ip") => (PlaybackRoute::Public, Path::Address(Route::Ip), Carrier::Native),
+        (3, "relay") => (PlaybackRoute::Bridge, Path::Relay, Carrier::BridgeV1),
+        (3, "direct") => (PlaybackRoute::Bridge, Path::IceDirect, Carrier::BridgeV1),
+        (3, "ipv4") => (PlaybackRoute::Bridge, Path::Ipv4, Carrier::BridgeV1),
+        (3, "ipv6") => (PlaybackRoute::Bridge, Path::Ipv6, Carrier::BridgeV1),
+        (3, "direct_udp") => (PlaybackRoute::Bridge, Path::DirectUdp, Carrier::QuicV2),
+        (3, "ice_direct") => (PlaybackRoute::Bridge, Path::IceDirect, Carrier::QuicV2),
+        (3, "personal_turn") => (PlaybackRoute::Bridge, Path::Relay, Carrier::QuicV2),
+        _ => return IGNORED,
+    };
     timed(request, attempt, now, |s, now| {
-        let route = match route {
-            1 => PlaybackRoute::Direct,
-            2 => PlaybackRoute::Public,
-            3 => PlaybackRoute::Bridge,
-            _ => return IGNORED,
-        };
-        match s.handle(s.id(), Input::Ready(route), now) {
+        match s.open(s.id(), route, Link { path, carrier }, now) {
             Action::StartPlayer => ACCEPTED,
             Action::CloseChannel => EXPIRED,
             _ => IGNORED,
@@ -132,19 +148,22 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_open(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkSession_setupFailed(
+pub extern "system" fn Java_com_limelight_FlashLinkSession_preparationFailed(
     _: *mut c_void,
     _: *mut c_void,
     request: i64,
     attempt: i64,
     now: i64,
-    network: u8,
+    kind: i32,
 ) -> i64 {
     timed(request, attempt, now, |s, now| {
-        let error = if network != 0 {
-            Failure::Transport(String::new())
-        } else {
-            Failure::Setup(String::new())
+        let error = match kind {
+            1 => Failure::Setup(String::new()),
+            2 => Failure::Transport(String::new()),
+            3 => Failure::Identity,
+            4 => Failure::Revoked,
+            5 if s.phase() == SessionPhase::Authorizing => Failure::PairingTimeout,
+            _ => return IGNORED,
         };
         let failed = Input::PreparationFailed {
             error,
@@ -196,9 +215,13 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_event(
     relay: u8,
 ) -> i64 {
     timed(request, attempt, now, |s, now| {
-        if kind == 6 && matches!(s.phase(), SessionPhase::Player(_)) {
+        // A late child timer cannot expire its parent's backoff after teardown.
+        if (kind == 6 && matches!(s.phase(), SessionPhase::Player(_)))
+            || (kind == 7 && matches!(s.phase(), SessionPhase::Backoff | SessionPhase::Preparing))
+        {
             return match s.handle(s.id(), Input::Expire, now) {
-                Action::StopPlayer => EXPIRED,
+                Action::StopPlayer | Action::CloseChannel
+                | Action::Finished(Err(Failure::RecoveryExpired)) => EXPIRED,
                 _ => IGNORED,
             };
         }
@@ -264,46 +287,67 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_finished(
     })
 }
 
+// Copy once while holding the seat lock. Never call the JVM under that lock.
 #[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkSession_deadline(
-    _: *mut c_void,
-    _: *mut c_void,
+pub extern "system" fn Java_com_limelight_FlashLinkSession_snapshot(
+    mut env: JNIEnv,
+    _: JClass,
     request: i64,
     attempt: i64,
-) -> i64 {
-    with_session(request, attempt, 0, |s| s.deadline().map_or(0, millis))
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkSession_retryIn(
-    _: *mut c_void,
-    _: *mut c_void,
-    request: i64,
-    attempt: i64,
-    now: i64,
-) -> i64 {
-    with_session(request, attempt, -1, |s| {
-        let Ok(now) = u64::try_from(now) else {
-            return -1;
-        };
-        let now = Duration::from_millis(now);
-        match (s.retry_at(), s.deadline()) {
-            (Some(at), Some(end)) if now < end => millis(at.saturating_sub(now)),
-            _ => -1,
-        }
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_limelight_FlashLinkSession_retryCount(
-    _: *mut c_void,
-    _: *mut c_void,
-    request: i64,
-    attempt: i64,
-) -> i32 {
-    with_session(request, attempt, 0, |s| {
-        i32::try_from(s.retry_count()).unwrap_or(i32::MAX)
-    })
+) -> jni::sys::jobject {
+    let Some(view) = with_session(request, attempt, None, |s| Some(s.snapshot())) else {
+        return std::ptr::null_mut();
+    };
+    let phase = match view.phase {
+        SessionPhase::Idle => "idle",
+        SessionPhase::Preparing => "preparing",
+        SessionPhase::Authorizing => "authorizing",
+        SessionPhase::Player(Phase::Starting) => "starting",
+        SessionPhase::Player(Phase::WaitingForFrame) => "waiting_for_frame",
+        SessionPhase::Player(Phase::Playing) => "playing",
+        SessionPhase::Player(Phase::Stopping) => "stopping",
+        SessionPhase::Releasing => "releasing",
+        SessionPhase::Switching(_) => "switching",
+        SessionPhase::Backoff => "backoff",
+        SessionPhase::Finished => "finished",
+    };
+    let (path, carrier) = view.link.map_or(("", ""), |link| {
+        (link.path.name(), link.carrier.name())
+    });
+    use crate::lifecycle::FailureKind;
+    let failure = match view.failure {
+        None => "",
+        Some(FailureKind::Cancelled) => "cancelled",
+        Some(FailureKind::Expired) => "expired",
+        Some(FailureKind::PairingTimeout) => "pairing_timeout",
+        Some(FailureKind::Player) => "player",
+        Some(FailureKind::Network) => "network",
+        Some(FailureKind::Revoked) => "revoked",
+        Some(FailureKind::Identity) => "identity",
+        Some(_) => "setup",
+    };
+    let result = (|| -> jni::errors::Result<_> {
+        let phase = env.new_string(phase)?;
+        let path = env.new_string(path)?;
+        let carrier = env.new_string(carrier)?;
+        let failure = env.new_string(failure)?;
+        env.new_object(
+            "com/limelight/FlashLinkSession$Snapshot",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JIJZZ)V",
+            &[
+                JValue::Object(&phase),
+                JValue::Object(&path),
+                JValue::Object(&carrier),
+                JValue::Object(&failure),
+                JValue::Long(view.deadline.map_or(0, millis)),
+                JValue::Int(i32::try_from(view.retry_count).unwrap_or(i32::MAX)),
+                JValue::Long(view.retry_at.map_or(-1, millis)),
+                JValue::Bool(view.can_retry().into()),
+                JValue::Bool(view.can_cancel().into()),
+            ],
+        )
+    })();
+    result.map_or(std::ptr::null_mut(), |snapshot| snapshot.into_raw())
 }
 
 #[no_mangle]
@@ -318,6 +362,18 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_peerStatus(
         Err(Failure::Revoked) => 2,
         Err(_) => 0,
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_addressPriority(
+    _: *mut c_void,
+    _: *mut c_void,
+    local: u8,
+    recent: u8,
+    manual: u8,
+    private: u8,
+) -> i32 {
+    crate::session::address_priority(local != 0, recent != 0, manual != 0, private != 0).into()
 }
 
 #[no_mangle]
