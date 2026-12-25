@@ -355,6 +355,16 @@ void main() {
     expect(snap.client?.discovered.single.name, 'Home-PC');
     expect(snap.client?.paired.single.lastRoute, '跨网 P2P 直连');
     expect(snap.client?.session.failureCategory, FailureCategory.directConnectFailed);
+    expect(snap.client?.session.actualPath, isNull);
+    expect(snap.client?.session.transport, isNull);
+
+    final relayed = ClientSessionInfo.fromJson(<String, Object?>{
+      'phase': 'streaming',
+      'actual_path': 'personal_turn',
+      'transport': 'quic-v2',
+    });
+    expect(relayed.actualPath, 'personal_turn');
+    expect(relayed.transport, 'quic-v2');
 
     expect(HostCommand.setHostEnabled(false).encode(),
         '{"type":"set_host_enabled","enabled":false}\n');

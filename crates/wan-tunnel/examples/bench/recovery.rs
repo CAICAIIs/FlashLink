@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Attribute delayed and reordered traffic to its source sequence. The
 //! schedule is integral seconds, matching the video burst plan's period.
-use super::{percentile, video, Args, FPS};
+use super::{percentile, probes::Reply, video, Args, FPS};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -32,15 +32,33 @@ struct Probes {
     sent: usize,
     received: usize,
     p95_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deadlines: Option<Deadlines>,
 }
 
-fn probes(samples: &[Option<f64>]) -> Probes {
-    let mut rtts: Vec<_> = samples.iter().flatten().copied().collect();
+#[derive(Serialize)]
+struct Deadlines {
+    replies_within_100ms: usize,
+    longest_miss_run: usize,
+}
+
+fn probes(samples: &[Option<Reply>], diagnostics: bool) -> Probes {
+    let mut rtts: Vec<_> = samples.iter().flatten().map(|r| r.rtt_ms).collect();
     rtts.sort_by(f64::total_cmp);
     Probes {
         sent: samples.len(),
         received: rtts.len(),
         p95_ms: percentile(&rtts, 0.95),
+        deadlines: diagnostics.then(|| {
+            // Source order matters. A delayed sender can have an excellent RTT
+            // and still miss a playback deadline. A missing reply misses too.
+            let timely =
+                |r: &Option<Reply>| r.is_some_and(|v| v.elapsed <= Duration::from_millis(100));
+            Deadlines {
+                replies_within_100ms: samples.iter().filter(|r| timely(r)).count(),
+                longest_miss_run: samples.split(timely).map(<[_]>::len).max().unwrap_or(0),
+            }
+        }),
     }
 }
 
@@ -49,8 +67,8 @@ pub(super) fn measure(
     dip: u64,
     generated: &[Instant],
     arrivals: &[Option<Instant>],
-    control: &[Option<f64>],
-    audio: &[Option<f64>],
+    control: &[Option<Reply>],
+    audio: &[Option<Reply>],
 ) -> Report {
     let plan = video::Plan::new(args.packets_per_frame(), args.burst_factor);
     let deadline = Duration::from_millis(args.frame_deadline_ms);
@@ -66,8 +84,8 @@ pub(super) fn measure(
             video_expected_packets: packets.len(),
             video_received_packets: packets.iter().flatten().count(),
             video: plan.measure(&generated[range(FPS as usize)], packets, deadline),
-            control: probes(&control[range(50)]),
-            audio: probes(&audio[range(50)]),
+            control: probes(&control[range(50)], args.probe_diagnostics),
+            audio: probes(&audio[range(50)], args.probe_diagnostics),
         }
     };
     Report {
@@ -80,10 +98,18 @@ pub(super) fn measure(
 
 #[test]
 fn probe_percentiles_exclude_missing_replies_but_delivery_includes_them() {
-    let result = probes(&[Some(100.0), None, Some(5.0)]);
+    let ms = Duration::from_millis(1);
+    let reply = Reply::new(0, Duration::ZERO, 100 * ms);
+    let delayed = Reply::new(2, 180 * ms, 185 * ms);
+    let samples = [Some(reply), None, Some(delayed)];
+    let result = probes(&samples, true);
     assert_eq!((result.sent, result.received), (3, 2));
     assert_eq!(result.p95_ms, Some(100.0));
-    assert_eq!(probes(&[None]).p95_ms, None);
+    let deadlines = result.deadlines.unwrap();
+    assert_eq!(deadlines.replies_within_100ms, 1);
+    assert_eq!(deadlines.longest_miss_run, 2);
+    assert_eq!(probes(&[None], true).p95_ms, None);
+    assert!(probes(&samples, false).deadlines.is_none());
 }
 
 #[test]
@@ -115,9 +141,10 @@ fn late_arrivals_remain_in_their_original_phase_and_losses_are_counted() {
     received[2 * packets] = Some(origin);
     received[5 * packets] = Some(origin);
     let mut samples = vec![None; 6 * 50];
-    samples[99] = Some(350.0);
-    samples[199] = Some(150.0);
-    samples[250] = Some(30.0);
+    for (seq, ms) in [(99, 350), (199, 150), (250, 30)] {
+        let sent = super::probes::scheduled(seq);
+        samples[seq as usize] = Some(Reply::new(seq, sent, sent + Duration::from_millis(ms)));
+    }
     let result = measure(&args, 28_000, &generated, &received, &samples, &samples);
     assert_eq!(result.before.video_received_packets, 1);
     assert_eq!(result.before.control.p95_ms, Some(350.0));

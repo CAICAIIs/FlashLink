@@ -32,7 +32,13 @@ pub(super) async fn run(
     // publishes first, so it is the fixed destination of the bidirectional proxy.
     let proxy = if let Some(profile) = profile {
         let dest = (Ipv4Addr::LOCALHOST, host_port(&offer)?).into();
-        Some(UdpImpairmentProxy::start(dest, profile).await?)
+        // Arm the same clock as QUIC when run_workload sends its first frame.
+        // SDP exchange and ICE checks must not consume the pre-dip phase.
+        Some(if args.dip_kbps.is_some() {
+            UdpImpairmentProxy::start_with_dip(dest, profile, args.dip.clone()).await?
+        } else {
+            UdpImpairmentProxy::start(dest, profile).await?
+        })
     } else {
         None
     };

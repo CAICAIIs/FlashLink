@@ -669,6 +669,68 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('live QUIC diagnostics update and copy only the displayed metrics',
+      (tester) async {
+    Snapshot live(String? transport, String path, String metrics) =>
+        sampleSnapshot(
+          client: ClientSnapshot.fromJson({
+            'session': {
+              'phase': 'streaming',
+              'actual_path': path,
+              'transport': transport,
+              'diagnostic': 'transport=quic-v2 path=ice_direct $metrics '
+                  'turn=192.168.0.1 password=secret video_drop=3junk',
+            },
+          }),
+        );
+
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      live('quic-v2', 'ice_direct', 'family=ipv4 rtt_us=12345 lost=2'),
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('nav-connect')));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('复制诊断信息'), findsNothing);
+    await tester.tap(find.text('连接诊断'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('QUIC v2 · ICE 直连 · IPv4'), findsOneWidget);
+    expect(find.textContaining('12.3 ms'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+
+    bridge.emit(SnapshotMessage(
+      snapshot: live('quic-v2', 'personal_turn',
+          'family=ipv6 mtu=1280 rtt_us=45 lost=0 control_wait_us=1500 '
+          'control_drop=0 audio_drop=2'),
+    ));
+    await tester.pumpAndSettle();
+    const summary = 'QUIC v2 · 个人中继 · IPv6 · MTU 1280\n'
+        '往返延迟（RTT）<0.1 ms · 累计丢包 0 个\n'
+        '控制包最长排队 1.5 ms\n'
+        '本地丢弃（包）控制 0 · 音频 2';
+    expect(find.text(summary), findsOneWidget);
+    expect(find.textContaining('12.3 ms'), findsNothing);
+    String? copied;
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    await tester.tap(find.byTooltip('复制诊断信息'));
+    await tester.pump();
+    expect(copied, summary);
+
+    for (final transport in ['bridge-v1', null]) {
+      bridge.emit(SnapshotMessage(
+        snapshot: live(transport, 'ice_direct', 'rtt_us=5 lost=1'),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('连接诊断'), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('failed WAN pairing opens a fresh code entry and offers relay settings',
       (tester) async {
     final (_, bridge) = await _pumpConnected(tester, sampleSnapshot(

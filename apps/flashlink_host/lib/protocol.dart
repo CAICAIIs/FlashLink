@@ -463,6 +463,8 @@ class ClientSessionInfo {
     this.hostId,
     this.hostName,
     this.route,
+    this.actualPath,
+    this.transport,
     this.stage = '',
     this.pairingCode,
     this.failureCategory = FailureCategory.none,
@@ -480,6 +482,11 @@ class ClientSessionInfo {
       hostName:
           _string(map['host_name']).isEmpty ? null : _string(map['host_name']),
       route: _string(map['route']).isEmpty ? null : _string(map['route']),
+      actualPath: _string(map['actual_path']).isEmpty
+          ? null
+          : _string(map['actual_path']),
+      transport:
+          _string(map['transport']).isEmpty ? null : _string(map['transport']),
       stage: _string(map['stage']),
       pairingCode: _string(map['pairing_code']).isEmpty
           ? null
@@ -500,6 +507,8 @@ class ClientSessionInfo {
   final String? hostId;
   final String? hostName;
   final String? route;
+  final String? actualPath;
+  final String? transport;
   final String stage;
   final String? pairingCode;
   final FailureCategory failureCategory;

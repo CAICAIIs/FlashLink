@@ -212,7 +212,10 @@ final class FlashLinkQuicExperiment {
 
     static String safeMetrics(String raw) {
         return raw != null && raw.matches("family=ipv[46] mtu=[0-9]{1,20} datagram=[0-9]{1,20}"
-                + " rtt_us=[0-9]{1,20} lost=[0-9]{1,20} control_drop=[0-9]{1,20} audio_drop=[0-9]{1,20}")
+                + " rtt_us=[0-9]{1,20} lost=[0-9]{1,20} control_drop=[0-9]{1,20} audio_drop=[0-9]{1,20}"
+                + "( control_peak=[0-9]{1,20} audio_peak=[0-9]{1,20} video_peak=[0-9]{1,20}"
+                + " control_wait_us=[0-9]{1,20} audio_wait_us=[0-9]{1,20} video_wait_us=[0-9]{1,20}"
+                + " video_drop=[0-9]{1,20})?")
                 ? raw : "";
     }
 

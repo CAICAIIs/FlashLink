@@ -42,8 +42,10 @@ impl PairedTunnel {
                 tunnel.path_metrics().unwrap_or_default()
             ),
         };
-        let frame = self.first_frame.get().map_or("", String::as_str);
-        format!("{} {trace} {frame}", self.selection).trim_end().to_owned()
+        match self.first_frame.get() {
+            Some(frame) => format!("{} {trace} {frame}", self.selection),
+            None => format!("{} {trace}", self.selection),
+        }
     }
 
     // A player or loopback HTTPS failure may be a consequence of a terminal

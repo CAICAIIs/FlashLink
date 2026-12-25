@@ -479,6 +479,18 @@ async fn udp_routes_preserve_boundaries_and_prioritize_control_under_video_burst
 
     let tel = host.telemetry();
     assert!(tel.quic.as_ref().unwrap().max_datagram_size >= 1151);
+    for peer in [tel, client.telemetry()] {
+        for queue in [&peer.control, &peer.audio] {
+            assert!(queue.peak_queued_packets > 0);
+            assert!(queue.max_queue_wait_us > 0);
+        }
+        let metrics = peer.path_metrics(peer.quic.as_ref().unwrap());
+        assert!(metrics.contains(&format!(
+            " control_wait_us={} ",
+            peer.control.max_queue_wait_us
+        )));
+        assert!(metrics.contains(&format!(" audio_wait_us={} ", peer.audio.max_queue_wait_us)));
+    }
 
     client.shutdown().await;
     host.shutdown().await;

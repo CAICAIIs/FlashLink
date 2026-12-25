@@ -59,6 +59,7 @@ pub enum ClientAction {
 
 #[derive(Serialize)]
 struct PlayerLaunchPayload {
+    watch_direct: bool,
     address: String,
     rtsp_url: String,
     port_offset: i32,
@@ -86,6 +87,35 @@ struct PlayerEvent {
     event: String,
     #[serde(default)]
     message: String,
+}
+
+// A player can report impairment, never choose a route. Only an admitted
+// direct QUIC room with an unused personal TURN backup may request a switch.
+fn watch_direct<T>(channel: Option<&Channel<T>>) -> bool {
+    channel.is_some_and(|c| {
+        c.unused_relay && c.link.path == NetworkPath::IceDirect && c.link.carrier == Carrier::QuicV2
+    })
+}
+
+#[derive(Default)]
+struct Degradation {
+    requested: Option<Instant>,
+    stopped: bool,
+}
+
+impl Degradation {
+    fn observe(&mut self, event: &str, watching: bool, presented: bool) {
+        match event {
+            "direct_degraded" if watching && presented && !self.stopped => {
+                self.requested.get_or_insert_with(Instant::now);
+            }
+            "network_error" | "error" | "user_closed" | "closed" => {
+                self.stopped = true;
+                self.requested = None;
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct ClientManager {
@@ -450,7 +480,7 @@ impl ConnectionPlan {
 struct SessionContext {
     // Owned by the session thread. A retry does not restart the outage clock.
     connection_started: std::cell::Cell<Instant>,
-    interrupted: std::cell::Cell<Option<(Instant, Link)>>,
+    interrupted: std::cell::Cell<Option<(Instant, &'static str)>>,
     stream_sizes: Option<ClientStreamSizes>,
     state: Arc<Mutex<ClientInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
@@ -756,10 +786,11 @@ impl SessionContext {
         player_exe: &Path,
         record: &PairedHost,
         connect_host: &str,
-        tunnel: Option<&wan_client::PairedTunnel>,
+        channel: Option<&Channel<wan_client::PairedTunnel>>,
         link: Link,
         player: &mut Playback<'_>,
     ) -> Result<(), Failure> {
+        let tunnel = channel.map(|c| &c.handle);
         let port_offset = tunnel.map_or(0, |t| t.port_offset);
         self.request.check()?;
         self.update_session(|s| s.stage = "正在获取可用的桌面…".into());
@@ -807,6 +838,7 @@ impl SessionContext {
             .map(|g| g.appearance.clone())
             .unwrap_or_else(|_| ("pink".to_owned(), false));
         let payload = PlayerLaunchPayload {
+            watch_direct: watch_direct(channel),
             address: connect_host.to_owned(),
             rtsp_url: launch.rtsp_session_url,
             port_offset,
@@ -896,8 +928,10 @@ impl SessionContext {
 
         let attempt = player.id();
         let presented = std::cell::Cell::new(false);
+        let mut degradation = Degradation::default();
         let mut handle_event = |ev: PlayerEvent| {
             use session::{Event, Phase};
+            degradation.observe(&ev.event, payload.watch_direct, presented.get());
             let event = match ev.event.as_str() {
                 "connected" => Event::Connected,
                 "network_error" => Event::NetworkError(ev.message),
@@ -944,6 +978,7 @@ impl SessionContext {
         let mut network_deadline = None;
         let mut network_timeout = false;
         let mut tunnel_failure = None;
+        let mut last_sample = Instant::now();
         loop {
             if self.cancelled() {
                 let _ = child.kill();
@@ -966,6 +1001,21 @@ impl SessionContext {
                 network_timeout = true;
                 let _ = child.kill();
                 break;
+            }
+            // Keep one current sample in the existing status card. The player
+            // loop owns the room, so no background timer can outlive it.
+            if presented.get() && link.carrier == Carrier::QuicV2
+                && last_sample.elapsed() >= Duration::from_secs(15)
+            {
+                last_sample = Instant::now();
+                if let Some(tunnel) = tunnel {
+                    let report = tunnel.diagnostic_summary();
+                    self.update_session(|s| {
+                        if s.phase == ClientSessionPhase::Streaming {
+                            s.diagnostic = Some(report);
+                        }
+                    });
+                }
             }
             match child.try_wait() {
                 Ok(Some(_status)) => break,
@@ -1009,6 +1059,15 @@ impl SessionContext {
             // Killing the child because of a lost tunnel is not a decoder error.
             return Err(error);
         }
+        // Wait for the child and all pending terminal events, including a
+        // concurrent revocation, before entering the normal recovery driver.
+        if let (None, Some(at)) = (&exit_error, degradation.requested) {
+            self.request.check()?;
+            let lost = session::Event::NetworkError("直连持续丢帧".into());
+            if player.event(attempt, lost) == Some(session::Phase::Stopping) {
+                self.interrupted.set(Some((at, "direct_degraded")));
+            }
+        }
         player.stopped(exit_error)?;
         self.update_session(|s| *s = ClientSessionInfo::default());
         Ok(())
@@ -1016,7 +1075,8 @@ impl SessionContext {
 
     fn mark_interruption(&self, link: Link) {
         if self.interrupted.get().is_none() {
-            self.interrupted.set(Some((Instant::now(), link)));
+            let reason = if link.path == NetworkPath::Relay { "relay_reconnect" } else { "direct_lost" };
+            self.interrupted.set(Some((Instant::now(), reason)));
         }
     }
 }
@@ -1133,6 +1193,38 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn only_presented_direct_quic_with_a_backup_can_report_degradation() {
+        let mut channel = Channel {
+            handle: (),
+            link: Link { path: NetworkPath::IceDirect, carrier: Carrier::QuicV2 },
+            unused_relay: true,
+        };
+        assert!(watch_direct(Some(&channel)));
+        assert!(!watch_direct::<()>(None));
+        channel.unused_relay = false;
+        assert!(!watch_direct(Some(&channel)));
+        channel.unused_relay = true;
+        channel.link.carrier = Carrier::BridgeV1;
+        assert!(!watch_direct(Some(&channel)));
+        channel.link.carrier = Carrier::QuicV2;
+        for path in [NetworkPath::Relay, NetworkPath::DirectUdp, NetworkPath::Unknown] {
+            channel.link.path = path;
+            assert!(!watch_direct(Some(&channel)));
+        }
+        for terminal in ["user_closed", "closed", "error", "network_error"] {
+            let mut evidence = Degradation::default();
+            evidence.observe("direct_degraded", false, true);
+            evidence.observe("direct_degraded", true, false);
+            assert!(evidence.requested.is_none());
+            evidence.observe("direct_degraded", true, true);
+            assert!(evidence.requested.is_some());
+            evidence.observe(terminal, true, true);
+            evidence.observe("direct_degraded", true, true);
+            assert!(evidence.requested.is_none());
+        }
+    }
 
     #[test]
     fn released_relay_is_absent_from_a_failed_windows_snapshot() {

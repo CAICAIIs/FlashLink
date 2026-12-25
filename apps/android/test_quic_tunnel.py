@@ -20,6 +20,8 @@ Use --legacy-service with wan_bridge and a pre-QUIC coordinator binary to
 check the default on a dual-capable host behind an old self-hosted service.
 For --live-heartbeats use an API 29+ emulator and a pre-ALPN QUIC host.
 Compare the same 21 paired TLS heartbeat requests over a fixed QUIC route.
+Add --check-live to --ice, --compare-turn or --compare-mixed on API 29+
+to verify the persistent stream in the final QUIC room, including after recovery.
 For --compare-mixed give the same three arguments as --compare-turn. Compare
 direct routes with an optional TURN, then drop ICE checks and interrupt a
 live tunnel. The quality trigger is injected separately at the recovery API.
@@ -213,6 +215,8 @@ def silent_answer(fixture, service, sink, base):
 
 
 def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
+    if args.check_live and args.ice:
+        live = "persistent"
     spec = importlib.util.spec_from_file_location("wire", "tools/wan-probe/server/test_paired_transport.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
@@ -317,7 +321,7 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                         command.extend(["-e", "autoRoute", "1"])
                     if args.compat_mode and mode == "legacy":
                         command.extend(["-e", "compatMode", "1"])
-                    if live and mode == "direct":
+                    if live and expected == "revoked":
                         command.extend(["-e", "live", live])
                     command.append(component)
                     with process(command) as (probe, lines):
@@ -398,16 +402,27 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                 if args.mixed == "direct_degraded":
                     if "bridge_ready path=ice_direct transport=quic-v2" not in trace or len(stats) != 2:
                         raise AssertionError("missing original direct session")
-                    stats.remove(expected.replace("tcp_streams=3", "tcp_streams=2"))
+                    # The first room carried only the two TCP echo sockets.
+                    stats.remove(expected.replace(f"tcp_streams={streams}", "tcp_streams=2"))
                 if (f"path={path} transport=quic-v2 fallback=none" not in trace or stats != [expected]
                         or "transport=bridge-v1" in trace):
                     raise AssertionError("Host did not report the expected QUIC path and counters exclusively")
                 print("host", stats[0], flush=True)
                 if args.auto_route:
+                    # After a quality handoff both rooms use the same host
+                    # process. Read telemetry only from the final signed path.
+                    matching = {line.split(" id=")[1].split()[0] for line in trace.splitlines()
+                                if f"event=bridge_ready path={path} transport=quic-v2" in line}
+                    if len(matching) != 1:
+                        raise AssertionError("missing or ambiguous final room")
+                    prefix = f" id={matching.pop()} event="
+                    final_trace = "\n".join(line for line in trace.splitlines() if prefix in line)
                     metrics = re.search(r"quic_metrics family=ipv[46] mtu=([0-9]+) datagram=([0-9]+) "
                                         r"rtt_us=[0-9]+ lost=[0-9]+ control_drop=0 audio_drop=0 "
-                                        r"control_peak=[0-9]+ audio_peak=[0-9]+ video_peak=[0-9]+ video_wait_us=[0-9]+ "
-                                        r"video_full=0 video_expired=0 video_oversize=0 video_congestion=0$", trace, re.M)
+                                        r"control_peak=[0-9]+ audio_peak=[0-9]+ video_peak=[0-9]+ "
+                                        r"(?:control_wait_us=[0-9]+ audio_wait_us=[0-9]+ video_wait_us=[0-9]+ video_drop=0 "
+                                        r"|video_wait_us=[0-9]+ )"
+                                        r"video_full=0 video_expired=0 video_oversize=0 video_congestion=0$", final_trace, re.M)
                     if not metrics or int(metrics[1]) < 1200 or int(metrics[2]) < 1101:
                         raise AssertionError("missing or invalid host QUIC metrics")
                     print("host", metrics[0], flush=True)
@@ -496,6 +511,8 @@ def main():
     parser.add_argument("host", type=Path)
     parser.add_argument("--auto-route", action="store_true",
                         help="use the paired automatic setting with signed ICE or a legacy bridge")
+    parser.add_argument("--check-live", action="store_true",
+                        help="check persistent heartbeats in the final ICE or personal TURN room")
     parser.add_argument("--compat-mode", action="store_true",
                         help="use explicit compatibility mode on a dual-capable host with --legacy-bridge or --compare-ice")
     bridge = parser.add_mutually_exclusive_group()
@@ -523,6 +540,8 @@ def main():
                         help="run one --compare-wait pair per extra delay after registration, skip mixed versions")
     args = parser.parse_args()
     args.mixed = None
+    if args.check_live and not (args.ice or args.compare_turn or args.compare_mixed):
+        parser.error("--check-live requires --ice, --compare-turn or --compare-mixed")
     if args.compat_mode and (args.auto_route or not (args.legacy_bridge or args.compare_ice)):
         parser.error("--compat-mode requires --legacy-bridge or --compare-ice without --auto-route")
     if args.auto_route and not (args.ice or args.legacy_bridge or args.compare_ice or args.compare_turn or args.compare_mixed):

@@ -102,7 +102,13 @@ public final class FlashLinkAudioControlTest {
     private static void persistentHeartbeats() throws IOException {
         class Wire extends FlashLinkAudioControl.LiveWire {
             String negotiated = ALPN, response = "READY OK";
-            int opens, sends, rejections;
+            int opens, sends, rejections, acknowledgements, setups;
+            void acknowledged(boolean persistent, long setupUs, long rttUs) {
+                assert owner && open && isPersistent() == persistent;
+                assert rttUs >= 0 && setupUs >= -1;
+                acknowledgements++;
+                if (setupUs >= 0) setups++;
+            }
             void rejected() { rejections++; }
             boolean owner = true, open;
             boolean active() { return owner; }
@@ -135,6 +141,7 @@ public final class FlashLinkAudioControlTest {
             wire.response = "RESTRICTED AUDIO_ROUTE_IN_USE";
             assert live.send(wire, "FLASHLINK_STREAM/2 4 7 live controller mute 50 0") == Reply.AUDIO_ROUTE_IN_USE;
             assert live.restricted && wire.isPersistent() && wire.opens == 1 && wire.sends == 2;
+            assert wire.acknowledgements == 2 && wire.setups == 1;
             wire.response = null;
             wire.rejects(beat);
             assert wire.sends == 3 && wire.opens == 1 && !wire.isClosed() && wire.rejections == 0;
@@ -149,11 +156,13 @@ public final class FlashLinkAudioControlTest {
         }
         wire.rejects(beat);
         assert wire.opens == 3 && wire.rejections == 1;
+        assert wire.acknowledgements == 3 && wire.setups == 2;
 
         Wire refused = new Wire();
         refused.response = "NO";
         refused.rejects(beat);
         assert refused.isClosed() && refused.sends == 1 && refused.rejections == 1;
+        assert refused.acknowledgements == 0;
 
         for (String invalid : new String[]{"FLASHLINK_PRIVACY/1 query", "FLASHLINK_STREAM/2 4 8 live both sync 35 1",
                 "FLASHLINK_STREAM/3 4 9 end both sync 35 1", beat + "\n" + beat}) {
@@ -185,6 +194,7 @@ public final class FlashLinkAudioControlTest {
             }
             replaced.rejects(beat);
             assert replaced.sends == 1 && replaced.opens == 1;
+            assert replaced.acknowledgements == 0;
         }
         for (String protocol : new String[]{"unexpected", null}) {
             Wire channel = new Wire();
@@ -201,9 +211,18 @@ public final class FlashLinkAudioControlTest {
         FlashLinkAudioControl.LiveHeartbeat legacy = new FlashLinkAudioControl.LiveHeartbeat();
         assert legacy.send(old, "FLASHLINK_STREAM/1") == Reply.NO;
         assert old.opens == 1 && old.sends == 1 && !old.open;
+        assert old.acknowledgements == 1 && old.setups == 1;
         old.response = "OK";
         assert legacy.send(old, "FLASHLINK_STREAM/1") == Reply.OK;
         assert old.opens == 2 && old.sends == 2 && !old.open;
+        assert old.acknowledgements == 2 && old.setups == 2;
+        old.response = "bad-reply";
+        try {
+            legacy.send(old, "FLASHLINK_STREAM/1");
+            throw new AssertionError("accepted malformed legacy reply");
+        } catch (IOException expected) {
+            assert old.acknowledgements == 2 && old.setups == 2 && !old.open;
+        }
     }
 
     public static void main(String[] args) throws IOException {

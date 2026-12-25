@@ -221,6 +221,7 @@ bool D3D11VideoRenderer::initialize(HWND hwnd, int video_format, int width, int 
             std::lock_guard<std::mutex> s_lock(stats_mutex_);
             stats_window_start_ = std::chrono::steady_clock::now();
             stats_frames_in_window_ = 0;
+            presented_frames_ = 0;
             stats_bytes_in_window_ = 0;
             last_rendered_fps_ = 0;
             last_bitrate_kbps_ = 0;
@@ -474,6 +475,7 @@ void D3D11VideoRenderer::record_rendered_frame_locked() {
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> s_lock(stats_mutex_);
     ++stats_frames_in_window_;
+    ++presented_frames_;
     last_frame_at_ = now;
     const auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - stats_window_start_).count();
@@ -495,6 +497,7 @@ VideoStats D3D11VideoRenderer::stats() const {
             ? 9999LL
             : std::chrono::duration_cast<std::chrono::milliseconds>(now - last_frame_at_).count();
         out.rendered_fps = (idle_ms > 2000) ? 0 : last_rendered_fps_;
+        out.presented_frames = presented_frames_;
         out.bitrate_kbps = (idle_ms > 2000) ? 0 : last_bitrate_kbps_;
     }
     const SIZE content = content_size_.load();

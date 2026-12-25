@@ -102,7 +102,11 @@ impl session::Platform for SessionContext {
         self.update_session(|s| {
             s.phase = ClientSessionPhase::Connecting;
             clear_link(s);
-            s.stage = "网络中断，正在恢复连接…".into();
+            s.stage = if matches!(self.interrupted.get(), Some((_, "direct_degraded"))) {
+                "直连持续丢帧，正在切换到个人中继…".into()
+            } else {
+                "网络中断，正在恢复连接…".into()
+            };
         });
     }
 
@@ -277,11 +281,7 @@ impl Transport for SessionContext {
             },
             || self.resolve_bridge(),
         )?;
-        if let Some((since, previous)) = self.interrupted.get() {
-            let reason = match previous.path {
-                NetworkPath::Relay => "relay_reconnect",
-                _ => "direct_lost",
-            };
+        if let Some((since, reason)) = self.interrupted.get() {
             channel.handle.selection.push_str(&format!(
                 " recovery_reason={reason} recovery_tunnel_ms={}", since.elapsed().as_millis()
             ));
@@ -321,7 +321,7 @@ impl Transport for SessionContext {
             &device.player,
             &device.host,
             "127.0.0.1",
-            Some(&channel.handle),
+            Some(channel),
             channel.link,
             player,
         );

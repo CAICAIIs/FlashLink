@@ -412,10 +412,8 @@ impl Bridge {
             trace.record(&stats(&snapshot));
             if let Some(path) = &final_path {
                 trace.record(&format!(
-                    "quic_metrics {} control_peak={} audio_peak={} video_peak={} video_wait_us={} video_full={} video_expired={} video_oversize={} video_congestion={}",
+                    "quic_metrics {} video_full={} video_expired={} video_oversize={} video_congestion={}",
                     snapshot.path_metrics(path),
-                    snapshot.control.peak_queued_packets, snapshot.audio.peak_queued_packets,
-                    snapshot.video.peak_queued_packets, snapshot.video.max_queue_wait_us,
                     snapshot.video.dropped_queue_full, snapshot.video.dropped_expired,
                     snapshot.video.dropped_oversize, snapshot.video.dropped_congestion,
                 ));

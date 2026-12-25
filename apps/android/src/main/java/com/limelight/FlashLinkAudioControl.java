@@ -26,6 +26,7 @@ final class FlashLinkAudioControl {
         abstract boolean active();
         abstract String open(boolean offer) throws IOException;
         abstract String report(String message) throws IOException;
+        abstract void acknowledged(boolean persistent, long setupUs, long rttUs);
         abstract void disconnect();
         abstract void rejected();
 
@@ -37,8 +38,11 @@ final class FlashLinkAudioControl {
             boolean keep = false;
             try {
                 if (isClosed() || !active()) throw new IOException("Inactive QUIC room");
+                long setupUs = -1;
                 if (!connected) {
+                    long start = System.nanoTime();
                     String protocol = open(state != State.LEGACY);
+                    setupUs = (System.nanoTime() - start) / 1000;
                     if (ALPN.equals(protocol) && state != State.LEGACY) state = State.PERSISTENT;
                     else if ((protocol == null || protocol.isEmpty()) && state != State.PERSISTENT) state = State.LEGACY;
                     else throw new SSLHandshakeException("Unexpected heartbeat protocol");
@@ -49,15 +53,25 @@ final class FlashLinkAudioControl {
                 boolean legacy = state == State.LEGACY && (message.equals("FLASHLINK_STREAM/1")
                         || message.matches("FLASHLINK_STREAM/2" + SAMPLE));
                 if (!modern && !legacy) throw new IOException("Expected live heartbeat");
+                long start = System.nanoTime();
                 String line = report(message);
+                long rttUs = (System.nanoTime() - start) / 1000;
                 // The room may have been replaced while waiting for a one-shot or persistent reply.
                 if (!active()) throw new IOException("QUIC room ended during heartbeat");
-                if (state == State.LEGACY) return line;
-                if (!line.matches("(READY|RESTRICTED) (OK|NO|AUDIO_ROUTE_IN_USE)")) {
+                boolean desktopReply = modern && line.matches("(READY|RESTRICTED) (OK|NO|AUDIO_ROUTE_IN_USE)");
+                if (state == State.LEGACY) {
+                    // Older peers may decline v3 or reply to the v1/v2 report.
+                    // Preserve their one-shot response handling, including errors.
+                    if (desktopReply || line.equals("NO") || (legacy && line.matches("OK|AUDIO_ROUTE_IN_USE")))
+                        acknowledged(false, setupUs, rttUs);
+                    return line;
+                }
+                if (!desktopReply) {
                     state = State.CLOSED;
                     rejected();
                     throw new IOException("Invalid live heartbeat response");
                 }
+                acknowledged(true, setupUs, rttUs);
                 keep = true;
                 return line;
             } catch (SSLHandshakeException | SSLPeerUnverifiedException rejected) {

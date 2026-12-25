@@ -65,18 +65,30 @@ fn check_ice_path(path: &dyn NominatedIce, bind: SocketAddr) -> Result<SocketAdd
 }
 
 #[derive(Clone, Debug)]
-struct QueuedVideo {
+struct QueuedDatagram {
     enqueued_at: Instant,
     packet: Bytes,
 }
 
+impl QueuedDatagram {
+    fn new(route: UdpRoute, data: &[u8]) -> Self {
+        let mut packet = BytesMut::with_capacity(data.len() + 1);
+        packet.put_u8(route as u8);
+        packet.put_slice(data);
+        Self {
+            enqueued_at: Instant::now(),
+            packet: packet.freeze(),
+        }
+    }
+}
+
 struct PriorityQueues {
-    control_tx: mpsc::Sender<Bytes>,
-    audio_tx: mpsc::Sender<Bytes>,
-    video_tx: broadcast::Sender<QueuedVideo>,
-    control_rx: mpsc::Receiver<Bytes>,
-    audio_rx: mpsc::Receiver<Bytes>,
-    video_rx: broadcast::Receiver<QueuedVideo>,
+    control_tx: mpsc::Sender<QueuedDatagram>,
+    audio_tx: mpsc::Sender<QueuedDatagram>,
+    video_tx: broadcast::Sender<QueuedDatagram>,
+    control_rx: mpsc::Receiver<QueuedDatagram>,
+    audio_rx: mpsc::Receiver<QueuedDatagram>,
+    video_rx: broadcast::Receiver<QueuedDatagram>,
 }
 
 impl PriorityQueues {
@@ -255,9 +267,9 @@ async fn pump_tcp_stream(
 // A single receiver makes this broadcast channel a bounded, drop-oldest video ring.
 // Count overwritten packets separately from those that aged out while waiting.
 async fn next_video(
-    rx: &mut broadcast::Receiver<QueuedVideo>,
+    rx: &mut broadcast::Receiver<QueuedDatagram>,
     telemetry: &Telemetry,
-) -> Option<QueuedVideo> {
+) -> Option<QueuedDatagram> {
     loop {
         match rx.recv().await {
             Ok(item) => return Some(item),
@@ -302,9 +314,9 @@ async fn before_expiry<T>(
 /// A preempted send keeps its Bytes here. Quinn enqueues only on a successful poll.
 fn spawn_datagram_tx_scheduler(
     conn: quinn::Connection,
-    mut control_rx: mpsc::Receiver<Bytes>,
-    mut audio_rx: mpsc::Receiver<Bytes>,
-    mut video_rx: broadcast::Receiver<QueuedVideo>,
+    mut control_rx: mpsc::Receiver<QueuedDatagram>,
+    mut audio_rx: mpsc::Receiver<QueuedDatagram>,
+    mut video_rx: broadcast::Receiver<QueuedDatagram>,
     tuning: TransportTuning,
     telemetry: Arc<Telemetry>,
     mut shutdown: watch::Receiver<bool>,
@@ -313,15 +325,15 @@ fn spawn_datagram_tx_scheduler(
         #[cfg(windows)]
         let _timer = crate::timer::TimerPeriod::request();
         let mut pacer = crate::pacing::VideoPacer::new(Instant::now());
-        let mut control: Option<Bytes> = None;
-        let mut audio: Option<Bytes> = None;
-        let mut video: Option<QueuedVideo> = None;
+        let mut control: Option<QueuedDatagram> = None;
+        let mut audio: Option<QueuedDatagram> = None;
+        let mut video: Option<QueuedDatagram> = None;
         loop {
             let pending = control
                 .as_ref()
                 .map(|p| (UdpRoute::Control, p))
                 .or_else(|| audio.as_ref().map(|p| (UdpRoute::Audio, p)))
-                .or_else(|| video.as_ref().map(|v| (UdpRoute::Video, &v.packet)));
+                .or_else(|| video.as_ref().map(|v| (UdpRoute::Video, v)));
 
             tokio::select! {
                 biased;
@@ -342,11 +354,12 @@ fn spawn_datagram_tx_scheduler(
                     video = Some(pkt);
                 }
                 result = async {
-                    let (route, packet) = pending.unwrap();
+                    let (route, item) = pending.unwrap();
+                    let packet = &item.packet;
                     let send = conn.send_datagram_wait(packet.clone());
                     if route == UdpRoute::Video {
                         let budget = pacer.queue_age(tuning.video_max_queue_age, Instant::now());
-                        before_expiry(video.as_ref().unwrap().enqueued_at, budget, async {
+                        before_expiry(item.enqueued_at, budget, async {
                             pacer.ready().await;
                             send.await
                         }).await
@@ -354,13 +367,13 @@ fn spawn_datagram_tx_scheduler(
                         Some(send.await)
                     }
                 }, if pending.is_some() => {
-                    let (route, packet) = pending.unwrap();
+                    let (route, item) = pending.unwrap();
+                    let packet = &item.packet;
                     let counters = telemetry.route(route);
                     match result {
                         Some(Ok(())) => {
+                            counters.observe_wait(item.enqueued_at.elapsed());
                             if route == UdpRoute::Video {
-                                let wait = video.as_ref().unwrap().enqueued_at.elapsed();
-                                counters.max_queue_wait_us.fetch_max(wait.as_micros() as u64, Ordering::Relaxed);
                                 pacer.on_sent(&conn, packet.len());
                             }
                             counters.sent_packets.fetch_add(1, Ordering::Relaxed);
@@ -837,6 +850,10 @@ async fn run_host_loop(
                         tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                         return;
                     };
+                    if route == TcpRoute::Session && send.set_priority(1).is_err() {
+                        tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
                     let target_port = match route {
                         TcpRoute::Session => sidecar_port,
                         TcpRoute::Https | TcpRoute::Rtsp => route.port(base_port),
@@ -866,7 +883,7 @@ async fn run_host_loop(
 
 fn spawn_host_video_reader(
     socket: Arc<UdpSocket>,
-    tx: broadcast::Sender<QueuedVideo>,
+    tx: broadcast::Sender<QueuedDatagram>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -883,13 +900,7 @@ fn spawn_host_video_reader(
                     if n == 0 || n > MAX_UDP_DATAGRAM {
                         continue;
                     }
-                    let mut packet = BytesMut::with_capacity(n + 1);
-                    packet.put_u8(UdpRoute::Video as u8);
-                    packet.put_slice(&buf[..n]);
-                    let item = QueuedVideo {
-                        enqueued_at: Instant::now(),
-                        packet: packet.freeze(),
-                    };
+                    let item = QueuedDatagram::new(UdpRoute::Video, &buf[..n]);
                     if tx.send(item).is_err() {
                         break;
                     }
@@ -902,7 +913,7 @@ fn spawn_host_video_reader(
 fn spawn_host_udp_reader(
     route: UdpRoute,
     socket: Arc<UdpSocket>,
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<QueuedDatagram>,
     telemetry: Arc<Telemetry>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -920,10 +931,8 @@ fn spawn_host_udp_reader(
                     if n == 0 || n > MAX_UDP_DATAGRAM {
                         continue;
                     }
-                    let mut packet = BytesMut::with_capacity(n + 1);
-                    packet.put_u8(route as u8);
-                    packet.put_slice(&buf[..n]);
-                    if tx.try_send(packet.freeze()).is_err() {
+                    let item = QueuedDatagram::new(route, &buf[..n]);
+                    if tx.try_send(item).is_err() {
                         telemetry.route(route).dropped_queue_full.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1179,13 +1188,7 @@ impl ClientBridge {
                                 let mut slot = peer_slot.write().expect("peer addr lock poisoned");
                                 *slot = Some(origin);
                             }
-                            let mut packet = BytesMut::with_capacity(n + 1);
-                            packet.put_u8(UdpRoute::Video as u8);
-                            packet.put_slice(&buf[..n]);
-                            let item = QueuedVideo {
-                                enqueued_at: Instant::now(),
-                                packet: packet.freeze(),
-                            };
+                            let item = QueuedDatagram::new(UdpRoute::Video, &buf[..n]);
                             if video_tx.send(item).is_err() {
                                 break;
                             }
@@ -1221,10 +1224,8 @@ impl ClientBridge {
                                 let mut slot = peer_slot.write().expect("peer addr lock poisoned");
                                 *slot = Some(origin);
                             }
-                            let mut packet = BytesMut::with_capacity(n + 1);
-                            packet.put_u8(route as u8);
-                            packet.put_slice(&buf[..n]);
-                            if tx.try_send(packet.freeze()).is_err() {
+                            let item = QueuedDatagram::new(route, &buf[..n]);
+                            if tx.try_send(item).is_err() {
                                 tel.route(route).dropped_queue_full.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -1314,7 +1315,11 @@ impl ClientBridge {
                                     tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 };
-                                if send.write_all(&route.encode_header()).await.is_err() {
+                                // Prefer the room's sidecar over HTTPS/RTSP backlog. Set
+                                // priority on each send half before its first write.
+                                if (route == TcpRoute::Session && send.set_priority(1).is_err())
+                                    || send.write_all(&route.encode_header()).await.is_err()
+                                {
                                     tel.tcp_streams_rejected.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
@@ -1418,7 +1423,7 @@ mod video_tests {
         for n in 0..5u8 {
             queues
                 .video_tx
-                .send(QueuedVideo {
+                .send(QueuedDatagram {
                     enqueued_at: Instant::now(),
                     packet: Bytes::from(vec![n]),
                 })

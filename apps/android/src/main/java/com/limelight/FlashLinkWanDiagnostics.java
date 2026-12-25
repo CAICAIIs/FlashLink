@@ -27,6 +27,7 @@ final class FlashLinkWanDiagnostics {
     private final String key, header;
     private final long started = SystemClock.elapsedRealtime();
     private final StringBuilder report;
+    private String live = "";
     private final Set<String> seen = new HashSet<>();
 
     FlashLinkWanDiagnostics(Context context, String host, String session) {
@@ -63,9 +64,20 @@ final class FlashLinkWanDiagnostics {
     synchronized void mark(String event) {
         if (seen.size() >= 80 || !seen.add(event)) return;
         report.append('+').append(SystemClock.elapsedRealtime() - started).append("ms ").append(event).append('\n');
+        save();
+    }
+
+    // Replace one rolling summary separately from the bounded event list.
+    synchronized void live(String timing, String metrics) {
+        live = "+" + (SystemClock.elapsedRealtime() - started) + "ms " + timing
+                + (metrics.isEmpty() ? "" : " " + metrics) + "\n";
+        save();
+    }
+
+    private void save() {
         synchronized (FlashLinkWanDiagnostics.class) {
             // A stopped reader from an older attempt can finish after the user taps Retry.
-            if (prefs.getString(key, "").startsWith(header)) prefs.edit().putString(key, report.toString()).apply();
+            if (prefs.getString(key, "").startsWith(header)) prefs.edit().putString(key, report + live).apply();
         }
     }
 

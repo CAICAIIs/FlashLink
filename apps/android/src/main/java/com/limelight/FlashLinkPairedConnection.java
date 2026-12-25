@@ -130,6 +130,10 @@ final class FlashLinkPairedConnection {
             return exchange(stream, message, FlashLinkAudioControl::readLine, CONNECT_TIMEOUT_MS);
         }
 
+        @Override void acknowledged(boolean persistent, long setupUs, long rttUs) {
+            FlashLinkWanRoute.liveSample(room, base, persistent, setupUs, rttUs);
+        }
+
         @Override void disconnect() {
             if (stream != null) {
                 try { stream.close(); } catch (IOException ignored) { }

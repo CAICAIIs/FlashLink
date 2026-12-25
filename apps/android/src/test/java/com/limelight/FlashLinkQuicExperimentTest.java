@@ -77,10 +77,16 @@ public final class FlashLinkQuicExperimentTest {
         for (String value : new String[]{"same peer=203.0.113.1", "unstable", "changed\n", "", null})
             assert FlashLinkQuicExperiment.safeMapping(value).equals("unknown");
         String raw = "family=ipv4 mtu=1200 datagram=1162 rtt_us=3942 lost=0 control_drop=0 audio_drop=1";
-        for (String valid : new String[]{raw, raw.replace("ipv4", "ipv6"),
+        String extended = raw + " control_peak=2 audio_peak=3 video_peak=81 control_wait_us=333"
+                + " audio_wait_us=321 video_wait_us=4328 video_drop=4";
+        for (String valid : new String[]{raw, extended, extended.replace("ipv4", "ipv6"),
+                raw.replace("ipv4", "ipv6"),
                 raw.replace("3942", "18446744073709551615")})
             assert FlashLinkQuicExperiment.safeMetrics(valid).equals(valid);
         for (String bad : new String[]{null, "", raw + " peer=192.0.2.1", raw + "\n", raw.replace("ipv4", "other"),
+                extended + " candidate=host", extended.replace(" video_peak=81", ""),
+                extended.replace("333", "-1"), extended.replace("=321", "=" + "3".repeat(21)),
+                extended.replace("video_drop", "audio_drop"), extended + "\n",
                 raw.replace("3942", "1".repeat(21)), raw.replace("=1200", "=-1"), raw.replace(" lost=0", "")})
             assert FlashLinkQuicExperiment.safeMetrics(bad).isEmpty();
     }

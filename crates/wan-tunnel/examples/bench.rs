@@ -6,7 +6,7 @@
 //! external legacy `wan_bridge` binary, optionally through a deterministic UDP impairment proxy.
 //! `--burst-factor N` multiplies the first frame each second at constant total bytes.
 //! `--frame-deadline-ms` measures complete frame delivery from source generation.
-//! `--dip-kbps N` lowers the rate during the middle third of a wan-tunnel run.
+//! `--dip-kbps N` lowers the rate in the middle third for wan-tunnel or legacy-bridge.
 //! `--probe-diagnostics` adds scheduling delays and QUIC route counters.
 //! `--workers N` fixes the benchmark worker count for scheduler comparisons.
 
@@ -219,11 +219,11 @@ fn parse_args() -> Args {
     );
     if let Some(rate) = args.dip_kbps {
         assert!(
-            args.target == "wan-tunnel"
+            matches!(args.target.as_str(), "wan-tunnel" | "legacy-bridge")
                 && args.seconds.is_multiple_of(3)
                 && rate > 0
                 && args.bandwidth_kbps.is_some_and(|normal| normal > rate),
-            "--dip-kbps requires wan-tunnel, --seconds divisible by 3, and 0 < dip < bandwidth"
+            "--dip-kbps requires wan-tunnel or legacy-bridge, --seconds divisible by 3, and 0 < dip < bandwidth"
         );
     }
     assert!(
@@ -393,7 +393,7 @@ async fn probes<const SIZE: usize>(
     count: u32,
     started: Instant,
     deadline: Instant,
-) -> io::Result<(Vec<Option<f64>>, probes::Timing)> {
+) -> io::Result<(Vec<Option<probes::Reply>>, probes::Timing)> {
     let mut timing = probes::Timing::default();
     let send = async {
         let mut packet = [0u8; SIZE];
@@ -408,18 +408,21 @@ async fn probes<const SIZE: usize>(
         }
         Ok(())
     };
-    let mut rtts = vec![None; count as usize];
+    let mut replies = vec![None; count as usize];
     let mut on_time = 0;
     let recv = receive_unique(&socket, SIZE, count, deadline, |packet, now| {
         let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
         let nanos = u64::from_be_bytes(packet[4..12].try_into().unwrap());
-        let rtt = (now - started).saturating_sub(Duration::from_nanos(nanos));
         on_time += u32::from(probes::on_time(seq, now - started));
-        rtts[seq as usize] = Some(rtt.as_secs_f64() * 1000.0);
+        replies[seq as usize] = Some(probes::Reply::new(
+            seq,
+            Duration::from_nanos(nanos),
+            now - started,
+        ));
     });
     tokio::try_join!(send, recv)?;
     timing.replies_within_200ms = on_time;
-    Ok((rtts, timing))
+    Ok((replies, timing))
 }
 
 async fn client_socket(base: u16, route: UdpRoute) -> io::Result<UdpSocket> {
@@ -519,9 +522,9 @@ async fn run_workload(host_base: u16, client_base: u16, args: &Args) -> io::Resu
     let recovery = args
         .dip_kbps
         .map(|rate| recovery::measure(args, rate, &generated, &arrivals, &control, &audio));
-    let mut rtts: Vec<_> = control.into_iter().flatten().collect();
+    let mut rtts: Vec<_> = control.into_iter().flatten().map(|r| r.rtt_ms).collect();
     rtts.sort_by(f64::total_cmp);
-    let mut audio: Vec<_> = audio.into_iter().flatten().collect();
+    let mut audio: Vec<_> = audio.into_iter().flatten().map(|r| r.rtt_ms).collect();
     audio.sort_by(f64::total_cmp);
     let audio_rx = audio.len() as u32;
     let elapsed = video_duration.max(duration).as_secs_f64();

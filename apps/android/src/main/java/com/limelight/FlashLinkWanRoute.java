@@ -111,6 +111,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private boolean optionalRelay;
     private boolean unusedRelay;
     private boolean liveRejected;
+    private final FlashLinkLiveTiming liveTiming = new FlashLinkLiveTiming();
     private String iceMapping;
     private Process child;
     private Thread bridgeOutput;
@@ -155,9 +156,25 @@ final class FlashLinkWanRoute implements AutoCloseable {
         playing.diagnostic.mark(event);
         if (playing.usingQuic()) {
             playing.diagnostic.mark("quic_stats " + playing.quicStats());
-            String metrics = FlashLinkQuicExperiment.safeMetrics(FlashLinkQuicTunnel.metrics(playing.quicHandle));
+            String metrics = playing.pathMetrics();
             if (!metrics.isEmpty()) playing.diagnostic.mark("quic_metrics " + metrics);
+            playing.publishLive(true);
         }
+    }
+
+    static synchronized void liveSample(String id, int base, boolean persistent, long setupUs, long rttUs) {
+        if (!ownsQuicChannel(id, base)) return;
+        playing.liveTiming.add(persistent, setupUs, rttUs);
+        playing.publishLive(false);
+    }
+
+    private String pathMetrics() {
+        return FlashLinkQuicExperiment.safeMetrics(FlashLinkQuicTunnel.metrics(quicHandle));
+    }
+
+    private void publishLive(boolean flush) {
+        String live = liveTiming.snapshot(SystemClock.elapsedRealtime(), flush);
+        if (live != null) diagnostic.live(live, pathMetrics());
     }
 
     static synchronized String quicPlaybackPath(String id) {
@@ -254,6 +271,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     static synchronized void endPlayback(String id) {
         if (ownsPlayback(id)) {
+            playing.publishLive(true);
             playing.close();
             playing = null;
         }

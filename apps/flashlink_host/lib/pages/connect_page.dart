@@ -997,11 +997,60 @@ class _SessionStatusCard extends StatelessWidget {
         FailureCategory.none => '连接异常',
       };
 
+  // Only display and copy known metrics. The selection comes from the active
+  // session, never a transport preference or a previous attempt in the trace.
+  String? _liveDiagnostic() {
+    final trace = session.diagnostic;
+    if (session.transport != 'quic-v2' || trace == null || trace.isEmpty) {
+      return null;
+    }
+    final fields = trace.split(RegExp(r'\s+'));
+    final metrics = <String, int>{};
+    final numeric = RegExp(
+      r'^(rtt_us|lost|mtu|control_wait_us|control_drop|audio_drop|video_drop)=([0-9]{1,18})$',
+    );
+    for (final field in fields) {
+      final match = numeric.firstMatch(field);
+      if (match != null) metrics[match[1]!] = int.parse(match[2]!);
+    }
+    String ms(int us) => us > 0 && us < 100
+        ? '<0.1 ms'
+        : '${(us / 1000).toStringAsFixed(1)} ms';
+    final link = [
+      'QUIC v2',
+      if (session.actualPath == 'ice_direct') 'ICE 直连',
+      if (session.actualPath == 'personal_turn') '个人中继',
+      if (fields.contains('family=ipv4')) 'IPv4',
+      if (fields.contains('family=ipv6')) 'IPv6',
+      if (metrics['mtu'] case final mtu?) 'MTU $mtu',
+    ];
+    final quality = [
+      if (metrics['rtt_us'] case final rtt?) '往返延迟（RTT）${ms(rtt)}',
+      if (metrics['lost'] case final lost?) '累计丢包 $lost 个',
+    ];
+    final drops = [
+      if (metrics['control_drop'] case final n?) '控制 $n',
+      if (metrics['audio_drop'] case final n?) '音频 $n',
+      if (metrics['video_drop'] case final n?) '视频 $n',
+    ];
+    return [
+      link.join(' · '),
+      if (quality.isNotEmpty) quality.join(' · '),
+      if (metrics['control_wait_us'] case final wait?) '控制包最长排队 ${ms(wait)}',
+      if (drops.isNotEmpty) '本地丢弃（包）${drops.join(' · ')}',
+    ].join('\n');
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = FlPalette.of(context);
     final isError = session.phase == ClientSessionPhase.failed;
     final isStreaming = session.phase == ClientSessionPhase.streaming;
+    final diagnostic = isStreaming
+        ? _liveDiagnostic()
+        : isError
+            ? session.diagnostic
+            : null;
     final showRelay = isError &&
         (session.failureCategory == FailureCategory.directConnectFailed ||
             session.failureCategory == FailureCategory.relayFailed);
@@ -1137,9 +1186,7 @@ class _SessionStatusCard extends StatelessWidget {
               ),
             ),
           ],
-          if (isError &&
-              session.diagnostic != null &&
-              session.diagnostic!.isNotEmpty) ...[
+          if (diagnostic != null && diagnostic.isNotEmpty) ...[
             const SizedBox(height: 12),
             ExpansionTile(
               tilePadding: EdgeInsets.zero,
@@ -1152,7 +1199,7 @@ class _SessionStatusCard extends StatelessWidget {
                 Row(children: [
                   Expanded(
                       child: SelectableText(
-                    session.diagnostic!,
+                    diagnostic,
                     style: TextStyle(
                         fontFamily: FlTheme.monoFontFamily,
                         fontFamilyFallback: FlTheme.monoFontFamilyFallback,
@@ -1160,8 +1207,9 @@ class _SessionStatusCard extends StatelessWidget {
                         color: palette.muted),
                   )),
                   HostCopyButton(
-                    text:
-                        '${_failureBadge(session.failureCategory)}\n${session.errorMessage ?? ""}\n${session.diagnostic}',
+                    text: isError
+                        ? '${_failureBadge(session.failureCategory)}\n${session.errorMessage ?? ""}\n$diagnostic'
+                        : diagnostic,
                     tooltip: '复制诊断信息',
                   ),
                 ]),

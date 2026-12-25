@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "audio_wasapi.hpp"
 #include "connection_events.hpp"
+#include "direct_health.hpp"
 #include "overlay_d2d.hpp"
 #include "remote_keyboard.hpp"
 #include "video_d3d11.hpp"
@@ -12,6 +13,7 @@
 #include <combaseapi.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -53,6 +55,7 @@ struct LaunchConfig {
     bool dark = true;
     bool start_fullscreen = false;
     bool show_stats_hud = false;
+    bool watch_direct = false;
     std::string scale_mode = "fit";
 };
 
@@ -196,6 +199,7 @@ struct PlayerApp {
     HANDLE close_event = nullptr;
     D3D11VideoRenderer video;
     WasapiAudioRenderer audio;
+    PlayerConnection::DirectHealth health;
     PlayerOverlay overlay;
     std::atomic<bool> streaming{false};
     std::atomic<bool> closing{false};
@@ -255,6 +259,9 @@ void dr_cleanup() {
 
 int dr_submit_decode_unit(PDECODE_UNIT du) {
     if (!g_app || !du || du->fullLength <= 0) return DR_OK;
+    using Clock = std::chrono::steady_clock;
+    const bool watch = g_app->cfg.watch_direct;
+    const auto start = watch ? Clock::now() : Clock::time_point{};
     if (g_app->decode_buf.size() < static_cast<size_t>(du->fullLength)) {
         g_app->decode_buf.resize(static_cast<size_t>(du->fullLength));
     }
@@ -264,8 +271,13 @@ int dr_submit_decode_unit(PDECODE_UNIT du) {
         offset += static_cast<size_t>(entry->length);
     }
     const int64_t pts_hns = static_cast<int64_t>(du->presentationTimeMs) * 10000LL;
-    return g_app->video.submit_frame(g_app->decode_buf.data(), offset, pts_hns,
-                                     du->frameType == FRAME_TYPE_IDR);
+    const int result = g_app->video.submit_frame(g_app->decode_buf.data(), offset, pts_hns,
+                                                 du->frameType == FRAME_TYPE_IDR);
+    if (watch) {
+        const auto cost = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
+        g_app->health.frame(static_cast<uint32_t>(du->frameNumber), result == DR_OK, cost.count());
+    }
+    return result;
 }
 
 // ---- Moonlight audio callbacks ----
@@ -307,6 +319,10 @@ void cl_stage_failed(int stage, int error_code) {
 void cl_connection_started() {
     if (g_app) g_app->streaming.store(true, std::memory_order_release);
     emit_event("connected");
+}
+
+void cl_connection_status(int status) {
+    if (g_app) g_app->health.network(status == CONN_STATUS_POOR);
 }
 
 void cl_connection_terminated(int error_code) {
@@ -369,8 +385,8 @@ ScaleMode parse_scale_mode(const std::string& value) {
     return ScaleMode::Fit;
 }
 
-void sync_overlay_state(PlayerApp* app) {
-    if (!app) return;
+uint64_t sync_overlay_state(PlayerApp* app) {
+    if (!app) return 0;
     OverlayStateSnapshot snap{};
     snap.host_name = app->cfg.host_name;
     snap.route_label = app->cfg.route_label;
@@ -399,6 +415,7 @@ void sync_overlay_state(PlayerApp* app) {
     snap.hw_decoder = vs.hw_decoder;
     snap.codec_name = vs.codec_name;
     app->overlay.update_state(snap);
+    return vs.presented_frames;
 }
 
 void update_window_title(PlayerApp* app) {
@@ -585,7 +602,15 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
         case WM_TIMER:
             if (app && wparam == TIMER_OVERLAY_TICK && !app->closing.load(std::memory_order_acquire)) {
                 if (app->streaming.load()) app->keyboard.retry_releases();
-                sync_overlay_state(app);
+                const auto presented = sync_overlay_state(app);
+                if (app->cfg.watch_direct &&
+                    app->health.tick(GetTickCount64(), presented, app->cfg.fps, keyboard_ready(app))) {
+                    // Shut down normally so held input is released before the
+                    // parent opens a replacement room. No Sunshine /cancel.
+                    emit_event("direct_degraded");
+                    SendMessageW(hwnd, WM_APP_STREAM_ENDED, 0, 0);
+                    return 0;
+                }
                 if (app->overlay.tick()) {
                     app->video.redraw_overlay();
                 }
@@ -593,6 +618,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case WM_APP_FIRST_FRAME:
             if (app) {
+                if (app->cfg.watch_direct) app->health.first_frame(GetTickCount64());
                 if (app->cfg.start_fullscreen && !app->fullscreen) {
                     toggle_fullscreen(app);
                 } else {
@@ -632,6 +658,7 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case WM_KILLFOCUS:
         case WM_CANCELMODE:
+            if (app && app->cfg.watch_direct) app->health.suspend();
             if (app) release_input(app);
             if (app && app->relative_mouse) {
                 set_relative_mouse(app, false);
@@ -804,10 +831,11 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) 
             return 0;
         case WM_CLOSE:
         case WM_APP_STREAM_ENDED:
+            // A user close also wins while a quality handoff is draining.
+            if (app && msg == WM_CLOSE) emit_event("user_closed");
             if (app && !app->closing.exchange(true)) {
                 app->alive->store(false, std::memory_order_release);
                 KillTimer(hwnd, TIMER_OVERLAY_TICK);
-                if (msg == WM_CLOSE) emit_event("user_closed");
                 release_input(app);
                 set_relative_mouse(app, false);
                 ShowWindow(hwnd, SW_HIDE);
@@ -898,6 +926,7 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
     extract_json_bool(line, "dark", app->cfg.dark);
     extract_json_bool(line, "start_fullscreen", app->cfg.start_fullscreen);
     extract_json_bool(line, "show_stats_hud", app->cfg.show_stats_hud);
+    extract_json_bool(line, "watch_direct", app->cfg.watch_direct);
     extract_json_string(line, "scale_mode", app->cfg.scale_mode);
     app->capture_system_keys = app->cfg.capture_system_keys;
     app->show_stats_hud = app->cfg.show_stats_hud;
@@ -1074,6 +1103,7 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE, PWSTR, int) {
         cl.stageComplete = cl_stage_complete;
         cl.stageFailed = cl_stage_failed;
         cl.connectionStarted = cl_connection_started;
+        if (app->cfg.watch_direct) cl.connectionStatusUpdate = cl_connection_status;
         cl.connectionTerminated = cl_connection_terminated;
         cl.logMessage = cl_log_message;
         cl.setHdrMode = cl_set_hdr_mode;

@@ -230,6 +230,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                             : ice ? "ice_direct" : "direct_udp";
                     check(path.equals(FlashLinkWanRoute.quicPlaybackPath(id)) && FlashLinkQuicTunnel.create() == 0);
                     FlashLinkWanRoute.rejectLiveChannel("stale");
+                    FlashLinkWanRoute.liveSample("stale", base, false, 99, 99);
+                    FlashLinkWanRoute.liveSample(id, base + 1, false, 99, 99);
                     FlashLinkWanRoute.firstFrame("stale", SystemClock.elapsedRealtime());
                     if (ice) check(FlashLinkQuicTunnel.quicHandshakeMillis(stale) == -1);
                     check(FlashLinkWanRoute.playbackStatus(id) == FlashLinkReconnect.TunnelStatus.WAIT);
@@ -262,6 +264,8 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                     FlashLinkWanRoute.playbackEvent(id, "probe_echo");
                     String diagnostic = FlashLinkWanDiagnostics.latest(getTargetContext(), pin);
                     check(!diagnostic.contains("first_frame_ms="));
+                    if (live == null) check(!diagnostic.contains(" quic_live "));
+                    else samples += liveReport(diagnostic, live.isPersistent());
                     Matcher recovered = Pattern.compile("(?m) recovery_tunnel_ms=([0-9]+)$").matcher(diagnostic);
                     boolean recovering = mixed.equals("direct_lost") || mixed.equals("direct_degraded");
                     check(recovered.find() == recovering);
@@ -303,7 +307,10 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                         int latest = diagnostic.lastIndexOf(" quic_metrics ");
                         check(latest >= 0);
                         Matcher metrics = Pattern.compile("(?m) quic_metrics (family=ipv[46] mtu=([0-9]+) datagram=([0-9]+) "
-                                + "rtt_us=[0-9]+ lost=[0-9]+ control_drop=0 audio_drop=0)$").matcher(diagnostic);
+                                + "rtt_us=[0-9]+ lost=[0-9]+ control_drop=0 audio_drop=0"
+                                + "(?: control_peak=[0-9]+ audio_peak=[0-9]+ video_peak=[0-9]+"
+                                + " control_wait_us=[0-9]+ audio_wait_us=[0-9]+ video_wait_us=[0-9]+ video_drop=0)?)$")
+                                .matcher(diagnostic);
                         check(metrics.find(latest) && Integer.parseInt(metrics.group(2)) >= 1200
                                 && Integer.parseInt(metrics.group(3)) >= videoSize + 1);
                         samples += " " + metrics.group(1);
@@ -464,6 +471,20 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             check(live.isPersistent() == persistent);
         }
         return " live_first_us=" + first / 1000 + percentiles("live", nanos);
+    }
+
+    private String liveReport(String diagnostic, boolean persistent) {
+        stage = "live-report";
+        String mode = persistent ? "persistent" : "one_shot";
+        Matcher record = Pattern.compile("(?m) quic_live mode=" + mode + " samples=21 last_setup_us=([0-9]+)"
+                + " control_rtt_us=([0-9]+) control_p95_us=([0-9]+) (family=.+)$").matcher(diagnostic);
+        check(record.find() && diagnostic.indexOf(" quic_live ") == diagnostic.lastIndexOf(" quic_live "));
+        String path = FlashLinkQuicExperiment.safeMetrics(record.group(4));
+        Matcher rtt = Pattern.compile(" rtt_us=([0-9]+) ").matcher(path);
+        check(rtt.find() && Long.parseLong(record.group(1)) > 0 && Long.parseLong(record.group(3)) > 0);
+        return " heartbeat_mode=" + mode + " heartbeat_setup_us=" + record.group(1)
+                + " heartbeat_rtt_us=" + record.group(2) + " heartbeat_p95_us=" + record.group(3)
+                + " heartbeat_path_rtt_us=" + rtt.group(1);
     }
 
     private String bridge(FlashLinkWanRoute route, FlashLinkQuicExperiment test, FlashLinkSignalProfile profile,

@@ -14,6 +14,21 @@ pub(super) fn on_time(seq: u32, arrival: Duration) -> bool {
     arrival <= scheduled(seq) + Duration::from_millis(200)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Reply {
+    pub rtt_ms: f64,
+    pub elapsed: Duration,
+}
+
+impl Reply {
+    pub fn new(seq: u32, sent: Duration, arrival: Duration) -> Self {
+        Self {
+            rtt_ms: arrival.saturating_sub(sent).as_secs_f64() * 1000.0,
+            elapsed: arrival.saturating_sub(scheduled(seq)),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Report {
     pub workers: usize,

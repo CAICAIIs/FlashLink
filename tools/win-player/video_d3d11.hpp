@@ -35,6 +35,7 @@ enum class ScaleMode : int {
 };
 
 struct VideoStats {
+    uint64_t presented_frames = 0;
     int rendered_fps = 0;
     int bitrate_kbps = 0;
     int stream_width = 0;
@@ -126,6 +127,7 @@ private:
     mutable std::mutex stats_mutex_;
     std::chrono::steady_clock::time_point stats_window_start_{std::chrono::steady_clock::now()};
     int stats_frames_in_window_ = 0;
+    uint64_t presented_frames_ = 0;
     uint64_t stats_bytes_in_window_ = 0;
     int last_rendered_fps_ = 0;
     int last_bitrate_kbps_ = 0;
