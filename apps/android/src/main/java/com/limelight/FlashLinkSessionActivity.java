@@ -723,7 +723,7 @@ public final class FlashLinkSessionActivity extends Activity {
             X509Certificate trusted = null;
             ComputerDetails saved = null;
             for (ComputerDetails known : database.getAllComputers()) {
-                if (known.serverCert != null && digest.equals(FlashLinkConsent.fingerprint(known.serverCert))) {
+                if (known.serverCert != null && FlashLinkConsent.matches(digest, known.serverCert)) {
                     trusted = known.serverCert;
                     saved = known;
                     break;
@@ -966,7 +966,8 @@ public final class FlashLinkSessionActivity extends Activity {
                     throw new UserVisibleError("电脑未授权此连接，或验证码已失效。请重新连接。");
                 }
                 trusted = manager.getPairedCert();
-                if (!leaf.equals(trusted)) throw new CertificateException("Pairing certificate mismatch");
+                if (!leaf.equals(trusted) || !FlashLinkConsent.matches(digest, trusted))
+                    throw new CertificateException("Pairing certificate mismatch");
                 http = client(address, uid, trusted, identity);
                 stage = "验证配对结果";
                 setStage(id, stage);
@@ -1002,11 +1003,30 @@ public final class FlashLinkSessionActivity extends Activity {
             });
             stage = "读取桌面列表";
             setStage(id, stage);
-            NvApp desktop = http.getAppByName("Desktop");
-            if (desktop == null) throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查 Windows 被控端。");
-            if (details.runningGameId != 0 && details.runningGameId != desktop.getAppId()) {
+            List<NvApp> apps = http.getAppList();
+            int[] appIds = new int[apps.size()];
+            String[] appNames = new String[apps.size()];
+            for (int i = 0; i < apps.size(); i++) {
+                NvApp app = apps.get(i);
+                appIds[i] = app.getAppId();
+                appNames[i] = app.getAppName();
+            }
+            FlashLinkSession.DesktopChoice selected =
+                    FlashLinkSession.selectDesktop(details.runningGameId, appIds, appNames);
+            if (selected == null || selected.state == FlashLinkSession.DESKTOP_MISSING) {
+                throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查 Windows 被控端。");
+            }
+            if (selected.state == FlashLinkSession.DESKTOP_BUSY) {
                 throw new UserVisibleError("电脑正在串流另一个应用，请先结束那次串流。");
             }
+            NvApp desktop = null;
+            for (NvApp app : apps) {
+                if (app.getAppId() == selected.appId && "Desktop".equalsIgnoreCase(app.getAppName())) {
+                    desktop = app;
+                    break;
+                }
+            }
+            if (desktop == null) throw new UserVisibleError("电脑未提供 Desktop 桌面，请检查 Windows 被控端。");
             Intent game = ServerHelper.createStartIntent(this, desktop, details, uid);
             if (rememberAddress && !newPairing)
                 FlashLinkWanSettings.deferAddressUpdate(getApplicationContext(), game, details);

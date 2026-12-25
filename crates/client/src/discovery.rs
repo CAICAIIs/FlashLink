@@ -2,6 +2,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::Ipv4Addr;
 
+pub const MAX_HOSTS: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundHost {
     pub id: String,
@@ -10,7 +12,25 @@ pub struct FoundHost {
     pub port: u16,
 }
 
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 pub fn parse_response(line: &[u8], expected_nonce: &str, source: Ipv4Addr) -> Option<FoundHost> {
+    if expected_nonce.is_empty() {
+        return None;
+    }
     let text = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
     let mut parts = text.splitn(5, ' ');
     let magic = parts.next()?;
@@ -20,6 +40,9 @@ pub fn parse_response(line: &[u8], expected_nonce: &str, source: Ipv4Addr) -> Op
     let raw_name = parts.next()?;
     if magic != "FLASHLINK_HOST/1"
         || nonce != expected_nonce
+        || port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
         || id.len() != 64
         || !id
             .bytes()
@@ -34,7 +57,9 @@ pub fn parse_response(line: &[u8], expected_nonce: &str, source: Ipv4Addr) -> Op
     let name = raw_name.trim();
     if name.is_empty()
         || name.chars().count() > 100
-        || raw_name.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+        || raw_name
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c) || c == '\u{FFFD}')
     {
         return None;
     }
@@ -81,7 +106,7 @@ impl Collector<'_> {
 
     pub fn complete(&self) -> bool {
         match self.scan {
-            Scan::List(_) => self.hosts.len() >= 64,
+            Scan::List(_) => self.hosts.len() >= MAX_HOSTS,
             _ => !self.hosts.is_empty(),
         }
     }

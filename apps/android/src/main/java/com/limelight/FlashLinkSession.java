@@ -12,6 +12,29 @@ final class FlashLinkSession {
     static final int IDENTITY_ERROR = 0, VERIFIED = 1, REVOKED = 2;
     static final int CONNECTED = 1, PRESENTED = 2, NETWORK = 3, FAILED = 4, CLOSED = 5, TIMEOUT = 6, SETUP_TIMEOUT = 7;
     static final long IGNORED = 0, ACCEPTED = -1, EXPIRED = -2, STOP = -3, TRY_BRIDGE = -4, TRY_RELAY = -5;
+    static final int MAX_DISCOVERED_HOSTS = 64;
+    static final int DESKTOP_MISSING = 0, DESKTOP_LAUNCH = 1, DESKTOP_RESUME = 2, DESKTOP_BUSY = 3;
+
+    static final class DiscoveredHost {
+        final String id, name, host;
+        final int port;
+
+        DiscoveredHost(String id, String name, String host, int port) {
+            this.id = id;
+            this.name = name;
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    static final class DesktopChoice {
+        final int state, appId;
+
+        DesktopChoice(int state, int appId) {
+            this.state = state;
+            this.appId = appId;
+        }
+    }
 
     // MediaCodec reports System.nanoTime(), possibly in a delayed batch. Convert
     // the sample's age to elapsedRealtime. Invalid samples cannot backdate a frame.
@@ -59,6 +82,11 @@ final class FlashLinkSession {
     }
 
     static native int peerStatus(boolean sameDevice, boolean paired);
+    static native DiscoveredHost parseDiscovery(byte[] packet, int length, String nonce, byte[] sourceIpv4, String expectedId);
+    static native String certificateFingerprint(byte[] der);
+    static native boolean verifyCertificate(String expectedId, byte[] der);
+    static native String confirmationCode(String hostId, String pin);
+    static native DesktopChoice selectDesktop(int runningAppId, int[] appIds, String[] appNames);
     static native int addressPriority(boolean local, boolean recent, boolean manual, boolean privateV4);
     static native boolean tryAddresses(boolean bridgeOnly, boolean relayOnly);
     static native long retryDelay(int attempts, long remaining, boolean immediateRelay);

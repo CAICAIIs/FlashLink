@@ -17,6 +17,26 @@ pub fn verify_certificate(id: &str, der: &[u8]) -> Result<(), Failure> {
     }
 }
 
+pub fn confirmation_code(id: &str, pin: &str) -> Option<String> {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || pin.len() != 4
+        || !pin.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let prefix = id[..12].to_ascii_uppercase();
+    Some(format!(
+        "{} {} {} {}",
+        &prefix[..4],
+        &prefix[4..8],
+        &prefix[8..],
+        pin
+    ))
+}
+
 pub fn verify_peer(expected_uuid: &str, actual_uuid: &str, paired: bool) -> Result<(), Failure> {
     verify_status(
         !expected_uuid.is_empty() && expected_uuid == actual_uuid,
@@ -169,14 +189,8 @@ fn pair_selected(
     let consent = platform.consent()?;
     request.check()?;
     verify_certificate(id, &consent.certificate)?;
-    let prefix = id[..12].to_ascii_uppercase();
-    platform.waiting(format!(
-        "{} {} {} {}",
-        &prefix[..4],
-        &prefix[4..8],
-        &prefix[8..],
-        consent.pin
-    ));
+    let code = confirmation_code(id, &consent.pin).ok_or(Failure::Identity)?;
+    platform.waiting(code);
     request.check()?;
     let record = platform.authorize(&consent.certificate)?;
     // Sunshine commits before the final mTLS challenge. Even cancellation at

@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -31,7 +30,14 @@ final class FlashLinkConsent {
     }
 
     static String fingerprint(X509Certificate cert) throws Exception {
-        return hex(MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()));
+        String digest = cert == null ? null : FlashLinkSession.certificateFingerprint(cert.getEncoded());
+        if (digest == null) throw new CertificateException("Empty certificate");
+        return digest;
+    }
+
+    static boolean matches(String expectedId, X509Certificate cert) throws Exception {
+        return expectedId != null && cert != null
+                && FlashLinkSession.verifyCertificate(expectedId, cert.getEncoded());
     }
 
     static String deviceName() {
@@ -54,9 +60,9 @@ final class FlashLinkConsent {
     }
 
     String verificationCode() {
-        String prefix = targetId.substring(0, 12).toUpperCase(java.util.Locale.ROOT);
-        return prefix.substring(0, 4) + " " + prefix.substring(4, 8) + " "
-                + prefix.substring(8, 12) + " " + pin;
+        String code = FlashLinkSession.confirmationCode(targetId, pin);
+        if (code == null) throw new IllegalStateException("Invalid pairing confirmation parameters");
+        return code;
     }
 
     void close() {
@@ -76,7 +82,7 @@ final class FlashLinkConsent {
             }
             public void checkServerTrusted(X509Certificate[] chain, String type) throws CertificateException {
                 try {
-                    if (chain.length != 0 && targetId.equals(fingerprint(chain[0]))) return;
+                    if (chain.length != 0 && matches(targetId, chain[0])) return;
                 } catch (Exception e) { throw new CertificateException(e); }
                 throw new CertificateException("Discovered host certificate changed");
             }
@@ -91,7 +97,7 @@ final class FlashLinkConsent {
         try (SSLSocket tls = (SSLSocket)context.getSocketFactory().createSocket(transport, host, port - 8, true)) {
             tls.startHandshake();
             X509Certificate leaf = (X509Certificate)tls.getSession().getPeerCertificates()[0];
-            if (!targetId.equals(fingerprint(leaf))) throw new CertificateException("Host certificate changed");
+            if (!matches(targetId, leaf)) throw new CertificateException("Host certificate changed");
             String message = "FLASHLINK_PAIR/1 " + token + " " + pin + " " + deviceName() + "\n";
             tls.getOutputStream().write(message.getBytes(StandardCharsets.UTF_8));
             tls.getOutputStream().flush();

@@ -59,7 +59,7 @@ final class FlashLinkWallpapers {
         ComputerDatabaseManager db = new ComputerDatabaseManager(app);
         try {
             ComputerDetails pc = db.getComputerByUUID(uuid);
-            if (pc != null && pc.serverCert != null && id.equals(FlashLinkConsent.fingerprint(pc.serverCert))) return pc;
+            if (pc != null && pc.serverCert != null && FlashLinkConsent.matches(id, pc.serverCert)) return pc;
             return null;
         } finally {
             db.close();

@@ -464,10 +464,82 @@ public final class FlashLinkSessionTest {
         }
     }
 
+    private static void discoveryCertificatesAndDesktop() {
+        byte[] der = "abc".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String hostId = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        String otherId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert hostId.equals(certificateFingerprint(der));
+        assert certificateFingerprint(new byte[0]) == null;
+        assert certificateFingerprint(null) == null;
+        assert verifyCertificate(hostId, der);
+        assert !verifyCertificate(otherId, der);
+        assert !verifyCertificate(hostId, new byte[0]);
+        assert !verifyCertificate(null, der);
+        assert !verifyCertificate(hostId, null);
+
+        assert "BA78 16BF 8F01 0071".equals(confirmationCode(hostId, "0071"));
+        assert confirmationCode("short", "0071") == null;
+        assert confirmationCode(hostId.toUpperCase(java.util.Locale.ROOT), "0071") == null;
+        assert confirmationCode(hostId, "071") == null;
+        assert confirmationCode(hostId, "12a4") == null;
+        assert confirmationCode(null, "0071") == null;
+
+        byte[] sourceIp = new byte[]{(byte) 192, (byte) 168, 1, 20};
+        byte[] valid = ("FLASHLINK_HOST/1 nonce123 47989 " + hostId + "  办公电脑 01 \n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        DiscoveredHost found = parseDiscovery(valid, valid.length, "nonce123", sourceIp, null);
+        assert found != null && hostId.equals(found.id) && "办公电脑 01".equals(found.name)
+                && "192.168.1.20:47989".equals(found.host) && found.port == 47989;
+        DiscoveredHost matched = parseDiscovery(valid, valid.length, "nonce123", sourceIp, hostId);
+        assert matched != null && hostId.equals(matched.id);
+        assert parseDiscovery(valid, valid.length, "nonce123", sourceIp, otherId) == null;
+        assert parseDiscovery(valid, valid.length, "wrong", sourceIp, null) == null;
+        assert parseDiscovery(valid, valid.length, "", sourceIp, null) == null;
+        assert parseDiscovery(valid, 0, "nonce123", sourceIp, null) == null;
+        assert parseDiscovery(valid, valid.length + 1, "nonce123", sourceIp, null) == null;
+        assert parseDiscovery(valid, valid.length, "nonce123", new byte[]{127, 0, 1}, null) == null;
+        byte[] oversized = new byte[512];
+        assert parseDiscovery(oversized, oversized.length, "nonce123", sourceIp, null) == null;
+        for (String bad : new String[]{
+                "FLASHLINK_HOST/1 nonce123 +47989 " + hostId + " PC\n",
+                "FLASHLINK_HOST/1 nonce123 1031 " + hostId + " PC\n",
+                "FLASHLINK_HOST/1 nonce123 65515 " + hostId + " PC\n",
+                "FLASHLINK_HOST/1 nonce123 47989 " + hostId + " PC\u202Efake\n",
+                "FLASHLINK_HOST/1 nonce123 47989 " + hostId + " PC\u200B\n",
+                "FLASHLINK_HOST/1 nonce123 47989 " + hostId + " PC\n".replace("\n", ""),
+        }) {
+            byte[] packet = bad.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            assert parseDiscovery(packet, packet.length, "nonce123", sourceIp, null) == null;
+        }
+        byte[] invalidUtf8 = ("FLASHLINK_HOST/1 nonce123 47989 " + hostId + " ")
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+        byte[] corrupt = java.util.Arrays.copyOf(invalidUtf8, invalidUtf8.length + 3);
+        corrupt[invalidUtf8.length] = (byte) 0xff;
+        corrupt[invalidUtf8.length + 1] = (byte) 0xfe;
+        corrupt[invalidUtf8.length + 2] = '\n';
+        assert parseDiscovery(corrupt, corrupt.length, "nonce123", sourceIp, null) == null;
+
+        int[] ids = {11, -42, 99};
+        String[] names = {null, "desktop", "Steam"};
+        DesktopChoice launch = selectDesktop(0, ids, names);
+        assert launch != null && launch.state == DESKTOP_LAUNCH && launch.appId == -42;
+        DesktopChoice resume = selectDesktop(-42, ids, names);
+        assert resume != null && resume.state == DESKTOP_RESUME && resume.appId == -42;
+        DesktopChoice busy = selectDesktop(99, ids, names);
+        assert busy != null && busy.state == DESKTOP_BUSY && busy.appId == 0;
+        DesktopChoice missing = selectDesktop(0, new int[]{11}, new String[]{"Steam"});
+        assert missing != null && missing.state == DESKTOP_MISSING && missing.appId == 0;
+        DesktopChoice mismatched = selectDesktop(0, new int[]{11, 22}, new String[]{"Desktop"});
+        assert mismatched != null && mismatched.state == DESKTOP_MISSING;
+        DesktopChoice nullInput = selectDesktop(0, null, null);
+        assert nullInput != null && nullInput.state == DESKTOP_MISSING;
+    }
+
     public static void main(String[] args) {
         boolean enabled = false;
         assert (enabled = true);
         if (!enabled) throw new AssertionError("Session tests require assertions");
+        discoveryCertificatesAndDesktop();
         snapshots();
         long timed = begin();
         long stale = interrupt(timed, ADDRESS, false);

@@ -39,6 +39,53 @@ fn discovery_keeps_distinct_fingerprints_and_matches_saved_aliases_in_order() {
     assert!(targeted.complete());
 }
 
+#[test]
+fn discovery_parser_rejects_malformed_ports_format_chars_and_invalid_utf8() {
+    let ip = "192.168.1.2".parse().unwrap();
+    let valid = format!("FLASHLINK_HOST/1 nonce 47989 {HOST}  办公电脑 01 \n");
+    let host = parse_response(valid.as_bytes(), "nonce", ip).unwrap();
+    assert_eq!(host.name, "办公电脑 01");
+    assert_eq!(host.port, 47989);
+
+    for bad in [
+        format!("FLASHLINK_HOST/1  47989 {HOST} PC\n"),
+        format!("FLASHLINK_HOST/1 nonce +47989 {HOST} PC\n"),
+        format!("FLASHLINK_HOST/1 nonce 047989 {HOST} PC\n"),
+        format!("FLASHLINK_HOST/1 nonce 1031 {HOST} PC\n"),
+        format!("FLASHLINK_HOST/1 nonce 65515 {HOST} PC\n"),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} PC\u{202E}fake\n"),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} PC\u{200B}\n"),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} \u{FEFF}PC\n"),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} PC\u{0007}\n"),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} PC\u{FFFD}\n"),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} {}\n", "a".repeat(101)),
+        format!("FLASHLINK_HOST/1 nonce 47989 {HOST} PC"),
+    ] {
+        assert!(parse_response(bad.as_bytes(), "nonce", ip).is_none(), "{bad:?}");
+    }
+    assert!(parse_response(valid.as_bytes(), "", ip).is_none());
+    let mut bad_utf8 = format!("FLASHLINK_HOST/1 nonce 47989 {HOST} ").into_bytes();
+    bad_utf8.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    assert!(parse_response(&bad_utf8, "nonce", ip).is_none());
+}
+
+#[test]
+fn confirmation_code_requires_valid_host_fingerprint_and_four_digit_pin() {
+    assert_eq!(
+        confirmation_code(HOST, "0071").as_deref(),
+        Some("BA78 16BF 8F01 0071")
+    );
+    for (id, pin) in [
+        ("short", "0071"),
+        (&HOST.to_ascii_uppercase(), "0071"),
+        (HOST, "071"),
+        (HOST, "00710"),
+        (HOST, "00a1"),
+    ] {
+        assert_eq!(confirmation_code(id, pin), None);
+    }
+}
+
 #[derive(Default)]
 struct Fake<'a> {
     responses: VecDeque<Result<bool, Failure>>,

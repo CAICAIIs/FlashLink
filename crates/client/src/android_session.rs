@@ -1,16 +1,19 @@
 //! JNI transport for the Flutter seat. No JNI references or platform handles
 //! survive a call. Android passes absolute elapsedRealtime milliseconds.
+use crate::discovery::{parse_response, Scan};
 use crate::lifecycle::{
     Fallback, Next, PlaybackRoute, Session, SessionAction as Action, SessionEvent as Input,
     SessionPhase,
 };
-use crate::session::{Event, Failure, Phase, Route};
+use crate::session::{desktop, Desktop, Event, Failure, Phase, Route};
 use crate::transport::{Carrier, Link, Path};
-use jni::objects::{JClass, JString, JValue};
-use jni::JNIEnv;
 use crate::transport;
 use crate::CLIENT;
+use jni::objects::{JByteArray, JClass, JIntArray, JObjectArray, JString, JValue};
+use jni::sys::{jint, jobject, jstring};
+use jni::JNIEnv;
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 // Keep in sync with FlashLinkSession.java. Positive prepare results are attempt
@@ -362,6 +365,214 @@ pub extern "system" fn Java_com_limelight_FlashLinkSession_peerStatus(
         Err(Failure::Revoked) => 2,
         Err(_) => 0,
     }
+}
+
+const MAX_DISCOVERY_PACKET: usize = 512;
+const MAX_CERT_DER: usize = 65_536;
+const MAX_APP_LIST: usize = 4_096;
+const DESKTOP_MISSING: i32 = 0;
+const DESKTOP_LAUNCH: i32 = 1;
+const DESKTOP_RESUME: i32 = 2;
+const DESKTOP_BUSY: i32 = 3;
+
+fn read_der(env: &JNIEnv, der: &JByteArray) -> Option<Vec<u8>> {
+    if der.is_null() {
+        return None;
+    }
+    let len = usize::try_from(env.get_array_length(der).ok()?).ok()?;
+    if len == 0 || len > MAX_CERT_DER {
+        return None;
+    }
+    env.convert_byte_array(der).ok()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_parseDiscovery(
+    mut env: JNIEnv,
+    _: JClass,
+    packet: JByteArray,
+    length: jint,
+    nonce: JString,
+    source_ipv4: JByteArray,
+    expected_id: JString,
+) -> jobject {
+    let result = (|| -> Option<jobject> {
+        if packet.is_null() || nonce.is_null() || source_ipv4.is_null() {
+            return None;
+        }
+        let len = usize::try_from(length).ok()?;
+        let array_len = usize::try_from(env.get_array_length(&packet).ok()?).ok()?;
+        if len == 0 || len > array_len || len >= MAX_DISCOVERY_PACKET {
+            return None;
+        }
+        if env.get_array_length(&source_ipv4).ok()? != 4 {
+            return None;
+        }
+        let mut raw = [0i8; MAX_DISCOVERY_PACKET];
+        env.get_byte_array_region(&packet, 0, &mut raw[..len]).ok()?;
+        let mut bytes = [0u8; MAX_DISCOVERY_PACKET];
+        for (dst, src) in bytes[..len].iter_mut().zip(&raw[..len]) {
+            *dst = *src as u8;
+        }
+        let mut ip_raw = [0i8; 4];
+        env.get_byte_array_region(&source_ipv4, 0, &mut ip_raw).ok()?;
+        let source = Ipv4Addr::new(
+            ip_raw[0] as u8,
+            ip_raw[1] as u8,
+            ip_raw[2] as u8,
+            ip_raw[3] as u8,
+        );
+        let nonce: String = env.get_string(&nonce).ok()?.into();
+        let expected: Option<String> = if expected_id.is_null() {
+            None
+        } else {
+            Some(env.get_string(&expected_id).ok()?.into())
+        };
+        let found = parse_response(&bytes[..len], &nonce, source)?;
+        let scan = match expected.as_deref() {
+            Some(id) => Scan::Paired(id),
+            None => Scan::List(None),
+        };
+        let mut collector = scan.collector();
+        collector.push(found);
+        let host = collector.finish().into_iter().next()?;
+        let id = env.new_string(&host.id).ok()?;
+        let name = env.new_string(&host.name).ok()?;
+        let endpoint = env.new_string(format!("{}:{}", host.address, host.port)).ok()?;
+        let object = env
+            .new_object(
+                "com/limelight/FlashLinkSession$DiscoveredHost",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                &[
+                    JValue::Object(&id),
+                    JValue::Object(&name),
+                    JValue::Object(&endpoint),
+                    JValue::Int(i32::from(host.port)),
+                ],
+            )
+            .ok()?;
+        Some(object.into_raw())
+    })();
+    if result.is_none() {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_certificateFingerprint(
+    env: JNIEnv,
+    _: JClass,
+    der: JByteArray,
+) -> jstring {
+    let result = (|| -> Option<jstring> {
+        let bytes = read_der(&env, &der)?;
+        let digest = crate::pairing::fingerprint(&bytes);
+        Some(env.new_string(digest).ok()?.into_raw())
+    })();
+    if result.is_none() {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_verifyCertificate(
+    mut env: JNIEnv,
+    _: JClass,
+    expected_id: JString,
+    der: JByteArray,
+) -> u8 {
+    let ok = (|| -> Option<bool> {
+        if expected_id.is_null() {
+            return Some(false);
+        }
+        let expected: String = env.get_string(&expected_id).ok()?.into();
+        let bytes = read_der(&env, &der)?;
+        Some(crate::pairing::verify_certificate(&expected, &bytes).is_ok())
+    })()
+    .unwrap_or(false);
+    let _ = env.exception_clear();
+    u8::from(ok)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_confirmationCode(
+    mut env: JNIEnv,
+    _: JClass,
+    host_id: JString,
+    pin: JString,
+) -> jstring {
+    let result = (|| -> Option<jstring> {
+        if host_id.is_null() || pin.is_null() {
+            return None;
+        }
+        let host_id: String = env.get_string(&host_id).ok()?.into();
+        let pin: String = env.get_string(&pin).ok()?.into();
+        let code = crate::pairing::confirmation_code(&host_id, &pin)?;
+        Some(env.new_string(code).ok()?.into_raw())
+    })();
+    if result.is_none() {
+        let _ = env.exception_clear();
+    }
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_limelight_FlashLinkSession_selectDesktop(
+    mut env: JNIEnv,
+    _: JClass,
+    running: jint,
+    app_ids: JIntArray,
+    app_names: JObjectArray,
+) -> jobject {
+    let (state, app_id) = (|| -> Option<(i32, i32)> {
+        if app_ids.is_null() || app_names.is_null() {
+            return None;
+        }
+        let count = usize::try_from(env.get_array_length(&app_ids).ok()?).ok()?;
+        let name_count = usize::try_from(env.get_array_length(&app_names).ok()?).ok()?;
+        if count != name_count || count > MAX_APP_LIST {
+            return None;
+        }
+        let mut ids = vec![0i32; count];
+        if count > 0 {
+            env.get_int_array_region(&app_ids, 0, &mut ids).ok()?;
+        }
+        let mut names = Vec::with_capacity(count);
+        for index in 0..count {
+            let name = env
+                .with_local_frame::<_, String, jni::errors::Error>(4, |env| {
+                    let item = env.get_object_array_element(&app_names, index as i32)?;
+                    if item.is_null() {
+                        return Ok(String::new());
+                    }
+                    let text = JString::from(item);
+                    let value: String = env.get_string(&text)?.into();
+                    Ok(value)
+                })
+                .ok()?;
+            names.push(name);
+        }
+        let choice = desktop(
+            running,
+            ids.iter().copied().zip(names.iter().map(String::as_str)),
+        );
+        Some(match choice {
+            Ok(Desktop::Launch(id)) => (DESKTOP_LAUNCH, id),
+            Ok(Desktop::Resume(id)) => (DESKTOP_RESUME, id),
+            Err(Failure::Busy) => (DESKTOP_BUSY, 0),
+            Err(_) => (DESKTOP_MISSING, 0),
+        })
+    })()
+    .unwrap_or((DESKTOP_MISSING, 0));
+    let _ = env.exception_clear();
+    env.new_object(
+        "com/limelight/FlashLinkSession$DesktopChoice",
+        "(II)V",
+        &[JValue::Int(state), JValue::Int(app_id)],
+    )
+    .map_or(std::ptr::null_mut(), |choice| choice.into_raw())
 }
 
 #[no_mangle]

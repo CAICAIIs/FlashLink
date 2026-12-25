@@ -897,7 +897,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 if (chain == null || chain.length == 0) throw new CertificateException("Missing server certificate");
                 chain[0].checkValidity();
                 try {
-                    if (pin.equals(FlashLinkConsent.fingerprint(chain[0]))) return;
+                    if (FlashLinkConsent.matches(pin, chain[0])) return;
                 } catch (Exception e) { throw new CertificateException(e); }
                 throw new CertificateException("Coordinator identity changed");
             }

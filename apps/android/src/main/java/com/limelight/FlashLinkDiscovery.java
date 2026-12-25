@@ -432,7 +432,7 @@ final class FlashLinkDiscovery {
                     if (!sent && sendError != null) throw sendError;
 
                     byte[] buffer = new byte[512];
-                    while (found.size() < 64 && !ctx.isCancelled()) {
+                    while (found.size() < FlashLinkSession.MAX_DISCOVERED_HOSTS && !ctx.isCancelled()) {
                         long remaining = ctx.remainingMillis();
                         if (remaining <= 0) break;
                         socket.setSoTimeout((int) Math.min(remaining, Integer.MAX_VALUE));
@@ -450,29 +450,19 @@ final class FlashLinkDiscovery {
                                 || (bindAddress != null && bindPrefixLength > 0
                                 && !FlashLinkHotspot.inSubnet(bindAddress, bindPrefixLength, (Inet4Address) packet.getAddress()))
                                 || packet.getLength() >= buffer.length) continue;
-                        String line = new String(buffer, 0, packet.getLength(), StandardCharsets.UTF_8);
-                        if (!line.endsWith("\n")) continue;
-                        String[] fields = line.substring(0, line.length() - 1).split(" ", 5);
-                        if (fields.length != 5 || !fields[0].equals("FLASHLINK_HOST/1") || !fields[1].equals(nonce)
-                                || !fields[2].matches("[0-9]{1,5}") || !fields[3].matches("[0-9a-f]{64}")) continue;
-                        int port = Integer.parseInt(fields[2]);
-                        String name = fields[4].trim();
-                        if (port < 1032 || port > 65514 || name.isEmpty() || name.length() > 100
-                                || fields[4].codePoints().anyMatch(c -> Character.isISOControl(c)
-                                || Character.getType(c) == Character.FORMAT || c == 0xfffd)) continue;
-                        if (ctx.expectedId != null && !ctx.expectedId.equals(fields[3])) {
-                            continue;
-                        }
+                        FlashLinkSession.DiscoveredHost discovered = FlashLinkSession.parseDiscovery(
+                                buffer, packet.getLength(), nonce, packet.getAddress().getAddress(), ctx.expectedId);
+                        if (discovered == null) continue;
                         Map<String, String> pc = new LinkedHashMap<>();
-                        pc.put("id", fields[3]);
-                        pc.put("name", name);
-                        pc.put("host", packet.getAddress().getHostAddress() + ":" + port);
+                        pc.put("id", discovered.id);
+                        pc.put("name", discovered.name);
+                        pc.put("host", discovered.host);
                         if (route != null) {
                             pc.put(KEY_INTERFACE, route.interfaceName);
                             pc.put(KEY_LOCAL_ADDRESS, route.localAddress);
                             pc.put(KEY_TRANSPORT, route.hotspot ? TRANSPORT_HOTSPOT : TRANSPORT_LAN);
                         }
-                        found.putIfAbsent(fields[3], pc);
+                        found.putIfAbsent(discovered.id, pc);
                         if (ctx.expectedId != null) {
                             ctx.cancelAll();
                             break;
