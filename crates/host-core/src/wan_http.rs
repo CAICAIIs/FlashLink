@@ -338,6 +338,21 @@ impl Coordinator {
         paired_capabilities(self.request(None))
     }
 
+    /// Same verified profile and cancellation contract as the paired exchange.
+    /// A missing endpoint on a pinned legacy coordinator is handled by the parser.
+    pub fn paired_capabilities_guarded<G>(
+        &self,
+        resolve: impl FnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+        timeout: impl Fn(Duration) -> io::Result<Duration>,
+        watch: impl FnOnce(&TcpStream) -> io::Result<G>,
+    ) -> io::Result<PairedCapabilities> {
+        let addresses = resolve(&self.host, self.port)?;
+        paired_capabilities(
+            self.request_guarded(None, None, addresses.into_iter(), timeout, watch)
+                .map(|reply| reply.body),
+        )
+    }
+
     pub fn exchange(&self, request: &Envelope) -> io::Result<Option<OfferResponse>> {
         Ok(self.host_exchange(request, None)?.0)
     }
@@ -362,9 +377,8 @@ impl Coordinator {
     pub fn exchange_json(&self, request: &Envelope) -> io::Result<Option<serde_json::Value>> {
         self.request(Some(request))?
             .as_deref()
-            .map(serde_json::from_slice)
+            .map(exchange_object)
             .transpose()
-            .map_err(Into::into)
     }
 
     /// The client owns cancellation for DNS, each TCP connect and the TLS socket.
@@ -376,8 +390,9 @@ impl Coordinator {
         watch: impl FnOnce(&TcpStream) -> io::Result<G>,
     ) -> io::Result<Option<serde_json::Value>> {
         let addresses = resolve(&self.host, self.port)?;
-        let reply = self.request_guarded(Some(request), None, addresses.into_iter(), timeout, watch)?;
-        reply.body.as_deref().map(serde_json::from_slice).transpose().map_err(Into::into)
+        let reply =
+            self.request_guarded(Some(request), None, addresses.into_iter(), timeout, watch)?;
+        reply.body.as_deref().map(exchange_object).transpose()
     }
 
     fn request(&self, request: Option<&Envelope>) -> io::Result<Option<Vec<u8>>> {
@@ -457,12 +472,43 @@ impl Coordinator {
     }
 }
 
+// Do not let Value's last-key-wins behavior hide a conflicting capability,
+// certificate or signature. An older peer can omit fields, never repeat them.
+fn exchange_object(body: &[u8]) -> io::Result<serde_json::Value> {
+    struct UniqueFields;
+    impl<'de> serde::de::Visitor<'de> for UniqueFields {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a signaling response object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut fields = serde_json::Map::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate signaling field"));
+                }
+            }
+            Ok(serde_json::Value::Object(fields))
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_slice(body);
+    let reply = serde::Deserializer::deserialize_map(&mut json, UniqueFields)?;
+    json.end()?;
+    Ok(reply)
+}
+
 fn transport_v2_capability(response: io::Result<Option<Vec<u8>>>) -> io::Result<bool> {
     Ok(paired_capabilities(response)?.direct)
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PairedCapabilities {
+pub struct PairedCapabilities {
     pub direct: bool,
     pub ice: bool,
     pub relay: bool,
@@ -715,6 +761,24 @@ mod tests {
         active.cancel();
         active.cancel();
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn exchange_rejects_duplicate_fields_before_transport_selection_or_verification() {
+        for invalid in [
+            r#"{"pairedQuicIceV1":true,"pairedQuicIceV1":false}"#,
+            r#"{"base":47989,"\u0062ase":47989}"#,
+            r#"{"sig":null,"sig":"signature"}"#,
+            r#"{"clientTurnSupported":false,"clientTurnSupported":true}"#,
+            r#"{"base":47989}{}"#,
+            "[]",
+        ] {
+            assert!(exchange_object(invalid.as_bytes()).is_err());
+        }
+        let legacy = exchange_object(br#"{"base":47989}"#).unwrap();
+        assert_eq!(legacy["base"], 47989);
+        let current = exchange_object(br#"{"base":47989,"pairedQuicIceV1":true}"#).unwrap();
+        assert_eq!(current["pairedQuicIceV1"], true);
     }
 
     #[test]

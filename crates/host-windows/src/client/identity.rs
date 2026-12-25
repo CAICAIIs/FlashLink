@@ -206,6 +206,11 @@ impl ClientIdentity {
             .map_err(io::Error::other)
     }
 
+    #[cfg(all(windows, feature = "native-ice"))]
+    pub(super) fn tunnel_identity(&self) -> io::Result<flashlink_wan_tunnel::Identity> {
+        flashlink_wan_tunnel::Identity::from_pem(&self.cert_pem, &self.key_pem)
+    }
+
     pub fn tls_config_pinned(
         &self,
         expected_server_der: Vec<u8>,

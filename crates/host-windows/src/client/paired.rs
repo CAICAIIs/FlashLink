@@ -156,7 +156,7 @@ impl session::Platform for SessionContext {
             &device.player,
             &record,
             &probe.address,
-            0,
+            None,
             Link {
                 path: NetworkPath::Address(probe.route),
                 carrier: Carrier::Native,
@@ -244,7 +244,7 @@ impl SessionContext {
 }
 
 impl Transport for SessionContext {
-    type Handle = WanBridgeSession;
+    type Handle = wan_client::PairedTunnel;
 
     fn open(&self, device: &Saved, options: Open) -> Result<Channel<Self::Handle>, Failure> {
         self.update_session(|s| {
@@ -255,7 +255,6 @@ impl Transport for SessionContext {
                 "正在通过信令服务器查找被控电脑…".into()
             };
         });
-        let exe = self.resolve_bridge().map_err(Failure::Setup)?;
         let mut turn = self.turn_config().filter(|t| t.enabled);
         if options.relay_only {
             let config = turn.as_mut().ok_or_else(|| {
@@ -263,27 +262,23 @@ impl Transport for SessionContext {
             })?;
             config.relay_only = true;
         }
-        let bridge = wan_client::open_paired_session(
-            &self.client_dir,
-            &self.host_dir,
-            &exe,
-            &device.identity,
-            &device.host.id,
-            &device.cert,
-            turn.as_ref(),
-            options.wait_for_registration,
-            &self.request,
-            &|stage| self.update_session(|s| s.stage = stage.into()),
-        )
-        .map_err(Failure::Channel)?;
-        Ok(Channel {
-            link: Link {
-                path: bridge.path,
-                carrier: Carrier::BridgeV1,
+        let channel = wan_client::open_paired_session(
+            wan_client::PairedRequest {
+                state_dir: &self.client_dir,
+                signal_config_dir: &self.host_dir,
+                identity: &device.identity,
+                host_id: &device.host.id,
+                host_cert_der: &device.cert,
+                turn: turn.as_ref(),
+                compatibility: self.stream_settings().compatibility_mode,
+                wait_for_registration: options.wait_for_registration,
+                cancel: &self.request,
+                progress: &|stage| self.update_session(|s| s.stage = stage.into()),
             },
-            unused_relay: bridge.has_unused_relay(),
-            handle: bridge,
-        })
+            || self.resolve_bridge(),
+        )?;
+        self.update_session(|s| s.diagnostic = Some(channel.handle.selection.clone()));
+        Ok(channel)
     }
 
     fn diagnostic(&self, channel: &Channel<Self::Handle>) -> String {
@@ -291,11 +286,12 @@ impl Transport for SessionContext {
     }
 
     fn status(&self, device: &Saved, channel: &Channel<Self::Handle>) -> Result<Status<Self::Peer>, Failure> {
-        let info = self.verify_bridge(channel.link, || {
+        let verified = self.verify_bridge(channel.link, || {
             device
                 .tunneled(&channel.handle, &self.request)
                 .server_info_https(Duration::from_secs(8))
-        })?;
+        });
+        let info = channel.handle.check_result(verified)?;
         Ok(Status {
             uuid: info.unique_id.clone(),
             paired: info.paired,
@@ -310,21 +306,22 @@ impl Transport for SessionContext {
         info: Self::Peer,
         player: &mut Playback<'_>,
     ) -> Result<(), Failure> {
-        self.launch_and_stream(
+        let result = self.launch_and_stream(
             &device.tunneled(&channel.handle, &self.request),
             &info,
             &device.player,
             &device.host,
             "127.0.0.1",
-            channel.handle.port_offset(),
+            Some(&channel.handle),
             channel.link,
             player,
-        )
+        );
+        channel.handle.check_result(result)
     }
 }
 
 impl Saved {
-    fn tunneled<'a>(&'a self, bridge: &WanBridgeSession, request: &'a Request) -> GameStreamClient<'a> {
+    fn tunneled<'a>(&'a self, bridge: &wan_client::PairedTunnel, request: &'a Request) -> GameStreamClient<'a> {
         GameStreamClient::new(
             &self.identity,
             "127.0.0.1",

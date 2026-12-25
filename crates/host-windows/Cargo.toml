@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [features]
-native-ice = ["flashlink-host-core/native-ice"]
+native-ice = ["flashlink-host-core/native-ice", "flashlink-client/native-ice", "dep:flashlink-wan-tunnel"]
 
 [dependencies]
 flashlink-host-core = { path = "../host-core" }
@@ -26,6 +26,7 @@ rustls = { version = "0.23.35", default-features = false, features = ["std", "ri
 
 [target.'cfg(windows)'.dependencies]
 flashlink-client = { path = "../client" }
+flashlink-wan-tunnel = { path = "../wan-tunnel", optional = true }
 roxmltree = "0.21"
 flashlink-wan-signaling = { path = "../wan-signaling" }
 flashlink-update = { path = "../update" }

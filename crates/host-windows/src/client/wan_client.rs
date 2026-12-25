@@ -1,11 +1,13 @@
-//! Client-side WAN bridge runner for paired streaming and one-time WAN pairing.
+//! Client-side WAN signaling for paired streaming and one-time WAN pairing.
+mod paired;
+pub(super) use paired::{open_paired_session, PairedRequest, PairedTunnel};
 use super::identity::ClientIdentity;
 use super::turn::PersonalTurnConfig;
 use crate::wan_http::{self, Coordinator};
 use crate::windows_job::KillOnClose;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flashlink_wan_signaling::{
-    normalize_pair_code, unix_time, valid_sdp, Envelope, CLOCK_SKEW_SECS, MAX_DATA,
+    normalize_pair_code, transport, unix_time, valid_sdp, Envelope, CLOCK_SKEW_SECS, MAX_DATA,
     UNPAIRED_HOST_SENTINEL,
 };
 use std::fs;
@@ -41,10 +43,6 @@ pub struct WanBridgeSession {
 }
 
 impl WanBridgeSession {
-    pub fn port_offset(&self) -> i32 {
-        i32::from(self.local_base) - i32::from(self.remote_base)
-    }
-
     pub fn has_unused_relay(&self) -> bool {
         self.relay == RelayState::Offered && self.path != NetworkPath::Relay
     }
@@ -187,49 +185,21 @@ fn registration_retry_delay(
     Some(delay.min(remaining))
 }
 
-/// Open a paired WAN bridge session via the configured signaling coordinator.
-#[allow(clippy::too_many_arguments)]
-pub fn open_paired_session(
-    state_dir: &Path,
-    signal_config_dir: &Path,
-    bridge_exe: &Path,
-    identity: &ClientIdentity,
+fn locate(
+    coordinator: &Coordinator,
+    wan_id: &flashlink_wan_signaling::Identity,
     host_id: &str,
-    host_cert_der: &[u8],
-    turn: Option<&PersonalTurnConfig>,
+    session_id: &str,
     wait_for_registration: bool,
     cancel: &Request,
     progress: &dyn Fn(&str),
-) -> Result<WanBridgeSession, WanError> {
-    let coordinator = Coordinator::load(signal_config_dir).map_err(|e| {
-        WanError::new(
-            WanErrorKind::SignalingUnavailable,
-            "无法读取信令配置。请在设置中检查信令服务器或恢复官方信令。",
-            wan_http::failure_category(&e),
-        )
-    })?;
-    let wan_id = identity.wan_identity().map_err(|e| {
-        WanError::new(
-            WanErrorKind::ConnectionSetupFailed,
-            "无法读取本机身份信息，请重启 FlashLink 后重试。",
-            e.to_string(),
-        )
-    })?;
-    let session_id = super::gamestream::random_hex(16).map_err(|e| {
-        WanError::new(
-            WanErrorKind::ConnectionSetupFailed,
-            "无法创建连接请求，请重试。",
-            e.to_string(),
-        )
-    })?;
-
-    // Step 1: Locate paired host on coordinator.
+) -> Result<(serde_json::Value, u16), WanError> {
     let locate_env = wan_id
-        .sign("locate", host_id, wan_id.id(), &session_id, "")
+        .sign("locate", host_id, wan_id.id(), session_id, "")
         .map_err(signing_failure)?;
     let started = Instant::now();
     let locate_body = loop {
-        match signal(cancel, &coordinator, &locate_env) {
+        match signal(cancel, coordinator, &locate_env) {
             Ok(Some(body)) => break body,
             Err(e) => {
                 let Some(delay) = registration_retry_delay(
@@ -269,22 +239,82 @@ pub fn open_paired_session(
             )
         })?;
 
-    let active_turn = resolve_personal_turn(&locate_body, turn)?;
+    Ok((locate_body, remote_base))
+}
 
-    negotiate_bridge(
-        state_dir,
-        bridge_exe,
-        &coordinator,
-        &wan_id,
-        host_id,
-        host_cert_der,
-        &session_id,
-        remote_base,
-        None,
-        active_turn,
-        cancel,
-        progress,
-    )
+fn signed_answer(
+    coordinator: &Coordinator,
+    wan_id: &flashlink_wan_signaling::Identity,
+    host_cert_der: &[u8],
+    offer_env: &Envelope,
+    cancel: &Request,
+    progress: &dyn Fn(&str),
+    mut check: impl FnMut() -> Result<(), WanError>,
+) -> Result<Envelope, WanError> {
+    let allow_pair = offer_env.op == "pair-offer";
+    let (read_op, answer_op) = if allow_pair { ("pair-read", "pair-answer") } else { ("read", "answer") };
+    let host_id = offer_env.host.as_str();
+    let session_id = offer_env.session.as_str();
+    signal(cancel, coordinator, offer_env)
+        .map_err(|e| classify_signaling_error(&e, allow_pair))?;
+
+    progress("已发送连接请求，正在等待被控电脑响应…");
+    // Poll for host answer.
+    let answer_deadline = Instant::now() + Duration::from_secs(60);
+    let answer_env: Envelope = loop {
+        check()?;
+        let read_env = wan_id
+            .sign(read_op, host_id, wan_id.id(), session_id, "")
+            .map_err(signing_failure)?;
+        match signal(cancel, coordinator, &read_env) {
+            Ok(Some(json)) => {
+                let env: Envelope = serde_json::from_value(json).map_err(|_| {
+                    WanError::new(
+                        WanErrorKind::SignalingUnavailable,
+                        "无法识别被控电脑的响应。请检查两端的 FlashLink 版本。",
+                        "invalid_answer",
+                    )
+                })?;
+                break env;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(classify_signaling_error(&e, allow_pair)),
+        }
+        if Instant::now() >= answer_deadline {
+            return Err(WanError::new(
+                WanErrorKind::HostOffline,
+                "等待被控电脑响应超时。请确认对方已唤醒，且 FlashLink 正在运行。",
+                "answer_timeout",
+            ));
+        }
+        // The guard checks cancellation or expiry before the next poll.
+        let _ = cancel.wait(Duration::from_secs(1));
+    };
+
+    // Cryptographically verify the host's answer against the pinned host certificate.
+    let now = unix_time();
+    if answer_env.op != answer_op
+        || answer_env.host != host_id
+        || answer_env.client != wan_id.id()
+        || answer_env.session != session_id
+        || now.abs_diff(answer_env.time) > CLOCK_SKEW_SECS
+        || answer_env.verify(now).is_err()
+    {
+        return Err(WanError::new(
+            WanErrorKind::AuthRevoked,
+            "无法验证被控电脑的响应。请检查两端的系统时间后重试。",
+            "invalid host answer signature",
+        ));
+    }
+    let answer_cert = STANDARD.decode(&answer_env.cert).unwrap_or_default();
+    if answer_cert != host_cert_der {
+        return Err(WanError::new(
+            WanErrorKind::AuthRevoked,
+            "被控电脑的证书与预期不符，已停止连接。请核实设备身份。",
+            "answer cert mismatch",
+        ));
+    }
+    Ok(answer_env)
 }
 
 /// Locate an unpaired host by its 8-character temporary pairing code, and open a temporary pairing bridge.
@@ -652,6 +682,13 @@ fn negotiate_bridge(
         };
     }
     let offer_sdp = decorate_offer_sdp(&raw_offer_sdp, using_turn);
+    let offer_sdp = if allow_pair {
+        offer_sdp
+    } else {
+        transport::bridge_offer(offer_sdp).map_err(|reason| {
+            WanError::new(WanErrorKind::ConnectionSetupFailed, "本机跨网协商信息无效。", reason)
+        })?
+    };
     if offer_sdp.len() > MAX_DATA || !valid_sdp(offer_sdp.as_bytes(), using_turn) {
         return Err(WanError::new(
             WanErrorKind::ConnectionSetupFailed,
@@ -661,83 +698,33 @@ fn negotiate_bridge(
     }
 
     // Post offer / pair-offer.
-    let (offer_op, offer_data, read_op, answer_op) = match pair_code {
-        Some(code) => (
-            "pair-offer",
-            format!("{code}\n{offer_sdp}"),
-            "pair-read",
-            "pair-answer",
-        ),
-        None => ("offer", offer_sdp, "read", "answer"),
+    let (offer_op, offer_data) = match pair_code {
+        Some(code) => ("pair-offer", format!("{code}\n{offer_sdp}")),
+        None => ("offer", offer_sdp),
     };
     let offer_env = wan_id
         .sign(offer_op, host_id, wan_id.id(), session_id, &offer_data)
         .map_err(signing_failure)?;
-    signal(cancel, coordinator, &offer_env)
-        .map_err(|e| classify_signaling_error(&e, allow_pair))?;
-
-    progress("已发送连接请求，正在等待被控电脑响应…");
-    // Poll for host answer.
-    let answer_deadline = Instant::now() + Duration::from_secs(60);
-    let answer_env: Envelope = loop {
-        check_alive(&mut session, cancel, BridgeStage::Answer)?;
-        let read_env = wan_id
-            .sign(read_op, host_id, wan_id.id(), session_id, "")
-            .map_err(signing_failure)?;
-        match signal(cancel, coordinator, &read_env) {
-            Ok(Some(json)) => {
-                let env: Envelope = serde_json::from_value(json).map_err(|_| {
-                    WanError::new(
-                        WanErrorKind::SignalingUnavailable,
-                        "无法识别被控电脑的响应。请检查两端的 FlashLink 版本。",
-                        "invalid_answer",
-                    )
-                })?;
-                break env;
-            }
-            Ok(None) => {}
-            Err(e) => return Err(classify_signaling_error(&e, allow_pair)),
-        }
-        if Instant::now() >= answer_deadline {
-            return Err(WanError::new(
-                WanErrorKind::HostOffline,
-                "等待被控电脑响应超时。请确认对方已唤醒，且 FlashLink 正在运行。",
-                session.diagnostic_summary(),
-            ));
-        }
-        // check_alive observes cancellation or expiry before the next poll.
-        let _ = cancel.wait(Duration::from_secs(1));
-    };
-
-    // Cryptographically verify the host's answer against the pinned host certificate.
-    let now = unix_time();
-    if answer_env.op != answer_op
-        || answer_env.host != host_id
-        || answer_env.client != wan_id.id()
-        || answer_env.session != session_id
-        || now.abs_diff(answer_env.time) > CLOCK_SKEW_SECS
-        || answer_env.verify(now).is_err()
-    {
-        return Err(WanError::new(
-            WanErrorKind::AuthRevoked,
-            "无法验证被控电脑的响应。请检查两端的系统时间后重试。",
-            "invalid host answer signature",
-        ));
-    }
-    let answer_cert = STANDARD.decode(&answer_env.cert).unwrap_or_default();
-    if answer_cert != host_cert_der {
-        return Err(WanError::new(
-            WanErrorKind::AuthRevoked,
-            "被控电脑的证书与预期不符，已停止连接。请核实设备身份。",
-            "answer cert mismatch",
-        ));
-    }
+    let answer_env = signed_answer(
+        coordinator, wan_id, host_cert_der, &offer_env, cancel, progress,
+        || check_alive(&mut session, cancel, BridgeStage::Answer),
+    )?;
     if !valid_sdp(answer_env.data.as_bytes(), false) {
         return Err(WanError::new(
             WanErrorKind::ConnectionSetupFailed,
             "被控电脑未提供有效的连接地址。请检查对方的网络后重试。",
             "invalid answer sdp",
         ));
+    }
+
+    // A legacy host may omit the selection. An explicit selection must
+    // authenticate the exact offer, including its TURN flags.
+    if !allow_pair {
+        transport::Negotiation::from_offer(&offer_env.data)
+            .and_then(|n| n.check_answer(&answer_env.data))
+            .map_err(|reason| {
+                WanError::new(WanErrorKind::AuthRevoked, "跨网传输协商校验失败。", reason)
+            })?;
     }
 
     // Hand remote SDP atomically to wan_bridge.

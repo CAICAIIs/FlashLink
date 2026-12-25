@@ -34,6 +34,10 @@
 
 ## 干净检出后的构建命令
 
+日常 PR 在已有的 `macOS host` 任务中检查构建脚本和 Swift 包清单。改动 `engines/apple-player`、`engines/client-core`、`.gitattributes` 或 [检查流程](../../.github/workflows/development.yml) 时，还会编译本机切片、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本做 Swift 类型检查。
+
+需要验证 XCFramework 打包、iOS 真机与模拟器链接、离线 H.264 自检时，在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。完整的 `Apple player` 任务只在手动运行时申请独立的 macOS 机器。
+
 ### 1. 编译 `engines/client-core` 与打包 XCFramework（并运行 C 核心测试）
 
 在安装完整 Xcode 和 CMake 的 Mac 上，推荐一次构建 macOS、iOS 真机和 iOS 模拟器切片并生成 XCFramework（自动同步到 `engines/apple-player/.prebuilt/FlashLinkClientCore.xcframework`，`Package.swift` 将通过原生 `binaryTarget` 按目标平台自动选择切片，无需手动切换全局目录或环境变量）：

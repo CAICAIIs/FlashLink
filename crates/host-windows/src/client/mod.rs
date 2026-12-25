@@ -749,10 +749,11 @@ impl SessionContext {
         player_exe: &Path,
         record: &PairedHost,
         connect_host: &str,
-        port_offset: i32,
+        tunnel: Option<&wan_client::PairedTunnel>,
         link: Link,
         player: &mut Playback<'_>,
     ) -> Result<(), Failure> {
+        let port_offset = tunnel.map_or(0, |t| t.port_offset);
         self.request.check()?;
         self.update_session(|s| s.stage = "正在获取可用的桌面…".into());
         let apps = gs.app_list()?;
@@ -821,7 +822,7 @@ impl SessionContext {
             scale_mode: settings.scale_mode,
         };
 
-        self.run_player(player_exe, &payload, record, link, player)
+        self.run_player(player_exe, &payload, record, link, player, tunnel)
     }
 
     fn run_player(
@@ -831,6 +832,7 @@ impl SessionContext {
         record: &PairedHost,
         link: Link,
         player: &mut Playback<'_>,
+        tunnel: Option<&wan_client::PairedTunnel>,
     ) -> Result<(), Failure> {
         self.request.check()?;
         let job = KillOnClose::new()
@@ -919,6 +921,7 @@ impl SessionContext {
         // bound those network stages; local decoder setup and playback own their errors.
         let mut network_deadline = None;
         let mut network_timeout = false;
+        let mut tunnel_failure = None;
         loop {
             if self.cancelled() {
                 let _ = child.kill();
@@ -928,6 +931,11 @@ impl SessionContext {
                 network_deadline = (ev.event == "network_stage")
                     .then(|| Instant::now() + Duration::from_secs(35));
                 handle_event(ev);
+            }
+            if let Some(error) = tunnel.and_then(wan_client::PairedTunnel::failure) {
+                tunnel_failure = Some(error);
+                let _ = child.kill();
+                break;
             }
             if network_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 network_timeout = true;
@@ -945,7 +953,10 @@ impl SessionContext {
         for ev in rx.try_iter() {
             handle_event(ev);
         }
-        if network_timeout {
+        // Check again after draining the player. A revocation can appear as
+        // a network error on the loopback socket before the child exits.
+        tunnel_failure = tunnel.and_then(wan_client::PairedTunnel::failure).or(tunnel_failure);
+        if network_timeout && tunnel_failure.is_none() {
             player.event(
                 attempt,
                 session::Event::NetworkError(
@@ -965,6 +976,11 @@ impl SessionContext {
             }
         }
 
+        if let Some(error) = tunnel_failure {
+            // The common driver records the transport result after teardown.
+            // Killing the child because of a lost tunnel is not a decoder error.
+            return Err(error);
+        }
         player.stopped(exit_error)?;
         self.update_session(|s| *s = ClientSessionInfo::default());
         Ok(())

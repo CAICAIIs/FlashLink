@@ -332,6 +332,30 @@ mod tests {
     }
 
     #[test]
+    fn late_tunnel_rejection_cancels_a_pending_relay_or_retry() {
+        use crate::session::Event;
+        for presented in [false, true] {
+            for error in [Failure::Revoked, Failure::Identity, Failure::Protocol("binding".into())] {
+                let request = Request::default();
+                let mut player = request.prepare().unwrap();
+                player.alternative = Some(Fallback::Relay);
+                let link = Link { path: Path::IceDirect, carrier: Carrier::QuicV2 };
+                player.ready(PlaybackRoute::Bridge, link).unwrap();
+                if presented {
+                    player.event(player.id(), Event::FirstFrame);
+                }
+                player.event(player.id(), Event::NetworkError("loopback".into()));
+                assert!(player.stopped(None).is_err());
+                assert_eq!(player.close(Err(error.clone())), Err(error.clone()));
+                assert_eq!(
+                    player.send(SessionEvent::Released { immediate: false }),
+                    SessionAction::Finished(Err(error))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recovery_arms_the_watchdog_until_the_next_first_frame() {
         use crate::session::{Event, Phase};
         let request = Request::default();

@@ -52,6 +52,13 @@ final class FlashLinkQuicExperiment {
         return new FlashLinkQuicExperiment(Mode.DIRECT, parse(saved, debug), true);
     }
 
+    // Describes the effective request, never the negotiated transport.
+    static String preference(FlashLinkQuicExperiment policy) {
+        if (policy == null) return "compatibility";
+        if (!policy.automatic) return "debug";
+        return policy.ice ? "auto" : "fixed";
+    }
+
     static FlashLinkQuicExperiment load(File files, boolean debug, String pairedPin, FlashLinkTurn turn)
             throws IOException {
         if (!debug || pairedPin == null || !pairedPin.matches("[0-9a-f]{64}")) return null;
@@ -128,8 +135,10 @@ final class FlashLinkQuicExperiment {
         return fallbackTurn || mixed(turn);
     }
 
-    boolean mayRelay(String error, FlashLinkTurn turn, boolean closed, long now, long deadline) {
-        return mixed(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
+    // A verified silent checklist permits a fresh signed bridge room without
+    // a TURN setting, or a fresh personal TURN room when one was configured.
+    boolean mayRetrySilentIce(String error, FlashLinkTurn turn, boolean closed, long now, long deadline) {
+        return automaticDirectIce(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
     }
 
     String bridgeReason(FlashLinkTurn turn, boolean nativeIce, int channels) {
@@ -140,9 +149,9 @@ final class FlashLinkQuicExperiment {
         return nativeIce ? null : "quic_ice_unavailable";
     }
 
-    // TURN gathering can fail due to authentication. Never retry it on
-    // another transport, even when no offer has left the device yet.
-    boolean mayUseBridgeBeforeOffer(FlashLinkTurn turn) {
+    // Never enable the silent-check shortcut or retry local gathering
+    // on TURN. A gathering failure there can be an authentication error.
+    boolean automaticDirectIce(FlashLinkTurn turn) {
         return automatic && wire == FlashLinkQuicDescription.Wire.ICE && (turn == null || mixed(turn));
     }
 

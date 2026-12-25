@@ -1284,6 +1284,7 @@ impl Session {
                 start_fullscreen,
                 show_stats_hud,
                 scale_mode,
+                compatibility_mode,
             } => {
                 let settings = crate::client::turn::ClientStreamSettings {
                     width,
@@ -1296,6 +1297,7 @@ impl Session {
                     start_fullscreen,
                     show_stats_hud,
                     scale_mode,
+                    compatibility_mode,
                 };
                 if let Err(message) = self.client.save_stream_settings(settings) {
                     self.error("client_stream_settings", &message);

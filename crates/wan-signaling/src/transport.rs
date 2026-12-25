@@ -69,6 +69,20 @@ fn capabilities(list: &str) -> Result<bool, &'static str> {
     Ok(seen.contains(&"quic-v2"))
 }
 
+/// Advertise only the legacy carrier inside a paired SDP exchange. QUIC
+/// uses its own signed descriptor; temporary pairing sends plain SDP.
+pub fn bridge_offer(mut sdp: String) -> Result<String, &'static str> {
+    if !is_plain(&sdp) {
+        return Err("invalid local SDP");
+    }
+    let start = sdp.find("\nm=application ").ok_or("missing data channel")? + 1;
+    sdp.insert_str(start, &format!("{NAME}:1 offer {BRIDGE}\r\n"));
+    if sdp.len() > MAX_DATA {
+        return Err("transport offer too large");
+    }
+    Ok(sdp)
+}
+
 #[derive(Clone, Debug)]
 pub struct Negotiation {
     offer_hash: Option<String>,
@@ -162,6 +176,9 @@ mod tests {
         assert_eq!(legacy.fallback(), "legacy_peer");
         assert_eq!(legacy.answer(SDP).unwrap(), SDP);
         let offer = SDP.replace("m=", &format!("{NAME}:1 offer bridge-v1\r\nm="));
+        assert_eq!(bridge_offer(SDP.to_owned()).unwrap(), offer);
+        assert!(bridge_offer(offer.clone()).is_err());
+        assert!(bridge_offer("v=0\r\n".into()).is_err());
         assert!(Negotiation::from_offer(&format!("{SDP}{NAME}:1 offer bridge-v1\r\n")).is_err());
         let modern = Negotiation::from_offer(&offer).unwrap();
         let answer = modern.answer(SDP).unwrap();

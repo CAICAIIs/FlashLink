@@ -160,15 +160,26 @@ jobs:
     name: macOS host
     runs-on: macos-15
     timeout-minutes: 15
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 2
           sparse-checkout: |
             crates
+            engines/apple-player
+            engines/client-core
             release
             tools/wan-probe
-      - name: Test the Rust workspace on macOS
+      # Windows already exercises the full workspace on every PR. Keep real-time
+      # throughput and latency gates off shared macOS runners on the PR path.
+      - name: Test the macOS host, updates and signed signaling
+        if: github.event_name == 'pull_request'
+        run: cargo test --locked -p flashlink-host-macos -p flashlink-update -p flashlink-wan-signaling
+      - name: Test the full Rust workspace including WAN load tests
+        if: github.event_name == 'workflow_dispatch'
         run: cargo test --locked --workspace
       - name: Build and test macOS wan_bridge router mapping
         run: |
@@ -181,13 +192,31 @@ jobs:
           export FLASHLINK_ICE_NATIVE_DIR="$PWD/target/wan-probe-macos/build"
           cmake --build "$FLASHLINK_ICE_NATIVE_DIR" --target ice_lab test_ice_relay
           "$FLASHLINK_ICE_NATIVE_DIR/test_ice_relay"
-          cargo test --locked -p flashlink-wan-tunnel --features native-ice --test ice_binding
-          cargo test --locked -p flashlink-client --features native-ice --test inprocess_quic
-          cargo test --locked -p flashlink-host-core --features native-ice --lib wan::
-          cargo check --locked -p flashlink-host-core --features native-ice --example quic_probe
+          cargo test --locked -p flashlink-wan-tunnel -p flashlink-client -p flashlink-host-core \
+            --features native-ice --lib --test authorization --test paired --test lifecycle \
+            --test ice_binding --test inprocess_quic --example quic_probe
+      - name: Check Apple player sources on the same Mac
+        if: github.event_name == 'pull_request'
+        run: |
+          bash -n engines/apple-player/scripts/build-client-core.sh
+          swift package --package-path engines/apple-player dump-package > /dev/null
+          # Compare the merge result to its first parent, including earlier PR commits.
+          if git diff --quiet HEAD^1 HEAD -- engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
+            echo "Apple player and shared C core unchanged"
+            exit 0
+          fi
+          engines/apple-player/scripts/build-client-core.sh --target host --crypto mbedtls --run-core-tests
+          cd engines/apple-player
+          swift test
+          # Include UIKit-only branches without linking two more client-core slices.
+          find Sources/FlashLinkApplePlayer -name '*.swift' -print0 | xargs -0 xcrun --sdk iphoneos swiftc \
+            -typecheck -parse-as-library -module-name FlashLinkApplePlayer -swift-version 5 \
+            -target arm64-apple-ios16.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -I Sources/CFlashLinkClientCore/include
 
   apple-player:
     name: Apple player
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 25
     steps:

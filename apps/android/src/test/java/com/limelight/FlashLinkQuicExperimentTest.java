@@ -20,28 +20,32 @@ public final class FlashLinkQuicExperimentTest {
         FlashLinkTurn ipv6 = new FlashLinkTurn("2001:db8::1", 3478, "u", "p", true);
         for (FlashLinkTurn turn : new FlashLinkTurn[]{null, forced, optional, ipv6}) {
             assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, turn, saved) == null;
-            assert FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, turn, "") == null;
+            FlashLinkQuicExperiment compatibility = FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, turn, "");
+            assert compatibility == null;
+            assert FlashLinkQuicExperiment.preference(compatibility).equals("compatibility");
             FlashLinkQuicExperiment policy =
                     FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, turn, saved);
             boolean relay = turn != null && turn.relayOnly;
             assert policy.automatic && policy.ice && policy.endpoint == null;
+            assert FlashLinkQuicExperiment.preference(policy).equals("auto");
             assert policy.wire == (relay ? FlashLinkQuicDescription.Wire.TURN : FlashLinkQuicDescription.Wire.ICE);
-            assert policy.mayUseBridgeBeforeOffer(turn) == (turn == null || turn == optional);
+            assert policy.automaticDirectIce(turn) == (turn == null || turn == optional);
             assert policy.mixed(turn) == (turn == optional);
             assert policy.recoverOnPersonalRelay(turn) == (turn == optional);
-            assert policy.mayRelay("ice_no_response", turn, false, 100, 101) == (turn == optional);
-            assert !policy.mayRelay("ice_no_response", turn, true, 100, 101);
-            assert !policy.mayRelay("ice_no_response", turn, false, 101, 101);
+            assert policy.mayRetrySilentIce("ice_no_response", turn, false, 100, 101) == (turn == null || turn == optional);
+            assert !policy.mayRetrySilentIce("ice_no_response", turn, true, 100, 101);
+            assert !policy.mayRetrySilentIce("ice_no_response", turn, false, 101, 101);
             if (turn == optional) {
                 FlashLinkQuicExperiment retry = policy.personalRelay(turn);
                 assert retry.wire == FlashLinkQuicDescription.Wire.TURN;
+                assert FlashLinkQuicExperiment.preference(retry).equals("auto");
                 // Startup fallback forces TURN for this room. After the first
                 // frame a later interruption must stay on the personal relay.
                 assert retry.recoverOnPersonalRelay(forced);
                 assert retry.recoverOnPersonalRelay(optional);
                 assert !retry.mixed(forced);
-                assert !retry.mayRelay("ice_no_response", turn, false, 100, 101);
-                assert !retry.mayUseBridgeBeforeOffer(turn);
+                assert !retry.mayRetrySilentIce("ice_no_response", turn, false, 100, 101);
+                assert !retry.automaticDirectIce(turn);
                 assert !retry.maySwitch("no_response", false, 100, 101);
             } else {
                 try {
@@ -62,7 +66,7 @@ public final class FlashLinkQuicExperimentTest {
             for (String status : new String[]{"no_response", "identity", "binding", "revoked", "network",
                     "timeout", "protocol", "cancelled", "closed", null}) {
                 assert !policy.maySwitch(status, false, 100, 101);
-                assert !policy.mayRelay(status, turn, false, 100, 101);
+                assert !policy.mayRetrySilentIce(status, turn, false, 100, 101);
             }
         }
     }
@@ -122,10 +126,13 @@ public final class FlashLinkQuicExperimentTest {
             assert FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip).endpoint == null;
             FlashLinkQuicExperiment auto = FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, ip);
             assert auto.automatic && auto.endpoint.equals(v4.endpoint);
+            assert FlashLinkQuicExperiment.preference(auto).equals("fixed");
+            assert FlashLinkQuicExperiment.preference(v4).equals("debug");
             Files.writeString(file, "quic-ice-v1\r\n");
             FlashLinkQuicExperiment ice = FlashLinkQuicExperiment.choose(dir.toFile(), true, PIN, null, ip);
             assert ice.ice && ice.endpoint == null && !ice.automatic && ice.selection().equals("quic-ice-v1");
-            assert !ice.mayUseBridgeBeforeOffer(null);
+            assert !ice.automaticDirectIce(null);
+            assert !ice.mayRetrySilentIce("ice_no_response", null, false, 100, 101);
             assert !Arrays.equals(scope(ice),
                     scope(FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, null, "auto")));
             assert !ice.maySwitch("no_response", false, 100, 101);
@@ -157,6 +164,7 @@ public final class FlashLinkQuicExperimentTest {
             }
             assert !Arrays.equals(scope(auto), scope(v4));
             assert auto.maySwitch("no_response", false, 100, 101);
+            assert !auto.mayRetrySilentIce("ice_no_response", null, false, 100, 101);
             assert !v4.maySwitch("no_response", false, 100, 101);
             assert !auto.maySwitch("no_response", true, 100, 101);
             assert !auto.maySwitch("no_response", false, 101, 101);

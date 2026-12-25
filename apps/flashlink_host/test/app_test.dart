@@ -822,6 +822,42 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('WAN compatibility mode is independent of the relay policy',
+      (tester) async {
+    const turn = ClientTurnInfo(configured: true, enabled: true, relayOnly: true);
+    final (_, bridge) = await _pumpConnected(
+      tester,
+      sampleSnapshot(client: const ClientSnapshot(turn: turn)),
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('远控设置'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('优先使用 QUIC'), findsOneWidget);
+    await tester.ensureVisible(find.text('兼容模式'));
+    await tester.tap(find.text('兼容模式'));
+    await tester.pumpAndSettle();
+    final saved = bridge.commands.last;
+    expect(saved.type, 'client_save_stream_settings');
+    expect(saved.args['compatibility_mode'], isTrue);
+    bridge.emit(SnapshotMessage(
+      snapshot: sampleSnapshot(
+        client: ClientSnapshot(
+          turn: turn,
+          streamSettings: ClientStreamSettings.fromJson(saved.args),
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('使用旧版通道'), findsOneWidget);
+    await tester.ensureVisible(find.text('自动（推荐）'));
+    await tester.tap(find.text('自动（推荐）'));
+    await tester.pumpAndSettle();
+    expect(bridge.commands.last.args['compatibility_mode'], isFalse);
+    expect(bridge.commands.where((c) => c.type.contains('personal_turn')), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('settings remote tab renders quality presets and preferences',
       (tester) async {
     final (_, bridge) = await _pumpConnected(

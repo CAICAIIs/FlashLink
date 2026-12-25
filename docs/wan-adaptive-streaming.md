@@ -1,6 +1,6 @@
 # Windows 与 Android 的 QUIC 自动发现、心跳和视频调度
 
-这是 [#120](https://github.com/RicardoMin/FlashLink/issues/120) 在 [#171](https://github.com/RicardoMin/FlashLink/pull/171) 之上的整合验证。当前建议是按电脑试用。突发负载下控制、音频延迟和限时完整帧比例都有改善，平稳链路的限时完整帧比例持平，持续超载时控制和音频延迟略有增加。继续保留兼容桥。
+本文保留 [#172](https://github.com/RicardoMin/FlashLink/pull/172) 时期的开关和实测数据。当前默认选路见[跨网使用说明](usage.md)和[传输规范](wan-tunnel-spec.md#paired-auto)。
 
 ## 用户怎么选
 

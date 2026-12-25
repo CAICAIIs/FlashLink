@@ -381,6 +381,7 @@ void main() {
           'bitrate_kbps': 25000,
           'relay_bitrate_kbps': 8000,
           'capture_system_keys': false,
+          'compatibility_mode': true,
         },
       },
     });
@@ -389,6 +390,8 @@ void main() {
     expect(withTurn.client?.turn.enabled, isTrue);
     expect(withTurn.client?.turn.relayOnly, isFalse);
     expect(withTurn.client?.streamSettings.width, 2560);
+    expect(withTurn.client?.streamSettings.compatibilityMode, isTrue);
+    expect(ClientStreamSettings.fromJson({}).compatibilityMode, isFalse);
     expect(withTurn.client?.streamSettings.resolutionMode,
         StreamResolutionMode.fixed);
     expect(ClientStreamSettings.fromJson({}).resolutionMode,
@@ -431,9 +434,10 @@ void main() {
           startFullscreen: true,
           showStatsHud: true,
           scaleMode: 'fill',
+          compatibilityMode: true,
         ),
       ).encode(),
-      '{"type":"client_save_stream_settings","width":1920,"height":1080,"resolution_mode":"auto","fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true,"start_fullscreen":true,"show_stats_hud":true,"scale_mode":"fill"}\n',
+      '{"type":"client_save_stream_settings","width":1920,"height":1080,"resolution_mode":"auto","fps":60,"bitrate_kbps":15000,"relay_bitrate_kbps":6000,"capture_system_keys":true,"start_fullscreen":true,"show_stats_hud":true,"scale_mode":"fill","compatibility_mode":true}\n',
     );
     expect(
       HostCommand.clientRenamePaired('host-1', '工作室台式机').encode(),

@@ -1,8 +1,7 @@
 //! Personal TURN/UDP relay configuration and streaming preferences for the Windows client.
 //!
-//! Credentials stay strictly in local client storage and are handed only to the local
-//! `wan_bridge.exe` process via a short-lived session file (`turn.json`). They are never
-//! sent to the official signaling coordinator or echoed in UI snapshots.
+//! Credentials are used locally by QUIC or passed to the legacy bridge via a
+//! short-lived session file. The coordinator and UI never receive the password.
 use super::store::atomic_write;
 use flashlink_host_core::ui_protocol::ClientResolutionMode;
 use serde::{Deserialize, Serialize};
@@ -360,6 +359,7 @@ mod tests {
         assert_eq!(defaults.effective_bitrate_kbps(false), 15000);
         assert_eq!(defaults.effective_bitrate_kbps(true), 6000);
         assert!(defaults.capture_system_keys);
+        assert!(!defaults.compatibility_mode);
 
         let custom = ClientStreamSettings {
             resolution_mode: ClientResolutionMode::Fixed,
@@ -372,6 +372,7 @@ mod tests {
             start_fullscreen: true,
             show_stats_hud: true,
             scale_mode: "fill".into(),
+            compatibility_mode: true,
         };
         store.save_stream_settings(custom.clone()).unwrap();
         assert_eq!(store.load_stream_settings(), custom);
@@ -384,6 +385,7 @@ mod tests {
         let migrated = store.load_stream_settings();
         assert_eq!(migrated.resolution_mode, ClientResolutionMode::Auto);
         assert_eq!(migrated.fps, 90);
+        assert!(!migrated.compatibility_mode);
         fs::write(&store.stream_path, r#"{"width":2240,"height":1400}"#).unwrap();
         let legacy = store.load_stream_settings();
         assert_eq!(legacy.resolution_mode, ClientResolutionMode::Fixed);

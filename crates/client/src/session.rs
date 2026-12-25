@@ -571,6 +571,7 @@ impl<'a> Playback<'a> {
         if self.id != session.id() {
             return Err(Failure::Cancelled);
         }
+        session.reconcile_channel(&result);
         // An interrupted socket may report a generic cancellation. Let the
         // core distinguish expiry from a terminal result already draining.
         if self.request.check() == Err(Failure::RecoveryExpired) {

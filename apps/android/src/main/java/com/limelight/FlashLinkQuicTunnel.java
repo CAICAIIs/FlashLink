@@ -13,7 +13,7 @@ final class FlashLinkQuicTunnel {
                                  String hostFingerprint, String endpoint, int localBase,
                                  byte[] clientCertDer, FlashLinkQuicSigner signer, boolean automatic);
     static native String iceOffer(long handle, String stun);
-    static native String iceOfferObserved(long handle, String stun, String alternate, boolean allowSilentRelay);
+    static native String iceOfferObserved(long handle, String stun, String alternate, boolean allowSilentCheck);
     static native String iceMapping(long handle);
     static native String turnOffer(long handle, String url, String username, String password);
     static native String connectIce(long handle, String offer, String answer, String expectedSession,

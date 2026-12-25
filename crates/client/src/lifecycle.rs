@@ -253,6 +253,17 @@ impl Session {
         self.error.clone().map_or(Ok(()), Err)
     }
 
+    /// A loopback reset can reach the player before the transport reports a
+    /// terminal reason. Correct only that provisional network error, before
+    /// Released chooses the next route. Never undo a user exit or cancellation.
+    pub(crate) fn reconcile_channel(&mut self, result: &Result<(), Failure>) {
+        if matches!(self.error, Some(Failure::Transport(_) | Failure::Interrupted(_))) {
+            if let Err(error @ (Failure::Identity | Failure::Revoked | Failure::Protocol(_))) = result {
+                self.error = Some(error.clone());
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
             id: self.id,

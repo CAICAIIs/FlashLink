@@ -98,7 +98,7 @@ foreach ($impl in 'legacy-bridge','wan-tunnel') {
 
 ## 6. 已配对会话的传输协商（v1.3.0 · Phase 2A）
 
-Windows 主机通过 `host-core` 处理已配对的 Android 串流请求。v1.3.0 和默认 SDP 路径使用 `bridge-v1`（`wan_bridge` 的 WebRTC DataChannel）。第 7 节的实验采用独立的签名描述，不在旧 SDP 中宣告 `quic-v2`。
+Windows 主机通过 `host-core` 处理已配对的 Android 和 Windows 串流请求。v1.3.0 和兼容模式使用 `bridge-v1`（`wan_bridge` 的 WebRTC DataChannel）。QUIC 采用独立的签名描述，不在旧 SDP 中宣告 `quic-v2`。
 
 ### 6.1 签名与选择
 
@@ -142,7 +142,7 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 [Phase 2B 已配对直连实验](wan-phase-2b.md)沿用 WAN/2 信封，通过三方能力检查后才允许实验描述。Windows 和 Android 可为已配对设备显式配置同一 UDP 端点，使用双向证书固定和会话绑定。官方服务只处理信令和 STUN 发现，QUIC 数据直接在两端之间传输。见[传输对照数据](wan-phase-2b-performance.md)。
 
-自动模式下，旧主机或旧服务缺少能力时在提议前沿用第 6 节的 SDP 流程。已发送签名 QUIC 提议后，仅在应答已验证、实际发出 Initial 且目标持续 1.5 秒无任何回包时允许另建一次独立的签名 SDP 会话。复核配对和设置，使用新的随机会话号，沿用原时间预算。任何身份、授权、签名、绑定或协议错误均不能降级。已就绪的会话不允许更换承载。
+手填 UDP 端点时，旧主机或旧服务缺少能力可在提议前沿用第 6 节的 SDP 流程。已发送固定端点的签名 QUIC 提议后，仅在应答已验证、实际发出 Initial 且目标持续 1.5 秒无任何回包时允许另建一次独立的签名 SDP 会话。复核配对和设置，使用新的随机会话号，沿用原时间预算。任何身份、授权、签名、绑定或协议错误均不能降级。已就绪的会话不允许原地更换承载。
 
 [Phase 2C-2](wan-phase-2c-paired.md) 为已配对的 Windows 和 Android 增加单独启用的 ICE 直连实验。`paired-quic-ice-v1` 与固定 UDP 端点能力独立。仅在本地启用、协调端支持、主机已签名注册时发送 `ice-udp` 提议。使用 ICE 提名后的原套接字承载 QUIC，完成双向认证和 BIND/READY 后记录 `path=ice_direct transport=quic-v2`。强制对照测试不自动换路。
 
@@ -152,8 +152,29 @@ python tools/wan-probe/server/test_paired_transport.py tools/wan-probe/server/ta
 
 [Phase 2C-4](wan-phase-2c-mtu.md) 将主机的下行 DATAGRAM 预算绑定到 READY。Android 仅在本次 QUIC 播放会话中采用该上限，固定直连探测出的临时增量不计入视频包长。
 
+<a id="paired-auto"></a>
+
+### 已配对跨网连接的默认策略
+
+Windows 与 Android 的正式打包配置包含原生 ICE 和兼容桥。会话层先检查可用的已知地址，强制中继除外。需要跨网隧道时，控制端复用进程内的 [QuicTunnel](../crates/client/src/quic_tunnel.rs)。Android 通过 JNI 接入，Windows 通过 [Transport 适配器](../crates/host-windows/src/client/wan_client/paired.rs)接入。路径和承载分开记录，只有通道就绪后才报告真实结果。
+
+| 条件 | 行为 |
+| --- | --- |
+| 一次性配对码 | 保持临时配对房间的原有路由和签名，不开启 QUIC |
+| 兼容模式、构建缺少原生 ICE、IPv6 字面量 TURN、Android 超过 6 声道 | 使用旧桥并保留中继策略 |
+| 主机未宣告所需能力，或已固定证书的协调端缺少对应能力 | 复用本次查找，签名协商旧桥。缺字段与格式错误严格区分 |
+| 自动直连 | 需要主机 `pairedQuicIceV1` 和服务 `paired-quic-ice-v1`。配置备用 TURN 时还需双方的中继能力，直连成功不分配 TURN |
+| 强制个人中继 | 仅使用用户配置的 TURN。QUIC 需要 `pairedQuicIceTurnV1`、`paired-quic-ice-turn-v1` 和个人中继支持。旧桥也必须验证实际中继路径 |
+| 签名提议前的本地直连候选收集失败 | 可以使用本次查找改走兼容桥，TURN 分配失败不适用 |
+| 签名提议后的直连 ICE 检查完全静默 | 仅原生 `IceNoResponse` 允许再试一次。先释放，再用新随机会话号查找、签名和验证。有备用个人 TURN 时只尝试 QUIC 中继，无中继才尝试旧桥 |
+| 身份或绑定错误、无效协商、撤销、取消 | 结束尝试，不换路。普通超时也不能当作完全静默 |
+
+自动选路不依赖新增官方服务。协调端只做发现、信令和地址观测。Windows 控制端继续使用原有播放器的 1024 字节回环包长，Android 使用 READY 协商的安全包长。旧桥仍负责首次跨网配对及兼容场景。
+
+本地实测见 [Windows 控制端](wan-default-windows.md)和 [Android 模拟器](wan-default-avd.md)。两组均使用回显主机，仍需在真实家庭宽带和移动网络上验证实际播放、音频、输入和首帧恢复。
+
 ### 后续验证
 
-1. 用真实设备验证首帧呈现、连续音频、输入、重连、撤销与退出。保留默认关闭，分别验证建连与播放表现。
+1. 用真实设备对照自动与兼容模式，验证首帧呈现、连续音频、输入、重连、撤销与退出。分别记录建连与播放表现。
 2. [Phase 2C-1](wan-phase-2c.md) 在本机用真实 libjuice 提名和收发。下一步验证公网多候选、地址变化，以及自建 coturn 在双 NAT 和移动网络下的互通。复制 ICE 地址无法保证保留 NAT 映射。
 3. 在实际编解码和纠错开启时验证丢包恢复、低 MTU 与网络切换。后续独立验证持久控制流、长轮询在共享出口下的容量和自适应。

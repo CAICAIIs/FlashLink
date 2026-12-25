@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [folder, port, endpoint, base, bridge @ ..] = args.as_slice() else {
         return Err(
-            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy | --ice stun_port [alternate_port]]"
+            "expected <temporary folder> <HTTPS port> <loopback IP:port> <base> [wan_bridge stun_port fallback|legacy|compat | --ice stun_port [alternate_port]]"
                 .into(),
         );
     };
@@ -74,6 +74,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stun.parse::<u16>()?,
                 false,
                 extra.first().map(|s| s.parse::<u16>()).transpose()?,
+            )
+        }
+        // The compatibility preference must also work on a dual-capable host.
+        [path, stun, mode] if mode == "compat" && cfg!(feature = "native-ice") => {
+            env::remove_var("FLASHLINK_QUIC_ICE");
+            (
+                Some(fs::canonicalize(path)?),
+                stun.parse::<u16>()?,
+                false,
+                None,
             )
         }
         [path, stun, mode] if matches!(mode.as_str(), "fallback" | "legacy") => (

@@ -602,6 +602,26 @@ class _ClientStreamSettingsCardState extends State<ClientStreamSettingsCard>
               ],
             ),
           ),
+          const SizedBox(height: 18),
+          _SectionLabel('跨网传输'),
+          const SizedBox(height: 8),
+          SegmentedButton<bool>(
+            showSelectedIcon: false,
+            segments: const [
+              ButtonSegment(value: false, label: Text('自动（推荐）')),
+              ButtonSegment(value: true, label: Text('兼容模式')),
+            ],
+            selected: {settings.compatibilityMode},
+            onSelectionChanged: (selection) =>
+                _save(settings.copyWith(compatibilityMode: selection.first)),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            settings.compatibilityMode
+                ? '已配对电脑跨网连接时使用旧版通道。个人中继设置仍然生效。'
+                : '已配对电脑跨网连接时优先使用 QUIC，旧版设备自动使用兼容通道。遇到网络兼容问题时可切换模式后重连。',
+            style: TextStyle(fontSize: 12, color: palette.muted),
+          ),
         ],
       ),
     );

@@ -44,8 +44,11 @@ final class FlashLinkWanSettings {
 
     static String quicEndpoint(Context context, String id) {
         SharedPreferences saved = prefs(context);
-        return saved.getBoolean("quic-discover-" + id, false) ? FlashLinkQuicExperiment.DISCOVER
-                : saved.getString("quic-" + id, "");
+        // Older builds stored only a numeric endpoint for manual mode.
+        // No preference means automatic. An explicit false opts out per host.
+        String address = saved.getString("quic-" + id, null);
+        if (saved.getBoolean("quic-discover-" + id, address == null)) return FlashLinkQuicExperiment.DISCOVER;
+        return address == null ? "" : address;
     }
 
     // Older apps read only the numeric endpoint. Don't put a mode token there.
@@ -53,9 +56,9 @@ final class FlashLinkWanSettings {
         SharedPreferences.Editor editor = prefs(context).edit();
         String mode = "quic-discover-" + id;
         String address = "quic-" + id;
-        editor.remove(mode).remove(address);
-        if (value.equals(FlashLinkQuicExperiment.DISCOVER)) editor.putBoolean(mode, true);
-        else if (!value.isEmpty()) editor.putString(address, value);
+        if (value.equals(FlashLinkQuicExperiment.DISCOVER)) editor.remove(address).putBoolean(mode, true);
+        else if (value.isEmpty()) editor.remove(address).putBoolean(mode, false);
+        else editor.remove(mode).putString(address, value);
         editor.apply();
         FlashLinkQuicExperiment.cooldown.reset(id);
     }
@@ -133,14 +136,14 @@ final class FlashLinkWanSettings {
         Runnable refresh = () -> {
             signal.setText("信令服务器 · " + (FlashLinkSignalStore.custom(activity, id) ? "自建" : "官方"));
             relay.setText("自建 TURN 中继 · " + (FlashLinkTurnStore.enabled(activity, id) ? "已启用" : "未启用"));
-            String mode = "未启用";
+            String mode = "兼容模式";
             String saved = quicEndpoint(activity, id);
             if (!saved.isEmpty()) {
                 try {
                     FlashLinkTurn turn = FlashLinkTurnStore.active(activity, id);
                     if (saved.equals(FlashLinkQuicExperiment.DISCOVER)) {
                         if (!FlashLinkQuicExperiment.supportsIce()) mode = "此版本使用兼容通道";
-                        else if (turn == null) mode = "自动发现";
+                        else if (turn == null) mode = "自动（优先 QUIC）";
                         else if (turn.host.contains(":")) mode = "此中继使用兼容通道";
                         else mode = turn.relayOnly ? "仅用个人 TURN" : "直连优先 · 个人 TURN 备用";
                     } else mode = turn != null && turn.relayOnly ? "强制中继期间暂停" : "指定 UDP 地址";
@@ -148,7 +151,7 @@ final class FlashLinkWanSettings {
                     mode = "请检查中继设置";
                 }
             }
-            quic.setText("QUIC 传输 · " + mode);
+            quic.setText("跨网传输 · " + mode);
         };
         refresh.run();
         signal.setOnClickListener(v -> showSignal(activity, id, refresh));
@@ -198,37 +201,35 @@ final class FlashLinkWanSettings {
         field.setHint("例如 192.0.2.1:44330");
         field.setText(discover ? "" : saved);
         field.setSelection(field.length());
-        if (available) {
-            RadioGroup modes = new RadioGroup(context);
-            RadioButton fixed = new RadioButton(context);
-            automatic.setText("自动发现（无需填写地址）");
-            fixed.setText("指定电脑的 UDP 地址");
-            modes.addView(automatic);
-            modes.addView(fixed);
-            modes.setOnCheckedChangeListener((group, checked) ->
-                    field.setVisibility(checked == fixed.getId() ? android.view.View.VISIBLE : android.view.View.GONE));
-            modes.check(saved.isEmpty() || discover ? automatic.getId() : fixed.getId());
-            layout.addView(modes);
-        }
+        RadioGroup modes = new RadioGroup(context);
+        RadioButton compatible = new RadioButton(context);
+        RadioButton fixed = new RadioButton(context);
+        automatic.setText("自动（推荐）");
+        compatible.setText("兼容模式（停用 QUIC）");
+        fixed.setText("指定电脑的 QUIC UDP 地址");
+        modes.addView(automatic);
+        modes.addView(compatible);
+        modes.addView(fixed);
+        modes.setOnCheckedChangeListener((group, checked) ->
+                field.setVisibility(checked == fixed.getId() ? android.view.View.VISIBLE : android.view.View.GONE));
+        modes.check(discover ? automatic.getId() : saved.isEmpty() ? compatible.getId() : fixed.getId());
+        layout.addView(modes);
         layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
         ScrollView scroll = new ScrollView(context);
         scroll.addView(layout);
-        AlertDialog dialog = builder.setTitle("QUIC 传输（实验）")
-                .setMessage(available
-                        ? "仅用于已配对电脑的跨网连接。自动发现优先使用 QUIC，旧版电脑用兼容通道。"
-                            + "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会通过该中继重新连接，画面会短暂中断。"
-                            + "选择始终中继时只走你的个人 TURN。"
-                        : "仅在电脑已开启 QUIC 时填写它的 UDP 地址。已知地址直连仍优先。"
-                            + "网络无响应时改用原跨网连接。始终使用自建中继时不尝试指定地址。")
+        AlertDialog dialog = builder.setTitle("跨网传输")
+                .setMessage((available
+                        ? "自动模式优先使用 QUIC，旧版电脑或信令服务不支持时使用兼容通道。"
+                            + "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会尝试通过该中继重新连接，画面会短暂中断。"
+                        : "此版本的自动模式使用兼容通道。仅在电脑已开启 QUIC 时填写它的 UDP 地址。")
+                        + "已知地址直连仍优先。启用始终中继时只走你的个人 TURN。")
                 .setView(scroll).setNegativeButton("取消", null)
-                .setNeutralButton("停用 QUIC", (d, w) -> {
-                    saveQuic(activity, id, "");
-                    refresh.run();
-                }).setPositiveButton("保存", null).create();
+                .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String value = automatic.isChecked() ? FlashLinkQuicExperiment.DISCOVER : field.getText().toString().trim();
+            String value = automatic.isChecked() ? FlashLinkQuicExperiment.DISCOVER
+                    : compatible.isChecked() ? "" : field.getText().toString().trim();
             try {
-                if (!automatic.isChecked()) FlashLinkQuicExperiment.parse(value, BuildConfig.DEBUG);
+                if (fixed.isChecked()) FlashLinkQuicExperiment.parse(value, BuildConfig.DEBUG);
             } catch (java.io.IOException | IllegalArgumentException invalid) {
                 field.setError("请填写 IP 和 UDP 端口。IPv6 示例为 [2001:db8::1]:44330");
                 return;
@@ -308,6 +309,7 @@ final class FlashLinkWanSettings {
                 }
             }
             FlashLinkSignalStore.save(activity, id, selected, custom);
+            FlashLinkQuicExperiment.cooldown.reset(id);
             dialog.dismiss();
         }));
         dialog.setOnDismissListener(d -> refresh.run());
@@ -363,7 +365,10 @@ final class FlashLinkWanSettings {
         AlertDialog dialog = builder.setTitle("自建 TURN 中继")
                 .setMessage("仅对此电脑生效。关闭「启用个人中继」会保留凭据，只尝试直连。启用后默认优先直连，也可以指定每次都经过中继。")
                 .setView(scroll).setNegativeButton("取消", null)
-                .setNeutralButton("移除中继", (d, w) -> FlashLinkTurnStore.clear(activity, id))
+                .setNeutralButton("移除中继", (d, w) -> {
+                    FlashLinkTurnStore.clear(activity, id);
+                    FlashLinkQuicExperiment.cooldown.reset(id);
+                })
                 .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String address = server.getText().toString().trim();
@@ -376,6 +381,7 @@ final class FlashLinkWanSettings {
             try {
                 FlashLinkTurn turn = FlashLinkTurn.fromInput(address, username, secret, relayOnly.isChecked());
                 FlashLinkTurnStore.save(activity, id, turn, enabled.isChecked());
+                FlashLinkQuicExperiment.cooldown.reset(id);
                 dialog.dismiss();
             } catch (IllegalArgumentException e) {
                 server.setError(e.getMessage());

@@ -253,6 +253,7 @@ dependencies = [
  "flashlink-host-core",
  "flashlink-update",
  "flashlink-wan-signaling",
+ "flashlink-wan-tunnel",
  "getrandom 0.3.4",
  "if-addrs",
  "image",

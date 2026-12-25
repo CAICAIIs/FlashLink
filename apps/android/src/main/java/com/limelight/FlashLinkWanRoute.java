@@ -264,6 +264,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     Opened openPreferred(FlashLinkQuicExperiment policy, FlashLinkTurn turn,
                          FlashLinkSignalProfile config, Consumer<String> progress,
                          NewRoom fresh) throws Exception {
+        diagnostic.mark("transport_preference=" + FlashLinkQuicExperiment.preference(policy));
         String recovering = recovery.relayReason();
         if (recovering != null && (policy == null || !policy.mixed(turn)))
             throw new Rejected("个人中继或配对设置已变更，请重新连接。", null);
@@ -296,7 +297,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         if (recovering != null) return openPersonal(policy, turn, config, progress, recovering);
         String key = policy.key(host, networkHandle());
-        if (policy.automatic && FlashLinkQuicExperiment.cooldown.active(key, now)) {
+        // A new personal TURN backup changes the fallback policy even if
+        // the primary ICE description and network handle have not changed.
+        if (policy.automatic && !policy.mixed(turn) && FlashLinkQuicExperiment.cooldown.active(key, now)) {
             diagnostic.mark("quic_cooldown");
             return new Opened(this, openBridge(turn, config, progress, null, "quic_cooldown"));
         }
@@ -326,16 +329,18 @@ final class FlashLinkWanRoute implements AutoCloseable {
         FlashLinkWanRoute next = fresh.create();
         next.setupDeadline = setupDeadline;
         next.checkOpen();
+        next.diagnostic.mark("transport_preference=" + FlashLinkQuicExperiment.preference(policy));
+        if (iceMapping != null) next.diagnostic.mark("previous_ice_mapping=" + iceMapping);
         if (policy.mixed(turn)) {
-            if (iceMapping != null) next.diagnostic.mark("previous_ice_mapping=" + iceMapping);
             // If this is already a playback recovery, subsequent registration
             // retries must stay on the selected personal relay too.
             recovery.requestRelay("ice_no_response");
             return next.openPersonal(policy, turn, config, progress, "ice_no_response");
         }
-        next.diagnostic.mark("transport_fallback=quic_no_response");
+        String reason = policy.ice ? "ice_no_response" : "quic_no_response";
+        next.diagnostic.mark("transport_fallback=" + reason);
         FlashLinkQuicExperiment.cooldown.missed(key, SystemClock.elapsedRealtime());
-        return new Opened(next, next.openBridge(turn, config, progress, null, "quic_no_response"));
+        return new Opened(next, next.openBridge(turn, config, progress, null, reason));
     }
 
     // Always locate and verify again. A recovery is pinned to personal TURN
@@ -432,7 +437,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                         turn.username, turn.password);
             } else {
                 description = policy.ice ? FlashLinkQuicTunnel.iceOfferObserved(quicHandle, config.stun,
-                        config.alternate, policy.mixed(turn))
+                        config.alternate, policy.automaticDirectIce(turn))
                         : FlashLinkQuicDescription.OFFER;
                 if (policy.ice) {
                     iceMapping = FlashLinkQuicExperiment.safeMapping(FlashLinkQuicTunnel.iceMapping(quicHandle));
@@ -446,7 +451,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     throw new Rejected("无法获取个人 TURN 中继地址，请检查账号、IPv4 地址和网络设置。", null);
                 }
                 diagnostic.mark("quic_ice_gather_failed");
-                if (policy.mayUseBridgeBeforeOffer(turn)) {
+                if (policy.automaticDirectIce(turn)) {
                     // Local candidate gathering only. No signed QUIC offer or
                     // TURN authentication has occurred. Reuse this locate.
                     synchronized (this) {
@@ -471,7 +476,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 diagnostic.mark("quic_connect_failed " + status);
                 long now = SystemClock.elapsedRealtime();
                 if (policy.maySwitch(error, closed, now, setupDeadline)
-                        || policy.mayRelay(error, turn, closed, now, setupDeadline)) return null;
+                        || policy.mayRetrySilentIce(error, turn, closed, now, setupDeadline)) return null;
                 if ("ice_no_response".equals(error))
                     throw new Rejected("跨网直连无响应，请检查网络或配置个人 TURN。", null);
                 FlashLinkWanProbe.checkQuicPeer(status);

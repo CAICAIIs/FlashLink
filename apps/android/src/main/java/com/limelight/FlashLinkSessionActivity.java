@@ -862,7 +862,7 @@ public final class FlashLinkSessionActivity extends Activity {
                 }
                 if (details == null && !revoked) {
                     if (invalidEndpoint)
-                        throw new UserVisibleError("请在高级连接设置中重新保存或停用 QUIC 直连。");
+                        throw new UserVisibleError("请在高级连接设置的跨网传输中检查指定的 UDP 地址，或选择自动模式。");
                     stage = "协商跨网连接";
                     setProgressDetail(id, "正在查找电脑…");
                     X509Certificate paired = trusted;
