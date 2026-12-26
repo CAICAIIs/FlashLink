@@ -49,6 +49,25 @@ final class FlashLinkWanDiagnostics {
         return preferences(context).getString("report-" + host, "");
     }
 
+    // The player is exclusive. Keep the interrupted attempt across a change
+    // of room, without retaining the Activity, peer or any network credentials.
+    private static FlashLinkPlaybackReport playback;
+
+    static FlashLinkPlaybackReport beginPlayback(long request, boolean recovering, long now,
+                                                String path, String transport) {
+        playback = new FlashLinkPlaybackReport(playback, request, recovering, now, path, transport);
+        return playback;
+    }
+
+    static void finishPlayback(Context context, String id, FlashLinkPlaybackReport player, long now) {
+        if (player != playback || id == null) return;
+        preferences(context).edit().putString("playback-" + id, player.finish(now)).apply();
+    }
+
+    static String lastPlayback(Context context, String id) {
+        return preferences(context).getString("playback-" + id, "");
+    }
+
     // A native authenticated connection has no coordinator nonce or ICE candidates.
     static synchronized void direct(Context context, String host, boolean local) {
         String path = local ? "lan" : "known_public";

@@ -43,6 +43,8 @@ final class FlashLinkLiveSetting {
     private State state = State.NEW;
     private int sequence;
     private int requested;
+    private long unknownSince = -1;
+    private int rechecksLeft;
 
     FlashLinkLiveSetting(Kind kind, Listener listener) {
         this.kind = kind;
@@ -53,13 +55,40 @@ final class FlashLinkLiveSetting {
     boolean probing() { return state == State.NEW || state == State.PROBING || state == State.UNKNOWN; }
 
     void probe() {
+        cancelAutomaticChecks();
         if (state == State.NEW) issue(State.PROBING, 0);
         else if (state == State.UNKNOWN) issue(State.VERIFYING, 0);
+    }
+
+    // Only the session knows that the unconfirmed SET was automatic. A failed
+    // recheck reports UNCONFIRMED again, but must not restart this deadline.
+    void automaticUnknown(long now) {
+        if (state == State.UNKNOWN && rechecksLeft > 0 && unknownSince < 0) unknownSince = now;
+    }
+
+    // Polled by the foreground session sampler. Coalesce missed checks after a
+    // pause and never replay the SET, which may already have taken effect.
+    void verifyAutomatic(long now, boolean idle) {
+        if (!idle || state != State.UNKNOWN || unknownSince < 0 || rechecksLeft == 0) return;
+        long elapsed = now - unknownSince;
+        if (elapsed >= 15_000) rechecksLeft = 0;
+        else if (elapsed >= 5_000 && rechecksLeft == 2) rechecksLeft = 1;
+        else return;
+        issue(State.VERIFYING, 0);
+    }
+
+    private void cancelAutomaticChecks() {
+        // Ignore late replies to a background query. An explicit probe will
+        // have a new sequence number, even if the requested value is the same.
+        if (unknownSince >= 0 && state == State.VERIFYING) state = State.UNKNOWN;
+        unknownSince = -1;
+        rechecksLeft = 0;
     }
 
     // A newer user choice supersedes the timed-out SET. The next query
     // may refresh the session, but cannot confirm that old edit for saving.
     void supersedeUnconfirmed() {
+        cancelAutomaticChecks();
         if (state != State.UNKNOWN) return;
         requested = 0;
         state = State.NEW;
@@ -71,14 +100,17 @@ final class FlashLinkLiveSetting {
     }
 
     // A new capture display can select a different encoder. Never replace a
-    // pending SET or verification with a capability query.
+    // pending SET or its initial verification with a capability query.
     void displayChanged() {
+        cancelAutomaticChecks();
         if (state == State.UNAVAILABLE) state = State.NEW;
     }
 
     boolean set(int value) {
         if (state != State.READY || !kind.valid(value)) return false;
         requested = value;
+        unknownSince = -1;
+        rechecksLeft = kind == Kind.BITRATE ? 2 : 0;
         issue(State.SETTING, value);
         return true;
     }

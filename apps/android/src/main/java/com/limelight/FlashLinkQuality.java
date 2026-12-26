@@ -143,9 +143,12 @@ final class FlashLinkQuality {
             String detail = state == FlashLinkLiveSetting.State.NEW || state == FlashLinkLiveSetting.State.PROBING
                     ? "目标待确认" + (ceiling.isEmpty() ? "" : ceiling + " Mbps")
                     : "上次确认 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
-            return text + "\n当前目标码率尚未确认。\n" + mode + " · " + detail;
+            String retry = state == FlashLinkLiveSetting.State.UNKNOWN ? "可重新打开画面设置核实。" : "";
+            return text + "\n当前目标码率尚未确认。" + retry + "\n" + mode + " · " + detail;
         }
-        return text + "\n主机确认的目标码率 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
+        String temporary = autoCeilingKbps > live.bitrateKbps
+                ? "\n本次串流已临时降档，网络稳定后会逐步尝试调高。" : "";
+        return text + temporary + "\n主机确认的目标码率 " + mbps(live.bitrateKbps) + ceiling + " Mbps";
     }
 
     @Override public boolean equals(Object obj) {

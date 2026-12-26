@@ -69,7 +69,103 @@ public final class FlashLinkLiveSettingTest {
         assert pending.take(false) == FlashLinkLiveSetting.PendingQuality.Action.NONE;
     }
 
+    private static Host unknownBitrate() {
+        Host host = new Host();
+        host.control.probe();
+        host.control.response(host.id, 0, 40000);
+        assert host.control.set(24000);
+        host.control.timeout(host.id);
+        host.control.timeout(host.id);
+        assert host.sends == 3 && host.control.state() == FlashLinkLiveSetting.State.UNKNOWN;
+        return host;
+    }
+
+    private static void boundedAutomaticChecks() {
+        Host host = unknownBitrate();
+        host.control.verifyAutomatic(10000, true); // No automatic request marker.
+        assert host.sends == 3;
+        host.control.automaticUnknown(10000);
+        host.control.verifyAutomatic(14999, true);
+        host.control.verifyAutomatic(15000, false);
+        assert host.sends == 3;
+        host.control.verifyAutomatic(15001, true);
+        int first = host.id;
+        assert host.sends == 4 && host.target == 0;
+        host.control.verifyAutomatic(16000, true);
+        host.control.timeout(first);
+        host.control.automaticUnknown(17001);
+        host.control.verifyAutomatic(24999, true);
+        assert host.sends == 4;
+        host.control.verifyAutomatic(25000, true);
+        assert host.sends == 5 && host.target == 0;
+        host.control.response(first, 0, 40000);
+        assert host.control.waiting();
+        host.control.response(host.id, 0, 24000);
+        assert host.last == FlashLinkLiveSetting.Result.APPLIED && host.effective == 24000;
+
+        // A new SET owns a new budget. A busy host must not create a query loop.
+        assert host.control.set(14400);
+        host.control.timeout(host.id);
+        host.control.timeout(host.id);
+        host.control.automaticUnknown(30000);
+        for (int at : new int[]{35000, 45000}) {
+            host.control.verifyAutomatic(at, true);
+            assert host.control.waiting() && host.target == 0;
+            host.control.response(host.id, 3, 0);
+            host.control.automaticUnknown(at);
+        }
+        host.control.verifyAutomatic(90000, true);
+        assert host.sends == 9 && host.control.state() == FlashLinkLiveSetting.State.UNKNOWN;
+        host.control.probe(); // Explicit recovery still works after exhaustion.
+        host.control.response(host.id, 0, 24000);
+        assert host.last == FlashLinkLiveSetting.Result.REJECTED && host.effective == 24000;
+    }
+
+    private static void cancelAutomaticChecks() {
+        Host paused = unknownBitrate();
+        paused.control.automaticUnknown(0);
+        paused.control.verifyAutomatic(16000, false);
+        paused.control.verifyAutomatic(17000, true);
+        paused.control.timeout(paused.id);
+        paused.control.automaticUnknown(19000);
+        paused.control.verifyAutomatic(30000, true);
+        assert paused.sends == 4;
+
+        Host editing = unknownBitrate();
+        editing.control.automaticUnknown(0);
+        editing.control.probe();
+        editing.control.timeout(editing.id);
+        editing.control.automaticUnknown(2000);
+        editing.control.verifyAutomatic(20000, true);
+        assert editing.sends == 4;
+        editing.control.supersedeUnconfirmed();
+        editing.control.probe();
+        editing.control.response(editing.id, 0, 24000);
+        assert editing.last == FlashLinkLiveSetting.Result.CURRENT;
+
+        Host changed = unknownBitrate();
+        changed.control.automaticUnknown(0);
+        changed.control.verifyAutomatic(5000, true);
+        int old = changed.id;
+        changed.control.displayChanged();
+        changed.control.probe();
+        changed.control.response(old, 0, 24000);
+        assert changed.control.waiting() && changed.id != old;
+        changed.control.response(changed.id, 1, 0);
+        changed.control.automaticUnknown(6000);
+        changed.control.verifyAutomatic(15000, true);
+        assert changed.control.state() == FlashLinkLiveSetting.State.UNAVAILABLE && changed.sends == 5;
+
+        Host stopped = unknownBitrate();
+        stopped.control.automaticUnknown(0);
+        stopped.control.close();
+        stopped.control.verifyAutomatic(5000, true);
+        assert stopped.sends == 3;
+    }
+
     public static void main(String[] args) {
+        boundedAutomaticChecks();
+        cancelAutomaticChecks();
         retryAfterCaptureChange(FlashLinkLiveSetting.Kind.BITRATE, 26000, 20000);
         retryAfterCaptureChange(FlashLinkLiveSetting.Kind.FRAME_RATE, 120, 60);
         retryAfterCaptureChange(FlashLinkLiveSetting.Kind.RESOLUTION,

@@ -20,9 +20,20 @@ APP = ROOT / "apps/flashlink"
 HOST_APP = ROOT / "apps/flashlink_host"
 EVENTS = {"STREAM_STARTED", "STREAM_INTERRUPTED", "RETRY_ATTEMPT", "STREAM_RESUMED",
           "RETRY_EXHAUSTED", "MANUAL_EXIT"}
-VIDEO = re.compile(r"VIDEO width=(\d+) height=(\d+) window_ms=(\d+) received=(\d+) "
-                   r"rendered=(\d+) lost=(\d+) decode_ms_total=(\d+)")
-LOGCAT = re.compile(r"^\s*(\d+\.\d+)\s+\d+\s+\d+\s+I\s+FlashLinkSession\s*:\s*(.*)$")
+VIDEO = re.compile(r"VIDEO width=(\d{1,5}) height=(\d{1,5}) window_ms=(\d{1,10}) received=(\d{1,10}) "
+                   r"rendered=(\d{1,10}) lost=(\d{1,10}) decode_ms_total=(\d{1,10})")
+LOGCAT = re.compile(r"\s*([0-9]{1,10}\.[0-9]{1,9})\s+\d+\s+\d+\s+[DI]\s+FlashLinkSession\s*:\s*(.{1,240})")
+ATTEMPT = re.compile(r"PLAYBACK_ATTEMPT attempt=([1-9]\d{0,5}) recovery=(true|false)")
+PLAYBACK_PATH = re.compile(r"PLAYBACK_PATH path=(lan|ip|public|direct_udp|ice_direct|ipv4|ipv6|personal_turn|unknown) "
+                           r"transport=(native|bridge-v1|quic-v2|unknown)")
+PRESENTED = re.compile(r"PLAYBACK_PRESENTED attempt=([1-9]\d{0,5}) after_ms=(\d{1,10})")
+LOSS = re.compile(r"PLAYBACK_LOSS attempt=([1-9]\d{0,5}) reason=(direct_degraded|network)")
+STREAM_PATH = re.compile(r"STREAM_PATH (?:(direct|public_direct|bridge)|"
+                         r"(direct_udp|ice_direct|personal_turn) transport=quic-v2)")
+RTT = re.compile(r"STREAM_RTT ms=(-1|\d{1,10}) poor=(true|false) audio_underruns=(-1|\d{1,10})")
+BITRATE = re.compile(r"STREAM_BITRATE video_rx_kbps=(\d{1,10}) auto=(true|false) ceiling=(\d{1,6}) "
+                     r"confirmed=(\d{1,6}) recommended=(\d{1,6}) pending=(\d{1,6})")
+AUTO_RESULT = re.compile(r"AUTO_BITRATE_RESULT (APPLIED|UNCONFIRMED|CURRENT|REJECTED) kbps=(\d{1,6})")
 OBSERVATIONS = {
     "discovery": "安卓能在同一局域网发现已启动的 Windows 主机吗？",
     "first_pair": "两端核对确认码并在 Windows 允许后，安卓能进入桌面吗？",
@@ -136,6 +147,7 @@ def development():
                 entry.update(passed=int(passed), skipped=int(skipped or 0), failed=int(failed or 0))
         checks[name] = entry
 
+    check("android_report", [sys.executable, "-m", "unittest", "discover", "-s", "test", "-p", "test_android_report.py"])
     check("bundle_tests", [sys.executable, "-m", "unittest", "crates/host-windows/test_bundle.py"])
     check("rust_tests", [cargo, "test", "--locked", "--workspace"])
     check("client_ffi_build", [cargo, "build", "--locked", "-p", "flashlink-client"])
@@ -174,6 +186,7 @@ def development():
                                  ("android_adaptive_bitrate", "FlashLinkAdaptiveBitrate"),
                                  ("android_frame_rate", "FlashLinkFrameRate"),
                                  ("android_stream_metrics", "FlashLinkStreamMetrics"),
+                                 ("android_playback_report", "FlashLinkPlaybackReport"),
                                  ("android_resolution", "FlashLinkResolution"),
                                  ("android_quality", "FlashLinkQuality"),
                                  ("android_settings_layout", "FlashLinkSettingsLayout"),
@@ -213,11 +226,8 @@ def host_sample(path):
             "counts": counts, "opus_modes": modes, "issue_counts_including_startup_probes": issues}
 
 
-def android_samples(lines):
-    events = []
-    totals = {}
-    recent = deque(maxlen=240)
-    start = None
+def android_records(lines):
+    # Full matches only. Never include the original line, PID, address or free-form text.
     for line in lines:
         match = LOGCAT.fullmatch(line)
         if not match:
@@ -225,33 +235,118 @@ def android_samples(lines):
         stamp = float(match[1])
         item = match[2].strip()
         if item in EVENTS:
-            if item == "STREAM_STARTED":
-                events, totals, start = [], {}, stamp
-                recent.clear()
-            if start is None:
-                start = stamp
-            events.append({"after_s": round(stamp - start, 2), "event": item})
-            continue
-        sample = VIDEO.fullmatch(item)
-        if not sample:
-            continue
-        width, height, interval, received, rendered, lost, decode = map(int, sample.groups())
-        if not (width and height and interval):
-            continue
+            yield stamp, item, {}
+        elif m := ATTEMPT.fullmatch(item):
+            yield stamp, "PLAYBACK_ATTEMPT", {"attempt_no": int(m[1]), "recovery": m[2] == "true"}
+        elif m := PLAYBACK_PATH.fullmatch(item):
+            yield stamp, "PLAYBACK_PATH", {"path": None if m[1] == "unknown" else m[1],
+                                           "transport": None if m[2] == "unknown" else m[2]}
+        elif m := PRESENTED.fullmatch(item):
+            yield stamp, "PLAYBACK_PRESENTED", {"attempt_no": int(m[1]), "player_first_frame_ms": int(m[2])}
+        elif m := LOSS.fullmatch(item):
+            yield stamp, "PLAYBACK_LOSS", {"attempt_no": int(m[1]), "reason": m[2]}
+        elif m := STREAM_PATH.fullmatch(item):
+            path, transport = {"direct": (None, "native"), "public_direct": ("public", "native"),
+                               "bridge": (None, "bridge-v1"), None: (m[2], "quic-v2")}[m[1]]
+            yield stamp, "STREAM_PATH", {"path": path, "transport": transport}
+        elif m := RTT.fullmatch(item):
+            yield stamp, "STREAM_RTT", {"rtt_ms": None if m[1] == "-1" else int(m[1]), "poor": m[2] == "true",
+                                        "audio_underruns": None if m[3] == "-1" else int(m[3])}
+        elif m := BITRATE.fullmatch(item):
+            yield stamp, "STREAM_BITRATE", {"video_rx_kbps": int(m[1]), "auto": m[2] == "true",
+                                            "ceiling_kbps": int(m[3]), "confirmed_kbps": int(m[4]) or None,
+                                            "recommended_kbps": int(m[5]) or None, "pending_kbps": int(m[6]) or None}
+        elif m := AUTO_RESULT.fullmatch(item):
+            yield stamp, "AUTO_BITRATE_RESULT", {"result": m[1], "kbps": int(m[2]) or None}
+        elif m := VIDEO.fullmatch(item):
+            width, height, interval, received, rendered, lost, decode = map(int, m.groups())
+            if width and height and interval:
+                yield stamp, "VIDEO", {"size": f"{width}x{height}", "window_ms": interval, "received": received,
+                                       "surface_frames": rendered, "lost": lost, "decode_ms_total": decode}
+
+
+def android_samples(lines):
+    start = attempt = previous_underruns = None
+    attempts, changes = deque(maxlen=64), deque(maxlen=64)
+    signals = deque(maxlen=600)  # RTT and bitrate arrive independently, about twice a second in total.
+    events, recent = deque(maxlen=64), deque(maxlen=240)
+    totals, dropped = {}, Counter()
+
+    def keep(key, history, record):
+        if len(history) == history.maxlen:
+            dropped[key] += 1
+        history.append(record)
+
+    for stamp, kind, fields in android_records(lines):
+        # New builds mark each attempt before connecting. For legacy logs the
+        # only available boundary between user launches is STREAM_STARTED.
+        opening = kind == "PLAYBACK_ATTEMPT"
+        connected = kind in ("STREAM_STARTED", "STREAM_RESUMED")
+        legacy_start = connected and (attempt is None or attempt["recovery"] is None)
+        if (opening and not fields["recovery"]) or (legacy_start and kind == "STREAM_STARTED"):
+            for history in (attempts, changes, signals, events, recent, totals, dropped):
+                history.clear()
+            start = attempt = None
         if start is None:
             start = stamp
-        group = totals.setdefault(f"{width}x{height}", Counter())
-        group.update(windows=1, window_ms=interval, received=received, rendered=rendered,
-                     lost=lost, decode_ms_total=decode)
-        recent.append({"after_s": round(stamp - start, 2), "size": f"{width}x{height}",
-                       "window_ms": interval, "received": received, "surface_frames": rendered,
-                       "lost": lost, "decode_ms_total": decode})
+        after = round(stamp - start, 2)
+        if opening or legacy_start or attempt is None:
+            number = fields.get("attempt_no", attempt["attempt_no"] + 1 if attempt else 1)
+            if attempt and number <= attempt["attempt_no"]:
+                continue
+            attempt = {"attempt_no": number, "after_s": after, "recovery": fields.get("recovery"),
+                       "connected": False, "path": None, "transport": None, "player_first_frame_ms": None,
+                       "video_windows": 0, "received": 0, "surface_frames": 0, "lost": 0,
+                       "rtt_samples": 0, "bitrate_samples": 0, "audio_underruns_delta": None}
+            previous_underruns = None
+            keep("attempts", attempts, attempt)
+        if fields.get("attempt_no", attempt["attempt_no"]) != attempt["attempt_no"]:
+            continue  # A late presentation or loss callback from a previous attempt.
+        record = {"after_s": after, "attempt_no": attempt["attempt_no"], "event": kind, **fields}
+        if kind in EVENTS:
+            keep("events", events, {"after_s": after, "event": kind})
+            if connected:
+                attempt["connected"] = True
+        elif kind == "STREAM_RTT":
+            attempt["rtt_samples"] += 1
+            underruns = fields["audio_underruns"]
+            # Missing or reset AudioTrack counters start a new baseline. A
+            # lone reading cannot establish a delta, even when it is zero.
+            if previous_underruns is not None and underruns is not None and underruns >= previous_underruns:
+                delta = underruns - previous_underruns
+                attempt["audio_underruns_delta"] = (attempt["audio_underruns_delta"] or 0) + delta
+            previous_underruns = underruns
+            keep("signals", signals, record)
+        elif kind == "STREAM_BITRATE":
+            attempt["bitrate_samples"] += 1
+            keep("signals", signals, record)
+        elif kind == "VIDEO":
+            attempt["video_windows"] += 1
+            for field in ("received", "surface_frames", "lost"):
+                attempt[field] += fields[field]
+            size = fields["size"]
+            if size not in totals and len(totals) >= 64:
+                dropped["video_windows"] += 1
+                continue
+            totals.setdefault(size, Counter()).update(
+                windows=1, window_ms=fields["window_ms"], received=fields["received"],
+                rendered=fields["surface_frames"], lost=fields["lost"], decode_ms_total=fields["decode_ms_total"])
+            keep("recent_video_windows", recent, {"after_s": after, "attempt_no": attempt["attempt_no"], **fields})
+        else:
+            if kind == "STREAM_PATH" and (attempt["path"] is not None
+                                         or attempt["transport"] not in (None, fields["transport"])):
+                continue  # Prefer the negotiated PLAYBACK_PATH over the coarser legacy label.
+            if kind in ("PLAYBACK_PATH", "STREAM_PATH", "PLAYBACK_PRESENTED", "PLAYBACK_LOSS"):
+                attempt.update(fields)
+            keep("changes", changes, record)
     for group in totals.values():
         group["mean_received_fps"] = round(1000 * group["received"] / group["window_ms"], 2)
         group["mean_surface_fps"] = round(1000 * group["rendered"] / group["window_ms"], 2)
-    return {"status": "collected" if events or totals else "unavailable",
-            "observed_from_utc": datetime.fromtimestamp(start, timezone.utc).isoformat() if start else None,
-            "events": events, "video": totals, "recent_video_windows": list(recent)}
+    return {"status": "collected" if attempts else "unavailable",
+            "observed_from_utc": datetime.fromtimestamp(start, timezone.utc).isoformat() if start is not None else None,
+            "events": list(events), "video": totals, "recent_video_windows": list(recent),
+            "playback": {"attempts": list(attempts), "changes": list(changes),
+                         "signals": list(signals), "dropped": dropped}}
 
 
 def android_report(adb):
@@ -269,14 +364,34 @@ def android_report(adb):
         return {"status": "unavailable", "reason": "flashlink_package_missing"}
     uid = re.search(r"\b(?:userId|appId)=(\d+)", version.stdout)
     switches = []
-    if uid and "--uid" in adb_run("logcat", "--help").stdout:
+    options = adb_run("logcat", "--help").stdout
+    filter_uid = None
+    if uid and re.search(r"\buid\b", options):
         current_user = adb_run("shell", "am", "get-current-user").stdout.strip()
         if current_user.isdecimal():
-            switches = ["--uid=" + str(int(current_user) * 100000 + int(uid[1]) % 100000)]
-    log = adb_run("logcat", "-d", "-v", "epoch", *switches, "-s", "FlashLinkSession:I")
+            app_uid = str(int(current_user) * 100000 + int(uid[1]) % 100000)
+            if "--uid" in options:
+                switches = ["--uid=" + app_uid]
+            else:
+                # Android 11 can print the owning UID but cannot filter on it.
+                # Using only the current PID would lose a previous player process.
+                switches = ["-v", "uid"]
+                filter_uid = app_uid
+    if not switches and "--pid" in options:
+        pid = adb_run("shell", "pidof", "-s", package).stdout.strip()
+        if re.fullmatch(r"[1-9][0-9]{0,9}", pid):
+            switches = ["--pid=" + pid]
+    if not switches:
+        return {"status": "unavailable", "reason": "flashlink_logcat_scope_unavailable"}
+    log = adb_run("logcat", "-d", "-v", "epoch", *switches, "-s", "FlashLinkSession:D")
     if log.returncode:
         return {"status": "unavailable", "reason": "logcat_failed"}
-    result = android_samples(log.stdout.splitlines())
+    lines = log.stdout.splitlines()
+    if filter_uid is not None:
+        # epoch UID PID TID level tag message. Discard other UIDs before parsing.
+        lines = (parts[0] + " " + parts[2] for line in lines
+                 if len(parts := line.split(maxsplit=2)) == 3 and parts[1] == filter_uid)
+    result = android_samples(lines)
     result["android_package"] = package
     result["android_build_code"] = int(installed[1])
     paths = adb_run("shell", "pm", "path", package)

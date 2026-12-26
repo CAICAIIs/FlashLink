@@ -446,7 +446,9 @@ void main() {
     expect(find.text('暂未发现电脑'), findsOneWidget);
     await tester.tap(find.text('首次连接'));
     await tester.pumpAndSettle();
-    expect(find.text('核对配对码'), findsOneWidget);
+    expect(find.text('从外网首次连接'), findsOneWidget);
+    expect(find.textContaining('8 位一次性配对码'), findsOneWidget);
+    expect(find.text('核对确认码'), findsOneWidget);
     expect(find.textContaining('配置自己的 TURN 中继'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });

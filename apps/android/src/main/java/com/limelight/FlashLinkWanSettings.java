@@ -164,6 +164,19 @@ final class FlashLinkWanSettings {
             copy.setOnClickListener(v -> copyDiagnostic(activity, id));
             layout.addView(copy, new LinearLayout.LayoutParams(-1, -2));
         }
+        if (!FlashLinkWanDiagnostics.lastPlayback(activity, id).isEmpty()) {
+            Button playback = new Button(builder.getContext());
+            playback.setText("复制最近串流诊断");
+            playback.setOnClickListener(v -> {
+                String report = FlashLinkWanDiagnostics.lastPlayback(activity, id);
+                ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null && !report.isEmpty()) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("FlashLink 串流诊断", report));
+                    Toast.makeText(activity, "已复制最近串流诊断", Toast.LENGTH_SHORT).show();
+                }
+            });
+            layout.addView(playback, new LinearLayout.LayoutParams(-1, -2));
+        }
         String help = "默认尝试 P2P 直连。信令服务器帮助双方找到彼此。若电脑有可访问的公网地址，可在下方填写。";
         ScrollView scroll = new ScrollView(builder.getContext());
         scroll.addView(layout);

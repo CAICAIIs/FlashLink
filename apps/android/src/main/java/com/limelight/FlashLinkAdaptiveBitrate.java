@@ -8,6 +8,8 @@ final class FlashLinkAdaptiveBitrate {
     private static final long COOLDOWN_MS = 4000;
     private static final long REJECT_BACKOFF_MS = 30000;
     private static final int RECOVERY_WINDOWS = 8;
+    private static final long PROBE_FAILURE_MS = 15000;
+    private static final long GAP_BACKOFF_MS = 30000;
 
     private final FlashLinkLiveSetting bitrate;
     private boolean enabled, awaitingRecovery;
@@ -17,6 +19,10 @@ final class FlashLinkAdaptiveBitrate {
     private int cleanRtts;
     private long lastWindowAt, nextChangeAt;
     private int congested, healthy;
+    private final FlashLinkStreamMetrics.VideoWindow[] recent =
+            new FlashLinkStreamMetrics.VideoWindow[RECOVERY_WINDOWS];
+    private int measuredWindows;
+    private long gapProbeUntil, gapBackoffUntil;
 
     FlashLinkAdaptiveBitrate(FlashLinkLiveSetting bitrate) {
         this.bitrate = bitrate;
@@ -26,6 +32,7 @@ final class FlashLinkAdaptiveBitrate {
         this.enabled = enabled;
         this.ceilingKbps = ceilingKbps;
         awaitingRecovery = false;
+        gapProbeUntil = gapBackoffUntil = 0;
         resetWindows();
     }
 
@@ -45,7 +52,7 @@ final class FlashLinkAdaptiveBitrate {
     int confirmed() { return confirmedKbps; }
 
     void resetWindows() {
-        congested = healthy = cleanRtts = 0;
+        congested = healthy = cleanRtts = measuredWindows = 0;
     }
 
     void updateRtt(long now, long packedRtt) {
@@ -87,6 +94,25 @@ final class FlashLinkAdaptiveBitrate {
         }
     }
 
+    // An isolated missing frame every seven seconds would otherwise prevent
+    // recovery forever. Require independent low RTTs and two clean windows
+    // after the gap. Never relax the loss-free rule for learning a path.
+    private boolean isolatedGap(FlashLinkStreamMetrics.VideoWindow window, boolean measured) {
+        if (!measured || window.lost > 1) {
+            measuredWindows = 0;
+            return false;
+        }
+        recent[measuredWindows++ % RECOVERY_WINDOWS] = window;
+        if (measuredWindows < RECOVERY_WINDOWS || healthy < 2) return false;
+        long received = 0;
+        int gaps = 0;
+        for (FlashLinkStreamMetrics.VideoWindow sample : recent) {
+            received += sample.received;
+            gaps += sample.lost;
+        }
+        return gaps == 1 && received + gaps >= 200; // At most 0.5% of expected frames.
+    }
+
     // Called once per completed decoder window. A timer or a latched POOR
     // notification must never count the same loss burst twice.
     int onWindow(long now, FlashLinkStreamMetrics.VideoWindow window, int fps, boolean poor, boolean busy) {
@@ -108,8 +134,8 @@ final class FlashLinkAdaptiveBitrate {
         boolean active = window.videoKbps >= confirmedKbps / 8 && window.received >= Math.min(5, fps);
         boolean slowDecoder = window.decodeMs * fps > window.received * 1000L
                 || window.rendered * 2L < window.received;
-        boolean clean = fresh && !poor && window.lost == 0 && active && !slowDecoder;
-        observePath(clean, newRtt);
+        boolean smooth = fresh && !poor && active && !slowDecoder;
+        observePath(smooth && window.lost == 0, newRtt);
         boolean queued = fresh && newRtt && rttMs - minRttMs >= Math.max(40, minRttMs / 2);
 
         // A full local decoder queue can also cause frame number gaps.
@@ -117,16 +143,18 @@ final class FlashLinkAdaptiveBitrate {
         // Until recovery, a further cut requires frame loss.
         boolean pressure = (loss && (!slowDecoder || poor || queued))
                 || (!awaitingRecovery && queued && active && !slowDecoder);
-        boolean stable = clean && rttMs - minRttMs <= Math.max(15, minRttMs / 4);
+        boolean stable = smooth && rttMs - minRttMs <= Math.max(15, minRttMs / 4);
         congested = pressure ? congested + 1 : 0;
-        healthy = stable ? healthy + 1 : 0;
+        healthy = stable && window.lost == 0 ? healthy + 1 : 0;
+        boolean viaGap = isolatedGap(window, stable && newRtt && fps > 0 && window.decodeMs >= 0)
+                && now >= gapBackoffUntil;
         if (healthy >= RECOVERY_WINDOWS) awaitingRecovery = false;
         if (now < nextChangeAt) return 0;
 
         int target;
         if (congested >= 2) {
             target = Math.max(MIN_KBPS, confirmedKbps * 3 / 5);
-        } else if (healthy >= RECOVERY_WINDOWS && confirmedKbps < ceilingKbps) {
+        } else if ((healthy >= RECOVERY_WINDOWS || viaGap) && confirmedKbps < ceilingKbps) {
             // Probe by 5% of the ceiling, with smaller jumps at low rates.
             int step = Math.max(250, Math.min(ceilingKbps / 20, confirmedKbps / 5));
             target = confirmedKbps + step;
@@ -138,7 +166,13 @@ final class FlashLinkAdaptiveBitrate {
         resetWindows();
         // Fixed mode records recommendations only. Never go through the
         // editor's multi-setting transaction or its virtual display action.
-        if (enabled && bitrate.set(target)) pendingKbps = target;
+        if (enabled && bitrate.set(target)) {
+            pendingKbps = target;
+            // A quick reversal suggests a persistent bottleneck. Delay only
+            // further gap-tolerant probes, never a cut or loss-free recovery.
+            if (target < confirmedKbps && now < gapProbeUntil) gapBackoffUntil = now + GAP_BACKOFF_MS;
+            gapProbeUntil = viaGap ? now + PROBE_FAILURE_MS : 0;
+        }
         return target;
     }
 }

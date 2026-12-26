@@ -108,6 +108,12 @@ public final class FlashLinkQualityTest {
         assert steppedDown.shortcutMode(FlashLinkLiveSetting.State.UNAVAILABLE, 20000).equals("自定义");
         assert FlashLinkQuality.autoBitrateHint(steppedDown, FlashLinkLiveSetting.State.READY, 20000)
                 .contains("主机确认的目标码率 12 / 上限 20 Mbps");
+        assert FlashLinkQuality.autoBitrateHint(steppedDown, FlashLinkLiveSetting.State.READY, 20000)
+                .contains("临时降档");
+        assert !FlashLinkQuality.autoBitrateHint(savedHigh, FlashLinkLiveSetting.State.READY, 20000)
+                .contains("临时降档");
+        assert FlashLinkQuality.autoBitrateHint(steppedDown, FlashLinkLiveSetting.State.UNKNOWN, 20000)
+                .contains("重新打开画面设置核实");
         assert FlashLinkQuality.autoBitrateHint(manualSmooth, FlashLinkLiveSetting.State.READY, 0)
                 .contains("主机确认的目标码率 10 Mbps");
         assert FlashLinkQuality.autoBitrateHint(savedHigh, FlashLinkLiveSetting.State.UNAVAILABLE, 20000)

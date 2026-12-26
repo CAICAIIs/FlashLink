@@ -65,6 +65,7 @@ public final class FlashLinkGame extends Game {
     private final FlashLinkReconnect.PlaybackLoss playbackLoss = new FlashLinkReconnect.PlaybackLoss();
     private final FlashLinkReconnect.RelayHealth relayHealth = new FlashLinkReconnect.RelayHealth();
     private boolean degradedDirect;
+    private FlashLinkPlaybackReport playback;
     private long startedAt;
     private boolean stoppingPlayback;
     private boolean returningResult;
@@ -251,6 +252,10 @@ public final class FlashLinkGame extends Game {
         boolean applied = result == FlashLinkLiveSetting.Result.APPLIED;
         long now = SystemClock.uptimeMillis();
         boolean temporary = !fps && adaptiveBitrate.onResult(now, result, value);
+        if (!fps && playback != null) {
+            playback.bitrate(SystemClock.elapsedRealtime(), temporary || adaptiveBitrate.enabled(),
+                    adaptiveBitrate.ceiling(), result, value);
+        }
         if (temporary) relayHealth.automaticResult(now);
         if (value > 0 && activeQuality != null) {
             if (fps) {
@@ -265,6 +270,7 @@ public final class FlashLinkGame extends Game {
         }
         if (!fps && tools != null) tools.refreshQuality();
         if (temporary) {
+            if (result == FlashLinkLiveSetting.Result.UNCONFIRMED) liveBitrate.automaticUnknown(now);
             Log.i(LOG, "AUTO_BITRATE_RESULT " + result + " kbps=" + value);
             if (deferredOversizedFrame != 0) {
                 int size = deferredOversizedFrame;
@@ -402,6 +408,11 @@ public final class FlashLinkGame extends Game {
     }
 
     private void closeLiveSettings() {
+        if (playback != null) {
+            FlashLinkWanDiagnostics.finishPlayback(this, getIntent().getStringExtra(FlashLinkActivity.ID),
+                    playback, SystemClock.elapsedRealtime());
+            playback = null;
+        }
         timer.removeCallbacks(tunnelCheck);
         cancelVirtualMatch();
         displays.menu(false);
@@ -441,6 +452,12 @@ public final class FlashLinkGame extends Game {
             // A restored child cannot reuse a dead process's seat or loopback address.
             finish();
             return;
+        }
+        if (view != null) {
+            playback = FlashLinkWanDiagnostics.beginPlayback(requestId, recoveryDeadline > 0,
+                    SystemClock.elapsedRealtime(), view.path, view.transport);
+            Log.i(LOG, "PLAYBACK_ATTEMPT attempt=" + playback.attempt + " recovery=" + (playback.attempt > 1));
+            Log.i(LOG, "PLAYBACK_PATH " + playback.path);
         }
         if (recoveryDeadline > 0) {
             timer.postDelayed(expire, Math.max(0, recoveryDeadline - SystemClock.elapsedRealtime()));
@@ -564,6 +581,10 @@ public final class FlashLinkGame extends Game {
         }
         if (action != FlashLinkSession.ACCEPTED) return;
         presentedAt = renderedAt;
+        if (playback != null) {
+            Log.i(LOG, "PLAYBACK_PRESENTED attempt=" + playback.attempt
+                    + " after_ms=" + playback.presented(renderedAt));
+        }
         timer.removeCallbacks(expire);
         FlashLinkWanRoute.firstFrame(getIntent().getStringExtra(WAN_BRIDGE), renderedAt);
         FlashLinkWanSettings.record(this, getIntent());
@@ -779,6 +800,12 @@ public final class FlashLinkGame extends Game {
         }
     }
 
+    private boolean automaticSettingBusy() {
+        return !foreground || isFinishing() || isDestroyed() || stoppingPlayback || manualExit || desktopRestricted
+                || privacy.leaving() || privacy.state() == FlashLinkPrivacyControl.State.PREPARING
+                || displays.pending() || qualityOpen || requestedQuality != null || waitingForOtherSetting();
+    }
+
     private void startStreamSampling() {
         // The session owns the sampler even on a direct path with the badge
         // hidden. The owner-checked JNI call can block during native teardown.
@@ -793,6 +820,11 @@ public final class FlashLinkGame extends Game {
             timer.post(() -> {
                 if (settingSender.isShutdown()) return;
                 adaptiveBitrate.updateRtt(now, packed);
+                if (playback != null) playback.sample(SystemClock.elapsedRealtime(), underruns, foreground);
+                if (adaptiveBitrate.enabled() && adaptiveBitrate.pending() != 0
+                        && liveBitrate.state() == FlashLinkLiveSetting.State.UNKNOWN) {
+                    liveBitrate.verifyAutomatic(SystemClock.uptimeMillis(), !automaticSettingBusy());
+                }
                 if (streamStatus != null) streamStatus.onRtt(packed);
                 Log.d(LOG, "STREAM_RTT ms=" + FlashLinkStreamMetrics.unpackRtt(packed)
                         + " poor=" + poorConnection + " audio_underruns=" + underruns);
@@ -808,10 +840,8 @@ public final class FlashLinkGame extends Game {
             FlashLinkStreamMetrics.VideoWindow window = new FlashLinkStreamMetrics.VideoWindow(
                     windowMs, received, rendered, lost, decodeMs, videoBytes);
             if (streamStatus != null) streamStatus.onSample(window.renderedFps(), sampledAt);
-            boolean busy = !foreground || isFinishing() || isDestroyed() || stoppingPlayback || manualExit || desktopRestricted
-                    || privacy.leaving() || privacy.state() == FlashLinkPrivacyControl.State.PREPARING
-                    || displays.pending() || qualityOpen || requestedQuality != null || waitingForOtherSetting()
-                    || SystemClock.uptimeMillis() - sampledAt >= 1000;
+            if (playback != null) playback.window(SystemClock.elapsedRealtime(), window);
+            boolean busy = automaticSettingBusy() || SystemClock.uptimeMillis() - sampledAt >= 1000;
             String room = getIntent().getStringExtra(WAN_BRIDGE);
             boolean eligible = !isInPictureInPictureMode() && hasWindowFocus()
                     && keyRecording == null && privacy.state() == FlashLinkPrivacyControl.State.OFF
@@ -1045,6 +1075,9 @@ public final class FlashLinkGame extends Game {
             return true;
         }
         interruptedAt = now;
+        if (playback != null) {
+            Log.i(LOG, "PLAYBACK_LOSS attempt=" + playback.attempt + " reason=" + playback.loss(now, degradedDirect));
+        }
         stoppingPlayback = true;
         timer.removeCallbacks(tunnelCheck);
         timer.removeCallbacks(expire);

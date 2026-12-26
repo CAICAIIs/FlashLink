@@ -100,6 +100,7 @@ jobs:
       - name: Check the local Android player and packaging
         run: |
           python3 test/check_android_player.py
+          python3 -m unittest discover -s test -p test_android_report.py
           python3 -m unittest discover -s apps/android -p test_build.py
       - name: Test update manifest validation
         run: python3 -m unittest discover -s release -p test_prepare.py

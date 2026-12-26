@@ -27,6 +27,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         @Override public void result(FlashLinkLiveSetting.Result result, int value) {
             boolean temporary = auto.onResult(now, result, value);
             if (temporary) health.automaticResult(now);
+            if (temporary && result == FlashLinkLiveSetting.Result.UNCONFIRMED) live.automaticUnknown(now);
             if (result == FlashLinkLiveSetting.Result.APPLIED && !temporary) saved = value;
         }
 
@@ -166,6 +167,93 @@ public final class FlashLinkAdaptiveBitrateTest {
         low.confirm(500);
         for (int i = 0; i < 10; i++) assert low.loss() == 0;
         assert low.saved == 750;
+    }
+
+    // Replay the same 12 seconds of overload, followed by 180 seconds of
+    // motion. Replies arrive 50 ms after each window, not on its boundary.
+    private static void recoveryTrace(int gapEvery, int firstRise, int fullRate) {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        for (int second = -11; second <= 180; second++) {
+            s.now = (second + 11) * 1000L;
+            int gaps = second <= 0 ? 10 : gapEvery > 0 && second % gapEvery == 0 ? 1 : 0;
+            int target = s.window(30, gaps, false);
+            if (target != 0) {
+                assert s.auto.pending() == target;
+                s.now += 50;
+                s.confirm(target);
+            }
+            if (second >= 0) {
+                int current = s.auto.confirmed();
+                assert second < firstRise ? current == 8640 : current > 8640;
+                assert (current == 40000) == (second >= fullRate);
+            }
+        }
+        assert s.saved == 40000 && s.auto.ceiling() == 40000;
+    }
+
+    private static Session beforeProbe() {
+        Session s = new Session(40000, true);
+        s.confirm(8640);
+        assert s.window(30, 1, false) == 0;
+        for (int i = 0; i < 6; i++) assert s.good() == 0;
+        return s;
+    }
+
+    private static void isolatedGapRecovery() {
+        recoveryTrace(0, 8, 128);
+        recoveryTrace(9, 8, 137);
+        recoveryTrace(7, 9, 135);
+        recoveryTrace(4, Integer.MAX_VALUE, Integer.MAX_VALUE);
+
+        assert beforeProbe().window(30, 0, true) == 0;
+        assert beforeProbe().window(55, 0, false) == 0; // Above the stable RTT margin.
+        Session s = beforeProbe();
+        VideoWindow motion = new VideoWindow(1000, 60, 60, 0, 120, 500000);
+        assert s.auto.onWindow(s.now + 1000, motion, 60, false, false) == 0; // Reused RTT.
+        s = beforeProbe();
+        s.now += 3000;
+        assert s.good() == 0; // An interruption invalidates the entire history.
+        s = beforeProbe();
+        s.now += 1000;
+        s.auto.updateRtt(s.now, 30L << 32);
+        assert s.auto.onWindow(s.now, motion, 60, true, false) == 0;
+        s = beforeProbe();
+        s.now += 1000;
+        s.auto.updateRtt(s.now, 30L << 32);
+        VideoWindow slow = new VideoWindow(1000, 60, 60, 0, 1200, 500000);
+        assert s.auto.onWindow(s.now, slow, 60, false, false) == 0;
+
+        // One gap among 192 frames exceeds 0.5%, one among 200 does not.
+        for (int fps : new int[]{24, 25}) {
+            s = new Session(40000, true);
+            s.confirm(8640);
+            for (int i = 1; i <= 8; i++) {
+                s.now += 1000;
+                s.auto.updateRtt(s.now, 30L << 32);
+                int lost = i == 1 ? 1 : 0;
+                VideoWindow sample = new VideoWindow(1000, fps - lost, fps - lost, lost, 100, 500000);
+                int target = s.auto.onWindow(s.now, sample, fps, false, false);
+                assert target == (fps == 25 && i == 8 ? 10368 : 0);
+            }
+        }
+    }
+
+    private static void failedGapProbe() {
+        for (boolean clean : new boolean[]{true, false}) {
+            Session s = beforeProbe();
+            assert s.good() == 10368;
+            s.confirm(10368);
+            // A persistent bottleneck reverses this probe at the normal cooldown.
+            for (int i = 1; i <= 3; i++) assert s.loss() == 0;
+            assert s.loss() == 6220;
+            s.confirm(6220);
+            int retry = clean ? 8 : 30;
+            for (int i = 1; i <= retry; i++) {
+                int target = s.window(30, !clean && i % 7 == 0 ? 1 : 0, false);
+                assert target == (i == retry ? 7464 : 0);
+            }
+        }
     }
 
     private static void stablePathChange() {
@@ -352,6 +440,20 @@ public final class FlashLinkAdaptiveBitrateTest {
         assert s.sets == 2 && s.saved == 20000;
     }
 
+    private static void recheckDuringLoss() {
+        Session s = new Session(40000, true);
+        s.confirm(40000);
+        assert !s.severe(1) && !s.severe(2);
+        s.live.timeout(s.id);
+        s.live.timeout(s.id);
+        for (int i = 3; i <= 7; i++) assert !s.severe(i);
+        s.live.verifyAutomatic(7000, true);
+        assert s.target == 0 && !s.severe(8);
+        s.confirm(24000);
+        assert s.auto.confirmed() == 24000 && s.saved == 40000 && s.sets == 1;
+        assert s.severe(9); // The query must not erase evidence or block the handoff.
+    }
+
     private static void verificationAndReconnect() {
         for (boolean timeoutAgain : new boolean[]{false, true}) {
             Session s = new Session(20000, true);
@@ -396,6 +498,8 @@ public final class FlashLinkAdaptiveBitrateTest {
         settleBeforeRelay();
         relayGuards();
         sustainedOverloadAndRecovery();
+        isolatedGapRecovery();
+        failedGapProbe();
         stablePathChange();
         lossOnSlowerPath();
         independentSignals();
@@ -403,6 +507,7 @@ public final class FlashLinkAdaptiveBitrateTest {
         deferredEdits();
         decoderOverflowWithOneRttSpike();
         unsupportedAndRejected();
+        recheckDuringLoss();
         verificationAndReconnect();
         System.out.println("Android adaptive bitrate checks passed");
     }
