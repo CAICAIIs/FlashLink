@@ -29,24 +29,101 @@ namespace safe {
     using status_t = util::optional_t<T>;
 
     /**
+     * @brief RAII subscription that unregisters a wake callback on destruction.
+     */
+    class wake_guard_t {
+    public:
+      wake_guard_t() = default;
+      wake_guard_t(event_t *owner, std::uint64_t id) noexcept:
+          _owner {owner},
+          _id {id} {
+      }
+      wake_guard_t(const wake_guard_t &) = delete;
+      wake_guard_t &operator=(const wake_guard_t &) = delete;
+      wake_guard_t(wake_guard_t &&other) noexcept:
+          _owner {other._owner},
+          _id {other._id} {
+        other._owner = nullptr;
+        other._id = 0;
+      }
+      wake_guard_t &operator=(wake_guard_t &&other) noexcept {
+        if (this != &other) {
+          reset();
+          _owner = other._owner;
+          _id = other._id;
+          other._owner = nullptr;
+          other._id = 0;
+        }
+        return *this;
+      }
+      ~wake_guard_t() {
+        reset();
+      }
+      void reset() {
+        if (_owner) {
+          _owner->remove_wake_listener(_id);
+          _owner = nullptr;
+          _id = 0;
+        }
+      }
+
+    private:
+      event_t *_owner {nullptr};
+      std::uint64_t _id {0};
+    };
+
+    /**
+     * @brief Register a callback invoked (outside this event's lock) on raise() or stop().
+     *
+     * The returned guard must be destroyed before this event_t is destroyed.
+     */
+    [[nodiscard]] wake_guard_t on_raise(std::function<void()> callback) {
+      std::lock_guard lg {_lock};
+      const auto id = _next_wake_listener_id++;
+      _wake_listeners.emplace_back(id, std::move(callback));
+      return wake_guard_t {this, id};
+    }
+
+    /**
+     * @brief Wake any thread blocked inside pop() with a custom wake predicate.
+     */
+    void wake() {
+      std::lock_guard lg {_lock};
+      _cv.notify_all();
+    }
+
+    /**
      * @brief Notify waiters that a new event value is available.
      *
      * @param args Arguments forwarded to the callable or parser.
      */
     template<class... Args>
     void raise(Args &&...args) {
-      std::lock_guard lg {_lock};
-      if (!_continue) {
-        return;
-      }
+      std::vector<std::function<void()>> listeners;
+      {
+        std::lock_guard lg {_lock};
+        if (!_continue.load(std::memory_order_relaxed)) {
+          return;
+        }
 
-      if constexpr (std::is_same_v<std::optional<T>, status_t>) {
-        _status = std::make_optional<T>(std::forward<Args>(args)...);
-      } else {
-        _status = status_t {std::forward<Args>(args)...};
-      }
+        if constexpr (std::is_same_v<std::optional<T>, status_t>) {
+          _status = std::make_optional<T>(std::forward<Args>(args)...);
+        } else {
+          _status = status_t {std::forward<Args>(args)...};
+        }
 
-      _cv.notify_all();
+        _has_status.store((bool) _status, std::memory_order_release);
+        _cv.notify_all();
+        if (!_wake_listeners.empty()) {
+          listeners.reserve(_wake_listeners.size());
+          for (const auto &entry : _wake_listeners) {
+            listeners.push_back(entry.second);
+          }
+        }
+      }
+      for (const auto &cb : listeners) {
+        cb();
+      }
     }
 
     /**
@@ -61,6 +138,7 @@ namespace safe {
       }
       auto val = std::move(_status);
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
       return val;
     }
 
@@ -73,20 +151,21 @@ namespace safe {
     status_t pop() {
       std::unique_lock ul {_lock};
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_relaxed)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
         _cv.wait(ul);
 
-        if (!_continue) {
+        if (!_continue.load(std::memory_order_relaxed)) {
           return util::false_v<status_t>;
         }
       }
 
       auto val = std::move(_status);
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
       return val;
     }
 
@@ -102,14 +181,43 @@ namespace safe {
       std::unique_lock ul {_lock};
 
       if (bool success = _cv.wait_for(ul, delay, [this] {
-            return (bool) _status || !_continue;
+            return (bool) _status || !_continue.load(std::memory_order_relaxed);
           });
-          !success || !_continue) {
+          !success || !_continue.load(std::memory_order_relaxed)) {
         return util::false_v<status_t>;
       }
 
       auto val = std::move(_status);
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
+      return val;
+    }
+
+    /**
+     * @brief Remove and return the next queued item, or return early when wake_pred() becomes true.
+     *
+     * @param delay Maximum wait duration before timing out.
+     * @param wake_pred Lock-free predicate evaluated under this event's lock to interrupt waiting.
+     * @return Removed item, or empty status on timeout, stop, or early wake without a value.
+     */
+    template<typename Rep, typename Period, typename Pred>
+    status_t pop(std::chrono::duration<Rep, Period> delay, Pred &&wake_pred) {
+      std::unique_lock ul {_lock};
+
+      if (!_continue.load(std::memory_order_relaxed)) {
+        return util::false_v<status_t>;
+      }
+
+      if (bool success = _cv.wait_for(ul, delay, [this, &wake_pred] {
+            return (bool) _status || !_continue.load(std::memory_order_relaxed) || wake_pred();
+          });
+          !success || !_continue.load(std::memory_order_relaxed) || !_status) {
+        return util::false_v<status_t>;
+      }
+
+      auto val = std::move(_status);
+      _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
       return val;
     }
 
@@ -122,14 +230,14 @@ namespace safe {
     status_t view() {
       std::unique_lock ul {_lock};
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_relaxed)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
         _cv.wait(ul);
 
-        if (!_continue) {
+        if (!_continue.load(std::memory_order_relaxed)) {
           return util::false_v<status_t>;
         }
       }
@@ -148,12 +256,12 @@ namespace safe {
     status_t view(std::chrono::duration<Rep, Period> delay) {
       std::unique_lock ul {_lock};
 
-      if (!_continue) {
+      if (!_continue.load(std::memory_order_relaxed)) {
         return util::false_v<status_t>;
       }
 
       while (!_status) {
-        if (!_continue || _cv.wait_for(ul, delay) == std::cv_status::timeout) {
+        if (!_continue.load(std::memory_order_relaxed) || _cv.wait_for(ul, delay) == std::cv_status::timeout) {
           return util::false_v<status_t>;
         }
       }
@@ -166,19 +274,30 @@ namespace safe {
      *
      * @return True when a value is available to inspect.
      */
-    bool peek() {
-      return _continue && (bool) _status;
+    bool peek() const {
+      return _continue.load(std::memory_order_acquire) && _has_status.load(std::memory_order_acquire);
     }
 
     /**
      * @brief Raise the alarm and wake all waiting threads.
      */
     void stop() {
-      std::lock_guard lg {_lock};
+      std::vector<std::function<void()>> listeners;
+      {
+        std::lock_guard lg {_lock};
 
-      _continue = false;
-
-      _cv.notify_all();
+        _continue.store(false, std::memory_order_release);
+        _cv.notify_all();
+        if (!_wake_listeners.empty()) {
+          listeners.reserve(_wake_listeners.size());
+          for (const auto &entry : _wake_listeners) {
+            listeners.push_back(entry.second);
+          }
+        }
+      }
+      for (const auto &cb : listeners) {
+        cb();
+      }
     }
 
     /**
@@ -187,9 +306,9 @@ namespace safe {
     void reset() {
       std::lock_guard lg {_lock};
 
-      _continue = true;
-
+      _continue.store(true, std::memory_order_release);
       _status = util::false_v<status_t>;
+      _has_status.store(false, std::memory_order_release);
     }
 
     /**
@@ -198,15 +317,28 @@ namespace safe {
      * @return True while the queue accepts producers and consumers.
      */
     [[nodiscard]] bool running() const {
-      return _continue;
+      return _continue.load(std::memory_order_acquire);
     }
 
   private:
-    bool _continue {true};
+    void remove_wake_listener(std::uint64_t id) {
+      std::lock_guard lg {_lock};
+      _wake_listeners.erase(
+        std::remove_if(_wake_listeners.begin(), _wake_listeners.end(), [id](const auto &entry) {
+          return entry.first == id;
+        }),
+        _wake_listeners.end()
+      );
+    }
+
+    std::atomic<bool> _continue {true};
+    std::atomic<bool> _has_status {false};
     status_t _status {util::false_v<status_t>};
 
     std::condition_variable _cv;
     std::mutex _lock;
+    std::uint64_t _next_wake_listener_id {1};
+    std::vector<std::pair<std::uint64_t, std::function<void()>>> _wake_listeners;
   };
 
   /**

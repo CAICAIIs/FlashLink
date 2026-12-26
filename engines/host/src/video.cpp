@@ -2913,37 +2913,79 @@ namespace video {
     auto first_packets = std::make_shared<safe::mail_raw_t>()->queue<packet_t>(mail::video_packets);
     bool have_capture = false;
     auto first_deadline = std::chrono::steady_clock::now() + 5s;
+    // Wake the image wait immediately on shutdown, reinit, IDR, ref-frame invalidation,
+    // or live bitrate/framerate/resolution requests instead of waiting for a 100ms+ poll.
+    const auto wake_images = [weak_images = std::weak_ptr<img_event_t::element_type>(images)]() {
+      if (auto target = weak_images.lock()) {
+        target->wake();
+      }
+    };
+    const auto wake_shutdown = shutdown_event->on_raise(wake_images);
+    const auto wake_reinit = reinit_event.on_raise(wake_images);
+    const auto wake_idr = idr_events->on_raise(wake_images);
+    const auto wake_invalidate = invalidate_ref_frames_events->on_raise(wake_images);
+    const auto wake_bitrate = live_control.requests->on_raise(wake_images);
+    const auto wake_framerate = live_control.framerate_requests->on_raise(wake_images);
+    const auto wake_resize = live_control.size_requests->on_raise(wake_images);
+
+    auto has_startup_interrupt = [&]() {
+      return shutdown_event->peek() || reinit_event.peek();
+    };
+    auto has_live_rate_request = [&]() {
+      if constexpr (platf::live_video.bitrate || platf::live_video.framerate) {
+        return live_control.requests->peek() || live_control.framerate_requests->peek();
+      } else {
+        return false;
+      }
+    };
+    auto has_live_size_request = [&]() {
+      if constexpr (platf::live_video.resolution) {
+        return live_control.size_requests->peek();
+      } else {
+        return false;
+      }
+    };
+    auto has_control_event = [&]() {
+      return shutdown_event->peek() || reinit_event.peek() ||
+             idr_events->peek() || invalidate_ref_frames_events->peek() ||
+             has_live_rate_request() || has_live_size_request();
+    };
+
     auto wait_for_image = [&]() {
       using wait_time = std::chrono::duration<double, std::milli>;
       auto remaining = idle_interval();
       const wait_time control_interval {100ms};
+      const wait_time replacement_interval {10ms};
       if (first_packets) {
         // A static desktop may not produce another texture for the next backend.
         if (!have_capture && startup_image) {
           return startup_image;
         }
-        return images->pop(std::min(remaining, control_interval));
+        return images->pop(std::min(remaining, control_interval), has_startup_interrupt);
       }
-      if (live_rate && remaining > control_interval) {
-        // On a static desktop the configured repeat interval can exceed the ACK
-        // timeout. Service controls while waiting, without encoding extra duplicates.
-        const auto start = std::chrono::steady_clock::now();
-        while (remaining > control_interval) {
-          auto img = images->pop(control_interval);
-          if (img || !images->running() || shutdown_event->peek() || reinit_event.peek()) {
-            return img;
-          }
-          if (!qsv) {
-            live_control.poll(*session, config, live_rate);
-          }
-          if (live_control.size_requests->peek() || replacement.ready() ||
-              (qsv && (live_control.requests->peek() || live_control.framerate_requests->peek()))) {
-            return img;
-          }
-          remaining = idle_interval() - (std::chrono::steady_clock::now() - start);
+      const auto start = std::chrono::steady_clock::now();
+      while (true) {
+        auto slice = std::max(remaining, wait_time::zero());
+        if (replacement.preparing.valid()) {
+          slice = std::min(slice, replacement_interval);
+        }
+        auto img = images->pop(slice, has_control_event);
+        if (img || !images->running() || shutdown_event->peek() || reinit_event.peek() ||
+            idr_events->peek() || invalidate_ref_frames_events->peek()) {
+          return img;
+        }
+        if (!qsv && has_live_rate_request()) {
+          live_control.poll(*session, config, live_rate);
+        }
+        if (has_live_size_request() || replacement.ready() ||
+            (qsv && has_live_rate_request()) || has_control_event()) {
+          return img;
+        }
+        remaining = idle_interval() - (std::chrono::steady_clock::now() - start);
+        if (remaining <= wait_time::zero()) {
+          return img;
         }
       }
-      return images->pop(std::max(remaining, wait_time::zero()));
     };
     while (true) {
       bool requested_idr_frame = static_cast<bool>(first_packets);
@@ -2986,6 +3028,9 @@ namespace video {
           }
         } else if (!images->running()) {
           break;
+        } else if (!first_packets && !shutdown_event->peek() && !reinit_event.peek() &&
+                   (idr_events->peek() || invalidate_ref_frames_events->peek())) {
+          continue;
         }
       }
 

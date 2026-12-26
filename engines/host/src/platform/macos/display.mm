@@ -4,10 +4,14 @@
  */
 
 // standard includes
+#include <IOKit/IOKitLib.h>
+#include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <mutex>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 // local includes
 #include "src/config.h"
@@ -234,10 +238,96 @@ namespace platf {
   /**
    * @brief Report whether encoder backends should be probed again before streaming.
    *
-   * @return Always `true` because macOS GPU changes are not tracked by this backend.
+   * Tracks both CoreGraphics online display topology and IOKit IOAccelerator
+   * GPU registry entries so unchanged macOS sessions reuse validated encoder
+   * capabilities while GPU/eGPU or display changes trigger re-probing.
    */
   bool needs_encoder_reenumeration() {
-    // We don't track GPU state, so we will always reenumerate. Fortunately, it is fast on macOS.
-    return true;
+    struct display_fingerprint_t {
+      CGDirectDisplayID id;
+      uint32_t vendor;
+      uint32_t model;
+      uint32_t serial;
+      uint32_t unit;
+      bool active;
+      bool builtin;
+
+      bool operator==(const display_fingerprint_t &) const = default;
+    };
+
+    struct system_fingerprint_t {
+      std::vector<display_fingerprint_t> displays;
+      std::vector<uint64_t> accelerators;
+
+      bool operator==(const system_fingerprint_t &) const = default;
+    };
+
+    static std::mutex state_lock;
+    static std::optional<system_fingerprint_t> last_snapshot;
+
+    auto fail_open = [&]() {
+      std::lock_guard lg {state_lock};
+      last_snapshot.reset();
+      return true;
+    };
+
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess) {
+      return fail_open();
+    }
+
+    std::vector<CGDirectDisplayID> ids(count);
+    if (count > 0 && CGGetOnlineDisplayList(count, ids.data(), &count) != kCGErrorSuccess) {
+      return fail_open();
+    }
+    ids.resize(count);
+
+    system_fingerprint_t current;
+    current.displays.reserve(ids.size());
+    for (CGDirectDisplayID id : ids) {
+      current.displays.push_back({
+        id,
+        CGDisplayVendorNumber(id),
+        CGDisplayModelNumber(id),
+        CGDisplaySerialNumber(id),
+        CGDisplayUnitNumber(id),
+        CGDisplayIsActive(id) != 0,
+        CGDisplayIsBuiltin(id) != 0,
+      });
+    }
+    std::sort(current.displays.begin(), current.displays.end(), [](const auto &a, const auto &b) {
+      return a.id < b.id;
+    });
+
+    CFMutableDictionaryRef matching = IOServiceMatching("IOAccelerator");
+    if (!matching) {
+      return fail_open();
+    }
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iter) != KERN_SUCCESS) {
+      return fail_open();
+    }
+    bool io_ok = true;
+    while (io_object_t service = IOIteratorNext(iter)) {
+      uint64_t reg_id = 0;
+      if (IORegistryEntryGetRegistryEntryID(service, &reg_id) == KERN_SUCCESS) {
+        current.accelerators.push_back(reg_id);
+      } else {
+        io_ok = false;
+      }
+      IOObjectRelease(service);
+    }
+    IOObjectRelease(iter);
+    if (!io_ok || current.accelerators.empty()) {
+      return fail_open();
+    }
+    std::sort(current.accelerators.begin(), current.accelerators.end());
+
+    std::lock_guard lg {state_lock};
+    if (!last_snapshot || *last_snapshot != current) {
+      last_snapshot = std::move(current);
+      return true;
+    }
+    return false;
   }
 }  // namespace platf
