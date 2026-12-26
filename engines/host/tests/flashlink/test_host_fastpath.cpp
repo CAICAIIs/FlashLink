@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 
+#include "input_batch.h"
 #include "thread_safe.h"
 
 using namespace std::chrono_literals;
@@ -122,8 +123,21 @@ static void test_concurrent_wake_no_missed_wakeup() {
   CHECK(received.load() == kRounds);
 }
 
+static void test_scroll_batching() {
+  // A full tick must reach the OS before the partial reverse step.
+  CHECK(!input::batch_scroll(120, -30));
+  CHECK(!input::batch_scroll(-120, 30));
+  CHECK(!input::batch_scroll(120, -120));
+  CHECK(input::batch_scroll(30, 90) == 120);
+  CHECK(input::batch_scroll(-30, -90) == -120);
+  CHECK(input::batch_scroll(32760, 7) == 32767);
+  CHECK(input::batch_scroll(-32760, -8) == -32768);
+  CHECK(!input::batch_scroll(32767, 1));
+  CHECK(!input::batch_scroll(-32768, -1));
+}
+
 static void test_signed_16bit_overflow_contract() {
-  // Mirrors input.cpp relative mouse and scroll batching contract:
+  // Mirrors the relative mouse batching contract:
   // __builtin_add_overflow returns true iff signed 16-bit overflow occurs.
   auto overflows = [](short a, short b, short &out) {
     return __builtin_add_overflow(a, b, &out);
@@ -144,6 +158,7 @@ int main() {
   test_event_instant_wakeup();
   test_wake_guard_lifetime();
   test_concurrent_wake_no_missed_wakeup();
+  test_scroll_batching();
   test_signed_16bit_overflow_contract();
   std::printf("host-fastpath tests passed\n");
   return 0;

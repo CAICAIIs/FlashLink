@@ -2928,7 +2928,7 @@ namespace video {
     const auto wake_framerate = live_control.framerate_requests->on_raise(wake_images);
     const auto wake_resize = live_control.size_requests->on_raise(wake_images);
 
-    auto has_startup_interrupt = [&]() {
+    auto stop_requested = [&]() {
       return shutdown_event->peek() || reinit_event.peek();
     };
     auto has_live_rate_request = [&]() {
@@ -2946,7 +2946,7 @@ namespace video {
       }
     };
     auto has_control_event = [&]() {
-      return shutdown_event->peek() || reinit_event.peek() ||
+      return stop_requested() ||
              idr_events->peek() || invalidate_ref_frames_events->peek() ||
              has_live_rate_request() || has_live_size_request();
     };
@@ -2961,7 +2961,7 @@ namespace video {
         if (!have_capture && startup_image) {
           return startup_image;
         }
-        return images->pop(std::min(remaining, control_interval), has_startup_interrupt);
+        return images->pop(std::min(remaining, control_interval), stop_requested);
       }
       const auto start = std::chrono::steady_clock::now();
       while (true) {
@@ -2970,7 +2970,7 @@ namespace video {
           slice = std::min(slice, replacement_interval);
         }
         auto img = images->pop(slice, has_control_event);
-        if (img || !images->running() || shutdown_event->peek() || reinit_event.peek() ||
+        if (img || !images->running() || stop_requested() ||
             idr_events->peek() || invalidate_ref_frames_events->peek()) {
           return img;
         }
@@ -2988,49 +2988,44 @@ namespace video {
       }
     };
     while (true) {
-      bool requested_idr_frame = static_cast<bool>(first_packets);
+      // The wait predicate also handles requests already pending on entry.
+      // Consume them after waking so an idle desktop can send the recovery
+      // frame in this iteration, without starting another idle interval.
+      auto img = wait_for_image();
+      if (!images->running() || stop_requested()) {
+        break;
+      }
 
       while (invalidate_ref_frames_events->peek()) {
-        if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
+        if (auto frames = invalidate_ref_frames_events->try_pop()) {
           session->invalidate_ref_frames(frames->first, frames->second);
         }
       }
 
-      if (idr_events->peek()) {
-        requested_idr_frame = true;
-        idr_events->pop();
-      }
-
-      if (requested_idr_frame) {
+      if ((idr_events->peek() && idr_events->try_pop()) || first_packets) {
         session->request_idr_frame();
       }
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek() || first_packets) {
-        if (auto img = wait_for_image()) {
-          frame_timestamp = img->frame_timestamp;
-          if (first_packets) {
-            startup_image = img;
-            if (!have_capture) {
-              // Leave time for a second backend within a live display request.
-              first_deadline = std::min(first_deadline, std::chrono::steady_clock::now() + idr_budget);
-            }
+      if (img) {
+        frame_timestamp = img->frame_timestamp;
+        if (first_packets) {
+          startup_image = img;
+          if (!have_capture) {
+            // Leave time for a second backend within a live display request.
+            first_deadline = std::min(first_deadline, std::chrono::steady_clock::now() + idr_budget);
           }
-          if (session->convert(*img)) {
-            BOOST_LOG(error) << "Could not convert image"sv;
-            return first_packets ? display_encode_result_e::retry_encoder : display_encode_result_e::failed;
-          }
-          have_capture = true;
-          if (can_replace) {
-            last_image = std::move(img);
-          }
-        } else if (!images->running()) {
-          break;
-        } else if (!first_packets && !shutdown_event->peek() && !reinit_event.peek() &&
-                   (idr_events->peek() || invalidate_ref_frames_events->peek())) {
-          continue;
+        }
+        if (session->convert(*img)) {
+          BOOST_LOG(error) << "Could not convert image"sv;
+          return first_packets ? display_encode_result_e::retry_encoder : display_encode_result_e::failed;
+        }
+        have_capture = true;
+        if (can_replace) {
+          last_image = std::move(img);
+        } else {
+          img.reset();
         }
       }
 
@@ -3041,7 +3036,7 @@ namespace video {
       //
       // Ensure that this check occurs as close as possible to the encode call to prevent packets
       // in flight after encoder teardown.
-      if (shutdown_event->peek() || !images->running() || reinit_event.peek()) {
+      if (!images->running() || stop_requested()) {
         break;
       }
 

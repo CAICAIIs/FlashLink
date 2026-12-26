@@ -256,6 +256,7 @@ namespace platf {
     };
 
     struct system_fingerprint_t {
+      CGDirectDisplayID main_display;
       std::vector<display_fingerprint_t> displays;
       std::vector<uint64_t> accelerators;
 
@@ -283,6 +284,12 @@ namespace platf {
     ids.resize(count);
 
     system_fingerprint_t current;
+    // The default capture target can change even when the sorted IDs do not.
+    current.main_display = CGMainDisplayID();
+    if (current.main_display == kCGNullDirectDisplay ||
+        std::find(ids.begin(), ids.end(), current.main_display) == ids.end()) {
+      return fail_open();
+    }
     current.displays.reserve(ids.size());
     for (CGDirectDisplayID id : ids) {
       current.displays.push_back({

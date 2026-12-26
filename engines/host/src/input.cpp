@@ -32,6 +32,7 @@ extern "C" {
 #include "config.h"
 #include "globals.h"
 #include "input.h"
+#include "input_batch.h"
 #include "logging.h"
 #include "platform/common.h"
 #include "platform/live_video.h"
@@ -1871,16 +1872,13 @@ namespace input {
    * @return The status of the batching operation.
    */
   batch_result_e batch(PNV_SCROLL_PACKET dest, PNV_SCROLL_PACKET src) {
-    short scrollAmt;
-
-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (__builtin_add_overflow(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1), &scrollAmt)) {
+    const auto sum = batch_scroll(util::endian::big(dest->scrollAmt1), util::endian::big(src->scrollAmt1));
+    if (!sum) {
       return batch_result_e::terminate_batch;
     }
 
-    // Take the sum of delta
-    dest->scrollAmt1 = util::endian::big(scrollAmt);
-    dest->scrollAmt2 = util::endian::big(scrollAmt);
+    dest->scrollAmt1 = util::endian::big(*sum);
+    dest->scrollAmt2 = dest->scrollAmt1;
     return batch_result_e::batched;
   }
 
@@ -1891,15 +1889,12 @@ namespace input {
    * @return The status of the batching operation.
    */
   batch_result_e batch(PSS_HSCROLL_PACKET dest, PSS_HSCROLL_PACKET src) {
-    short scrollAmt;
-
-    // Batching is safe as long as the result doesn't overflow a 16-bit integer
-    if (__builtin_add_overflow(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount), &scrollAmt)) {
+    const auto sum = batch_scroll(util::endian::big(dest->scrollAmount), util::endian::big(src->scrollAmount));
+    if (!sum) {
       return batch_result_e::terminate_batch;
     }
 
-    // Take the sum of delta
-    dest->scrollAmount = util::endian::big(scrollAmt);
+    dest->scrollAmount = util::endian::big(*sum);
     return batch_result_e::batched;
   }
 
