@@ -59,6 +59,15 @@ foreach(test IN ITEMS audio video_queue)
     target_link_libraries(test_${test} PRIVATE flashlink-client-core enet mbedcrypto)
 endforeach()
 
+# Compile the optional AVX2 path with MSVC warnings as errors. Never link this
+# object into the player or tests, which must still run on baseline x64 CPUs.
+if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    add_library(test_rs_avx2 OBJECT EXCLUDE_FROM_ALL "${client_core}/reedsolomon/rs.c")
+    target_compile_features(test_rs_avx2 PRIVATE c_std_11)
+    target_compile_options(test_rs_avx2 PRIVATE /arch:AVX2 /W3 /WX)
+    add_dependencies(test_video_queue test_rs_avx2)
+endif()
+
 set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
 set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)

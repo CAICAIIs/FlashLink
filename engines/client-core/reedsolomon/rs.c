@@ -53,8 +53,7 @@
 #endif
 
 #ifdef _MSC_VER
-#define NEED_ALLOCA
-#define alloca(x) _alloca(x)
+#include <malloc.h>
 #endif
 
 typedef unsigned char gf;
@@ -411,11 +410,11 @@ static int invert_mat(gf *src, int k) {
     int irow, icol, row, col, i, ix;
 
     int error = 1;
-#ifdef NEED_ALLOCA
-    int *indxc = alloca(k*sizeof(int));
-    int *indxr = alloca(k*sizeof(int));
-    int *ipiv = alloca(k*sizeof(int));
-    gf *id_row = alloca(k*sizeof(gf));
+#ifdef _MSC_VER
+    int *indxc = _alloca(k*sizeof(int));
+    int *indxr = _alloca(k*sizeof(int));
+    int *ipiv = _alloca(k*sizeof(int));
+    gf *id_row = _alloca(k*sizeof(gf));
 #else
     int indxc[k];
     int indxr[k];
