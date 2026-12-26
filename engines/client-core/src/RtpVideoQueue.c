@@ -38,6 +38,12 @@ static void purgeListEntries(PRTPV_QUEUE_LIST list) {
 void RtpvCleanupQueue(PRTP_VIDEO_QUEUE queue) {
     purgeListEntries(&queue->pendingFecBlockList);
     purgeListEntries(&queue->completedFecBlockList);
+    if (queue->cachedRs != NULL) {
+        reed_solomon_release(queue->cachedRs);
+        queue->cachedRs = NULL;
+        queue->cachedRsDataPackets = 0;
+        queue->cachedRsParityPackets = 0;
+    }
 }
 
 static void insertEntryIntoList(PRTPV_QUEUE_LIST list, PRTPV_QUEUE_ENTRY entry) {
@@ -251,16 +257,28 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
         return -1;
     }
 
-    reed_solomon* rs = NULL;
-    unsigned char** packets = calloc(totalPackets, sizeof(unsigned char*));
-    unsigned char* marks = calloc(totalPackets, sizeof(unsigned char));
-    if (packets == NULL || marks == NULL) {
-        ret = -2;
+    unsigned char* packets[DATA_SHARDS_MAX];
+    unsigned char marks[DATA_SHARDS_MAX];
+    if (totalPackets > DATA_SHARDS_MAX) {
+        ret = -3;
         goto cleanup;
     }
-    
-    rs = reed_solomon_new(queue->bufferDataPackets, queue->bufferParityPackets);
-    
+
+    if (queue->cachedRs == NULL ||
+        queue->cachedRsDataPackets != queue->bufferDataPackets ||
+        queue->cachedRsParityPackets != queue->bufferParityPackets) {
+        reed_solomon_release(queue->cachedRs);
+        queue->cachedRs = reed_solomon_new(queue->bufferDataPackets, queue->bufferParityPackets);
+        if (queue->cachedRs != NULL) {
+            queue->cachedRsDataPackets = queue->bufferDataPackets;
+            queue->cachedRsParityPackets = queue->bufferParityPackets;
+        } else {
+            queue->cachedRsDataPackets = 0;
+            queue->cachedRsParityPackets = 0;
+        }
+    }
+    reed_solomon* rs = queue->cachedRs;
+
     // This could happen in an OOM condition, but it could also mean the FEC data
     // that we fed to reed_solomon_new() is bogus, so we'll assert to get a better look.
     LC_ASSERT(rs != NULL);
@@ -268,8 +286,9 @@ static int reconstructFrame(PRTP_VIDEO_QUEUE queue) {
         ret = -3;
         goto cleanup;
     }
-    
-    memset(marks, 1, sizeof(char) * (totalPackets));
+
+    memset(packets, 0, sizeof(unsigned char*) * totalPackets);
+    memset(marks, 1, sizeof(unsigned char) * totalPackets);
     
     int receiveSize = StreamConfig.packetSize + MAX_RTP_HEADER_SIZE;
     int packetBufferSize = receiveSize + sizeof(RTPV_QUEUE_ENTRY);
@@ -444,14 +463,6 @@ cleanup_packets:
     }
 
 cleanup:
-    reed_solomon_release(rs);
-
-    if (packets != NULL)
-        free(packets);
-
-    if (marks != NULL)
-        free(marks);
-    
     return ret;
 }
 

@@ -41,6 +41,17 @@
 #include <assert.h>
 #include "rs.h"
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define RS_USE_NEON 1
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#define RS_USE_AVX2 1
+#elif defined(__SSSE3__)
+#include <tmmintrin.h>
+#define RS_USE_SSSE3 1
+#endif
+
 #ifdef _MSC_VER
 #define NEED_ALLOCA
 #define alloca(x) _alloca(x)
@@ -51,6 +62,8 @@ typedef unsigned char gf;
 #define GF_BITS  8
 #define GF_PP "101110001"
 #define GF_SIZE ((1 << GF_BITS) - 1)
+#define RS_MAX_DECODE_SHARDS (DATA_SHARDS_MAX / 2)
+#define RS_MAX_DECODE_MATRIX (RS_MAX_DECODE_SHARDS * ((DATA_SHARDS_MAX + 1) / 2))
 
 #define SWAP(a,b,t) {t tmp; tmp=a; a=b; b=tmp;}
 
@@ -77,8 +90,12 @@ static int gf_log[GF_SIZE + 1];
 static gf inverse[GF_SIZE+1];
 #ifdef _MSC_VER
 static gf __declspec(align (256)) gf_mul_table[(GF_SIZE + 1)*(GF_SIZE + 1)];
+static gf __declspec(align (32)) gf_mul_table_lo[GF_SIZE + 1][16];
+static gf __declspec(align (32)) gf_mul_table_hi[GF_SIZE + 1][16];
 #else
 static gf gf_mul_table[(GF_SIZE + 1)*(GF_SIZE + 1)] __attribute__((aligned (256)));
+static gf gf_mul_table_lo[GF_SIZE + 1][16] __attribute__((aligned (32)));
+static gf gf_mul_table_hi[GF_SIZE + 1][16] __attribute__((aligned (32)));
 #endif
 
 /*
@@ -93,52 +110,213 @@ static inline gf modnn(int x) {
     return x;
 }
 
-static void addmul(gf *dst1, gf *src1, gf c, int sz) {
-    USE_GF_MULC;
-    if (c != 0) {
-        register gf *dst = dst1, *src = src1;
-        gf *lim = &dst[sz];
-
-        GF_MULC0(c);
-        for (; dst < lim; dst++, src++)
-            GF_ADDMULC(*dst, *src);
+static void addmul(gf *dst1, const gf *src1, gf c, int sz) {
+    if (c == 0 || sz <= 0) {
+        return;
     }
-}
 
-static void mul(gf *dst1, gf *src1, gf c, int sz) {
-    USE_GF_MULC;
-    if (c != 0) {
-        register gf *dst = dst1, *src = src1;
-        gf *lim = &dst[sz];
-        GF_MULC0(c);
-        for (; dst < lim; dst++, src++)
-            GF_MULC(*dst , *src);
-    } else
-        memset(dst1, 0, c);
-}
-
-/* y = a.dot(b) */
-static gf* multiply1(gf *a, int ar, int ac, gf *b, int br, int bc) {
-    gf *new_m, tg;
-    int r, c, i, ptr = 0;
-
-    assert(ac == br);
-    new_m = (gf*) calloc(1, ar*bc);
-    if (NULL != new_m) {
-
-        /* this multiply is slow */
-        for (r = 0; r < ar; r++) {
-            for (c = 0; c < bc; c++) {
-                tg = 0;
-                for (i = 0; i < ac; i++)
-                    tg ^= gf_mul(a[r*ac+i], b[i*bc+c]);
-
-                new_m[ptr++] = tg;
-            }
+    int i = 0;
+    if (c == 1) {
+#if defined(RS_USE_NEON)
+        for (; i + 32 <= sz; i += 32) {
+            uint8x16_t d0 = vld1q_u8(dst1 + i);
+            uint8x16_t d1 = vld1q_u8(dst1 + i + 16);
+            uint8x16_t s0 = vld1q_u8(src1 + i);
+            uint8x16_t s1 = vld1q_u8(src1 + i + 16);
+            vst1q_u8(dst1 + i, veorq_u8(d0, s0));
+            vst1q_u8(dst1 + i + 16, veorq_u8(d1, s1));
         }
+        for (; i + 16 <= sz; i += 16) {
+            vst1q_u8(dst1 + i, veorq_u8(vld1q_u8(dst1 + i), vld1q_u8(src1 + i)));
+        }
+#elif defined(RS_USE_AVX2)
+        for (; i + 32 <= sz; i += 32) {
+            __m256i d0 = _mm256_loadu_si256((const __m256i *)(dst1 + i));
+            __m256i s0 = _mm256_loadu_si256((const __m256i *)(src1 + i));
+            _mm256_storeu_si256((__m256i *)(dst1 + i), _mm256_xor_si256(d0, s0));
+        }
+        for (; i + 16 <= sz; i += 16) {
+            __m128i d0 = _mm_loadu_si128((const __m128i *)(dst1 + i));
+            __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+            _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(d0, s0));
+        }
+#elif defined(RS_USE_SSSE3)
+        for (; i + 32 <= sz; i += 32) {
+            __m128i d0 = _mm_loadu_si128((const __m128i *)(dst1 + i));
+            __m128i d1 = _mm_loadu_si128((const __m128i *)(dst1 + i + 16));
+            __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+            __m128i s1 = _mm_loadu_si128((const __m128i *)(src1 + i + 16));
+            _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(d0, s0));
+            _mm_storeu_si128((__m128i *)(dst1 + i + 16), _mm_xor_si128(d1, s1));
+        }
+        for (; i + 16 <= sz; i += 16) {
+            __m128i d0 = _mm_loadu_si128((const __m128i *)(dst1 + i));
+            __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+            _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(d0, s0));
+        }
+#endif
+        for (; i < sz; i++) {
+            dst1[i] ^= src1[i];
+        }
+        return;
     }
 
-    return new_m;
+#if defined(RS_USE_NEON)
+    uint8x16_t lo_tbl = vld1q_u8(gf_mul_table_lo[c]);
+    uint8x16_t hi_tbl = vld1q_u8(gf_mul_table_hi[c]);
+    uint8x16_t mask = vdupq_n_u8(0x0f);
+    for (; i + 32 <= sz; i += 32) {
+        uint8x16_t s0 = vld1q_u8(src1 + i);
+        uint8x16_t s1 = vld1q_u8(src1 + i + 16);
+        uint8x16_t d0 = vld1q_u8(dst1 + i);
+        uint8x16_t d1 = vld1q_u8(dst1 + i + 16);
+        uint8x16_t p0 = veorq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask)),
+                                 vqtbl1q_u8(hi_tbl, vshrq_n_u8(s0, 4)));
+        uint8x16_t p1 = veorq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(s1, mask)),
+                                 vqtbl1q_u8(hi_tbl, vshrq_n_u8(s1, 4)));
+        vst1q_u8(dst1 + i, veorq_u8(d0, p0));
+        vst1q_u8(dst1 + i + 16, veorq_u8(d1, p1));
+    }
+    for (; i + 16 <= sz; i += 16) {
+        uint8x16_t s0 = vld1q_u8(src1 + i);
+        uint8x16_t d0 = vld1q_u8(dst1 + i);
+        uint8x16_t p0 = veorq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask)),
+                                 vqtbl1q_u8(hi_tbl, vshrq_n_u8(s0, 4)));
+        vst1q_u8(dst1 + i, veorq_u8(d0, p0));
+    }
+#elif defined(RS_USE_AVX2)
+    __m128i lo128 = _mm_loadu_si128((const __m128i *)gf_mul_table_lo[c]);
+    __m128i hi128 = _mm_loadu_si128((const __m128i *)gf_mul_table_hi[c]);
+    __m256i lo_tbl = _mm256_broadcastsi128_si256(lo128);
+    __m256i hi_tbl = _mm256_broadcastsi128_si256(hi128);
+    __m256i mask256 = _mm256_set1_epi8(0x0f);
+    for (; i + 32 <= sz; i += 32) {
+        __m256i s0 = _mm256_loadu_si256((const __m256i *)(src1 + i));
+        __m256i d0 = _mm256_loadu_si256((const __m256i *)(dst1 + i));
+        __m256i lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(s0, mask256));
+        __m256i hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask256));
+        _mm256_storeu_si256((__m256i *)(dst1 + i), _mm256_xor_si256(d0, _mm256_xor_si256(lo, hi)));
+    }
+    __m128i mask128 = _mm_set1_epi8(0x0f);
+    for (; i + 16 <= sz; i += 16) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+        __m128i d0 = _mm_loadu_si128((const __m128i *)(dst1 + i));
+        __m128i lo = _mm_shuffle_epi8(lo128, _mm_and_si128(s0, mask128));
+        __m128i hi = _mm_shuffle_epi8(hi128, _mm_and_si128(_mm_srli_epi16(s0, 4), mask128));
+        _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(d0, _mm_xor_si128(lo, hi)));
+    }
+#elif defined(RS_USE_SSSE3)
+    __m128i lo_tbl = _mm_loadu_si128((const __m128i *)gf_mul_table_lo[c]);
+    __m128i hi_tbl = _mm_loadu_si128((const __m128i *)gf_mul_table_hi[c]);
+    __m128i mask = _mm_set1_epi8(0x0f);
+    for (; i + 32 <= sz; i += 32) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+        __m128i s1 = _mm_loadu_si128((const __m128i *)(src1 + i + 16));
+        __m128i d0 = _mm_loadu_si128((const __m128i *)(dst1 + i));
+        __m128i d1 = _mm_loadu_si128((const __m128i *)(dst1 + i + 16));
+        __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, _mm_and_si128(s0, mask)),
+                                   _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s0, 4), mask)));
+        __m128i p1 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, _mm_and_si128(s1, mask)),
+                                   _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s1, 4), mask)));
+        _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(d0, p0));
+        _mm_storeu_si128((__m128i *)(dst1 + i + 16), _mm_xor_si128(d1, p1));
+    }
+    for (; i + 16 <= sz; i += 16) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+        __m128i d0 = _mm_loadu_si128((const __m128i *)(dst1 + i));
+        __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, _mm_and_si128(s0, mask)),
+                                   _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s0, 4), mask)));
+        _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(d0, p0));
+    }
+#endif
+
+    const gf *mulc = &gf_mul_table[(int)c << 8];
+    for (; i < sz; i++) {
+        dst1[i] ^= mulc[src1[i]];
+    }
+}
+
+static void mul(gf *dst1, const gf *src1, gf c, int sz) {
+    if (sz <= 0) {
+        return;
+    }
+    if (c == 0) {
+        memset(dst1, 0, (size_t)sz);
+        return;
+    }
+    if (c == 1) {
+        if (dst1 != src1) {
+            memcpy(dst1, src1, (size_t)sz);
+        }
+        return;
+    }
+
+    int i = 0;
+#if defined(RS_USE_NEON)
+    uint8x16_t lo_tbl = vld1q_u8(gf_mul_table_lo[c]);
+    uint8x16_t hi_tbl = vld1q_u8(gf_mul_table_hi[c]);
+    uint8x16_t mask = vdupq_n_u8(0x0f);
+    for (; i + 32 <= sz; i += 32) {
+        uint8x16_t s0 = vld1q_u8(src1 + i);
+        uint8x16_t s1 = vld1q_u8(src1 + i + 16);
+        uint8x16_t p0 = veorq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask)),
+                                 vqtbl1q_u8(hi_tbl, vshrq_n_u8(s0, 4)));
+        uint8x16_t p1 = veorq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(s1, mask)),
+                                 vqtbl1q_u8(hi_tbl, vshrq_n_u8(s1, 4)));
+        vst1q_u8(dst1 + i, p0);
+        vst1q_u8(dst1 + i + 16, p1);
+    }
+    for (; i + 16 <= sz; i += 16) {
+        uint8x16_t s0 = vld1q_u8(src1 + i);
+        uint8x16_t p0 = veorq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask)),
+                                 vqtbl1q_u8(hi_tbl, vshrq_n_u8(s0, 4)));
+        vst1q_u8(dst1 + i, p0);
+    }
+#elif defined(RS_USE_AVX2)
+    __m128i lo128 = _mm_loadu_si128((const __m128i *)gf_mul_table_lo[c]);
+    __m128i hi128 = _mm_loadu_si128((const __m128i *)gf_mul_table_hi[c]);
+    __m256i lo_tbl = _mm256_broadcastsi128_si256(lo128);
+    __m256i hi_tbl = _mm256_broadcastsi128_si256(hi128);
+    __m256i mask256 = _mm256_set1_epi8(0x0f);
+    for (; i + 32 <= sz; i += 32) {
+        __m256i s0 = _mm256_loadu_si256((const __m256i *)(src1 + i));
+        __m256i lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(s0, mask256));
+        __m256i hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask256));
+        _mm256_storeu_si256((__m256i *)(dst1 + i), _mm256_xor_si256(lo, hi));
+    }
+    __m128i mask128 = _mm_set1_epi8(0x0f);
+    for (; i + 16 <= sz; i += 16) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+        __m128i lo = _mm_shuffle_epi8(lo128, _mm_and_si128(s0, mask128));
+        __m128i hi = _mm_shuffle_epi8(hi128, _mm_and_si128(_mm_srli_epi16(s0, 4), mask128));
+        _mm_storeu_si128((__m128i *)(dst1 + i), _mm_xor_si128(lo, hi));
+    }
+#elif defined(RS_USE_SSSE3)
+    __m128i lo_tbl = _mm_loadu_si128((const __m128i *)gf_mul_table_lo[c]);
+    __m128i hi_tbl = _mm_loadu_si128((const __m128i *)gf_mul_table_hi[c]);
+    __m128i mask = _mm_set1_epi8(0x0f);
+    for (; i + 32 <= sz; i += 32) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+        __m128i s1 = _mm_loadu_si128((const __m128i *)(src1 + i + 16));
+        __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, _mm_and_si128(s0, mask)),
+                                   _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s0, 4), mask)));
+        __m128i p1 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, _mm_and_si128(s1, mask)),
+                                   _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s1, 4), mask)));
+        _mm_storeu_si128((__m128i *)(dst1 + i), p0);
+        _mm_storeu_si128((__m128i *)(dst1 + i + 16), p1);
+    }
+    for (; i + 16 <= sz; i += 16) {
+        __m128i s0 = _mm_loadu_si128((const __m128i *)(src1 + i));
+        __m128i p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_tbl, _mm_and_si128(s0, mask)),
+                                   _mm_shuffle_epi8(hi_tbl, _mm_and_si128(_mm_srli_epi16(s0, 4), mask)));
+        _mm_storeu_si128((__m128i *)(dst1 + i), p0);
+    }
+#endif
+
+    const gf *mulc = &gf_mul_table[(int)c << 8];
+    for (; i < sz; i++) {
+        dst1[i] = mulc[src1[i]];
+    }
 }
 
 static void init_mul_table(void) {
@@ -149,6 +327,13 @@ static void init_mul_table(void) {
 
     for (j=0; j< GF_SIZE+1; j++)
         gf_mul_table[j] = gf_mul_table[j<<8] = 0;
+
+    for (i = 0; i < GF_SIZE + 1; i++) {
+        for (j = 0; j < 16; j++) {
+            gf_mul_table_lo[i][j] = gf_mul_table[(i << 8) | j];
+            gf_mul_table_hi[i][j] = gf_mul_table[(i << 8) | (j << 4)];
+        }
+    }
 }
 
 /*
@@ -343,23 +528,6 @@ static int invert_mat(gf *src, int k) {
     return error ;
 }
 
-/*
- * Not check for input params
- * */
-static gf* sub_matrix(gf* matrix, int rmin, int cmin, int rmax, int cmax,  int nrows, int ncols) {
-    int i, j, ptr = 0;
-    gf* new_m = (gf*) malloc((rmax-rmin) * (cmax-cmin));
-    if (NULL != new_m) {
-        for (i = rmin; i < rmax; i++) {
-            for (j = cmin; j < cmax; j++) {
-                new_m[ptr++] = matrix[i*ncols + j];
-            }
-        }
-    }
-
-    return new_m;
-}
-
 /* copy from golang rs version */
 static inline int code_some_shards(gf* matrixRows, gf** inputs, gf** outputs, int dataShards, int outputCount, int byteCount) {
     gf* in;
@@ -383,8 +551,6 @@ void reed_solomon_init(void) {
 }
 
 reed_solomon* reed_solomon_new(int data_shards, int parity_shards) {
-    gf* vm = NULL;
-    gf* top = NULL;
     int err = 0;
     reed_solomon* rs = NULL;
 
@@ -404,60 +570,36 @@ reed_solomon* reed_solomon_new(int data_shards, int parity_shards) {
             break;
         }
 
-        vm = (gf*)malloc(data_shards * rs->shards);
-
-        if (NULL == vm) {
-            err = 2;
-            break;
-        }
-        
-        int ptr = 0;
-        for (int row = 0; row < rs->shards; row++) {
-            for (int col = 0; col < data_shards; col++)
-                vm[ptr++] = row == col ? 1 : 0;
-        }
-
-        top = sub_matrix(vm, 0, 0, data_shards, data_shards, rs->shards, data_shards);
-        if (NULL == top) {
-            err = 3;
-            break;
-        }
-
-        err = invert_mat(top, data_shards);
-        assert(0 == err);
-
-        rs->m = multiply1(vm, rs->shards, data_shards, top, data_shards, data_shards);
+        rs->m = (gf*)calloc(1, (size_t)rs->shards * (size_t)data_shards);
         if (NULL == rs->m) {
             err = 4;
             break;
         }
 
-        for (int j = 0; j < parity_shards; j++) {
-            for (int i = 0; i < data_shards; i++)
-                rs->m[(data_shards + j)*data_shards + i] = inverse[(parity_shards + i) ^ j];
+        for (int i = 0; i < data_shards; i++) {
+            rs->m[i * data_shards + i] = 1;
         }
 
-        rs->parity = sub_matrix(rs->m, data_shards, 0, rs->shards, data_shards, rs->shards, data_shards);
+        for (int j = 0; j < parity_shards; j++) {
+            gf *row = &rs->m[(data_shards + j) * data_shards];
+            for (int i = 0; i < data_shards; i++) {
+                row[i] = inverse[(parity_shards + i) ^ j];
+            }
+        }
+
+        size_t parity_bytes = (size_t)parity_shards * (size_t)data_shards;
+        rs->parity = (gf*)malloc(parity_bytes);
         if (NULL == rs->parity) {
             err = 5;
             break;
         }
+        memcpy(rs->parity, &rs->m[data_shards * data_shards], parity_bytes);
 
-        free(vm);
-        free(top);
-        vm = NULL;
-        top = NULL;
         return rs;
 
     } while(0);
 
     fprintf(stderr, "err=%d\n", err);
-    if (NULL != vm)
-        free(vm);
-
-    if (NULL != top)
-        free(top);
-
     if (NULL != rs) {
         if (NULL != rs->m)
             free(rs->m);
@@ -494,70 +636,95 @@ void reed_solomon_release(reed_solomon* rs) {
  * nr_fec_blocks: the number of erased blocks
  * */
 static int reed_solomon_decode(reed_solomon* rs, unsigned char **data_blocks, int block_size, unsigned char **dec_fec_blocks, unsigned int *fec_block_nos, unsigned int *erased_blocks, int nr_fec_blocks) {
-    /* use stack instead of malloc, define a small number of DATA_SHARDS_MAX to save memory */
-    gf dataDecodeMatrix[DATA_SHARDS_MAX*DATA_SHARDS_MAX];
+    /*
+     * Block Schur-complement inversion:
+     * Surviving data shards contribute identity rows, so solving for the d
+     * erased shards only requires inverting the d x d parity submatrix P_E
+     * instead of a full K x K matrix (O(d^3 + d^2 * K) vs O(K^3)).
+     * Since d <= min(data_shards, parity_shards) and data + parity <= 255,
+     * d <= 127 and both stack matrices fit within ~32 KiB total.
+     */
+    gf pe[RS_MAX_DECODE_SHARDS * RS_MAX_DECODE_SHARDS];
+    gf decodeRows[RS_MAX_DECODE_MATRIX];
+    unsigned int surviving[DATA_SHARDS_MAX];
     unsigned char* subShards[DATA_SHARDS_MAX];
-    unsigned char* outputs[DATA_SHARDS_MAX];
-    gf* m = rs->m;
-    int i, j, c, swap, subMatrixRow, dataShards;
+    unsigned char* outputs[RS_MAX_DECODE_SHARDS];
+    const gf* m = rs->m;
+    int dataShards = rs->data_shards;
+    int i, j, r, t, u;
 
-    /* the erased_blocks should always sorted
-     * if sorted, nr_fec_blocks times to check it
-     * if not, sort it here
-     * */
-    for (i = 0; i < nr_fec_blocks; i++) {
-        swap = 0;
-        for (j = i+1; j < nr_fec_blocks; j++) {
-            if (erased_blocks[i] > erased_blocks[j]) {
-                /* the prefix is bigger than the following, swap */
-                c = erased_blocks[i];
-                erased_blocks[i] = erased_blocks[j];
-                erased_blocks[j] = c;
-
-                swap = 1;
-            }
-        }
-        if (!swap)
-            break;
-    }
-
-    j = 0;
-    subMatrixRow = 0;
-    dataShards = rs->data_shards;
-    for (i = 0; i < dataShards; i++) {
-        if (j < nr_fec_blocks && i == (int)erased_blocks[j])
-            j++;
-        else {
-            /* this row is ok */
-            for (c = 0; c < dataShards; c++)
-                dataDecodeMatrix[subMatrixRow*dataShards + c] = m[i*dataShards + c];
-
-            subShards[subMatrixRow] = data_blocks[i];
-            subMatrixRow++;
-        }
-    }
-
-    for (i = 0; i < nr_fec_blocks && subMatrixRow < dataShards; i++) {
-        subShards[subMatrixRow] = dec_fec_blocks[i];
-        j = dataShards + fec_block_nos[i];
-        for (c = 0; c < dataShards; c++)
-            dataDecodeMatrix[subMatrixRow*dataShards + c] = m[j*dataShards + c];
-
-        subMatrixRow++;
-    }
-
-    if (subMatrixRow < dataShards)
+    if (nr_fec_blocks <= 0 || nr_fec_blocks > dataShards ||
+        nr_fec_blocks > rs->parity_shards || nr_fec_blocks > RS_MAX_DECODE_SHARDS) {
         return -1;
-
-    invert_mat(dataDecodeMatrix, dataShards);
-
-    for (i = 0; i < nr_fec_blocks; i++) {
-        j = erased_blocks[i];
-        outputs[i] = data_blocks[j];
-        memmove(dataDecodeMatrix+i*dataShards, dataDecodeMatrix+j*dataShards, dataShards);
     }
 
-    return code_some_shards(dataDecodeMatrix, subShards, outputs, dataShards, nr_fec_blocks, block_size);
+    /* Sort erased_blocks in ascending order (insertion sort). */
+    for (i = 1; i < nr_fec_blocks; i++) {
+        unsigned int key = erased_blocks[i];
+        j = i - 1;
+        while (j >= 0 && erased_blocks[j] > key) {
+            erased_blocks[j + 1] = erased_blocks[j];
+            j--;
+        }
+        erased_blocks[j + 1] = key;
+    }
+
+    for (i = 0; i < nr_fec_blocks; i++) {
+        if (erased_blocks[i] >= (unsigned int)dataShards ||
+            fec_block_nos[i] >= (unsigned int)rs->parity_shards ||
+            (i > 0 && erased_blocks[i] == erased_blocks[i - 1])) {
+            return -1;
+        }
+    }
+
+    int survivingCount = 0;
+    j = 0;
+    for (i = 0; i < dataShards; i++) {
+        if (j < nr_fec_blocks && i == (int)erased_blocks[j]) {
+            j++;
+        } else {
+            surviving[survivingCount] = (unsigned int)i;
+            subShards[survivingCount] = data_blocks[i];
+            survivingCount++;
+        }
+    }
+
+    for (t = 0; t < nr_fec_blocks; t++) {
+        subShards[survivingCount + t] = dec_fec_blocks[t];
+        const gf* prow = &m[(dataShards + (int)fec_block_nos[t]) * dataShards];
+        for (r = 0; r < nr_fec_blocks; r++) {
+            pe[t * nr_fec_blocks + r] = prow[erased_blocks[r]];
+        }
+    }
+
+    if (invert_mat(pe, nr_fec_blocks) != 0) {
+        return -1;
+    }
+
+    /*
+     * x_E = Q * y ^ (Q * P_S) * x_S, where Q = P_E^{-1}.
+     * subShards is [x_S..., y...], so row r of decodeRows holds
+     * [ (Q * P_S)[r, 0..survivingCount-1], Q[r, 0..nr_fec_blocks-1] ].
+     */
+    for (r = 0; r < nr_fec_blocks; r++) {
+        outputs[r] = data_blocks[erased_blocks[r]];
+        gf* dstRow = &decodeRows[r * dataShards];
+        const gf* qRow = &pe[r * nr_fec_blocks];
+        memset(dstRow, 0, (size_t)survivingCount);
+        for (t = 0; t < nr_fec_blocks; t++) {
+            gf q = qRow[t];
+            if (q != 0) {
+                const gf* prow = &m[(dataShards + (int)fec_block_nos[t]) * dataShards];
+                const gf* mulq = &gf_mul_table[(int)q << 8];
+                for (u = 0; u < survivingCount; u++) {
+                    dstRow[u] ^= mulq[prow[surviving[u]]];
+                }
+            }
+            dstRow[survivingCount + t] = q;
+        }
+    }
+
+    return code_some_shards(decodeRows, subShards, outputs, dataShards, nr_fec_blocks, block_size);
 }
 
 /**
@@ -625,7 +792,8 @@ int reed_solomon_reconstruct(reed_solomon* rs, unsigned char** shards, unsigned 
             }
 
             if (dn == pn) {
-                reed_solomon_decode(rs, data_blocks, block_size, dec_fec_blocks, fec_block_nos, erased_blocks, dn);
+                if (reed_solomon_decode(rs, data_blocks, block_size, dec_fec_blocks, fec_block_nos, erased_blocks, dn) != 0)
+                    err = -1;
             } else
                 err = -1;
         }

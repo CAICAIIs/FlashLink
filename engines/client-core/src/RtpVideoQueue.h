@@ -21,6 +21,8 @@ typedef struct _RTPV_QUEUE_LIST {
 // The wire format reserves 10 bits for the shard index within a block.
 #define RTPV_MAX_BLOCK_PACKETS 1024
 
+struct _reed_solomon;
+
 typedef struct _RTP_VIDEO_QUEUE {
     RTPV_QUEUE_LIST pendingFecBlockList;
     RTPV_QUEUE_LIST completedFecBlockList;
@@ -51,6 +53,11 @@ typedef struct _RTP_VIDEO_QUEUE {
 
     uint32_t lastOosFramePresentationTimestamp;
     bool receivedOosData;
+
+    // Session-scoped RS codec cache to avoid rebuilding matrices per lost block.
+    struct _reed_solomon* cachedRs;
+    uint32_t cachedRsDataPackets;
+    uint32_t cachedRsParityPackets;
 } RTP_VIDEO_QUEUE, *PRTP_VIDEO_QUEUE;
 
 #define RTPF_RET_QUEUED    0
