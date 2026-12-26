@@ -27,6 +27,7 @@ POLL_TURN_V2 = "poll-turn-transport-v2"
 POLL_ICE = "poll-quic-ice"
 POLL_TURN_ICE = "poll-turn-quic-ice"
 POLL_RELAY = "poll-turn-quic-relay"
+POLL_ONLY = "poll-quic-only"
 ICE_DESC = ("a=ice-ufrag:Abcd\r\na=ice-pwd:0123456789abcdefghij+/\r\n"
             "a=candidate:1 1 UDP 2130706431 192.168.1.3 45000 typ host\r\n"
             "a=candidate:2 1 UDP 1694498815 192.0.2.1 45001 typ srflx raddr 0.0.0.0 rport 0\r\n"
@@ -206,6 +207,46 @@ def peer_matrix(service, require_current):
     post(request, 404)
     post(reply, 404)
     post(read, 404)
+
+
+def quic_only(service, require_current):
+    if "paired-quic-only-v1" not in service.capabilities():
+        if require_current:
+            raise AssertionError("missing QUIC-only registration")
+        return
+    signed, post = service.signed, service.post
+    session = secrets.token_hex(16)
+    service.poll(POLL_RELAY)
+    queued = signed("offer", BRIDGE, session)
+    post(queued, 204)
+    # The new restriction must itself be signed. Changing registration
+    # retires a pending SDP room before the next offer is delivered.
+    post(dict(signed(POLL_RELAY, service.roster), op=POLL_ONLY), 401)
+    service.poll(POLL_ONLY)
+    post(queued, 404)
+    location = post(signed("locate", "", session), 200)
+    for key in ("pairedQuicOnlyV1", "pairedQuicIceV1", "pairedQuicIceTurnV1",
+                "clientTurnSupported", "relaySupported"):
+        if location.get(key) is not True:
+            raise AssertionError(key)
+    for data in (SDP, BRIDGE, TURN_BRIDGE, QUIC):
+        post(signed("offer", data, secrets.token_hex(16)), 400)
+    for data in (ICE, RELAY):
+        token = secrets.token_hex(16)
+        offer = signed("offer", data, token)
+        post(offer, 204)
+        if service.poll(POLL_ONLY, 200) != offer:
+            raise AssertionError("unexpected QUIC-only offer")
+        answer = signed("answer", ice_answer(data), token)
+        post(answer, 204)
+        if post(signed("read", "", token), 200) != answer:
+            raise AssertionError("unexpected QUIC-only answer")
+    service.poll(POLL_RELAY)
+    if "pairedQuicOnlyV1" in post(signed("locate", "", session), 200):
+        raise AssertionError("stale QUIC-only restriction")
+    post(queued, 404)
+    post(signed("offer", BRIDGE, secrets.token_hex(16)), 204)
+    print("Signed QUIC-only registration, SDP withdrawal and dual-carrier restore OK")
 
 
 def boundaries(service, require_current):
@@ -496,7 +537,7 @@ def run_case(binary, check, require_current):
 def run(binary, require_current=False):
     # The 25 signed peer combinations and negative cases together exceed
     # the per-source request budget. Keep the production limits intact.
-    for check in (peer_matrix, boundaries):
+    for check in (peer_matrix, quic_only, boundaries):
         run_case(binary, check, require_current)
 
 

@@ -120,8 +120,7 @@ final class FlashLinkQuicExperiment {
     // Only automatic discovery can opt into a second, separately signed
     // TURN room. Debug overrides and fixed endpoints keep their own policy.
     boolean mixed(FlashLinkTurn turn) {
-        return automatic && wire == FlashLinkQuicDescription.Wire.ICE
-                && turn != null && !turn.relayOnly && !turn.host.contains(":");
+        return automatic && wire == FlashLinkQuicDescription.Wire.ICE && turn != null && !turn.relayOnly;
     }
 
     FlashLinkQuicExperiment personalRelay(FlashLinkTurn turn) {
@@ -141,12 +140,22 @@ final class FlashLinkQuicExperiment {
         return automaticDirectIce(turn) && "ice_no_response".equals(error) && !closed && now < deadline;
     }
 
-    String bridgeReason(FlashLinkTurn turn, boolean nativeIce, int channels) {
+    String bridgeReason(boolean nativeIce, int channels) {
         if (!automatic || !ice) return null;
-        // Native QUIC allocations require an IPv4 TURN endpoint.
-        if (turn != null && turn.host.contains(":")) return "quic_turn_ipv6_unavailable";
         if (channels > 6) return "quic_audio_limit";
         return nativeIce ? null : "quic_ice_unavailable";
+    }
+
+    static String withoutBridgeMessage(String reason) {
+        if ("quic_audio_limit".equals(reason))
+            return "QUIC 跨网连接暂不支持 7.1 声道。请改用立体声或 5.1 声道。";
+        if ("quic_ice_unavailable".equals(reason))
+            return "此版本缺少 QUIC 跨网组件，请更新手机端。";
+        if ("quic_description_host_unavailable".equals(reason))
+            return "电脑端未提供所需的 QUIC 连接方式。请检查电脑端版本和跨网设置。";
+        if ("quic_description_service_unavailable".equals(reason))
+            return "信令服务不支持所需的 QUIC 连接方式。请更新或更换信令服务。";
+        return "此版本没有兼容通道。请在高级连接设置中将跨网传输改为自动模式。";
     }
 
     // Never enable the silent-check shortcut or retry local gathering

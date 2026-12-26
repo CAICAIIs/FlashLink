@@ -1,0 +1,13 @@
+round,case,transport,path,fallback,turn_requests,allocations,ready_ms,tcp_p95_us,video_p95_us,control_p95_us,audio_p95_us,locate_ms,capabilities_ms,gather_ms,offer_ms,answer_ms,ice_nomination_ms,quic_handshake_ms,direct_attempt_ms,media_seconds,h264_bytes,opus_bytes,video_packets_sent,video_packets_back,complete_frames,decoded_frames,decoded_opus,loaded_controls,frame_p95_us,opus_p95_us,loaded_control_p95_us,send_late_p95_us
+1,direct,quic-v2,ice_direct,none,0,0,694,332,233,245,242,6,2,11,2,284,379,4,,5,3801604,72453,3895,3895,300,300,250,500,1674,1086,955,674
+1,relay,quic-v2,personal_turn,none,6840,1,285,421,366,354,424,4,1,11,1,17,241,6,,5,3801604,72453,3895,3895,300,300,250,500,2376,1744,1682,701
+2,relay,quic-v2,personal_turn,none,6876,1,287,544,370,412,402,5,1,11,1,18,239,6,,5,3801604,72453,3895,3895,300,300,250,500,2268,1606,1552,679
+2,direct,quic-v2,ice_direct,none,0,0,682,262,249,246,309,5,2,11,2,266,387,4,,5,3801604,72453,3895,3895,300,300,250,500,1682,1063,996,650
+3,direct,quic-v2,ice_direct,none,0,0,687,248,228,215,240,4,1,11,1,277,384,4,,5,3801604,72453,3895,3895,300,300,250,500,1671,1102,1057,641
+3,relay,quic-v2,personal_turn,none,6819,1,284,435,438,454,471,4,1,11,1,17,242,4,,5,3801604,72453,3895,3895,300,300,250,500,2239,1677,1610,656
+1,compat,bridge-v1,ipv4,compatibility,0,0,560,8040,8055,8100,8052,6,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,7109,8084,8175,668
+1,compat_relay,bridge-v1,personal_turn,compatibility,7191,1,2318,8079,8090,8080,8057,6,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,7357,8174,8293,659
+2,compat_relay,bridge-v1,personal_turn,compatibility,7164,1,2259,8056,8021,8081,8082,6,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,6849,8021,8067,619
+2,compat,bridge-v1,ipv4,compatibility,0,0,249,8022,8024,8106,8057,5,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,7237,8115,8211,592
+3,compat,bridge-v1,ipv4,compatibility,0,0,559,8057,8058,8043,8040,5,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,7403,8436,8565,635
+3,compat_relay,bridge-v1,personal_turn,compatibility,7168,1,2325,8042,8071,8169,8064,5,,,,,,,,5,3801604,72453,3895,3895,300,300,250,500,6698,8039,8084,619

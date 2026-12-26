@@ -69,7 +69,7 @@ def compare(label, actual, expected):
                          f"extra={sorted(actual.keys() - expected.keys())}, changed={changed}")
 
 
-def verify_downloads(directory, stage, msi_layout):
+def verify_downloads(directory, stage, msi_layout, *, legacy_bridge=True):
     host, embedded, notices = unpack_download(directory / f"{DOWNLOAD}.exe")
     with zipfile.ZipFile(io.BytesIO(embedded)) as archive:
         files = archive_files(archive)
@@ -87,14 +87,19 @@ def verify_downloads(directory, stage, msi_layout):
     assets["assets/apps.json"] = digest((ASSETS / "desktop-apps.json").read_bytes())
     shared = {**assets, RUNNER: digest((stage / "sunshinesvc.exe").read_bytes()), MANIFEST: files[MANIFEST]}
     engine = digest((stage / "sunshine.exe").read_bytes())
-    compare("Embedded runtime", files, {**shared, ENGINE: engine, MSI: files[MSI],
-            "wan_bridge.exe": files["wan_bridge.exe"], "flashlink-player.exe": files["flashlink-player.exe"]})
+    expected = {**shared, ENGINE: engine, MSI: files[MSI], "flashlink-player.exe": files["flashlink-player.exe"]}
+    if legacy_bridge:
+        expected["wan_bridge.exe"] = files["wan_bridge.exe"]
+    compare("Embedded runtime", files, expected)
     compare("MSI runtime", disk_files(msi_layout), {**shared, LEGACY: engine,
             "machine-stream.conf": digest((ASSETS / "machine-stream.conf").read_bytes())})
 
     with zipfile.ZipFile(directory / f"{DOWNLOAD}.zip") as archive:
-        if digest(archive.read("FlashLink.exe")) != host:
+        portable = archive.read("FlashLink.exe")
+        if digest(portable) != host:
             raise ValueError("Portable and single-file hosts differ")
+        if legacy_bridge and files["wan_bridge.exe"].encode() not in portable:
+            raise ValueError("Windows host does not pin the packaged bridge")
         launcher = archive.read(PREFIX + LEGACY)
         if not launcher.startswith(b"MZ") or digest(launcher) == engine:
             raise ValueError("Invalid portable compatibility launcher")
@@ -221,5 +226,8 @@ if __name__ == "__main__":
     parser.add_argument("--package-directory", type=Path, required=True)
     parser.add_argument("--engine-dir", type=Path, required=True)
     parser.add_argument("--msi-layout", type=Path, required=True)
+    parser.add_argument("--no-legacy-bridge", action="store_true")
     args = parser.parse_args()
-    exercise_cache(args.package_directory, *verify_downloads(args.package_directory, args.engine_dir, args.msi_layout))
+    verified = verify_downloads(args.package_directory, args.engine_dir, args.msi_layout,
+                                legacy_bridge=not args.no_legacy_bridge)
+    exercise_cache(args.package_directory, *verified)

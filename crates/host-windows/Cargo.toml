@@ -9,6 +9,7 @@ publish = false
 
 [features]
 native-ice = ["flashlink-host-core/native-ice", "flashlink-client/native-ice", "dep:flashlink-wan-tunnel"]
+no-legacy-bridge = ["native-ice"]
 
 [dependencies]
 flashlink-host-core = { path = "../host-core" }

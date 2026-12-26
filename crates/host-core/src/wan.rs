@@ -532,14 +532,20 @@ fn presence(
     direct_ready: bool,
     ice: bool,
     discovered: Option<PairedCapabilities>,
+    bridge: bool,
 ) -> Option<Operation> {
     if ice && discovered?.ice {
         // The relay registration also advertises direct ICE and client TURN.
         // It needs all three capabilities and the local ICE endpoint.
         if turn && discovered?.relay {
+            if !bridge && discovered?.quic_only {
+                return Some(Operation::PollQuicOnly);
+            }
+            // Pre-extension coordinators can still serve authenticated ICE.
+            // The host independently rejects SDP when no bridge is installed.
             return Some(Operation::PollTurnQuicRelay);
         }
-        return Some(Operation::ice_presence(turn));
+        return Some(Operation::ice_presence(turn && bridge));
     }
     let supported = direct_ready && discovered?.direct;
     Some(Operation::presence(turn, supported))
@@ -788,7 +794,6 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     on_status: &F,
     on_pair: &P,
 ) -> io::Result<()> {
-    let bridge = bridge?;
     let server = Arc::new(Coordinator::load(dir)?);
     #[cfg(feature = "native-ice")]
     let ice;
@@ -815,6 +820,14 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let ice_enabled = ice.is_some() && direct.is_none();
     #[cfg(not(feature = "native-ice"))]
     let ice_enabled = false;
+    let bridge = match bridge {
+        Ok(exe) => Some(exe),
+        Err(_) if ice_enabled || direct.is_some() => {
+            note(dir, "兼容桥不可用，仅接受已配对的 QUIC 连接。");
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let clients = controls.paired_clients();
     let (send, replies) = mpsc::channel::<Event>();
     let send = SignalOutput {
@@ -826,6 +839,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
     let mut allowed = BTreeSet::new();
     let mut advertised = false;
     let mut poll_had_clients = false;
+    let mut transport_available = true;
     let mut polling = false;
     let mut waiting: Option<OfferWait> = None;
     let mut try_turn_after = Instant::now();
@@ -1011,6 +1025,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 continue;
             }
             if event.op == Some(Operation::PairOpen) {
+                let Some(bridge) = &bridge else { continue };
                 let matches_active = active_pair
                     .as_ref()
                     .is_some_and(|pair| Some(pair.seq) == event.pair_seq);
@@ -1047,7 +1062,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                                             trace.record("pair_offer_verified");
                                             match Session::start(
                                                 dir,
-                                                &bridge,
+                                                bridge,
                                                 base,
                                                 &server,
                                                 &controls,
@@ -1218,13 +1233,17 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 }
                 continue;
             }
+            let Some(bridge) = &bridge else {
+                trace.record("bridge_unavailable");
+                continue;
+            };
             if !valid_sdp(offer.data.as_bytes(), uses_personal_turn(&offer.data)) {
                 trace.record("offer_candidates_rejected");
                 continue;
             }
             match Session::start(
                 dir,
-                &bridge,
+                bridge,
                 base,
                 &server,
                 &controls,
@@ -1290,12 +1309,18 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             };
             let use_ice = ice_enabled && !allowed.is_empty();
             let turn = now >= try_turn_after;
-            let operation = presence(turn, direct_ready, use_ice, discovered);
+            let operation = presence(turn, direct_ready, use_ice, discovered, bridge.is_some());
             if let Some(op) = operation {
                 let mut data = base.to_string();
-                for peer in &allowed {
-                    data.push('\n');
-                    data.push_str(peer);
+                // A coordinator without a common carrier must not publish a
+                // usable host. An empty signed roster also retires stale rooms.
+                transport_available =
+                    bridge.is_some() || op.supports_quic_ice() || op.supports_transport_v2();
+                if transport_available {
+                    for peer in &allowed {
+                        data.push('\n');
+                        data.push_str(peer);
+                    }
                 }
                 if !op.supports_transport_v2() {
                     reserved = None;
@@ -1304,7 +1329,7 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                     .sign(op.as_str(), id.id(), "", "", &data)
                     .map_err(io::Error::other)?;
                 exchange(&server, &send, poll, None)?;
-                poll_had_clients = !allowed.is_empty();
+                poll_had_clients = transport_available && !allowed.is_empty();
                 // A slower ICE gather may miss the early check. Keep the
                 // ordinary poll unless that would reuse the same timestamp.
                 if now + Duration::from_secs(1) >= next_poll {
@@ -1365,6 +1390,8 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
                 Registration::NeedsPairing
             } else if failed {
                 Registration::CoordinatorUnavailable
+            } else if !transport_available {
+                Registration::ComponentUnavailable
             } else if advertised {
                 Registration::Registered
             } else {
@@ -1387,6 +1414,12 @@ fn supervise<S: BridgeSpawner, F: Fn(Status), P: Fn(Option<WanPairInfo>)>(
             },
         )) {
             Ok(WanCommand::OpenPairCode) => {
+                if bridge.is_none() {
+                    on_pair(Some(WanPairInfo::status_only(
+                        "跨网配对需要兼容桥。请先在局域网配对，或使用完整版本。",
+                    )));
+                    continue;
+                }
                 if let Some(old) = active_pair.take() {
                     if let Ok(close) = id.sign("pair-close", id.id(), "", "", &old.code) {
                         let _ = exchange(&server, &send, close, None);
@@ -1482,11 +1515,13 @@ mod tests {
             direct: true,
             ice: true,
             relay: false,
+            quic_only: false,
         });
         let new_service = Some(PairedCapabilities {
             direct: true,
             ice: true,
             relay: true,
+            quic_only: true,
         });
         let relay_alone = Some(PairedCapabilities {
             relay: true,
@@ -1496,20 +1531,29 @@ mod tests {
             (true, Operation::PollTurn, Operation::PollTurnTransportV2),
             (false, Operation::Poll, Operation::PollTransportV2),
         ] {
-            assert_eq!(presence(turn, false, false, None), Some(legacy));
-            assert_eq!(presence(turn, true, false, None), None);
-            assert_eq!(presence(turn, true, false, legacy_service), Some(legacy));
-            assert_eq!(presence(turn, true, false, direct_service), Some(direct));
-            assert_eq!(presence(turn, false, true, None), None);
-            assert_eq!(presence(turn, false, true, legacy_service), Some(legacy));
+            assert_eq!(presence(turn, false, false, None, true), Some(legacy));
+            assert_eq!(presence(turn, true, false, None, true), None);
             assert_eq!(
-                presence(turn, false, true, direct_service),
+                presence(turn, true, false, legacy_service, true),
+                Some(legacy)
+            );
+            assert_eq!(
+                presence(turn, true, false, direct_service, true),
+                Some(direct)
+            );
+            assert_eq!(presence(turn, false, true, None, true), None);
+            assert_eq!(
+                presence(turn, false, true, legacy_service, true),
+                Some(legacy)
+            );
+            assert_eq!(
+                presence(turn, false, true, direct_service, true),
                 Some(Operation::ice_presence(turn))
             );
-            assert_eq!(presence(turn, false, true, relay_alone), Some(legacy));
-            assert_eq!(presence(turn, true, false, new_service), Some(direct));
+            assert_eq!(presence(turn, false, true, relay_alone, true), Some(legacy));
+            assert_eq!(presence(turn, true, false, new_service, true), Some(direct));
             assert_eq!(
-                presence(turn, false, true, new_service),
+                presence(turn, false, true, new_service, true),
                 Some(if turn {
                     Operation::PollTurnQuicRelay
                 } else {
@@ -1517,8 +1561,44 @@ mod tests {
                 })
             );
             // A positive probe that completes after losing the endpoint cannot enable QUIC.
-            assert_eq!(presence(turn, false, false, direct_service), Some(legacy));
+            assert_eq!(
+                presence(turn, false, false, direct_service, true),
+                Some(legacy)
+            );
         }
+    }
+
+    #[test]
+    fn quic_only_registration_requires_support_and_a_live_endpoint() {
+        let mut caps = PairedCapabilities {
+            direct: false,
+            ice: true,
+            relay: true,
+            quic_only: true,
+        };
+        assert_eq!(
+            presence(true, false, true, Some(caps), false),
+            Some(Operation::PollQuicOnly)
+        );
+        assert_eq!(
+            presence(true, false, true, Some(caps), true),
+            Some(Operation::PollTurnQuicRelay)
+        );
+        assert_eq!(presence(true, false, true, None, false), None);
+        assert_eq!(
+            presence(true, false, false, Some(caps), false),
+            Some(Operation::PollTurn)
+        );
+        caps.quic_only = false;
+        assert_eq!(
+            presence(true, false, true, Some(caps), false),
+            Some(Operation::PollTurnQuicRelay)
+        );
+        caps.relay = false;
+        assert_eq!(
+            presence(true, false, true, Some(caps), false),
+            Some(Operation::PollQuicIce)
+        );
     }
 
     #[test]

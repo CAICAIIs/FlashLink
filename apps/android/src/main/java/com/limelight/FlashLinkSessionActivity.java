@@ -375,7 +375,9 @@ public final class FlashLinkSessionActivity extends Activity {
     }
 
     private void buildFooter(FlashLinkDesign.Palette palette) {
-        TextView footer = text("支持局域网首次配对或使用跨网配对码 · 已配对电脑可跨网连接",
+        TextView footer = text(FlashLinkWanRoute.hasLegacyBridge(this)
+                ? "支持局域网首次配对或使用跨网配对码 · 已配对电脑可跨网连接"
+                : "请先在同一局域网内配对 · 已配对电脑可通过 QUIC 跨网连接",
                 12, palette.muted, Typeface.NORMAL);
         footer.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);

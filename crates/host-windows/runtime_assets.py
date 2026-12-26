@@ -64,12 +64,13 @@ RUNNER = "tools/sunshinesvc.exe"
 MSI = "tools/flashlink-stream-runtime.msi"
 MANIFEST = "flashlink-engine.json"
 LEGACY = "sunshine.exe"
+BRIDGE = "wan_bridge.exe"
 SOURCES = {
     **ASSETS,
     ENGINE: Source("engines/host/src", "Host engine", "licenses/host/UPSTREAM.md"),
     RUNNER: Source("engines/host/tools", "Windows service", "licenses/host/UPSTREAM.md"),
     MANIFEST: Source("crates/host-windows/engine_manifest.py", "Native build identity"),
-    "wan_bridge.exe": Source("tools/wan-probe/native", "WAN transport", "licenses/wan/"),
+    BRIDGE: Source("tools/wan-probe/native", "WAN transport", "licenses/wan/"),
     "flashlink-player.exe": Source("tools/win-player", "Windows client", "licenses/player/"),
     MSI: Source("crates/host-windows/service_runtime.py", "Private machine runtime"),
 }
@@ -89,9 +90,10 @@ def collect(root, record, binaries, wan, player):
         ENGINE: binaries["sunshine.exe"],
         RUNNER: binaries["sunshinesvc.exe"],
         MANIFEST: (json.dumps(record, indent=2, sort_keys=True) + "\n").encode(),
-        "wan_bridge.exe": wan,
         "flashlink-player.exe": player,
     })
+    if wan is not None:
+        files[BRIDGE] = wan
     return files
 
 
@@ -108,7 +110,7 @@ def inventory(files, launcher, service):
         return dict(source=source.path, purpose=source.purpose, license=source.license,
                     sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
 
-    entries = {name: entry(source, files[name]) for name, source in SOURCES.items()}
+    entries = {name: entry(SOURCES[name], data) for name, data in files.items()}
     config = Source("crates/host-windows/assets/machine-stream.conf", "Service defaults")
     legacy = Source("crates/host-windows/src/bin/portable-launcher.rs", "Portable updater compatibility")
     record = {"schema": 1, "Sunshine/": entries, "portable_only": {LEGACY: entry(legacy, launcher)},

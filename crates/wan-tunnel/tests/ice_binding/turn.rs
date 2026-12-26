@@ -8,7 +8,7 @@ use flashlink_wan_tunnel::{
 };
 use rsa::rand_core::{OsRng, RngCore};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -100,20 +100,29 @@ impl Counts {
 }
 
 async fn forward(socket: UdpSocket, server: SocketAddr, lose_refresh: bool) -> Counts {
+    // Only the client-facing leg may use IPv6. The fixture still allocates
+    // an IPv4 relay, as required by the signed TURN offer.
+    let local_ip = socket.local_addr().unwrap().ip();
+    let upstream = UdpSocket::bind((server.ip(), 0)).await.unwrap();
+    upstream.connect(server).await.unwrap();
     let mut stats = Counts::default();
     let mut client = None;
     let mut buffer = [0; 4096];
+    let mut reply = [0; 4096];
     loop {
-        let (n, from) = socket.recv_from(&mut buffer).await.unwrap();
-        let packet = &buffer[..n];
-        if from == server {
-            if let Some(dst) = client {
-                socket.send_to(packet, dst).await.unwrap();
+        let (n, from) = tokio::select! {
+            packet = socket.recv_from(&mut buffer) => packet.unwrap(),
+            received = upstream.recv(&mut reply), if client.is_some() => {
+                let packet = &reply[..received.unwrap()];
+                socket.send_to(packet, client.unwrap()).await.unwrap();
                 if stats.released > 0 && packet.starts_with(&[1, 4]) {
                     return stats;
                 }
+                continue;
             }
-        } else if from.ip() == server.ip() && *client.get_or_insert(from) == from {
+        };
+        let packet = &buffer[..n];
+        if from.ip() == local_ip && *client.get_or_insert(from) == from {
             let refreshed = stats.refreshed;
             stats.observe(packet);
             // Drop the first non-zero Refresh, never the release. Passing
@@ -121,22 +130,37 @@ async fn forward(socket: UdpSocket, server: SocketAddr, lose_refresh: bool) -> C
             if lose_refresh && refreshed == 0 && stats.refreshed == 1 {
                 continue;
             }
-            socket.send_to(packet, server).await.unwrap();
+            upstream.send(packet).await.unwrap();
         }
     }
 }
 
 // A local private IP is needed because the network protocol rejects loopback
-// relay candidates. The TURN listener and proxy both use that same interface.
+// relay candidates. The proxy may listen on IPv6 loopback for the client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires FLASHLINK_TEST_TURN_SERVER and FLASHLINK_TEST_TURN_IP"]
 async fn signed_quic_via_personal_turn() {
+    personal_turn(false, 31500).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires IPv6, FLASHLINK_TEST_TURN_SERVER and FLASHLINK_TEST_TURN_IP"]
+async fn signed_quic_via_personal_turn_ipv6_listener() {
+    personal_turn(true, 31600).await;
+}
+
+async fn personal_turn(ipv6: bool, local_base: u16) {
     let ip: Ipv4Addr = std::env::var("FLASHLINK_TEST_TURN_IP")
         .unwrap()
         .parse()
         .unwrap();
     assert!(ip.is_private());
-    let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+    let listener = if ipv6 {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(ip)
+    };
+    let socket = UdpSocket::bind((listener, 0)).await.unwrap();
     let endpoint = format!("turn:{}", socket.local_addr().unwrap());
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
@@ -163,6 +187,7 @@ async fn signed_quic_via_personal_turn() {
     let desc = client_agent.description().unwrap();
     assert!(!desc.contains(&secret) && !desc.contains("flashlink-test"));
     let relay = wire::relay_candidate(&desc).unwrap();
+    assert_eq!(relay.ip(), ip);
     let offer = sign("offer", &wire::turn_offer_data(&desc).unwrap());
     let remote = NetworkIce::verify_turn_offer(
         &offer,
@@ -220,7 +245,7 @@ async fn signed_quic_via_personal_turn() {
         .await
         .unwrap();
     let cfg = ClientBridgeConfig {
-        base_port: 31500,
+        base_port: local_base,
         bind_addr: c.local_addr().unwrap(),
         remote_addr: c.peer_addr().unwrap(),
         expected_host_fingerprint: host_id.fingerprint().into(),
@@ -239,7 +264,7 @@ async fn signed_quic_via_personal_turn() {
     assert_eq!(q.current_mtu, 1200);
     assert!(payload >= 1100);
     let player = UdpSocket::bind((IP, 0)).await.unwrap();
-    let target = (IP, UdpRoute::Control.port(31500));
+    let target = (IP, UdpRoute::Control.port(local_base));
     timeout(Duration::from_secs(if long { 145 } else { 10 }), async {
         player.send_to(&vec![0; payload + 1], target).await.unwrap();
         while viewer.telemetry().control.dropped_oversize == 0 {
@@ -266,7 +291,7 @@ async fn signed_quic_via_personal_turn() {
             assert_eq!(&buf[..n], bytes);
         }
         assert_eq!(viewer.telemetry().control.dropped_oversize, 1);
-        super::video::downlink(&host, base, 31500, 1152, true).await;
+        super::video::downlink(&host, base, local_base, 1152, true).await;
         permit.send(false).unwrap();
         host.wait_closed().await;
         viewer.wait_closed().await;

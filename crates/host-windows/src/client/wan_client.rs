@@ -609,21 +609,19 @@ fn negotiate_bridge(
     if allow_pair {
         cmd.args(["--allow-pair", "1"]);
     }
-    let mut child = cmd
-        .current_dir(&signal_dir)
+    cmd.current_dir(&signal_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&signal_dir);
-            WanError::new(
-                WanErrorKind::ConnectionSetupFailed,
-                "无法启动跨网连接组件。请检查 FlashLink 是否安装完整。",
-                e.to_string(),
-            )
-        })?;
+        .creation_flags(0x08000000);
+    let mut child = crate::bundle::spawn_bridge(&mut cmd).map_err(|e| {
+        let _ = fs::remove_dir_all(&signal_dir);
+        WanError::new(
+            WanErrorKind::ConnectionSetupFailed,
+            "无法启动跨网连接组件。请检查 FlashLink 是否安装完整。",
+            e.to_string(),
+        )
+    })?;
     if let Err(e) = job.attach(&child) {
         let _ = child.kill();
         let _ = child.wait();

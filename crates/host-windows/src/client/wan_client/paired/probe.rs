@@ -60,6 +60,17 @@ fn windows_paired_probe() {
         assert!(bridge, "unexpected bridge fallback");
         Ok(PathBuf::from(env::var_os("FLASHLINK_TEST_BRIDGE").unwrap()))
     });
+    if bridge && env::var_os("FLASHLINK_TEST_BRIDGE").is_none() {
+        if case == "silent" {
+            assert!(
+                matches!(result, Err(Failure::Channel(e)) if e.kind == WanErrorKind::DirectConnectFailed)
+            );
+        } else {
+            assert!(matches!(result, Err(Failure::Setup(s)) if s.contains("仅支持 QUIC")));
+        }
+        println!("win_probe rejected");
+        return;
+    }
     if let Some(kind) = match case.as_str() {
         "badpin" => Some(WanErrorKind::SignalingUnavailable),
         "badcert" => Some(WanErrorKind::AuthRevoked),

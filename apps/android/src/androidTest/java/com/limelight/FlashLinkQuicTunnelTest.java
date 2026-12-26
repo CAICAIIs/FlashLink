@@ -46,6 +46,17 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
             if (args.getString("mode").equals("certificate")) {
                 result.putString("temporary_der", Base64.encodeToString(
                         identity.getClientCertificate().getEncoded(), Base64.NO_WRAP));
+            } else if (args.containsKey("ipv6Turn")) {
+                // Only the client-to-TURN listener is IPv6. The disposable server
+                // still allocates a single IPv4 relay for the signed offer.
+                FlashLinkTurn target = FlashLinkTurn.fromInput(args.getString("turn"), "u", "p", true);
+                try (DatagramSocket local = new DatagramSocket(0, InetAddress.getByName("::1"));
+                     DatagramSocket remote = new DatagramSocket()) {
+                    remote.connect(InetAddress.getByName(target.host), target.port);
+                    new Forwarder(local, remote).start();
+                    args.putString("turn", "[::1]:" + local.getLocalPort());
+                    result.putString("result", exercise(identity));
+                }
             } else {
                 result.putString("result", exercise(identity));
             }
@@ -106,6 +117,20 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
                 "-----BEGIN CERTIFICATE-----\n" + args.getString("server") + "\n-----END CERTIFICATE-----");
         File files = getTargetContext().getFilesDir();
         String mode = args.getString("mode");
+        if (args.containsKey("checkQuicOnlyHost")) {
+            check(FlashLinkWanRoute.hasLegacyBridge(getTargetContext()));
+            checkCompatibilityRejected(host, identity, profile, "host_legacy_bridge_unavailable");
+        } else if (mode.equals("badpin") && !FlashLinkWanRoute.hasLegacyBridge(getTargetContext())) {
+            // A null profile proves neither legacy-only request reached signaling.
+            checkCompatibilityRejected(host, identity, null, "legacy_bridge_unavailable");
+            try (FlashLinkWanRoute pairing =
+                         new FlashLinkWanRoute(getTargetContext(), identity, new FlashLinkReconnect())) {
+                pairing.openPairing("12345678", null, ignored -> {});
+                throw new AssertionError("missing pairing bridge");
+            } catch (FlashLinkWanRoute.Rejected rejected) {
+                check(FlashLinkWanRoute.PAIRING_UNAVAILABLE.equals(rejected.getMessage()));
+            }
+        }
         stage = "local-turn-settings";
         FlashLinkTurn turn = personalTurn(mode);
         stage = "route-setting";
@@ -536,6 +561,20 @@ public final class FlashLinkQuicTunnelTest extends Instrumentation {
         return " heartbeat_mode=" + mode + " heartbeat_setup_us=" + record.group(1)
                 + " heartbeat_rtt_us=" + record.group(2) + " heartbeat_p95_us=" + record.group(3)
                 + " heartbeat_path_rtt_us=" + rtt.group(1);
+    }
+
+    private void checkCompatibilityRejected(X509Certificate host, LimelightCryptoProvider identity,
+                                             FlashLinkSignalProfile profile, String reason) throws Exception {
+        stage = "compatibility";
+        try (FlashLinkWanRoute route =
+                     new FlashLinkWanRoute(getTargetContext(), host, identity, new FlashLinkReconnect())) {
+            route.openPreferred(null, null, profile, ignored -> {}, () -> { throw new AssertionError(); });
+            throw new AssertionError("unexpected compatibility path");
+        } catch (FlashLinkWanRoute.Rejected rejected) {
+            String report = FlashLinkWanDiagnostics.latest(getTargetContext(), FlashLinkConsent.fingerprint(host));
+            check(report.contains(reason) && !report.contains("offer_collected")
+                    && !report.contains("bridge_ready") && !report.contains("quic_ready"));
+        }
     }
 
     private String bridge(FlashLinkWanRoute route, FlashLinkQuicExperiment test, FlashLinkSignalProfile profile,

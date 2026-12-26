@@ -79,23 +79,31 @@ def embed_ui(host, archive):
     return host + archive + footer
 
 
-def build_wan_bridge(build_dir):
+def build_wan_native(build_dir, *, legacy_bridge=True):
     source = ROOT / "tools/wan-probe/native"
     subprocess.run(["cmake", "-S", source, "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release",
+                    "-DFLASHLINK_LEGACY_BRIDGE=" + ("ON" if legacy_bridge else "OFF"),
                     "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"], check=True)
-    subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", "wan_bridge", "ice_lab",
+    targets = ["ice_lab"]
+    if legacy_bridge:
+        targets.append("wan_bridge")
+    subprocess.run(["cmake", "--build", build_dir, "--config", "Release", "--target", *targets,
                     "--parallel", "4"], check=True)
-    candidates = (build_dir / "Release/wan_bridge.exe", build_dir / "wan_bridge.exe")
-    bridge = next((p for p in candidates if p.is_file()), None)
-    if bridge is None:
-        raise ValueError(f"CMake did not produce the Windows x64 WAN bridge in {build_dir}")
-    licenses = [build_dir / "wan-licenses" / f"{name}.txt" for name in
-                 ("libdatachannel", "libjuice", "libplum", "mbedtls", "nlohmann-json", "plog", "usrsctp")]
-    licenses.extend(source / name for name in ("libplum-session-leases.patch",
-                    "libdatachannel-stun-observer.patch", "libjuice-stun-observer.patch"))
+    bridge = None
+    dependencies = ["libjuice", "libplum"]
+    patches = ["libplum-session-leases.patch", "libjuice-stun-observer.patch"]
+    if legacy_bridge:
+        candidates = (build_dir / "Release/wan_bridge.exe", build_dir / "wan_bridge.exe")
+        bridge = next((p for p in candidates if p.is_file()), None)
+        if bridge is None:
+            raise ValueError(f"CMake did not produce the Windows x64 WAN bridge in {build_dir}")
+        dependencies.extend(["libdatachannel", "mbedtls", "nlohmann-json", "plog", "usrsctp"])
+        patches.append("libdatachannel-stun-observer.patch")
+    licenses = [build_dir / "wan-licenses" / f"{name}.txt" for name in dependencies]
+    licenses.extend(source / name for name in patches)
     for notice in licenses:
         if not notice.is_file() or not notice.stat().st_size:
-            raise ValueError(f"WAN bridge dependency license missing: {notice.name}")
+            raise ValueError(f"WAN dependency license missing: {notice.name}")
     return bridge, licenses
 
 
@@ -118,10 +126,13 @@ def build_win_player(build_dir):
     return player, licenses
 
 
-def runtime_archive(files):
+def runtime_archive(files, *, legacy_bridge=True):
     # No app-local DLLs are needed by these static builds. Refuse additional
     # files rather than automatically trusting anything in the build directory.
-    if files.keys() != runtime_assets.SOURCES.keys() or not all(files.values()):
+    expected = set(runtime_assets.SOURCES)
+    if not legacy_bridge:
+        expected.remove(runtime_assets.BRIDGE)
+    if files.keys() != expected or not all(files.values()):
         raise ValueError("Unexpected or missing Windows runtime member")
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as engine:
@@ -149,8 +160,7 @@ def build_host(verified_engine, target, ui_digest, bridge, player, wan_config, w
     record, binaries = verified_engine
     exe_hash = record["sha256"]["sunshine.exe"]
     runner_hash = record["sha256"]["sunshinesvc.exe"]
-    wan = bridge.read_bytes()
-    wan_hash = hashlib.sha256(wan).hexdigest()
+    wan = bridge.read_bytes() if bridge is not None else None
     player_bytes = player.read_bytes()
     player_hash = hashlib.sha256(player_bytes).hexdigest()
     version = record["inputs"]["windows"]
@@ -161,23 +171,30 @@ def build_host(verified_engine, target, ui_digest, bridge, player, wan_config, w
     msi = service_runtime.build_msi(service, runtime_version)
     msi_hash = hashlib.sha256(msi).hexdigest()
     files[runtime_assets.MSI] = msi
-    archive = runtime_archive(files)
+    archive = runtime_archive(files, legacy_bridge=wan is not None)
     assets = runtime_assets.asset_manifest(files)
     zip_hash = hashlib.sha256(archive).hexdigest()
     env = {**host_rust_env(target, wan_build),
            "FLASHLINK_UI_ZIP_SHA256": ui_digest, "FLASHLINK_ENGINE_EXE_SHA256": exe_hash,
            "FLASHLINK_WAN_BUILD_CONFIG": str(wan_config.resolve(strict=True)),
-           "FLASHLINK_WAN_EXE_SHA256": wan_hash,
            "FLASHLINK_PLAYER_EXE_SHA256": player_hash,
            "FLASHLINK_ENGINE_ZIP_SHA256": zip_hash, "FLASHLINK_ENGINE_ZIP_SIZE": str(len(archive))}
+    digests = [zip_hash, exe_hash, ui_digest, player_hash, msi_hash, runner_hash]
+    if wan is not None:
+        env["FLASHLINK_WAN_EXE_SHA256"] = hashlib.sha256(wan).hexdigest()
+        digests.append(env["FLASHLINK_WAN_EXE_SHA256"])
+    else:
+        # Never inherit a previous build's authorization to run a leftover bridge.
+        env.pop("FLASHLINK_WAN_EXE_SHA256", None)
     env["FLASHLINK_ENGINE_DLL_MANIFEST"] = "{}"
     env["FLASHLINK_ENGINE_ASSET_MANIFEST"] = assets
     env["FLASHLINK_STREAM_RUNTIME_SHA256"] = msi_hash
     env["FLASHLINK_STREAM_RUNNER_SHA256"] = runner_hash
     env["FLASHLINK_STREAM_RUNTIME_PRODUCT"] = service_runtime.product_code(runtime_version, service)
+    features = "native-ice" if wan is not None else "no-legacy-bridge"
     build = subprocess.check_output(
         ["cargo", "build", "--locked", "--release", "--target", target, "-p", "flashlink-host",
-         "--features", "native-ice", "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
+         "--features", features, "--message-format=json-render-diagnostics"], cwd=ROOT, env=env, encoding="utf-8")
     executables = {}
     for line in build.splitlines():
         message = json.loads(line)
@@ -188,7 +205,7 @@ def build_host(verified_engine, target, ui_digest, bridge, player, wan_config, w
         raise ValueError("Host does not contain the packaged asset manifest")
     if wan_config.read_bytes() not in host:
         raise ValueError("Host does not contain the selected WAN service configuration")
-    if any(digest.encode() not in host for digest in (zip_hash, exe_hash, ui_digest, wan_hash, player_hash, msi_hash, runner_hash)):
+    if any(digest.encode() not in host for digest in digests):
         raise ValueError("Host does not contain the expected runtime digests")
     launcher = executables["portable-launcher"].read_bytes()
     return archive, host, launcher, runtime_assets.inventory(files, launcher, service)
@@ -201,8 +218,10 @@ def main():
     parser.add_argument("--target", default="x86_64-pc-windows-msvc")
     parser.add_argument("--rust-sysroot", type=pathlib.Path)
     parser.add_argument("--llvm-mingw", type=pathlib.Path)
-    parser.add_argument("--wan-build", type=pathlib.Path, default=ROOT / "target/wan-bridge",
-                        help="CMake build directory for the Windows x64 WAN bridge")
+    parser.add_argument("--wan-build", type=pathlib.Path,
+                        help="CMake build directory for the Windows x64 WAN components")
+    parser.add_argument("--no-legacy-bridge", action="store_true",
+                        help="Test package with native ICE for paired QUIC only. Requires --output.")
     parser.add_argument("--player-build", type=pathlib.Path, default=ROOT / "target/win-player-build",
                         help="CMake build directory for the Windows x64 streaming player")
     parser.add_argument("--wan-config", type=pathlib.Path,
@@ -215,13 +234,20 @@ def main():
     args = parser.parse_args()
     if args.wan_config and not args.output:
         parser.error("--wan-config requires an explicit --output for the custom package")
+    if args.no_legacy_bridge and not args.output:
+        parser.error("--no-legacy-bridge requires an explicit --output for the test package")
+    if args.wan_build is None:
+        args.wan_build = ROOT / "target" / ("wan-ice" if args.no_legacy_bridge else "wan-bridge")
     update_install = args.output is None
     if update_install:
         args.output = ROOT / "dist" / "FlashLink-Windows-x64.zip"
     if args.output.suffix.lower() != ".zip":
         parser.error("--output must name the portable .zip archive")
     try:
-        ui = ui_archive(ui_files(args.ui_dir))
+        frontend = ui_files(args.ui_dir)
+        if args.no_legacy_bridge and any(path.name.lower() == runtime_assets.BRIDGE for path in frontend.values()):
+            parser.error("Remove wan_bridge.exe from the Flutter release directory for the test package")
+        ui = ui_archive(frontend)
     except ValueError as error:
         parser.error(str(error))
     engine_license = (ROOT / "engines/host/LICENSE").read_bytes()
@@ -229,7 +255,7 @@ def main():
         verified_engine = engine_manifest.verify(ROOT, args.engine_dir)
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         parser.error(str(error))
-    bridge, wan_licenses = build_wan_bridge(args.wan_build)
+    bridge, wan_licenses = build_wan_native(args.wan_build, legacy_bridge=not args.no_legacy_bridge)
     player, player_licenses = build_win_player(args.player_build)
     wan_config = args.wan_config or ROOT / "release/wan-service.json"
     runtime, host, legacy_launcher, inventory = build_host(

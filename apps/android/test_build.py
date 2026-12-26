@@ -1,6 +1,8 @@
 """Offline Android packaging checks. No Android SDK or upstream checkout required."""
 
+import contextlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -37,6 +39,36 @@ class PlayerInputs(unittest.TestCase):
                     mock.patch("sys.argv", ["build.py", "--output", str(self.output), *flags]):
                 build.main()
                 self.assertIs(package.call_args.args[-1], enabled)
+                self.assertTrue(package.call_args.kwargs["legacy_bridge"])
+
+    def test_bridge_free_debug_requires_quic(self):
+        with mock.patch.object(build, "build") as package, \
+                mock.patch("sys.argv", ["build.py", "--no-legacy-bridge"]):
+            build.main()
+            self.assertFalse(package.call_args.kwargs["legacy_bridge"])
+        for flags in (["--no-quic-ice"], ["--release"], ["--sign-verification-apk", "test.apk"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch("sys.argv", ["build.py", "--no-legacy-bridge", *flags]), \
+                    self.assertRaises(SystemExit) as error:
+                build.main()
+            self.assertEqual(error.exception.code, 2)
+
+    def test_bridge_free_staging_does_not_reuse_default_libraries_or_licenses(self):
+        default = build.prepare(self.output, "arm64-v8a", "debug")
+        stale = default / "generated/jniLibs/arm64-v8a/libwan_bridge.so"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"old bridge")
+        legacy = default / "generated/assets/licenses/wan/libdatachannel.txt"
+        legacy.parent.mkdir()
+        legacy.write_bytes(b"old notice")
+        with mock.patch("sys.argv", ["build.py", "--output", str(self.output),
+                                     "--no-legacy-bridge", "--prepare-only"]), contextlib.redirect_stdout(io.StringIO()):
+            build.main()
+        solo = self.output / "no-legacy-bridge/player/arm64-v8a/debug/generated"
+        self.assertTrue((solo / "assets/licenses").is_dir())
+        self.assertFalse((solo / "assets/licenses/wan").exists())
+        self.assertFalse((solo / "jniLibs").exists())
+        self.assertTrue(stale.is_file())
 
     def test_incremental_config_is_isolated_by_output_abi_and_variant(self):
         config = self.root / "custom.json"
@@ -60,6 +92,12 @@ class PlayerInputs(unittest.TestCase):
                 ("app", "flutter", "flashlink_client", "wan_bridge", "moonlight-core")]
         apk.namelist.return_value = libs
         build.check_native_libraries(apk, "arm64-v8a")
+        with self.assertRaisesRegex(ValueError, "libwan_bridge"):
+            build.check_native_libraries(apk, "arm64-v8a", legacy_bridge=False)
+        apk.namelist.return_value = [entry for entry in libs if not entry.endswith("/libwan_bridge.so")]
+        build.check_native_libraries(apk, "arm64-v8a", legacy_bridge=False)
+        with self.assertRaisesRegex(ValueError, "libwan_bridge"):
+            build.check_native_libraries(apk, "arm64-v8a")
         apk.namelist.return_value = libs[:-1]
         with self.assertRaisesRegex(ValueError, "libmoonlight-core"):
             build.check_native_libraries(apk, "arm64-v8a")

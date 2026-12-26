@@ -61,6 +61,17 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     static final String UNPAIRED_HOST =
             "0000000000000000000000000000000000000000000000000000000000000000";
+    static final String PAIRING_UNAVAILABLE =
+            "此版本不支持跨网配对码。请先在同一局域网内完成配对，再通过 QUIC 跨网连接。";
+
+    private static File bridgeExecutable(Context context) {
+        return new File(context.getApplicationInfo().nativeLibraryDir, "libwan_bridge.so");
+    }
+
+    static boolean hasLegacyBridge(Context context) {
+        File file = bridgeExecutable(context);
+        return file.isFile() && file.canExecute();
+    }
 
     static final class LocatedPair {
         final String hostId, hostName;
@@ -103,6 +114,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private URL endpoint;
     private SSLSocketFactory tls;
     private boolean strictJson;
+    private boolean hostQuicOnly;
     private boolean waitForRegistration;
     private long setupDeadline = Long.MAX_VALUE;
     private volatile long quicHandle;
@@ -316,6 +328,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     LocatedPair openPairing(String oneTimeCode, FlashLinkSignalProfile config,
                             Consumer<String> onProgress) throws Exception {
+        if (!hasLegacyBridge(app)) throw new Rejected(PAIRING_UNAVAILABLE, null);
         if (oneTimeCode == null || oneTimeCode.isEmpty()) {
             throw new Rejected("配对码无效或已使用，请重新输入电脑端的 8 位跨网配对码。", null);
         }
@@ -539,7 +552,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 now + Wait.OFFER.timeout + Wait.ANSWER.timeout + Wait.CHANNEL.timeout;
         if (policy.automatic && policy.ice) {
             diagnostic.mark("quic_auto_requested");
-            String reason = policy.bridgeReason(turn, FlashLinkQuicExperiment.supportsIce(),
+            String reason = policy.bridgeReason(FlashLinkQuicExperiment.supportsIce(),
                     PreferenceConfiguration.readPreferences(app).audioConfiguration.channelCount);
             if (reason != null) {
                 diagnostic.mark(reason);
@@ -549,15 +562,16 @@ final class FlashLinkWanRoute implements AutoCloseable {
         }
         if (recovering != null) return openPersonal(policy, turn, config, progress, recovering);
         String key = policy.key(host, networkHandle());
-        // A new personal TURN backup changes the fallback policy even if
-        // the primary ICE description and network handle have not changed.
-        if (policy.automatic && !policy.mixed(turn) && FlashLinkQuicExperiment.cooldown.active(key, now)) {
-            diagnostic.mark("quic_cooldown");
-            return new Opened(this, openBridge(turn, config, progress, null, "quic_cooldown"));
-        }
         configure(config, true);
         progress.accept("正在查找电脑…");
         JSONObject location = locatePaired(progress);
+        // A new personal TURN backup changes the fallback policy even if
+        // the primary ICE description and network handle have not changed.
+        if (policy.automatic && !policy.mixed(turn) && !hostQuicOnly && hasLegacyBridge(app)
+                && FlashLinkQuicExperiment.cooldown.active(key, now)) {
+            diagnostic.mark("quic_cooldown");
+            return new Opened(this, openBridge(turn, config, progress, location, "quic_cooldown"));
+        }
         String unsupported = availability(location, policy.wire, policy.mixed(turn));
         if (unsupported != null) {
             diagnostic.mark(unsupported);
@@ -683,6 +697,9 @@ final class FlashLinkWanRoute implements AutoCloseable {
             }
             onProgress.accept("正在验证已配对电脑的 QUIC 连接信息…");
             boolean relay = policy.wire == FlashLinkQuicDescription.Wire.TURN;
+            // Keep the full direct checklist when there is no second path.
+            boolean bridgeFallback = policy.automatic && !hostQuicOnly && hasLegacyBridge(app);
+            boolean canRetry = bridgeFallback || policy.mixed(turn);
             String description;
             long gather = SystemClock.elapsedRealtime();
             if (relay) {
@@ -691,7 +708,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                         turn.username, turn.password);
             } else {
                 description = policy.ice ? FlashLinkQuicTunnel.iceOfferObserved(quicHandle, config.stun,
-                        config.alternate, policy.automaticDirectIce(turn))
+                        config.alternate, canRetry && policy.automaticDirectIce(turn))
                         : FlashLinkQuicDescription.OFFER;
                 if (policy.ice) {
                     iceMapping = FlashLinkQuicExperiment.safeMapping(FlashLinkQuicTunnel.iceMapping(quicHandle));
@@ -703,10 +720,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
             if (description == null) {
                 if (relay) {
                     diagnostic.mark("quic_turn_gather_failed");
-                    throw new Rejected("无法获取个人 TURN 中继地址，请检查账号、IPv4 地址和网络设置。", null);
+                    throw new Rejected("无法获取个人 TURN 中继地址。请检查账号、网络和服务端的 IPv4 中继支持。", null);
                 }
                 diagnostic.mark("quic_ice_gather_failed");
-                if (policy.automaticDirectIce(turn)) {
+                if (bridgeFallback && policy.automaticDirectIce(turn)) {
                     // Local candidate gathering only. No signed QUIC offer or
                     // TURN authentication has occurred. Reuse this locate.
                     synchronized (this) {
@@ -724,15 +741,15 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     ? FlashLinkQuicTunnel.connectIceForSession(quicHandle, pair.offer, pair.answer, pair.session,
                             host, pair.base, cert.getEncoded(), signer, policy.mixed(turn))
                     : FlashLinkQuicTunnel.connect(quicHandle, pair.offer, pair.answer, pair.session, host,
-                            trusted, pair.base, cert.getEncoded(), signer, policy.automatic);
+                            trusted, pair.base, cert.getEncoded(), signer, bridgeFallback);
             checkOpen();
             String status = error == null ? quicStats() : FlashLinkQuicExperiment.safeStats("state=" + error);
             if (error != null || !status.startsWith("state=ready")) {
                 diagnostic.mark("quic_connect_failed " + status);
                 long now = SystemClock.elapsedRealtime();
-                if (policy.maySwitch(error, closed, now, setupDeadline)
-                        || policy.mayRetrySilentIce(error, turn, closed, now, setupDeadline)) return null;
-                if ("ice_no_response".equals(error))
+                if (canRetry && (policy.maySwitch(error, closed, now, setupDeadline)
+                        || policy.mayRetrySilentIce(error, turn, closed, now, setupDeadline))) return null;
+                if ("ice_no_response".equals(error) || "no_response".equals(error))
                     throw new Rejected("跨网直连无响应，请检查网络或配置个人 TURN。", null);
                 FlashLinkWanProbe.checkQuicPeer(status);
                 if (FlashLinkQuicExperiment.terminal(status))
@@ -814,6 +831,10 @@ final class FlashLinkWanRoute implements AutoCloseable {
 
     private ComputerDetails.AddressTuple openBridge(FlashLinkTurn savedTurn, FlashLinkSignalProfile config,
             Consumer<String> onProgress, JSONObject location, String fallback) throws Exception {
+        if (!hasLegacyBridge(app)) {
+            diagnostic.mark("legacy_bridge_unavailable");
+            throw new Rejected(FlashLinkQuicExperiment.withoutBridgeMessage(fallback), null);
+        }
         if (location == null) configure(config, fallback != null);
         FlashLinkConnectionProgress progress = new FlashLinkConnectionProgress(savedTurn != null && savedTurn.relayOnly);
         Consumer<String> emitProgress = detail -> {
@@ -823,6 +844,12 @@ final class FlashLinkWanRoute implements AutoCloseable {
         progress.onMilestone("locating");
         emitProgress.accept(progress.detailText());
         if (location == null) location = locatePaired(emitProgress);
+        if (hostQuicOnly) {
+            diagnostic.mark("host_legacy_bridge_unavailable");
+            throw new Rejected(fallback == null
+                    ? "此电脑仅支持 QUIC 跨网连接。请在高级连接设置中将跨网传输改为自动模式。"
+                    : FlashLinkQuicExperiment.withoutBridgeMessage(fallback), null);
+        }
         int base = location.getInt("base");
         if (base < 1032 || base > 65514) throw new IOException("Invalid host port");
         recovery.located();
@@ -926,7 +953,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                 out.write(FlashLinkTurnStore.json(turn).toString().getBytes(StandardCharsets.UTF_8));
             }
         }
-        File executable = new File(app.getApplicationInfo().nativeLibraryDir, "libwan_bridge.so");
+        File executable = bridgeExecutable(app);
         List<String> command = new ArrayList<>(Arrays.asList(executable.toString(), "--role", "client",
                 "--base", String.valueOf(base), "--signal-dir", directory.toString(), "--stun", stun));
         if (!alternateStun.isEmpty()) {
@@ -1028,6 +1055,11 @@ final class FlashLinkWanRoute implements AutoCloseable {
     private JSONObject locate() throws Exception {
         long started = SystemClock.elapsedRealtime();
         JSONObject location = request("locate", signedRequest("locate", ""), false);
+        try {
+            hostQuicOnly = FlashLinkQuicDescription.hostQuicOnly(location::opt);
+        } catch (IllegalArgumentException invalid) {
+            throw new Rejected("信令服务返回的电脑传输能力无效。", invalid);
+        }
         elapsed("locate_ms", started);
         return location;
     }
@@ -1104,7 +1136,7 @@ final class FlashLinkWanRoute implements AutoCloseable {
                     || op.equals("pair-read") || op.equals("pair-locate"))) {
                 try (InputStream in = connection.getInputStream()) {
                     String body = read(in, capabilities ? 8192 : 96 * 1024);
-                    if (strictJson) requireUniqueFields(body);
+                    if (strictJson || op.equals("locate")) requireUniqueFields(body);
                     return new JSONObject(body);
                 } catch (org.json.JSONException malformed) {
                     diagnostic.mark(op + "_invalid_json");

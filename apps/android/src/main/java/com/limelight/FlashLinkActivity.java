@@ -185,6 +185,10 @@ public final class FlashLinkActivity extends FlutterActivity {
                     result.error("busy", "A Moonlight session is already open.", null);
                     return;
                 }
+                if (!FlashLinkWanRoute.hasLegacyBridge(this)) {
+                    result.error("launch_failed", FlashLinkWanRoute.PAIRING_UNAVAILABLE, null);
+                    return;
+                }
                 String pairCode = call.argument("pairCode");
                 Number attempt = call.argument("attemptId");
                 try {

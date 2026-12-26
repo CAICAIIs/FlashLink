@@ -96,9 +96,13 @@ def flutter_artifact(repo):
     return coordinates, poms[0].with_suffix(".aar")
 
 
-def check_native_libraries(apk, abi):
-    required = {"libflutter.so", "libapp.so", "libflashlink_client.so", "libmoonlight-core.so", "libwan_bridge.so"}
+def check_native_libraries(apk, abi, legacy_bridge=True):
+    required = {"libflutter.so", "libapp.so", "libflashlink_client.so", "libmoonlight-core.so"}
     libraries = {name for name in apk.namelist() if name.startswith("lib/") and name.endswith(".so")}
+    if legacy_bridge:
+        required.add("libwan_bridge.so")
+    elif any(name.endswith("/libwan_bridge.so") for name in libraries):
+        raise ValueError("Unexpected libwan_bridge.so in QUIC-only APK")
     missing = {f"lib/{abi}/{name}" for name in required} - libraries
     if missing:
         raise ValueError(f"Incomplete APK. Missing native libraries: {sorted(missing)}")
@@ -260,9 +264,11 @@ def sign_release(apk, config, destination, official):
 
 
 def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_config=DEFAULT_WAN_CONFIG,
-          quic_ice=True):
+          quic_ice=True, legacy_bridge=True):
     variant = "release" if signing_config else "debug"
-    work = prepare(output, abi, variant, wan_config)
+    # Isolate generated JNI, licenses and CMake state when switching modes in the same output.
+    staging = output if legacy_bridge else output / "no-legacy-bridge"
+    work = prepare(staging, abi, variant, wan_config)
     rust_target, flutter_target, suffix_arch = ANDROID_TARGETS[abi]
     compiler, version = android_ndk(rust_target)
     rust_env = os.environ.copy()
@@ -278,14 +284,18 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     libs.mkdir(parents=True, exist_ok=True)
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"])
     toolchain = sdk / "ndk" / version / "build/cmake/android.toolchain.cmake"
-    bridge = output / f"wan-android-{suffix_arch}"
+    bridge = staging / f"wan-android-{suffix_arch}"
     cmake = ["cmake", "-S", ROOT / "tools/wan-probe/native", "-B", bridge, "-G", "Ninja",
+             f"-DFLASHLINK_LEGACY_BRIDGE={'ON' if legacy_bridge else 'OFF'}",
              f"-DCMAKE_TOOLCHAIN_FILE={toolchain}", "-DCMAKE_BUILD_TYPE=Release",
              f"-DANDROID_ABI={abi}", "-DANDROID_PLATFORM=android-24", "-DANDROID_STL=c++_static"]
     deps = os.environ.get("FLASHLINK_WAN_DEPS")
     if deps:
-        for dep in ("mbedtls", "libdatachannel"):
-            cmake.append(f"-DFETCHCONTENT_SOURCE_DIR_{dep.upper()}={(Path(deps) / dep).resolve()}")
+        for dep in (("mbedtls", "libdatachannel") if legacy_bridge else ("libjuice",)):
+            source = Path(deps) / dep
+            if dep == "libjuice" and not source.is_dir():
+                source = Path(deps) / "libdatachannel/deps/libjuice"
+            cmake.append(f"-DFETCHCONTENT_SOURCE_DIR_{dep.upper()}={source.resolve()}")
     run(cmake, ROOT)
     if quic_ice:
         run(["cmake", "--build", bridge, "--target", "ice_lab", "--parallel", "4"], ROOT)
@@ -293,8 +303,9 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
         cargo.extend(["--features", "native-ice"])
     run(cargo, ROOT, rust_env)
     shutil.copy2(target / rust_target / "release/libflashlink_client.so", libs)
-    run(["cmake", "--build", bridge, "--target", "wan_bridge", "--parallel", "4"], ROOT)
-    shutil.copy2(bridge / "wan_bridge", libs / "libwan_bridge.so")
+    if legacy_bridge:
+        run(["cmake", "--build", bridge, "--target", "wan_bridge", "--parallel", "4"], ROOT)
+        shutil.copy2(bridge / "wan_bridge", libs / "libwan_bridge.so")
     notices = bridge / "wan-licenses"
     shutil.copytree(notices, work / "generated/assets/licenses/wan", dirs_exist_ok=True)
 
@@ -315,7 +326,7 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
     suffix = "-unsigned" if signing_config else ""
     apk = work / f"app/outputs/apk/nonRoot/{variant}/app-nonRoot-{variant}{suffix}.apk"
     with zipfile.ZipFile(apk) as package:
-        check_native_libraries(package, abi)
+        check_native_libraries(package, abi, legacy_bridge)
         if package.read("assets/flashlink-update-key.der") != (ROOT / "release/update-key.der").read_bytes():
             raise ValueError("APK update verification key does not match this release")
         if package.read("assets/wan-service.json") != wan_config.read_bytes():
@@ -323,7 +334,7 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
         for name, source in {**PLAYER_NOTICES, **CORE_NOTICES}.items():
             if package.read(f"assets/licenses/{name}") != source.read_bytes():
                 raise ValueError(f"APK license or source notice mismatch: {name}")
-        for notice in notices.glob("*.txt"):
+        for notice in notices.iterdir():
             if package.read(f"assets/licenses/wan/{notice.name}") != notice.read_bytes():
                 raise ValueError(f"APK WAN license mismatch: {notice.name}")
         if "resources.arsc" not in package.namelist():
@@ -332,7 +343,8 @@ def build(output, signing_config=None, official=False, abi="arm64-v8a", wan_conf
         if leftovers:
             raise ValueError("APK still packages Moonlight brand resources: " + ", ".join(sorted(leftovers)))
         check_flutter_payload(compiler, aar, package, abi)
-    destination = output / f"flashlink-{suffix_arch}-{variant}.apk"
+    mode = "" if legacy_bridge else "-no-legacy-bridge"
+    destination = output / f"flashlink-{suffix_arch}-{variant}{mode}.apk"
     if signing_config:
         sign_release(apk, signing_config, destination, official)
     else:
@@ -356,8 +368,12 @@ def main():
     parser.add_argument("--wan-config", type=Path, metavar="FILE",
                         help="Embed a separate coordinator and STUN configuration in an --output build.")
     parser.add_argument("--quic-ice", action=argparse.BooleanOptionalAction, default=True,
-                        help="Include the opt-in paired QUIC adapter alongside the compatibility bridge.")
+                        help="Include the paired QUIC adapter (default).")
+    parser.add_argument("--no-legacy-bridge", action="store_true",
+                        help="Build a debug APK for paired QUIC without the compatibility bridge.")
     args = parser.parse_args()
+    if args.no_legacy_bridge and (args.release or args.sign_verification_apk or not args.quic_ice):
+        parser.error("--no-legacy-bridge requires a debug build with --quic-ice.")
     if args.wan_config and not args.output:
         parser.error("--wan-config requires a separate --output directory.")
     wan_config = (args.wan_config or DEFAULT_WAN_CONFIG).resolve(strict=True)
@@ -384,11 +400,13 @@ def main():
         return
     output = (args.output or ROOT / "build/android").resolve()
     if args.prepare_only:
-        work = prepare(output, args.abi, "release" if args.release else "debug", wan_config)
+        staging = output / "no-legacy-bridge" if args.no_legacy_bridge else output
+        work = prepare(staging, args.abi, "release" if args.release else "debug", wan_config)
         print(f"Prepared Android player inputs in {work}")
     else:
         official = args.release and args.output is None
-        apk = build(output, signing_config, official, args.abi, wan_config, args.quic_ice)
+        apk = build(output, signing_config, official, args.abi, wan_config, args.quic_ice,
+                    legacy_bridge=not args.no_legacy_bridge)
         if official:
             copy_apk(apk, ROOT / "install/FlashLink-Android-arm64.apk")
 

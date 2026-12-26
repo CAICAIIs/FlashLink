@@ -6,6 +6,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Direct UDP uses an explicitly saved address. ICE uses the authenticated native agent only. */
 final class FlashLinkQuicDescription {
@@ -43,9 +44,14 @@ final class FlashLinkQuicDescription {
 
     // A missing flag is an older host. JSON null and strings are invalid.
     static boolean hostSupports(Object flag, Object base) {
-        if (!(base instanceof Integer) || (Integer) base < 1032 || (Integer) base > 65514
-                || (flag != null && !(flag instanceof Boolean)))
+        if (!(base instanceof Integer) || (Integer) base < 1032 || (Integer) base > 65514)
             throw new IllegalArgumentException("Invalid host location");
+        return optionalFlag(flag);
+    }
+
+    static boolean optionalFlag(Object flag) {
+        if (flag != null && !(flag instanceof Boolean))
+            throw new IllegalArgumentException("Invalid host capability");
         return Boolean.TRUE.equals(flag);
     }
 
@@ -54,6 +60,17 @@ final class FlashLinkQuicDescription {
                 || (relay != null && !(relay instanceof Boolean)))
             throw new IllegalArgumentException("Invalid relay capabilities");
         return Boolean.TRUE.equals(clientTurn) && Boolean.TRUE.equals(relay);
+    }
+
+    // Validate the full declaration before route selection, including compatibility mode.
+    static boolean hostQuicOnly(Function<String, Object> field) {
+        boolean ice = optionalFlag(field.apply(Wire.ICE.flag));
+        boolean turn = optionalFlag(field.apply(Wire.TURN.flag));
+        boolean relay = hostRelay(field.apply("clientTurnSupported"), field.apply("relaySupported"));
+        boolean only = optionalFlag(field.apply("pairedQuicOnlyV1"));
+        if (only && !(ice && turn && relay))
+            throw new IllegalArgumentException("Incomplete QUIC-only host capabilities");
+        return only;
     }
 
     static String endpoint(InetSocketAddress known) {

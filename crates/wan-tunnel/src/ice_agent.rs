@@ -36,6 +36,21 @@ fn stun_server(url: &str) -> io::Result<Option<SocketAddr>> {
     resolve(url, "stun:")
 }
 
+// The TURN listener is local configuration, independent of the IPv4 relay
+// candidate signed for the peer. Keep the existing IPv4 DNS policy. A literal
+// IPv6 listener can be global unicast, ULA or loopback (like IPv4 loopback).
+fn turn_server(url: &str) -> io::Result<SocketAddr> {
+    resolve(url, "turn:")?
+        .filter(|server| match server.ip() {
+            IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => {
+                url.starts_with("turn:[")
+                    && (ip.is_loopback() || matches!(ip.octets()[0], 0x20..=0x3f | 0xfc..=0xfd))
+            }
+        })
+        .ok_or_else(|| io::Error::other("TURN/UDP endpoint unavailable"))
+}
+
 pub(crate) fn checks_unanswered(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -230,14 +245,7 @@ impl Agent {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let server = resolve(url, "turn:")?
-            .filter(|s| {
-                s.is_ipv4()
-                    && !s.ip().is_unspecified()
-                    && !s.ip().is_multicast()
-                    && s.ip() != std::net::Ipv4Addr::BROADCAST
-            })
-            .ok_or_else(|| io::Error::other("TURN/UDP IPv4 endpoint unavailable"))?;
+        let server = turn_server(url)?;
         let pending = Pending::turn(server, username, password)?;
         let raw = pending.gather(Duration::from_secs(4))?;
         let (sdp, hosts) = gather_description(&raw, true)?;
@@ -351,12 +359,29 @@ mod tests {
     }
 
     #[test]
+    fn turn_listener_can_use_a_bracketed_ipv6_literal() {
+        for (url, endpoint) in [
+            ("turn:[::1]", "[::1]:3478"),
+            ("turn:[2001:db8::1]:443", "[2001:db8::1]:443"),
+            ("turn:[fd00::2]:9999", "[fd00::2]:9999"),
+        ] {
+            assert_eq!(turn_server(url).unwrap(), endpoint.parse().unwrap());
+        }
+    }
+
+    #[test]
     fn turn_rejects_invalid_local_settings_without_contacting_a_service() {
         for url in [
             "stun:127.0.0.1:3478",
             "turn:127.0.0.1:0",
             "turn:user@127.0.0.1",
-            "turn:[::1]:3478",
+            "turn:[::]:3478",
+            "turn:[ff02::1]",
+            "turn:[fe80::1]",
+            "turn:[fe80::1%1]",
+            "turn:[::ffff:255.255.255.255]",
+            "turn:2001:db8::1",
+            "turn:[2001:db8::1]:0",
             "turn:0.0.0.0",
             "turn:224.0.0.1",
             "turn:255.255.255.255",

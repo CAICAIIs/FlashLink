@@ -7,6 +7,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.HashMap;
 import java.util.HexFormat;
 
 public final class FlashLinkQuicDescriptionTest {
@@ -23,7 +24,35 @@ public final class FlashLinkQuicDescriptionTest {
         } catch (IllegalArgumentException expected) { }
     }
 
+    private static void quicOnlyHost() {
+        HashMap<String, Object> fields = new HashMap<>();
+        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        fields.put("pairedQuicOnlyV1", false);
+        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        fields.put("pairedQuicOnlyV1", true);
+        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        String[] required = {"pairedQuicIceV1", "pairedQuicIceTurnV1", "clientTurnSupported", "relaySupported"};
+        for (String key : required) fields.put(key, true);
+        assert FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        for (String key : required) {
+            fields.remove(key);
+            rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+            for (Object bad : new Object[]{false, "true", 1, new Object()}) {
+                fields.put(key, bad);
+                rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+            }
+            fields.put(key, true);
+        }
+        fields.put("pairedQuicOnlyV1", "true");
+        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+        fields.remove("pairedQuicOnlyV1");
+        assert !FlashLinkQuicDescription.hostQuicOnly(fields::get);
+        fields.put("relaySupported", "false");
+        rejects(() -> FlashLinkQuicDescription.hostQuicOnly(fields::get));
+    }
+
     public static void main(String[] args) throws Exception {
+        quicOnlyHost();
         InetSocketAddress known = new InetSocketAddress(InetAddress.getByName("192.0.2.22"), 443);
         FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "user", "password", true);
         assert FlashLinkQuicDescription.eligible(true, true, null, known);
@@ -51,6 +80,11 @@ public final class FlashLinkQuicDescriptionTest {
         rejects(() -> FlashLinkQuicDescription.hostSupports(true, "47989"));
         rejects(() -> FlashLinkQuicDescription.hostSupports(true, 1031));
         rejects(() -> FlashLinkQuicDescription.hostSupports(null, 65515));
+        assert !FlashLinkQuicDescription.optionalFlag(null);
+        assert FlashLinkQuicDescription.optionalFlag(true);
+        assert !FlashLinkQuicDescription.optionalFlag(false);
+        for (Object bad : new Object[]{"true", "false", 0, 1, new Object()})
+            rejects(() -> FlashLinkQuicDescription.optionalFlag(bad));
         for (Boolean client : new Boolean[]{null, true, false}) {
             for (Boolean relay : new Boolean[]{null, true, false})
                 assert FlashLinkQuicDescription.hostRelay(client, relay)

@@ -141,21 +141,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(|| false),
     )?;
     println!("listening");
-    let _host = wan::Host::start(
+    let (pair_tx, pair_rx) = std::sync::mpsc::channel();
+    let host = wan::Host::start_with_pairing(
         &dir,
-        Ok(bridge.clone().unwrap_or_else(|| dir.join("disabled"))),
+        bridge
+            .clone()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)),
         base,
+        "probe".into(),
         nearby.session_controls.clone(),
         TestBridge(bridge.is_some()),
         |s| {
             if s.registration == wan::Registration::Registered {
                 println!("registered");
+            } else if s.registration == wan::Registration::ComponentUnavailable {
+                println!("unavailable");
             } else {
                 eprintln!("registration={:?}", s.registration);
             }
         },
+        move |status| {
+            let _ = pair_tx.send(status);
+        },
     )
     .ok_or("could not start host worker")?;
+    // Exercise the supervisor directly so a platform UI guard cannot hide a
+    // pairing slot that would be unusable without a bridge.
+    if bridge.is_none() {
+        assert!(host.open_pair_code());
+        let info = pair_rx
+            .recv_timeout(std::time::Duration::from_secs(5))?
+            .ok_or("missing pairing refusal")?;
+        assert!(
+            info.code.is_empty() && info.expires_in_secs == 0 && info.status.contains("兼容桥")
+        );
+    }
     for line in io::stdin().lock().lines() {
         match line?.trim() {
             "revoke" => fs::write(&roster, b"{}")?,

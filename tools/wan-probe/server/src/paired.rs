@@ -54,6 +54,9 @@ impl Description {
         if registration.supports_quic_ice() && ice::parse_offer(data).is_ok() {
             return Ok(Self::IceQuic);
         }
+        if registration == Operation::PollQuicOnly {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         if data == quic::OFFER {
             return registration
                 .supports_transport_v2()
@@ -75,7 +78,10 @@ impl Description {
 
     fn supported_by(&self, registration: Operation) -> bool {
         match self {
-            Self::Bridge { client_turn, .. } => !client_turn || registration.supports_client_turn(),
+            Self::Bridge { client_turn, .. } => {
+                registration != Operation::PollQuicOnly
+                    && (!client_turn || registration.supports_client_turn())
+            }
             Self::DirectQuic => registration.supports_transport_v2(),
             Self::IceQuic => registration.supports_quic_ice(),
             Self::RelayQuic => registration.supports_quic_relay(),
@@ -266,6 +272,9 @@ impl Directory {
             }
             if host.registration.supports_quic_relay() {
                 response["pairedQuicIceTurnV1"] = true.into();
+            }
+            if host.registration == Operation::PollQuicOnly {
+                response["pairedQuicOnlyV1"] = true.into();
             }
             if host.registration.supports_client_turn() {
                 response["relaySupported"] = true.into();

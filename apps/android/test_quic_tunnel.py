@@ -4,6 +4,11 @@
 Run from the repo root after building the debug app, coordinator and quic_probe example.
 For --ice use build.py --quic-ice and quic_probe with native-ice. The emulator must
 reach the host's ICE candidates. Signaling and STUN stay on local test endpoints.
+For a --no-legacy-bridge debug build, pass OUTPUT/no-legacy-bridge as the output
+directory. Use --ice for direct QUIC or --turn TEST_TURN_SERVER LOCAL_PRIVATE_IPV4
+for forced QUIC relay. Add --ipv6-turn to reach the latter via an emulator-local
+IPv6 UDP listener, keeping the signed relay candidate IPv4. Use --mixed-turn
+with the same two arguments to verify direct ICE and recovery to a personal relay.
 For --compare-turn supply the local test_turn_server executable, a private IPv4
 address of this machine (prefer a host-only interface), and wan_bridge. The
 emulator must reach that address. Each trial uses new throwaway credentials.
@@ -315,6 +320,10 @@ def exercise(adb, args, folder, offset=0, packet_size=None, live=None):
                     if args.mixed:
                         command.extend(["-e", "mixed", args.mixed, "-e", "alternate", str(alternate),
                                         "-e", "mapping", args.mapping])
+                    if args.ipv6_turn:
+                        command.extend(["-e", "ipv6Turn", "1"])
+                    if args.check_quic_only_host and mode == "ice":
+                        command.extend(["-e", "checkQuicOnlyHost", "1"])
                     if packet_size:
                         command.extend(["-e", "packetSize", str(packet_size)])
                     # Keep a separate forced-mode negative test on old hosts.
@@ -454,9 +463,9 @@ def compare_heartbeats(adb, args):
 
 
 def compare_mixed(adb, args):
-    fixture, ip, baseline = args.compare_mixed
+    fixture, ip, *baseline = args.compare_mixed or args.mixed_turn
     for number in range(1, args.rounds + 1):
-        direct = ["direct", "legacy"]
+        direct = ["direct", "legacy"] if baseline else ["direct"]
         if number % 2 == 0:
             direct.reverse()
         for mode in [*direct, "ice_no_response", "direct_lost", "direct_degraded"]:
@@ -466,7 +475,7 @@ def compare_mixed(adb, args):
             trial.ice = mode != "legacy"
             trial.auto_route = True
             trial.turn = (fixture, ip)
-            trial.legacy_bridge = None if trial.ice else Path(baseline)
+            trial.legacy_bridge = None if trial.ice else Path(baseline[0])
             print(f"round={number} mode={mode} mapping={trial.mapping}", flush=True)
             with tempfile.TemporaryDirectory() as tmp:
                 exercise(adb, trial, Path(tmp))
@@ -528,6 +537,13 @@ def main():
                         help="use explicit compatibility mode on a dual-capable host with --legacy-bridge or --compare-ice")
     bridge = parser.add_mutually_exclusive_group()
     bridge.add_argument("--ice", action="store_true", help="force signed ICE + QUIC without a configured UDP address")
+    bridge.add_argument("--turn", nargs=2, metavar=("TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4"),
+                        help="exercise forced QUIC TURN without a bridge baseline")
+    bridge.add_argument("--mixed-turn", nargs=2, metavar=("TEST_TURN_SERVER", "LOCAL_PRIVATE_IPV4"),
+                        help="exercise optional QUIC TURN recovery without a bridge baseline")
+    parser.add_argument("--ipv6-turn", action="store_true", help="use an IPv6 loopback listener for --turn")
+    parser.add_argument("--check-quic-only-host", action="store_true",
+                        help="verify a bridge-capable APK rejects compatibility mode on a QUIC-only --ice host")
     bridge.add_argument("--fallback-bridge", type=Path, help="drop QUIC packets and run this local wan_bridge")
     bridge.add_argument("--silent-bridge", nargs=2, metavar=("LOCAL_PRIVATE_IPV4", "WAN_BRIDGE"),
                         help="drop all initial ICE checks and require one new bridge room without TURN")
@@ -551,12 +567,18 @@ def main():
                         help="run one --compare-wait pair per extra delay after registration, skip mixed versions")
     args = parser.parse_args()
     args.mixed = None
+    if args.check_quic_only_host and not args.ice:
+        parser.error("--check-quic-only-host requires --ice")
+    if args.ipv6_turn and not args.turn:
+        parser.error("--ipv6-turn requires --turn")
+    if args.turn or args.mixed_turn:
+        args.ice = True
     if args.check_live and not (args.ice or args.compare_turn or args.compare_mixed):
-        parser.error("--check-live requires --ice, --compare-turn or --compare-mixed")
+        parser.error("--check-live requires --ice, --turn, --mixed-turn, --compare-turn or --compare-mixed")
     if args.compat_mode and (args.auto_route or not (args.legacy_bridge or args.compare_ice)):
         parser.error("--compat-mode requires --legacy-bridge or --compare-ice without --auto-route")
     if args.auto_route and not (args.ice or args.legacy_bridge or args.compare_ice or args.compare_turn or args.compare_mixed):
-        parser.error("--auto-route requires --ice, --legacy-bridge, --compare-ice, --compare-turn or --compare-mixed")
+        parser.error("--auto-route requires --ice, --turn, --mixed-turn, --legacy-bridge or a bridge comparison")
     if args.silent_bridge:
         try:
             ip = ipaddress.IPv4Address(args.silent_bridge[0])
@@ -574,9 +596,10 @@ def main():
                   or args.compare_packets or args.live_heartbeats or args.silent_bridge)
     if args.rounds < 1 or (args.rounds != 1 and not comparison):
         parser.error("--rounds must be positive and requires a comparison")
-    args.turn = args.compare_turn and args.compare_turn[:2]
+    if args.compare_turn:
+        args.turn = args.compare_turn[:2]
     with installed_probe(parser, args, PACKAGE, RUNNER) as adb:
-        if args.compare_mixed:
+        if args.compare_mixed or args.mixed_turn:
             return compare_mixed(adb, args)
         if args.live_heartbeats:
             return compare_heartbeats(adb, args)

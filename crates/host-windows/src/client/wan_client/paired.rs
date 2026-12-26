@@ -86,6 +86,17 @@ enum Plan {
     Relay,
 }
 
+#[cfg(any(test, feature = "native-ice"))]
+impl Plan {
+    // Only shorten nomination if a second room could actually be useful.
+    fn can_handoff(self, local_bridge: bool, host_quic_only: bool) -> bool {
+        match self {
+            Self::Direct { backup } => backup || (local_bridge && !host_quic_only),
+            _ => false,
+        }
+    }
+}
+
 // Missing flags identify an older host. A malformed flag, invalid response
 // or failed capability request is never an invitation to try another carrier.
 fn plan(
@@ -105,6 +116,9 @@ fn plan(
     let relay = flag("pairedQuicIceTurnV1")?;
     let client_turn = flag("clientTurnSupported")?;
     let host_turn = flag("relaySupported")?;
+    if flag("pairedQuicOnlyV1")? && !(ice && relay && client_turn && host_turn) {
+        return Err(Failure::Protocol("主机的 QUIC 能力声明不完整。".into()));
+    }
     if handoff && turn.is_none() {
         return Ok(Plan::Bridge("ice_no_response"));
     }
@@ -113,9 +127,6 @@ fn plan(
     }
     if !native {
         return Ok(Plan::Bridge("quic_unavailable"));
-    }
-    if turn.is_some_and(|t| t.host.contains(':')) {
-        return Ok(Plan::Bridge("quic_turn_ipv6"));
     }
     let forced = turn.is_some_and(|t| t.relay_only);
     if (!forced && !ice) || (turn.is_some() && !(relay && client_turn && host_turn)) {
@@ -290,7 +301,12 @@ fn open_room(
                 nonce: &nonce,
                 base,
             };
-            match req.quic(room, if handoff { Plan::Relay } else { policy }, &mut times)? {
+            let selected = if handoff { Plan::Relay } else { policy };
+            let can_handoff = selected.can_handoff(
+                crate::bundle::LEGACY_BRIDGE_ENABLED,
+                location["pairedQuicOnlyV1"] == true,
+            );
+            match req.quic(room, selected, can_handoff, &mut times)? {
                 Attempt::Ready(tunnel, link, local_base) => {
                     req.cancel.check()?;
                     let reason = if handoff { "ice_no_response" } else { "none" };
@@ -320,6 +336,11 @@ fn open_room(
         _ => unreachable!("native ICE unavailable"),
     };
     req.cancel.check()?;
+    if location["pairedQuicOnlyV1"] == true {
+        return Err(Failure::Setup(
+            "主机仅支持 QUIC 跨网连接，无法使用兼容桥。请检查自动连接设置和网络。".into(),
+        ));
+    }
     let bridge = negotiate_bridge(
         req.state_dir,
         &bridge_exe().map_err(Failure::Setup)?,
@@ -396,7 +417,13 @@ enum Attempt {
 
 #[cfg(feature = "native-ice")]
 impl PairedRequest<'_> {
-    fn quic(&self, room: Room<'_>, plan: Plan, times: &mut RoomTimes) -> Result<Attempt, Failure> {
+    fn quic(
+        &self,
+        room: Room<'_>,
+        plan: Plan,
+        can_handoff: bool,
+        times: &mut RoomTimes,
+    ) -> Result<Attempt, Failure> {
         let relay = plan == Plan::Relay;
         let identity = self
             .identity
@@ -433,7 +460,7 @@ impl PairedRequest<'_> {
                         .stun_alternate
                         .as_deref()
                         .unwrap_or_default(),
-                    true,
+                    can_handoff,
                 ) {
                     Ok(data) => data,
                     Err(TunnelError::Network | TunnelError::Local) => {
@@ -492,7 +519,7 @@ impl PairedRequest<'_> {
         self.cancel.check()?;
         match result {
             Ok(link) => Ok(Attempt::Ready(tunnel, link, local_base)),
-            Err(TunnelError::IceNoResponse) if !relay => Ok(Attempt::Silent),
+            Err(TunnelError::IceNoResponse) if can_handoff => Ok(Attempt::Silent),
             Err(error) => Err(failure_from_tunnel(error, relay)),
         }
     }
@@ -502,6 +529,18 @@ impl PairedRequest<'_> {
 mod tests {
     use super::*;
     use serde_json::{json, Value};
+
+    #[test]
+    fn silent_direct_waits_for_full_ice_unless_another_path_exists() {
+        for local in [true, false] {
+            for only in [true, false] {
+                let direct = Plan::Direct { backup: false };
+                assert_eq!(direct.can_handoff(local, only), local && !only);
+                assert!(Plan::Direct { backup: true }.can_handoff(local, only));
+                assert!(!Plan::Relay.can_handoff(local, only));
+            }
+        }
+    }
 
     fn host() -> Value {
         json!({"pairedQuicIceV1":true, "pairedQuicIceTurnV1":true,
@@ -524,7 +563,29 @@ mod tests {
             direct: false,
             ice: true,
             relay: true,
+            quic_only: true,
         })
+    }
+
+    #[test]
+    fn quic_only_is_a_restriction_not_a_grant_of_ice_capability() {
+        for incomplete in [
+            json!({"pairedQuicOnlyV1":true}),
+            json!({"pairedQuicOnlyV1":"true"}),
+        ] {
+            assert!(matches!(
+                plan(&incomplete, None, false, true, false, || panic!(
+                    "extra GET"
+                )),
+                Err(Failure::Protocol(_))
+            ));
+        }
+        let mut location = host();
+        location["pairedQuicOnlyV1"] = true.into();
+        assert_eq!(
+            plan(&location, None, false, true, false, service),
+            Ok(Plan::Direct { backup: false })
+        );
     }
 
     #[test]
@@ -569,7 +630,7 @@ mod tests {
 
     #[test]
     fn relay_only_never_probes_direct_or_converts_to_optional() {
-        let mut required = turn(true);
+        let required = turn(true);
         assert!(resolve_personal_turn(&json!({}), Some(&required)).is_err());
         let legacy = json!({"clientTurnSupported":true, "relaySupported":true});
         let (mode, active) = resolve_personal_turn(&legacy, Some(&required)).unwrap();
@@ -589,12 +650,30 @@ mod tests {
             )),
             Ok(Plan::Relay)
         );
+    }
+
+    #[test]
+    fn ipv6_turn_listener_preserves_the_relay_policy() {
+        let mut required = turn(true);
         required.host = "2001:db8::1".into();
+        assert_eq!(required.address(), "[2001:db8::1]:3478");
         assert_eq!(
-            plan(&host(), Some(&required), false, true, false, || panic!(
-                "extra GET"
+            plan(&host(), Some(&required), false, true, false, service),
+            Ok(Plan::Relay)
+        );
+        assert_eq!(
+            plan(&host(), Some(&required), false, true, false, || Err(
+                Failure::Revoked
             )),
-            Ok(Plan::Bridge("quic_turn_ipv6"))
+            Err(Failure::Revoked)
+        );
+        let optional = PersonalTurnConfig {
+            relay_only: false,
+            ..required
+        };
+        assert_eq!(
+            plan(&host(), Some(&optional), false, true, false, service),
+            Ok(Plan::Direct { backup: true })
         );
     }
 

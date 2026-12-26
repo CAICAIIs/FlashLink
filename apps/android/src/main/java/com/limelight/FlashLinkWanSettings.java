@@ -136,15 +136,16 @@ final class FlashLinkWanSettings {
         Runnable refresh = () -> {
             signal.setText("信令服务器 · " + (FlashLinkSignalStore.custom(activity, id) ? "自建" : "官方"));
             relay.setText("自建 TURN 中继 · " + (FlashLinkTurnStore.enabled(activity, id) ? "已启用" : "未启用"));
-            String mode = "兼容模式";
+            boolean bridge = FlashLinkWanRoute.hasLegacyBridge(activity);
+            String mode = bridge ? "兼容模式" : "兼容模式不可用，请改为自动";
             String saved = quicEndpoint(activity, id);
             if (!saved.isEmpty()) {
                 try {
                     FlashLinkTurn turn = FlashLinkTurnStore.active(activity, id);
                     if (saved.equals(FlashLinkQuicExperiment.DISCOVER)) {
-                        if (!FlashLinkQuicExperiment.supportsIce()) mode = "此版本使用兼容通道";
-                        else if (turn == null) mode = "自动（优先 QUIC）";
-                        else if (turn.host.contains(":")) mode = "此中继使用兼容通道";
+                        if (!FlashLinkQuicExperiment.supportsIce())
+                            mode = bridge ? "此版本使用兼容通道" : "缺少 QUIC 组件";
+                        else if (turn == null) mode = bridge ? "自动（优先 QUIC）" : "自动（仅 QUIC）";
                         else mode = turn.relayOnly ? "仅用个人 TURN" : "直连优先 · 个人 TURN 备用";
                     } else mode = turn != null && turn.relayOnly ? "强制中继期间暂停" : "指定 UDP 地址";
                 } catch (Exception unreadable) {
@@ -190,6 +191,7 @@ final class FlashLinkWanSettings {
         String saved = quicEndpoint(activity, id);
         boolean discover = saved.equals(FlashLinkQuicExperiment.DISCOVER);
         boolean available = FlashLinkQuicExperiment.supportsIce();
+        boolean bridge = FlashLinkWanRoute.hasLegacyBridge(activity);
         LinearLayout layout = new LinearLayout(context);
         layout.setOrientation(LinearLayout.VERTICAL);
         int pad = FlashLinkDesign.dp(activity, 24);
@@ -205,24 +207,28 @@ final class FlashLinkWanSettings {
         RadioButton compatible = new RadioButton(context);
         RadioButton fixed = new RadioButton(context);
         automatic.setText("自动（推荐）");
-        compatible.setText("兼容模式（停用 QUIC）");
+        compatible.setText(bridge ? "兼容模式（停用 QUIC）" : "兼容模式（此版本不可用）");
+        compatible.setEnabled(bridge);
         fixed.setText("指定电脑的 QUIC UDP 地址");
         modes.addView(automatic);
         modes.addView(compatible);
         modes.addView(fixed);
         modes.setOnCheckedChangeListener((group, checked) ->
                 field.setVisibility(checked == fixed.getId() ? android.view.View.VISIBLE : android.view.View.GONE));
-        modes.check(discover ? automatic.getId() : saved.isEmpty() ? compatible.getId() : fixed.getId());
+        modes.check(discover || (!bridge && saved.isEmpty()) ? automatic.getId()
+                : saved.isEmpty() ? compatible.getId() : fixed.getId());
         layout.addView(modes);
         layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
         ScrollView scroll = new ScrollView(context);
         scroll.addView(layout);
+        String help = bridge ? "自动模式优先使用 QUIC，旧版电脑或信令服务不支持时使用兼容通道。"
+                : "此版本只支持 QUIC 跨网通道，请先在局域网内配对，并确认电脑和信令服务支持 QUIC。";
+        if (available)
+            help += "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会尝试通过该中继重新连接，画面会短暂中断。";
+        else help = bridge ? "此版本的自动模式使用兼容通道。仅在电脑已开启 QUIC 时填写它的 UDP 地址。"
+                : "缺少 QUIC 跨网组件，请更新手机端。";
         AlertDialog dialog = builder.setTitle("跨网传输")
-                .setMessage((available
-                        ? "自动模式优先使用 QUIC，旧版电脑或信令服务不支持时使用兼容通道。"
-                            + "启用备用个人 TURN 后，直连不通、断线或持续严重丢帧时会尝试通过该中继重新连接，画面会短暂中断。"
-                        : "此版本的自动模式使用兼容通道。仅在电脑已开启 QUIC 时填写它的 UDP 地址。")
-                        + "已知地址直连仍优先。启用始终中继时只走你的个人 TURN。")
+                .setMessage(help + "已知地址直连仍优先。启用始终中继时只走你的个人 TURN。")
                 .setView(scroll).setNegativeButton("取消", null)
                 .setPositiveButton("保存", null).create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {

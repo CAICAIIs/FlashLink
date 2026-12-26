@@ -1,14 +1,16 @@
 //! The downloadable GUI executable has the verified engine ZIP, a text notice and a fixed
 //! footer after the PE image. The Windows loader ignores the overlay; no external installer runs.
 use sha2::{Digest, Sha256};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 const MAGIC: &[u8; 16] = b"FLASHLINK-PACK-1";
 // Only bundle.py pins an embedded engine. A developer can supply an explicit path.
@@ -23,6 +25,10 @@ const EXE_HASH: &str = match option_env!("FLASHLINK_ENGINE_EXE_SHA256") {
 pub const ENGINE_MEMBER: &str = "Sunshine/FlashLinkStream.exe";
 pub(crate) const STREAM_INSTALLER: &str = "Sunshine/tools/flashlink-stream-runtime.msi";
 pub(crate) const MSI_HASH: Option<&str> = option_env!("FLASHLINK_STREAM_RUNTIME_SHA256");
+const BRIDGE_HASH: Option<&str> = option_env!("FLASHLINK_WAN_EXE_SHA256");
+// Only unpackaged developer builds may supply a bridge without a pinned hash.
+pub(crate) const LEGACY_BRIDGE_ENABLED: bool =
+    !cfg!(feature = "no-legacy-bridge") && (ZIP_HASH.is_empty() || BRIDGE_HASH.is_some());
 
 pub struct Engine {
     pub path: PathBuf,
@@ -91,9 +97,12 @@ pub(crate) fn nonce() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 pub(crate) fn hash_file(path: &Path) -> io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    hash_open_file(&mut fs::File::open(path)?)
+}
+
+fn hash_open_file(file: &mut fs::File) -> io::Result<String> {
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
+    io::copy(file, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -195,7 +204,7 @@ pub(crate) fn verify_stream_runner(engine: &Path) -> io::Result<()> {
 fn verify_embedded_runtime(exe: &Path) -> io::Result<()> {
     verify_bundled_engine(exe)?;
     verify_stream_runner(exe)?;
-    if option_env!("FLASHLINK_WAN_EXE_SHA256").is_some() {
+    if LEGACY_BRIDGE_ENABLED && BRIDGE_HASH.is_some() {
         wan_bridge(exe)?;
     }
     if option_env!("FLASHLINK_PLAYER_EXE_SHA256").is_some() {
@@ -204,23 +213,51 @@ fn verify_embedded_runtime(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn bridge_digest() -> io::Result<Option<&'static str>> {
+    if !LEGACY_BRIDGE_ENABLED {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "此版本的跨网连接仅支持 QUIC。请先在局域网配对，并使用支持 QUIC 的主机和自动连接模式。",
+        ));
+    }
+    Ok(BRIDGE_HASH)
+}
+
 pub fn wan_bridge(engine: &Path) -> io::Result<PathBuf> {
-    let path = engine.with_file_name("wan_bridge.exe");
-    let path = if cfg!(debug_assertions) {
-        env::var_os("FLASHLINK_WAN_BRIDGE")
-            .map(PathBuf::from)
-            .unwrap_or(path)
-    } else {
-        path
-    };
-    if let Some(hash) = option_env!("FLASHLINK_WAN_EXE_SHA256") {
-        if hash_file(&path)? != hash {
-            return Err(io::Error::other("跨网直连组件校验失败"));
+    let hash = bridge_digest()?;
+    let mut path = engine.with_file_name("wan_bridge.exe");
+    if cfg!(debug_assertions) {
+        if let Some(custom) = env::var_os("FLASHLINK_WAN_BRIDGE") {
+            path = std::path::absolute(custom)?;
         }
+    }
+    if let Some(hash) = hash {
+        checked_bridge(&path, hash)?;
     } else if !path.is_file() {
-        return Err(io::Error::other("缺少跨网直连组件 wan_bridge.exe"));
+        return Err(io::Error::other("缺少跨网兼容组件 wan_bridge.exe"));
     }
     Ok(path)
+}
+
+fn checked_bridge(path: &Path, hash: &str) -> io::Result<fs::File> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    if hash_open_file(&mut file)? != hash {
+        return Err(io::Error::other("跨网兼容组件 wan_bridge.exe 校验失败"));
+    }
+    Ok(file)
+}
+
+// The host may have been running for hours, or pairing may have waited for
+// signaling. Recheck the image and deny writes/replacement through CreateProcess.
+pub(crate) fn spawn_bridge(command: &mut Command) -> io::Result<Child> {
+    let path = Path::new(command.get_program());
+    let _image = bridge_digest()?
+        .map(|hash| checked_bridge(path, hash))
+        .transpose()?;
+    command.spawn()
 }
 
 pub fn win_player(engine: &Path) -> io::Result<PathBuf> {
@@ -558,12 +595,8 @@ pub fn prepare_player(explicit: Option<&Path>) -> io::Result<PathBuf> {
 }
 
 pub fn prepare_bridge(explicit: Option<&Path>) -> io::Result<PathBuf> {
-    prepare_tool(
-        explicit,
-        BRIDGE_MEMBER,
-        option_env!("FLASHLINK_WAN_EXE_SHA256"),
-        wan_bridge,
-    )
+    // Check the build policy before considering explicit paths or cached files.
+    prepare_tool(explicit, BRIDGE_MEMBER, bridge_digest()?, wan_bridge)
 }
 
 fn prepare_tool(
@@ -662,6 +695,46 @@ pub(crate) fn unpack_engine(base: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "no-legacy-bridge")]
+    #[test]
+    fn no_bridge_build_ignores_leftovers_even_with_an_explicit_engine() {
+        let root = env::temp_dir().join(format!("flashlink-no-bridge-{}", nonce().unwrap()));
+        let engine = root.join(ENGINE_MEMBER);
+        fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        fs::write(root.join(BRIDGE_MEMBER), b"old bridge").unwrap();
+        for result in [
+            wan_bridge(&engine),
+            prepare_bridge(Some(&engine)),
+            prepare_bridge(None),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
+        let mut command = Command::new(root.join(BRIDGE_MEMBER));
+        assert_eq!(
+            spawn_bridge(&mut command).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_bridge_must_still_match_its_digest_at_launch() {
+        let root = env::temp_dir().join(format!("flashlink-bridge-{}", nonce().unwrap()));
+        let path = root.join(BRIDGE_MEMBER);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"expected").unwrap();
+        let digest = hash_file(&path).unwrap();
+        let image = checked_bridge(&path, &digest).unwrap();
+        assert!(fs::write(&path, b"replaced").is_err());
+        assert!(fs::remove_file(&path).is_err());
+        drop(image);
+        fs::write(&path, b"replaced").unwrap();
+        assert!(checked_bridge(&path, &digest).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(checked_bridge(&path, &digest).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn single_file_lan_reuses_only_the_verified_player_without_a_bridge() {

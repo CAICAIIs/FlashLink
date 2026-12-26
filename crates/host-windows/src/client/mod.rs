@@ -725,6 +725,15 @@ impl SessionContext {
     }
 
     fn pair_wan_code(&self, code: OneTimeCode) {
+        if !crate::bundle::LEGACY_BRIDGE_ENABLED {
+            return self.fail(
+                None,
+                None,
+                FailureCategory::ConnectionSetupFailed,
+                "跨网配对需要兼容桥。请先在局域网配对，或使用完整版本。",
+                None,
+            );
+        }
         self.update_session(|s| {
             s.route = None;
             s.stage = "正在使用配对码查找被控电脑…".into();
@@ -1128,7 +1137,9 @@ fn build_snapshot(inner: &ClientInner) -> ClientSnapshot {
         }
     }
     let failed = session.phase == ClientSessionPhase::Failed;
-    session.needs_pair_code = failed && matches!(inner.retry, Some(Retry::EnterNewCode));
+    session.needs_pair_code = failed
+        && crate::bundle::LEGACY_BRIDGE_ENABLED
+        && matches!(inner.retry, Some(Retry::EnterNewCode));
     session.can_retry = failed && matches!(inner.retry, Some(Retry::Connect(_)));
     ClientSnapshot {
         device_name: inner.device_name.clone(),
@@ -1257,7 +1268,7 @@ mod routing_tests {
     }
 
     #[test]
-    fn wan_code_failure_requires_new_input_and_commit_only_retries_the_saved_id() {
+    fn wan_code_retry_requires_a_bridge_and_commit_only_retries_the_saved_id() {
         let root = std::env::temp_dir().join(format!("flashlink-code-{}", random_hex(8).unwrap()));
         let (tx, rx) = mpsc::channel();
         let manager = ClientManager::new(root.join("DemoHost"), None, move || {
@@ -1276,7 +1287,17 @@ mod routing_tests {
             }
         };
         let failed = wait_for_failure();
-        assert!(failed.needs_pair_code && !failed.can_retry);
+        assert!(!failed.can_retry);
+        if crate::bundle::LEGACY_BRIDGE_ENABLED {
+            assert!(failed.needs_pair_code);
+        } else {
+            assert!(!failed.needs_pair_code);
+            assert!(failed
+                .error_message
+                .as_deref()
+                .unwrap()
+                .contains("局域网配对"));
+        }
         assert!(!serde_json::to_string(&failed).unwrap().contains("ABCD2345"));
         manager.retry(None);
         assert_eq!(manager.snapshot().session, failed);

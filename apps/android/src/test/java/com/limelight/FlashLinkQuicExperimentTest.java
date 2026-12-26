@@ -18,7 +18,9 @@ public final class FlashLinkQuicExperimentTest {
         FlashLinkTurn forced = new FlashLinkTurn("turn.example", 3478, "u", "p", true);
         FlashLinkTurn optional = new FlashLinkTurn("turn.example", 3478, "u", "p", false);
         FlashLinkTurn ipv6 = new FlashLinkTurn("2001:db8::1", 3478, "u", "p", true);
-        for (FlashLinkTurn turn : new FlashLinkTurn[]{null, forced, optional, ipv6}) {
+        FlashLinkTurn optional6 = FlashLinkTurn.fromInput("[2001:db8::1]:3478", "u", "p", false);
+        assert optional6.address().equals("[2001:db8::1]:3478");
+        for (FlashLinkTurn turn : new FlashLinkTurn[]{null, forced, optional, ipv6, optional6}) {
             assert FlashLinkQuicExperiment.choose(dir.toFile(), true, null, turn, saved) == null;
             FlashLinkQuicExperiment compatibility = FlashLinkQuicExperiment.choose(dir.toFile(), false, PIN, turn, "");
             assert compatibility == null;
@@ -29,13 +31,13 @@ public final class FlashLinkQuicExperimentTest {
             assert policy.automatic && policy.ice && policy.endpoint == null;
             assert FlashLinkQuicExperiment.preference(policy).equals("auto");
             assert policy.wire == (relay ? FlashLinkQuicDescription.Wire.TURN : FlashLinkQuicDescription.Wire.ICE);
-            assert policy.automaticDirectIce(turn) == (turn == null || turn == optional);
-            assert policy.mixed(turn) == (turn == optional);
-            assert policy.recoverOnPersonalRelay(turn) == (turn == optional);
-            assert policy.mayRetrySilentIce("ice_no_response", turn, false, 100, 101) == (turn == null || turn == optional);
+            assert policy.automaticDirectIce(turn) == !relay;
+            assert policy.mixed(turn) == (turn == optional || turn == optional6);
+            assert policy.recoverOnPersonalRelay(turn) == (turn == optional || turn == optional6);
+            assert policy.mayRetrySilentIce("ice_no_response", turn, false, 100, 101) == !relay;
             assert !policy.mayRetrySilentIce("ice_no_response", turn, true, 100, 101);
             assert !policy.mayRetrySilentIce("ice_no_response", turn, false, 101, 101);
-            if (turn == optional) {
+            if (turn == optional || turn == optional6) {
                 FlashLinkQuicExperiment retry = policy.personalRelay(turn);
                 assert retry.wire == FlashLinkQuicDescription.Wire.TURN;
                 assert FlashLinkQuicExperiment.preference(retry).equals("auto");
@@ -56,9 +58,8 @@ public final class FlashLinkQuicExperimentTest {
             assert !Arrays.equals(scope(policy), scope(null));
             for (boolean nativeIce : new boolean[]{false, true}) {
                 for (int channels : new int[]{2, 6, 8}) {
-                    String reason = policy.bridgeReason(turn, nativeIce, channels);
-                    if (turn == ipv6) assert "quic_turn_ipv6_unavailable".equals(reason);
-                    else if (channels == 8) assert "quic_audio_limit".equals(reason);
+                    String reason = policy.bridgeReason(nativeIce, channels);
+                    if (channels == 8) assert "quic_audio_limit".equals(reason);
                     else if (!nativeIce) assert "quic_ice_unavailable".equals(reason);
                     else assert reason == null;
                 }
@@ -93,6 +94,10 @@ public final class FlashLinkQuicExperimentTest {
 
     public static void main(String[] args) throws Exception {
         metrics();
+        assert FlashLinkQuicExperiment.withoutBridgeMessage(null).contains("自动模式");
+        assert FlashLinkQuicExperiment.withoutBridgeMessage("quic_audio_limit").contains("5.1");
+        assert FlashLinkQuicExperiment.withoutBridgeMessage("quic_description_host_unavailable").contains("电脑端");
+        assert FlashLinkQuicExperiment.withoutBridgeMessage("quic_description_service_unavailable").contains("信令");
         for (int size : new int[]{1024, 1040, 1120, 1136})
             assert FlashLinkQuicExperiment.safeVideoPacketSize(size) == size;
         for (int size : new int[]{Integer.MIN_VALUE, 0, 1008, 1025, 1135, 1152, 1392, Integer.MAX_VALUE})

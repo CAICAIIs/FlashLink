@@ -2,8 +2,8 @@
 use crate::lan::SessionControls;
 use crate::service::Event;
 use crate::windows_job::KillOnClose;
-pub use flashlink_host_core::wan::{Status, WanPairInfo};
 use flashlink_host_core::wan::{BridgeSpawner, Host as CoreHost, Registration};
+pub use flashlink_host_core::wan::{Status, WanPairInfo};
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -15,7 +15,7 @@ struct WindowsBridgeSpawner;
 impl BridgeSpawner for WindowsBridgeSpawner {
     fn spawn(&self, command: &mut Command) -> io::Result<(Child, Box<dyn Send>)> {
         let job = KillOnClose::new()?;
-        let mut child = command.creation_flags(0x08000000).spawn()?;
+        let mut child = crate::bundle::spawn_bridge(command.creation_flags(0x08000000))?;
         if let Err(e) = job.attach(&child) {
             let _ = child.kill();
             let _ = child.wait();

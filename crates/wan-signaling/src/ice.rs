@@ -8,6 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 /// Coordinator parser capability. The host must separately sign its presence.
 pub const CAPABILITY: &str = "paired-quic-ice-v1";
 pub const TURN_CAPABILITY: &str = "paired-quic-ice-turn-v1";
+/// An ICE + personal TURN host that cannot accept compatibility SDP.
+pub const ONLY_CAPABILITY: &str = "paired-quic-only-v1";
 pub const MAX_CANDIDATES: usize = 16;
 const OFFER: &str = "FlashLink-QUIC/1 offer quic-v2 ice-udp\r\n";
 const ANSWER: &str = "FlashLink-QUIC/1 answer quic-v2 ice-udp ";

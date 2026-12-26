@@ -5,7 +5,8 @@ Run from the repo root. See docs/wan-default-windows.md for build instructions.
 The client is the flashlink-host test executable built with native-ice. No
 desktop capture, real relay credentials, or configured signaling service.
 """
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import argparse
 import csv
 import ipaddress
@@ -18,6 +19,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from server import test_paired_transport as wire
@@ -72,6 +74,43 @@ def echo(port, stream, size, count):
     return sorted(times)[(95 * count - 1) // 100]
 
 
+@contextmanager
+def ipv6_turn_listener(ip, port):
+    """Expose only the local IPv4 counting fixture over IPv6 loopback."""
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as listener, \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as upstream:
+        listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        listener.bind(("::1", 0))
+        upstream.bind((ip, 0))
+        upstream.connect((ip, port))
+        stop = threading.Event()
+
+        def forward():
+            client = None
+            while not stop.is_set():
+                for source in select.select([listener, upstream], [], [], 0.05)[0]:
+                    if source is listener:
+                        try:
+                            packet, peer = listener.recvfrom(4096)
+                        except ConnectionResetError:
+                            # Windows reports ICMP when the client has already
+                            # closed its UDP socket after releasing the relay.
+                            return
+                        if peer[0] == "::1" and client in (None, peer):
+                            client = peer
+                            upstream.send(packet)
+                    elif client:
+                        listener.sendto(upstream.recv(4096), client)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(forward)
+            try:
+                yield listener.getsockname()[1]
+            finally:
+                stop.set()
+                worker.result()
+
+
 def trial(args, case, folder, media=None):
     server = wire.identity(folder, "server")[0]
     peer = wire.Exchange(folder, 0)
@@ -82,8 +121,33 @@ def trial(args, case, folder, media=None):
     with process(command, subprocess.STDOUT) as (_, logs), ExitStack() as rooms:
         port = int(next(logs).rsplit(":", 1)[1])
         stun = rooms.enter_context(local_stun())
-        host_cmd = [args.host, folder, str(port), f"127.0.0.1:{endpoint}", str(base),
-                    args.bridge, str(stun), "legacy" if case == "legacy" else "compat"]
+        host_cmd = [args.host, folder, str(port), f"127.0.0.1:{endpoint}", str(base)]
+        if args.quic_only:
+            host_cmd.extend(["--ice", str(stun)])
+        else:
+            host_cmd.extend([args.bridge, str(stun), "legacy" if case == "legacy" else "compat"])
+
+        if case == "legacy_signal" and args.quic_only:
+            # Simulate replacing a dual-carrier host while the old coordinator
+            # still remembers its roster. This check has no client tunnel.
+            peer.port, peer.now = port, int(time.time()) - 3
+            peer.roster = f"{base}\n{peer.client[0]}"
+            peer.poll("poll")
+            peer.post(peer.signed("locate", "", secrets.token_hex(16)), 200)
+            host, events = rooms.enter_context(process(host_cmd))
+            if next(events) != "listening" or next(events) != "unavailable":
+                raise AssertionError("a legacy-only coordinator has no common carrier")
+            for _ in range(20):
+                lookup = peer.signed("locate", "", secrets.token_hex(16))
+                if peer.request("POST", "/v2/exchange", (200, 404), lookup)[0] == 404:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("old roster still visible")
+            send(host, "quit")
+            if host.wait(timeout=12):
+                raise RuntimeError("host shutdown failed")
+            return ["unavailable", "", "", 0, 0] + [""] * (5 + len(STAGES))
 
         def start_host():
             host, events = rooms.enter_context(process(host_cmd))
@@ -97,7 +161,7 @@ def trial(args, case, folder, media=None):
             sink.bind((args.ip, 0))
             peer.port, peer.now = port, int(time.time()) - 3
             peer.roster = f"{base}\n{peer.client[0]}"
-            peer.poll(wire.POLL_RELAY)
+            peer.poll(wire.POLL_ONLY if args.quic_only else wire.POLL_RELAY)
         else:
             host = start_host()
         forced = case in ("relay", "compat_relay", "badturn")
@@ -106,8 +170,11 @@ def trial(args, case, folder, media=None):
             password = secrets.token_hex(32)
             send(turn, password)
             relay_port = rooms.enter_context(count_turn(args.ip, int(next(lines)), counts))
+            if args.ipv6_turn:
+                relay_port = rooms.enter_context(ipv6_turn_listener(args.ip, relay_port))
             (folder / "turn.json").write_text(json.dumps({
-                "host": args.ip, "port": relay_port, "username": "flashlink-test",
+                "host": "::1" if args.ipv6_turn else args.ip,
+                "port": relay_port, "username": "flashlink-test",
                 "password": "wrong" if case == "badturn" else password,
                 "enabled": True, "relay_only": forced,
             }))
@@ -122,14 +189,19 @@ def trial(args, case, folder, media=None):
             "caPem": (folder / ("host.pem" if case == "badpin" else "server.pem")).read_text(),
         }))
         env = dict(os.environ, FLASHLINK_TEST_CASE=case, FLASHLINK_TEST_DIR=str(folder),
-                   FLASHLINK_TEST_BRIDGE=str(args.bridge.resolve()), FLASHLINK_WAN_CONFIG=str(profile))
+                   FLASHLINK_WAN_CONFIG=str(profile))
+        if args.quic_only:
+            env.pop("FLASHLINK_TEST_BRIDGE", None)
+        else:
+            env["FLASHLINK_TEST_BRIDGE"] = str(args.bridge.resolve())
         child, lines = rooms.enter_context(process(
             [args.client, "windows_paired_probe", "--ignored", "--nocapture"], env=env))
         if silent:
             silent_answer(wire, peer, sink, base)
             host = start_host()
         message = next((line.split("win_probe ", 1)[1] for line in lines if "win_probe " in line), "")
-        reject = case in ("badpin", "badcert", "badturn")
+        reject = (case in ("badpin", "badcert", "badturn")
+                  or args.quic_only and case in ("compat", "compat_relay", "silent"))
         if reject:
             if message != "rejected":
                 raise AssertionError((case, message))
@@ -158,7 +230,9 @@ def trial(args, case, folder, media=None):
             raise AssertionError(f"client failed in {case}")
         if forced and select.select([forbidden], [], [], 0)[0]:
             raise AssertionError("forced TURN unexpectedly used STUN")
-        allocated = case in ("relay", "compat_relay", "silent_relay")
+        allocated = not reject and case in ("relay", "compat_relay", "silent_relay")
+        if case == "badturn" and not counts["requests"]:
+            raise AssertionError("bad password case did not reach TURN")
         if counts["allocations"] != int(allocated) or (not allocated and case != "badturn" and counts["requests"]):
             raise AssertionError((case, counts))
         send(host, "quit")
@@ -177,13 +251,24 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument("ip", help="local private IPv4 for the disposable TURN server")
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--quic-only", action="store_true",
+                        help="pass - for bridge and require a host without a legacy backend")
+    parser.add_argument("--ipv6-turn", action="store_true",
+                        help="connect to TURN through a local IPv6 listener with an IPv4 relay")
     parser.add_argument("--media-seconds", type=int, default=0,
                         help="also replay synthetic H.264, Opus and control concurrently (requires PyAV)")
     cases = ["direct", "compat", "legacy", "backup", "relay", "compat_relay",
              "silent", "silent_relay", "badpin", "badcert", "badturn"]
     # Pass a v1.3 coordinator as the regular coordinator argument for legacy_signal.
-    parser.add_argument("--cases", nargs="+", choices=[*cases, "legacy_signal"], default=cases)
+    parser.add_argument("--cases", nargs="+", choices=[*cases, "legacy_signal"])
     args = parser.parse_args()
+    if args.quic_only:
+        cases.remove("legacy")
+        if args.bridge != Path("-") or "legacy" in (args.cases or []):
+            parser.error("--quic-only requires - for bridge and no legacy host")
+        if "legacy_signal" in (args.cases or []) and (len(args.cases) != 1 or args.media_seconds):
+            parser.error("the standalone legacy_signal check only verifies roster withdrawal")
+    args.cases = args.cases or cases
     ip = ipaddress.IPv4Address(args.ip)
     if not ip.is_private or ip.is_loopback or ip.is_unspecified:
         parser.error("expected a private interface on this machine")
