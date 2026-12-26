@@ -194,15 +194,16 @@ jobs:
           "$FLASHLINK_ICE_NATIVE_DIR/test_ice_relay"
           cargo test --locked -p flashlink-wan-tunnel -p flashlink-client -p flashlink-host-core \
             --features native-ice --lib --test authorization --test paired --test lifecycle \
-            --test ice_binding --test inprocess_quic --example quic_probe
+            --test c_api --test ice_binding --test inprocess_quic --example quic_probe
       - name: Check Apple player sources on the same Mac
         if: github.event_name == 'pull_request'
         run: |
           bash -n engines/apple-player/scripts/build-client-core.sh
+          cmp -s crates/client/include/flashlink_client.h engines/apple-player/Sources/CFlashLinkClientCore/include/FlashLinkRustClient.h
           swift package --package-path engines/apple-player dump-package > /dev/null
           # Compare the merge result to its first parent, including earlier PR commits.
-          if git diff --quiet HEAD^1 HEAD -- engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
-            echo "Apple player and shared C core unchanged"
+          if git diff --quiet HEAD^1 HEAD -- crates/client engines/apple-player engines/client-core .github/workflows/development.yml .gitattributes; then
+            echo "Apple player, Rust client core, and shared C core unchanged"
             exit 0
           fi
           engines/apple-player/scripts/build-client-core.sh --target host --crypto mbedtls --run-core-tests
@@ -224,6 +225,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            crates
             engines/client-core
             engines/apple-player
       - name: Build client-core slices, XCFramework and run C tests
@@ -231,6 +233,7 @@ jobs:
           if ! command -v cmake >/dev/null 2>&1; then
             brew install cmake
           fi
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           engines/apple-player/scripts/build-client-core.sh \
             --target macos-arm64 \
             --target ios-arm64 \

@@ -8,6 +8,8 @@ mod resolver;
 pub mod session;
 pub mod transport;
 
+pub(crate) mod c_api;
+
 // Debug host builds also run the Android adapter against the real JVM.
 #[cfg(any(target_os = "android", debug_assertions, test))]
 mod android_session;
@@ -36,10 +38,8 @@ struct Attempt {
     id: i64,
     host: String,
     phase: Phase,
-    #[cfg(any(target_os = "android", debug_assertions, test))]
     session: lifecycle::Session,
-    #[cfg(any(target_os = "android", debug_assertions, test))]
-    pairing: android_session::PairingState,
+    pairing: c_api::PairingState,
 }
 
 #[derive(Default)]
@@ -64,10 +64,8 @@ impl Client {
             id,
             host,
             phase: Phase::Launching,
-            #[cfg(any(target_os = "android", debug_assertions, test))]
             session: lifecycle::Session::default(),
-            #[cfg(any(target_os = "android", debug_assertions, test))]
-            pairing: android_session::PairingState::default(),
+            pairing: c_api::PairingState::default(),
         });
         id
     }

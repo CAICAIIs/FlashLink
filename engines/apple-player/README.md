@@ -6,8 +6,8 @@
 
 | 组件 | 职责 |
 | --- | --- |
-| `CFlashLinkClientCore` | 薄 C 桥接层：直接包含 `engines/client-core/src/Limelight.h` 与静态编译的 `libopus`，安全转发连接/视频/音频 C 回调、无锁 SPSC 音频环缓与 `Limelight` 输入发送函数 |
-| `FlashLinkApplePlayer` | 共享核心：单活动会话门禁、尝试编号（`attemptId`）过滤、`LiInterruptConnection` / 串行 `LiStopConnection` 生命周期、VideoToolbox H.264/HEVC 硬解、`AVSampleBufferDisplayLayer` 呈现、Opus 解码与 `AVAudioEngine` 音频输出、视频显示矩形坐标映射与失焦复位、前后台挂起/恢复（请求新 IDR）与资源归零诊断 |
+| `CFlashLinkClientCore` | 薄 C 桥接层：包含 `engines/client-core/src/Limelight.h`、`libopus` 以及与 `crates/client/include/flashlink_client.h` 逐字节同步的 `FlashLinkRustClient.h`，安全转发连接/视频/音频 C 回调、无锁 SPSC 音频环缓、输入发送函数与统一 Rust 控制端核心 C11 ABI |
+| `FlashLinkApplePlayer` | 共享核心：单活动会话门禁、尝试编号（`attemptId`）过滤、`LiInterruptConnection` / 串行 `LiStopConnection` 生命周期、VideoToolbox H.264/HEVC 硬解、`AVSampleBufferDisplayLayer` 呈现、Opus 解码与 `AVAudioEngine` 音频输出、视频显示矩形坐标映射与失焦复位、前后台挂起/恢复（请求新 IDR）、资源归零诊断，以及接入 `#146` 统一 Rust 控制端核心的 `AppleRustClientCore`、`AppleClientSession` 与 `ApplePlayerSessionAdapter` |
 | `FlashLinkApplePlayerDemo` | 最小测试入口（macOS CLI + 可选预览窗口），支持 `--self-test` 离线 H.264 自检、`--stress-test` 10 轮中断与释放压测，或传入已授权会话参数直连 Windows 主机 |
 | `AppleStreamPlayerTestView` | 跨 iOS / iPadOS / macOS 的 SwiftUI 测试视图，集成触控/键鼠输入映射、前后台生命周期衔接、音频静音控制与实时诊断浮层 |
 
@@ -15,11 +15,11 @@
 
 ## 目标架构、依赖与许可矩阵
 
-| 平台切片 | 架构 | 最低系统 | 加密后端（`client-core`） | 音频解码（PR 2） | 工具链要求 |
-| --- | --- | --- | --- | --- | --- |
-| iOS / iPadOS 真机 (`ios-arm64`) | `arm64` | iOS 16.0 | Mbed TLS 3.6.8（静态链接） | libopus 1.5.2（静态链接） | Xcode（`iphoneos` SDK）+ CMake |
-| iOS / iPadOS 模拟器 (`ios-sim-*`) | `arm64`, `x86_64` | iOS 16.0 | Mbed TLS 3.6.8（静态链接） | libopus 1.5.2（静态链接） | Xcode（`iphonesimulator` SDK）+ CMake |
-| macOS (`macos-*`) | `arm64`, `x86_64` | macOS 13.0 | Mbed TLS 3.6.8（推荐）或本地 OpenSSL（`--crypto openssl`） | libopus 1.5.2（或本地 Homebrew `opus`） | CommandLineTools 或 Xcode |
+| 平台切片 | 架构 | 最低系统 | 加密后端（`client-core`） | 音频解码（PR 2） | Rust 控制端核心（`#146`） | 工具链要求 |
+| --- | --- | --- | --- | --- | --- | --- |
+| iOS / iPadOS 真机 (`ios-arm64`) | `arm64` | iOS 16.0 | Mbed TLS 3.6.8（静态链接） | libopus 1.5.2（静态链接） | `aarch64-apple-ios` 静态库（合并进 `libflashlink-client-core-all.a`） | Xcode（`iphoneos` SDK）+ CMake + Rust (`rustup target add aarch64-apple-ios`) |
+| iOS / iPadOS 模拟器 (`ios-sim-*`) | `arm64`, `x86_64` | iOS 16.0 | Mbed TLS 3.6.8（静态链接） | libopus 1.5.2（静态链接） | `aarch64-apple-ios-sim` / `x86_64-apple-ios` 静态库 | Xcode（`iphonesimulator` SDK）+ CMake + 对应 Rust target |
+| macOS (`macos-*`) | `arm64`, `x86_64` | macOS 13.0 | Mbed TLS 3.6.8（推荐）或本地 OpenSSL（`--crypto openssl`） | libopus 1.5.2（或本地 Homebrew `opus`） | `aarch64-apple-darwin` / `x86_64-apple-darwin` 静态库 | CommandLineTools 或 Xcode + Rust |
 
 ### 第三方依赖与许可
 
@@ -34,7 +34,7 @@
 
 ## 干净检出后的构建命令
 
-日常 PR 在已有的 `macOS host` 任务中检查构建脚本和 Swift 包清单。改动 `engines/apple-player`、`engines/client-core`、`.gitattributes` 或 [检查流程](../../.github/workflows/development.yml) 时，还会编译本机切片、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本做 Swift 类型检查。
+日常 PR 在已有的 `macOS host` 任务中检查构建脚本、Rust C 头文件同步和 Swift 包清单。改动 `crates/client`、`engines/apple-player`、`engines/client-core`、`.gitattributes` 或 [检查流程](../../.github/workflows/development.yml) 时，还会编译本机切片（含 `crates/client` 静态库）、运行 C 和 Swift 测试，并以 iOS 16 为最低部署版本做 Swift 类型检查。
 
 需要验证 XCFramework 打包、iOS 真机与模拟器链接、离线 H.264 自检时，在 GitHub Actions 中选择 `PR checks`，点击 `Run workflow` 并选择待测分支。完整的 `Apple player` 任务只在手动运行时申请独立的 macOS 机器。
 

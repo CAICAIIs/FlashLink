@@ -42,7 +42,10 @@ func macOSFallbackLibDir() -> String {
 var targets: [Target] = []
 var cBridgeDeps: [Target.Dependency] = []
 var cBridgeCSettings: [CSetting] = []
-var cBridgeLinkerSettings: [LinkerSetting] = []
+var cBridgeLinkerSettings: [LinkerSetting] = [
+    // Required by the statically merged Rust flashlink-client core (ring / getrandom on Apple platforms).
+    .linkedFramework("Security"),
+]
 
 if useXCFramework {
     targets.append(

@@ -47,7 +47,7 @@ flowchart LR
 
 Flutter 呈现手机设备列表及平板的列表／详情双栏。串流打开后由 Android 原生播放器管理覆盖在画面上的鼠标和工具面板。播放器将分时段的接收帧、提交至 Surface 的帧以及丢帧写入诊断计数。[原生播放器](../apps/android/src/main/java/com/limelight/FlashLinkGame.java)
 
-Windows 的[同步连接循环](../crates/client/src/transport.rs)和 Android 的 [JNI 适配器](../crates/client/src/android_session.rs)都通过 [`Session::handle`](../crates/client/src/lifecycle.rs) 驱动一次连接。平台传入尝试编号、事件与单调时间，执行返回的动作。Rust 保存连接阶段、恢复截止时间和退避次数。网络、凭据、授权交互、播放器和定时器由平台管理，媒体帧留在原生管线。
+Windows 的[同步连接循环](../crates/client/src/transport.rs)、Android 的 [JNI 适配器](../crates/client/src/android_session.rs) 以及 Apple（iOS / iPadOS / macOS）的 [C11 ABI](../crates/client/src/c_api.rs) 与 [Swift 会话桥](../engines/apple-player/Sources/FlashLinkApplePlayer/ApplePlayerSessionAdapter.swift) 都通过 [`Session::handle`](../crates/client/src/lifecycle.rs) 驱动一次连接，并共用同一套发现解析、证书核验、确认码、一次性跨网配对码、`Desktop` 选择与已知地址优先级策略。平台传入尝试编号、事件与单调时间，执行返回的动作。Rust 保存连接阶段、恢复截止时间和退避次数。网络、凭据、授权交互、播放器和定时器由平台管理，媒体帧留在原生管线。
 
 | 平台上报的事件 | 会话返回的动作 |
 | --- | --- |
@@ -66,7 +66,7 @@ Android 沿用 Dart 通过 C ABI 申请的连接编号。播放器退出后，�
 
 画面出现后发生网络中断，直接地址的恢复窗口为 15 秒，桥接为 65 秒。Android 用 `elapsedRealtime` 计入播放器退出和后台等待的时间。连续播放满 15 秒后再次断网，才开启新窗口。常规退避为 750 毫秒、1.5 秒、3 秒，之后每次 4 秒。Android 在直连失效或持续丢帧后可立即切换到可用的个人中继。恢复期间若 `locate` 返回 404，客户端最多再查 8 次，不延长截止时间。每次都重新读取配对、身份、信令和路由配置，与原会话核对后签名发起查询。首次连接的 404、明确拒绝、证书或签名失败立即终止。[Android 重连](../apps/android/src/main/java/com/limelight/FlashLinkReconnect.java) · [签名查询](../apps/android/src/main/java/com/limelight/FlashLinkWanRoute.java) · [JNI 场景测试](../apps/android/src/test/java/com/limelight/FlashLinkSessionTest.java)
 
-Windows 与 Android 使用[同一套已知地址优先级](../crates/client/src/session.rs)。先试当前链路（含热点），再试最近成功的非旧私网地址、手动指定地址和其他公网地址。离开原局域网后，未手动指定的私网及链路本地 IPv4 仍保留在末尾，供 VPN 等路由使用。同组优先最近成功显示首帧的地址，历史记录不会把已删除的地址重新加入。Windows 当前选择或刚发现的局域网地址优先于缓存。Windows 针对已配对电脑的发现请求收到匹配回复后立即开始验证。两端仍需核验主机证书、设备标识和配对状态。视频接收线程从开始轮询起给首个完整关键帧 10 秒，零散分片不会重新计时。[视频接收](../engines/client-core/src/VideoStream.c)
+Windows、Android 与 Apple 控制端使用[同一套已知地址优先级](../crates/client/src/session.rs)。先试当前链路（含热点），再试最近成功的非旧私网地址、手动指定地址和其他公网地址。离开原局域网后，未手动指定的私网及链路本地 IPv4 仍保留在末尾，供 VPN 等路由使用。同组优先最近成功显示首帧的地址，历史记录不会把已删除的地址重新加入。Windows 当前选择或刚发现的局域网地址优先于缓存。Windows 针对已配对电脑的发现请求收到匹配回复后立即开始验证。两端仍需核验主机证书、设备标识和配对状态。视频接收线程从开始轮询起给首个完整关键帧 10 秒，零散分片不会重新计时。[视频接收](../engines/client-core/src/VideoStream.c)
 
 Windows 主进程提供系统托盘、逐设备撤销和报告导出。EXE 和便携 ZIP 都嵌入了 MttVDD 驱动、签名目录和默认配置。安装向导预先部署防窥组件，便携版和需要补装的主机可在开启防窥时请求管理员授权。防窥默认关闭，主机只在用户开启、已授权安卓会话仍在线且虚拟显示输出可用时切换显示。[内置显示组件](../crates/host-windows/src/privacy_driver.rs) · [主机会话](../crates/host-windows/src/service.rs)
 

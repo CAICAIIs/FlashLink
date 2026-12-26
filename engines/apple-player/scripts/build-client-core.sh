@@ -16,6 +16,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLAYER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$PLAYER_DIR/../.." && pwd)"
 CLIENT_CORE_DIR="$REPO_ROOT/engines/client-core"
+RUST_CLIENT_HEADER="$REPO_ROOT/crates/client/include/flashlink_client.h"
+APPLE_RUST_HEADER="$PLAYER_DIR/Sources/CFlashLinkClientCore/include/FlashLinkRustClient.h"
 
 HOST_ARCH="$(uname -m)"
 TARGETS=()
@@ -216,6 +218,85 @@ cmake_sysname_for_target() {
     esac
 }
 
+rust_target_for_target() {
+    case "$1" in
+        macos-arm64) echo "aarch64-apple-darwin" ;;
+        macos-x86_64) echo "x86_64-apple-darwin" ;;
+        ios-arm64) echo "aarch64-apple-ios" ;;
+        ios-sim-arm64) echo "aarch64-apple-ios-sim" ;;
+        ios-sim-x86_64) echo "x86_64-apple-ios" ;;
+        *)
+            echo "Unsupported Rust Apple target: $1" >&2
+            exit 2
+            ;;
+    esac
+}
+
+verify_rust_header_sync() {
+    if [[ ! -f "$RUST_CLIENT_HEADER" || ! -f "$APPLE_RUST_HEADER" ]]; then
+        echo "Error: missing Rust client C header ($RUST_CLIENT_HEADER or $APPLE_RUST_HEADER)" >&2
+        exit 1
+    fi
+    if ! cmp -s "$RUST_CLIENT_HEADER" "$APPLE_RUST_HEADER"; then
+        echo "Error: $APPLE_RUST_HEADER is out of sync with $RUST_CLIENT_HEADER" >&2
+        exit 1
+    fi
+}
+
+build_rust_client_slice() {
+    local target="$1"
+    local rust_target
+    rust_target="$(rust_target_for_target "$target")"
+
+    if ! command -v cargo >/dev/null 2>&1; then
+        echo "Error: cargo is required to build crates/client (flashlink-client) for Apple targets." >&2
+        exit 1
+    fi
+
+    if command -v rustup >/dev/null 2>&1; then
+        if ! rustup target list --installed | grep -qx "$rust_target"; then
+            echo "Error: Rust target '$rust_target' is not installed. Run: rustup target add $rust_target" >&2
+            exit 1
+        fi
+    fi
+
+    local rust_target_dir="${CARGO_TARGET_DIR:-$REPO_ROOT/target/apple-player/rust-client}"
+    local rust_profile="release"
+    local profile_args=(--release)
+    if [[ "$BUILD_TYPE" == "Debug" ]]; then
+        rust_profile="debug"
+        profile_args=()
+    fi
+
+    echo "[apple-player] Cargo build flashlink-client staticlib ($target -> $rust_target, $rust_profile)" >&2
+    (
+        if [[ "$target" == ios-* ]]; then
+            # Unset SDKROOT so host build scripts and proc-macros link against macOS SDK
+            # while cc-rs resolves iphoneos / iphonesimulator for the iOS target triple.
+            unset SDKROOT
+            export IPHONEOS_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET"
+            export MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
+        else
+            export MACOSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET"
+        fi
+        cargo rustc --locked \
+            --manifest-path "$REPO_ROOT/Cargo.toml" \
+            -p flashlink-client \
+            --lib \
+            --crate-type staticlib \
+            --target "$rust_target" \
+            --target-dir "$rust_target_dir" \
+            ${profile_args[@]+"${profile_args[@]}"} >&2
+    )
+
+    local rust_lib="$rust_target_dir/$rust_target/$rust_profile/libflashlink_client.a"
+    if [[ ! -f "$rust_lib" ]]; then
+        echo "Error: expected Rust staticlib not found at $rust_lib" >&2
+        exit 1
+    fi
+    echo "$rust_lib"
+}
+
 resolve_crypto_for_target() {
     local target="$1"
     if [[ "$CRYPTO_BACKEND" != "auto" ]]; then
@@ -344,13 +425,19 @@ build_target_with_cmake() {
         merge_inputs+=("$openssl_dir/lib/libcrypto.a")
     fi
 
+    local rust_client_lib
+    rust_client_lib="$(build_rust_client_slice "$target")"
+    merge_inputs+=("$rust_client_lib")
+
     libtool -static -o "$out_slice_dir/libflashlink-client-core-all.a" "${merge_inputs[@]}"
     stage_opus_headers_from "$build_dir/staged-headers/opus"
+    mkdir -p "$OUTPUT_DIR/include"
+    cp "$RUST_CLIENT_HEADER" "$OUTPUT_DIR/include/flashlink_client.h"
     collect_base_licenses
     if [[ -d "$build_dir/player-licenses" ]]; then
         cp -f "$build_dir/player-licenses/"* "$OUTPUT_DIR/licenses/"
     fi
-    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a (with libopus)"
+    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a (with libopus + flashlink-client)"
 }
 
 build_target_direct_clang() {
@@ -448,10 +535,15 @@ build_target_direct_clang() {
             "$f" -o "$obj_dir/core/$(basename "$f" .c).o"
     done
 
+    local rust_client_lib
+    rust_client_lib="$(build_rust_client_slice "$target")"
+
     libtool -static -o "$out_slice_dir/libflashlink-client-core-all.a" \
-        "$obj_dir"/core/*.o "$obj_dir"/enet/*.o "${crypto_libs[@]}" "$opus_dir_detected/lib/libopus.a"
+        "$obj_dir"/core/*.o "$obj_dir"/enet/*.o "${crypto_libs[@]}" "$opus_dir_detected/lib/libopus.a" "$rust_client_lib"
+    mkdir -p "$OUTPUT_DIR/include"
+    cp "$RUST_CLIENT_HEADER" "$OUTPUT_DIR/include/flashlink_client.h"
     collect_base_licenses
-    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a (with libopus)"
+    echo "[apple-player] Built $out_slice_dir/libflashlink-client-core-all.a (with libopus + flashlink-client)"
 }
 
 run_host_client_core_tests() {
@@ -494,11 +586,43 @@ run_host_client_core_tests() {
             -isystem "$CLIENT_CORE_DIR/enet/include" \
             "${extra_inc[@]}" \
             "$CLIENT_CORE_DIR/tests/test_${t}.c" \
-            "$lib_path" -lpthread \
+            "$lib_path" -lpthread -framework Security \
             -o "$bin_dir/test-${t}"
         "$bin_dir/test-${t}"
         echo "  PASS client-core-${t}"
     done
+
+    cat > "$bin_dir/test_rust_client_abi.c" <<'EOF'
+#include <string.h>
+#include "flashlink_client.h"
+
+int main(void) {
+    if (fl_client_abi_version() != 1) return 1;
+    if (fl_client_session_abi_version() != 1) return 2;
+    uint8_t norm[FL_CLIENT_PAIR_CODE_LEN];
+    const char *raw = "ab23-cd45";
+    if (fl_client_normalize_pair_code((const uint8_t *)raw, strlen(raw), norm, sizeof(norm)) != 8) return 3;
+    if (memcmp(norm, "AB23CD45", 8) != 0) return 4;
+    const char *host = "pc.local";
+    int64_t req = fl_client_begin((const uint8_t *)host, strlen(host));
+    if (req <= 0) return 5;
+    int64_t attempt = fl_client_session_prepare(req, 0, FL_CLIENT_PREPARE_CONNECT, 100);
+    if (attempt <= 0) return 6;
+    FlClientSessionSnapshot snap;
+    if (fl_client_session_snapshot(req, attempt, &snap) != 1) return 7;
+    if (snap.phase != FL_CLIENT_SESSION_PHASE_PREPARING) return 8;
+    if (fl_client_event(req, 2) != 1) return 9;
+    return 0;
+}
+EOF
+    clang -std=c11 -Wall -Wextra -Werror -O2 -arch "$HOST_ARCH" -isysroot "$sdk" \
+        -mmacosx-version-min="$MACOS_DEPLOYMENT_TARGET" \
+        -I"$REPO_ROOT/crates/client/include" \
+        "$bin_dir/test_rust_client_abi.c" \
+        "$lib_path" -lpthread -framework Security \
+        -o "$bin_dir/test-rust-client-abi"
+    "$bin_dir/test-rust-client-abi"
+    echo "  PASS rust-client-abi"
 }
 
 package_xcframework() {
@@ -568,6 +692,8 @@ EOF
     cp -R "$xcfw" "$spm_xcfw"
     echo "[apple-player] Staged XCFramework for SwiftPM at $spm_xcfw"
 }
+
+verify_rust_header_sync
 
 for target in "${EXPANDED_TARGETS[@]}"; do
     crypto="$(resolve_crypto_for_target "$target")"

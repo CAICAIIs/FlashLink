@@ -45,7 +45,7 @@ swiftc -target "$arch_name-apple-macosx13.0" -sdk "$sdk_path" -I "$bridge/includ
   -o "$out/libFlashLinkApplePlayer.a"
 swiftc -target "$arch_name-apple-macosx13.0" -sdk "$sdk_path" -I "$bridge/include" -I "$out" \
   Sources/FlashLinkApplePlayerDemo/*.swift "$out/bridge.o" -L "$out" -lFlashLinkApplePlayer \
-  -L "$core/macos-$arch_name" -lflashlink-client-core-all -o "$out/FlashLinkApplePlayerDemo"
+  -L "$core/macos-$arch_name" -lflashlink-client-core-all -framework Security -o "$out/FlashLinkApplePlayerDemo"
 "$out/FlashLinkApplePlayerDemo" --self-test --window --timeout 10
 ```
 
@@ -85,7 +85,7 @@ printf '%s\n' "$RIKEY" | "$demo" --window --timeout 600 \
 
 - `connectionStarted` 对应 `Connected`，只有 `firstFramePresented` 对应 `FirstFrame`。解码和入队用于诊断，恢复帧不重复提交首帧。
 - 将传输错误和本地解码失败分别送到 `NetworkError`、`PlayerError`。用户关闭或启动中主动取消对应 `UserClosed`。收到 `stopped` 后结束本次播放，把后续选路和恢复交给 [transport.rs](../../crates/client/src/transport.rs)。
-- [现有 C 接口](../../crates/client/include/flashlink_client.h) 的 `opened` 只表示播放器界面打开。完整 Swift 会话桥仍需实现，本阶段没有替换 #142 的启动逻辑。
+- [跨平台 C11 ABI](../../crates/client/include/flashlink_client.h) 在保留 v1 席位接口（`fl_client_abi_version() == 1`）的同时提供完整控制端核心与会话生命周期接口（`fl_client_session_abi_version() == 1`），由 `AppleRustClientCore`、`AppleClientSession` 与 `ApplePlayerSessionAdapter` 直接接入 `AppleStreamPlayer`（见 `AppleClientCoreSessionTests.swift`）。
 
 ## 本机结果
 

@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "FlashLinkRustClient.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

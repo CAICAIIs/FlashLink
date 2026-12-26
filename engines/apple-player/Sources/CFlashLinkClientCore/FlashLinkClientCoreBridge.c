@@ -36,6 +36,7 @@ _Static_assert(FL_TOUCH_EVENT_DOWN == LI_TOUCH_EVENT_DOWN, "LI_TOUCH_EVENT_DOWN 
 _Static_assert(FL_TOUCH_EVENT_CANCEL_ALL == LI_TOUCH_EVENT_CANCEL_ALL, "LI_TOUCH_EVENT_CANCEL_ALL mismatch");
 _Static_assert(FL_ERR_UNSUPPORTED == LI_ERR_UNSUPPORTED, "LI_ERR_UNSUPPORTED mismatch");
 _Static_assert(FL_FF_PEN_TOUCH_EVENTS == LI_FF_PEN_TOUCH_EVENTS, "LI_FF_PEN_TOUCH_EVENTS mismatch");
+_Static_assert(sizeof(FlClientSessionSnapshot) == 64, "FlClientSessionSnapshot layout mismatch");
 
 typedef struct FLBridgeSlot {
     uint64_t token;
@@ -556,7 +557,10 @@ const char* fl_core_get_stage_name(int32_t stage) {
 }
 
 bool fl_core_abi_self_check(void) {
-    return LiGetStageName(STAGE_RTSP_HANDSHAKE) != NULL && opus_get_version_string() != NULL;
+    return LiGetStageName(STAGE_RTSP_HANDSHAKE) != NULL &&
+           opus_get_version_string() != NULL &&
+           fl_client_abi_version() == 1 &&
+           fl_client_session_abi_version() == 1;
 }
 
 bool fl_core_has_active_callback_slot(void) {
